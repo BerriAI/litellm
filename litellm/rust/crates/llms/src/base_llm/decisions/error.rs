@@ -1,0 +1,114 @@
+//! Why a Decisions request is refused before anything is sent. Each is the caller's fault and
+//! surfaces as a 400
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DecisionsRefusal {
+    #[error("Invalid Decisions request: {0}")]
+    Invalid(RequestFault),
+    #[error("A model name is required for the Decisions API")]
+    MissingModel,
+    #[error("{reason}")]
+    Model { reason: String },
+    #[error("{message}")]
+    MissingApiBase { message: String },
+    #[error("{reason}")]
+    Connection { reason: String },
+    #[error(
+        "{provider} does not support parameters: {names:?}, for model={model}. To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+    )]
+    UnsupportedParams {
+        provider: String,
+        model: String,
+        names: Vec<&'static str>,
+    },
+    #[error(
+        "{provider} does not support parameters: {names:?}, for model={model}, and dropping them leaves no {missing}"
+    )]
+    NothingLeftAfterDrop {
+        provider: String,
+        model: String,
+        names: Vec<&'static str>,
+        missing: &'static str,
+    },
+    #[error("{provider} takes only {} images, got {}", allowed.join(", "), got.join(", "))]
+    ImageTypes {
+        provider: String,
+        allowed: Vec<&'static str>,
+        got: Vec<String>,
+    },
+    #[error("{provider} takes at most {max} images per request, got {got}")]
+    TooManyImages {
+        provider: String,
+        max: usize,
+        got: usize,
+    },
+    #[error("{provider} takes images of at most {max} bytes each, got one of {got} bytes")]
+    ImageTooLarge {
+        provider: String,
+        max: usize,
+        got: usize,
+    },
+    #[error("{provider} takes at most {max} bytes of images per request, got {got} bytes")]
+    ImagesTooLarge {
+        provider: String,
+        max: usize,
+        got: usize,
+    },
+    #[error("Error: Unable to fetch image from URL. url={location}")]
+    ImageFetch {
+        /// The URL's host and path, without the query a signed URL carries its signature in
+        location: String,
+        #[source]
+        cause: Option<litellm_error::Source>,
+    },
+    #[error("Decisions provider '{provider}' cannot serve this request: {reason}")]
+    CannotServe { provider: String, reason: String },
+}
+
+/// A request that breaks the Decisions format's own rules
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RequestFault {
+    #[error("questions must name at least 1 question")]
+    NoQuestions,
+    #[error("questions can hold at most {max} questions")]
+    TooManyQuestions { max: usize },
+    #[error("questions: a question name cannot be empty")]
+    EmptyQuestionName,
+    #[error("questions.{name}: A noul question requires instructions or criteria")]
+    NoulWithoutInstructions { name: String },
+    #[error("questions.{name}: {field} must have between {min} and {max} entries, got {got}")]
+    OptionCount {
+        name: String,
+        field: &'static str,
+        min: usize,
+        max: usize,
+        got: usize,
+    },
+    #[error(
+        "questions.{name}: Choice values must be unique, and a boolean cannot share its text with a string choice"
+    )]
+    DuplicateChoice { name: String },
+    #[error("input: {role} messages only accept input text")]
+    TextOnlyRole { role: &'static str },
+    #[error(
+        "{count} input_image part(s) have an image_url that is neither a data:image/...;base64, URL nor an http(s) URL"
+    )]
+    MalformedImages { count: usize },
+    #[error(
+        "assets: an asset reference must hold a non-space character and be at most {max} bytes"
+    )]
+    AssetReference { max: usize },
+    #[error("assets.{reference}: data_base64 must be base64 bytes with no data: prefix")]
+    AssetData { reference: String },
+    #[error("{field} can hold at most {max} clips")]
+    TooManyClips { field: &'static str, max: usize },
+    #[error("{field}: each clip must be a {kind}/* base64 data URL or content_type and base64")]
+    Clip {
+        field: &'static str,
+        kind: &'static str,
+    },
+    #[error("prompt_cache_key can hold at most {max} characters")]
+    PromptCacheKey { max: usize },
+    #[error("extra_headers: {name} is not a valid header")]
+    Header { name: String },
+}

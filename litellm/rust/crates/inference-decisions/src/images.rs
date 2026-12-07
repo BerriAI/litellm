@@ -1,0 +1,335 @@
+//! The provider's image rules: media types, count and size, with remote images fetched into data
+//! URLs for a provider that takes only inline ones
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, TryStreamExt};
+use indexmap::IndexSet;
+use litellm_error::Source;
+use litellm_http::media::{DownloadPolicy, MediaFetcher};
+use litellm_llms::base_llm::decisions::{
+    error::DecisionsRefusal,
+    transformation::{
+        image_media_type, input_images, remote_image_urls, with_images_where, with_inlined_images,
+    },
+};
+use litellm_llms_types::formats::decisions::DecisionsMedia;
+use url::Url;
+
+use crate::{
+    Error,
+    prepare::{PreparedCall, leaves_no_input},
+    refuse,
+    validate::BASE64_MARKER,
+};
+
+const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_DOWNLOAD_REDIRECTS: usize = 5;
+const CONCURRENT_DOWNLOADS: usize = 4;
+
+pub(crate) async fn checked(
+    call: PreparedCall,
+    fetcher: &MediaFetcher,
+) -> Result<PreparedCall, Error> {
+    let call = checked_count(checked_types(call)?)?;
+    let call = checked_types(inlined(call, fetcher).await?)?;
+    checked_sizes(call)
+}
+
+fn checked_types(mut call: PreparedCall) -> Result<PreparedCall, Error> {
+    let Some(allowed) = call.config.image_media_types() else {
+        return Ok(call);
+    };
+    let unsupported: IndexSet<String> = input_images(&call.request.input)
+        .iter()
+        .filter_map(image_media_type)
+        .filter(|media_type| !allowed.contains(&media_type.as_str()))
+        .collect();
+    if unsupported.is_empty() {
+        return Ok(call);
+    }
+    let supported = with_images_where(&call.request.input, |image| {
+        image_media_type(image).is_none_or(|media_type| allowed.contains(&media_type.as_str()))
+    });
+    if call.drop_params && !leaves_no_input(&supported) {
+        call.request.input = supported;
+        return Ok(call);
+    }
+    let mut allowed = allowed.to_vec();
+    allowed.sort_unstable();
+    Err(refuse(DecisionsRefusal::ImageTypes {
+        provider: call.provider_name().to_owned(),
+        allowed,
+        got: unsupported.into_iter().collect(),
+    }))
+}
+
+fn checked_count(call: PreparedCall) -> Result<PreparedCall, Error> {
+    let count = input_images(&call.request.input).len();
+    match call.config.max_images() {
+        Some(max) if count > max => Err(refuse(DecisionsRefusal::TooManyImages {
+            provider: call.provider_name().to_owned(),
+            max,
+            got: count,
+        })),
+        _ => Ok(call),
+    }
+}
+
+fn checked_sizes(call: PreparedCall) -> Result<PreparedCall, Error> {
+    let sizes: Vec<usize> = input_images(&call.request.input)
+        .iter()
+        .map(decoded_bytes)
+        .collect();
+    let largest = sizes.iter().copied().max().unwrap_or_default();
+    let total: usize = sizes.iter().sum();
+    let provider = call.provider_name().to_owned();
+    if let Some(max) = call.config.max_image_bytes()
+        && largest > max
+    {
+        return Err(refuse(DecisionsRefusal::ImageTooLarge {
+            provider,
+            max,
+            got: largest,
+        }));
+    }
+    if let Some(max) = call.config.max_total_image_bytes()
+        && total > max
+    {
+        return Err(refuse(DecisionsRefusal::ImagesTooLarge {
+            provider,
+            max,
+            got: total,
+        }));
+    }
+    Ok(call)
+}
+
+fn decoded_bytes(image: &DecisionsMedia) -> usize {
+    let data = match image {
+        DecisionsMedia::Base64(media) => media.base64.as_str(),
+        DecisionsMedia::Url(url) => match url.to_ascii_lowercase().find(BASE64_MARKER) {
+            Some(at) => &url[at + BASE64_MARKER.len()..],
+            None => return 0,
+        },
+    };
+    data.trim_end_matches('=').len() * 3 / 4
+}
+
+async fn inlined(mut call: PreparedCall, fetcher: &MediaFetcher) -> Result<PreparedCall, Error> {
+    if !call.config.inlines_remote_images() {
+        return Ok(call);
+    }
+    let urls = remote_image_urls(&call.request.input);
+    if urls.is_empty() {
+        return Ok(call);
+    }
+    let data_urls: HashMap<String, String> = futures_util::stream::iter(urls)
+        .map(|url| async move {
+            let data = data_url(fetcher, &url).await?;
+            Ok::<_, Error>((url, data))
+        })
+        .buffered(CONCURRENT_DOWNLOADS)
+        .try_collect()
+        .await?;
+    call.request.input = with_inlined_images(&call.request.input, &data_urls);
+    Ok(call)
+}
+
+async fn data_url(fetcher: &MediaFetcher, url: &str) -> Result<String, Error> {
+    let parsed = Url::parse(url).map_err(|error| {
+        unfetchable(
+            url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+            Some(Source::new(error)),
+        )
+    })?;
+    let location = format!("{}{}", parsed.host_str().unwrap_or_default(), parsed.path());
+    let path = parsed.path().to_owned();
+    let downloaded = fetcher
+        .fetch(
+            parsed,
+            DownloadPolicy {
+                timeout: DOWNLOAD_TIMEOUT,
+                max_bytes: MAX_DOWNLOAD_BYTES,
+                max_redirects: MAX_DOWNLOAD_REDIRECTS,
+            },
+        )
+        .await
+        .map_err(|error| unfetchable(location.clone(), Some(Source::new(error))))?;
+    let content_type = image_content_type(&path, &downloaded.content_type, &downloaded.bytes)
+        .ok_or_else(|| unfetchable(location, None))?;
+    Ok(format!(
+        "data:{content_type}{BASE64_MARKER}{}",
+        STANDARD.encode(&downloaded.bytes)
+    ))
+}
+
+fn unfetchable(location: String, cause: Option<Source>) -> Error {
+    refuse(DecisionsRefusal::ImageFetch { location, cause })
+}
+
+/// The server's image type, else the URL path's extension, else the bytes' signature
+fn image_content_type(path: &str, header: &str, bytes: &[u8]) -> Option<String> {
+    if header.starts_with("image/") {
+        return Some(header.to_owned());
+    }
+    mime_guess::from_path(path)
+        .first()
+        .filter(|mime| mime.type_() == mime_guess::mime::IMAGE)
+        .map(|mime| mime.essence_str().to_owned())
+        .or_else(|| sniffed_image_type(bytes).map(str::to_owned))
+}
+
+fn sniffed_image_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use litellm_llms::ErrorDetail;
+    use litellm_llms_types::formats::decisions::DecisionsBase64Media;
+    use rstest::rstest;
+    use serde_json::json;
+
+    use crate::test_support::{prepared, request, systemone};
+
+    fn cloudflare_call(images: Vec<String>) -> PreparedCall {
+        prepared(request(
+            "cloudflare/@cf/judge",
+            systemone(json!({
+                "model": "judge",
+                "state": "s",
+                "images": images,
+                "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+            })),
+        ))
+        .unwrap()
+    }
+
+    fn png(bytes: usize) -> String {
+        format!("data:image/png;base64,{}", "A".repeat(bytes / 3 * 4))
+    }
+
+    fn refusal(result: Result<PreparedCall, Error>) -> DecisionsRefusal {
+        match result.err().unwrap() {
+            Error::Llm(litellm_llms::Error::InvalidRequest(ErrorDetail::Decisions(refusal))) => {
+                refusal
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn an_image_type_the_provider_cannot_take_is_refused() {
+        let call = cloudflare_call(vec![png(3), "data:image/gif;base64,AAAA".to_owned()]);
+
+        assert!(matches!(
+            refusal(checked_types(call)),
+            DecisionsRefusal::ImageTypes { got, .. } if got == ["image/gif"]
+        ));
+    }
+
+    #[rstest]
+    fn more_images_than_the_provider_takes_are_refused() {
+        let call = cloudflare_call(vec![png(3); 5]);
+
+        assert_eq!(
+            refusal(checked_count(call)),
+            DecisionsRefusal::TooManyImages {
+                provider: "cloudflare".to_owned(),
+                max: 4,
+                got: 5,
+            }
+        );
+    }
+
+    #[rstest]
+    #[case::one_too_large(vec![png(4 * 1024 * 1024 + 3)], "ImageTooLarge")]
+    #[case::too_large_together(vec![png(3 * 1024 * 1024); 3], "ImagesTooLarge")]
+    fn images_larger_than_the_provider_takes_are_refused(
+        #[case] images: Vec<String>,
+        #[case] refused_as: &str,
+    ) {
+        let refused = refusal(checked_sizes(cloudflare_call(images)));
+
+        assert_eq!(
+            match refused {
+                DecisionsRefusal::ImageTooLarge { .. } => "ImageTooLarge",
+                DecisionsRefusal::ImagesTooLarge { .. } => "ImagesTooLarge",
+                _ => "other",
+            },
+            refused_as
+        );
+    }
+
+    #[rstest]
+    fn images_within_the_limits_pass() {
+        let call = cloudflare_call(vec![png(3 * 1024 * 1024); 2]);
+
+        assert_eq!(
+            input_images(
+                &checked_sizes(checked_count(call).unwrap())
+                    .unwrap()
+                    .request
+                    .input
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[rstest]
+    #[case::header("/x", "image/png", b"", Some("image/png"))]
+    #[case::extension("/x.webp", "application/octet-stream", b"", Some("image/webp"))]
+    #[case::signature(
+        "/x",
+        "application/octet-stream",
+        b"\xFF\xD8\xFF\xE0",
+        Some("image/jpeg")
+    )]
+    #[case::not_an_image("/x.txt", "text/plain", b"hello", None)]
+    fn a_fetched_image_type_comes_from_header_then_path_then_bytes(
+        #[case] path: &str,
+        #[case] header: &str,
+        #[case] bytes: &[u8],
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(image_content_type(path, header, bytes).as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::data_url(DecisionsMedia::Url("data:image/png;BASE64,AAAAAA==".to_owned()), 4)]
+    #[case::remote(DecisionsMedia::Url("https://a/b.png".to_owned()), 0)]
+    #[case::media(DecisionsMedia::Base64(DecisionsBase64Media { content_type: "image/png".to_owned(), base64: "AAAAAAAA".to_owned() }), 6)]
+    fn image_bytes_are_counted_from_the_base64(
+        #[case] image: DecisionsMedia,
+        #[case] bytes: usize,
+    ) {
+        assert_eq!(decoded_bytes(&image), bytes);
+    }
+}
