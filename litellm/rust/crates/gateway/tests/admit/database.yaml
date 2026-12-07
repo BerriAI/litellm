@@ -1,4 +1,4 @@
-# A database alone keeps a request native: the master key is checked before any key is read.
+# A database alone keeps a request Rust: the master key is checked before any key is read.
 config:
   model_list:
     - model_name: claude

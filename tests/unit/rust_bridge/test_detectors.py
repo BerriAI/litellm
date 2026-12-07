@@ -263,6 +263,32 @@ def test_input_rewrite_preserves_caller_input(input_value: object, expected: boo
 
 
 @pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "expected"),
+    (
+        pytest.param("gpt-5", None, True, id="openai"),
+        pytest.param("gemini/gemini-pro-latest", None, False, id="gemini"),
+        pytest.param("team-fast", "litellm_proxy", False, id="litellm-proxy"),
+    ),
+)
+def test_input_rewrite_matches_the_gemini_thought_signature_strip(
+    model: str, custom_llm_provider: str | None, expected: bool
+) -> None:
+    signed_call: Final = {
+        "type": "function_call",
+        "id": "fc_call_1",
+        "call_id": "call_1__thought__c2ln",
+        "name": "f",
+        "arguments": "{}",
+    }
+    request: Final = NativeCall(
+        args=(),
+        kwargs={"input": [signed_call], "custom_llm_provider": custom_llm_provider},
+        base={"model": model},
+    )
+    assert responses_detectors.input_rewrite(request) is expected
+
+
+@pytest.mark.parametrize(
     ("detector", "setting", "value", "kwargs"),
     (
         (detectors.drop_params, "drop_params", True, {}),

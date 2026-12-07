@@ -158,7 +158,7 @@ impl<R: Rows, S: Send + Sync> FromRequestParts<S> for Authenticated<R> {
 
 /// The bearer token of `parts`, or no token at all. The authenticator answers that too, so a
 /// server with no master key says so before it calls a token missing.
-fn presented(parts: &Parts) -> Credential {
+fn extract_credential(parts: &Parts) -> Credential {
     bearer(parts).map_or(Credential::Transport, Credential::Token)
 }
 
@@ -169,7 +169,7 @@ impl<R: Rows> FromRequestParts<Auth<R>> for RequireMasterKey {
 
     async fn from_request_parts(parts: &mut Parts, state: &Auth<R>) -> Result<Self, Error> {
         let caller = state
-            .authenticate_credential(&presented(parts), parts, Model::Unread)
+            .authenticate_credential(&extract_credential(parts), parts, Model::Unread)
             .await?;
         match caller.credential {
             auth_core::Credential::MasterKey => {

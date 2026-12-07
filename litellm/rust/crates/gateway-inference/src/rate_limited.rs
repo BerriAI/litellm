@@ -7,9 +7,10 @@ use litellm_gateway_auth::Authenticated;
 use serde_json::{Value, json};
 
 use crate::{
-    Gateway, Host, asked,
+    Gateway, Host,
     hooks::{self, Ending, Refusal},
     record::{self, CallRecord},
+    route_call_type,
 };
 
 const MESSAGES: &str = "/v1/messages";
@@ -62,7 +63,7 @@ pub async fn refused_before_body<H: Host>(
     refusal: Refusal,
 ) {
     let hooks = gateway.host.hooks(identity);
-    let call_type = asked::call_type(path);
+    let call_type = route_call_type::call_type(path);
     record::scope(CallRecord::new(), async {
         record::write(|entries| entries.call_type = call_type);
         hooks::end(&hooks, Ending::RefusedBeforeBody(refusal)).await;

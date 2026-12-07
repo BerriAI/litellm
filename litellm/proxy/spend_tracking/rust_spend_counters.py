@@ -1,4 +1,4 @@
-"""The ledger's post-call spend counter step, run in Rust by ``NativeBudgets.charge_counters``.
+"""The ledger's post-call spend counter step, run in Rust by ``Budgets.charge_counters``.
 
 Rust settles the customer hierarchy, reconciles the reservation, warms and seeds every counter, sends the increments
 in one pipeline and stamps the reservation. The host here answers only what the proxy alone knows, a whole batch per
@@ -152,12 +152,15 @@ def _budget_windows(budget_limits: object) -> tuple[_BudgetWindow, ...]:
 
 async def _stored_spend(counter: _EntitySpend | _WindowSpend) -> float | None:
     from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.spend_tracking.budget_scopes import daily_scope_counter_spend
 
     match counter:
         case _EntitySpend(counter_key=counter_key) if counter_key.startswith(END_USER_COUNTER_PREFIX):
             return await SpendCounterReseed.end_user_from_db(prisma_client=prisma_client, counter_key=counter_key)
         case _EntitySpend(counter_key=counter_key):
             return await SpendCounterReseed.from_db(prisma_client=prisma_client, counter_key=counter_key)
+        case _WindowSpend(entity_type="scope", window_duration=str(duration)):
+            return await daily_scope_counter_spend(counter.entity_id, duration, counter.window_start)
         case _WindowSpend():
             return await SpendCounterReseed.window_from_db(
                 prisma_client=prisma_client,
