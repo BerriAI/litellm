@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
 
 import httpx
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._uuid import uuid
@@ -23,6 +24,9 @@ from litellm.types.rerank import (
     RerankResponseResult,
     RerankTokens,
 )
+from litellm.types.utils import ModelInfo
+
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 class _DeepinfraInferenceStatus(TypedDict, total=False):
@@ -64,7 +68,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         self,
         api_base: str | None,
         model: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
     ) -> str:
         """
         Constructs the complete DeepInfra inference endpoint URL for rerank.
@@ -95,34 +99,28 @@ class DeepinfraRerankConfig(BaseRerankConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         api_key: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         if api_key is None:
             api_key = get_secret_str("DEEPINFRA_API_KEY")
 
         if api_key is None:
             raise ValueError("Deepinfra API key is required. Please set 'DEEPINFRA_API_KEY' environment variable")
 
-        default_headers: Final = {
+        return {
             "Authorization": f"Bearer {api_key}",
             "accept": "application/json",
             "content-type": "application/json",
+            **headers,
         }
-
-        # If 'Authorization' is provided in headers, it overrides the default.
-        if "Authorization" in headers:
-            default_headers["Authorization"] = headers["Authorization"]
-
-        # Merge other headers, overriding any default ones except Authorization
-        return {**default_headers, **headers}
 
     def map_cohere_rerank_params(
         self,
-        non_default_params: dict,
+        non_default_params: Mapping[str, object],
         model: str,
         drop_params: bool,
         query: str,
@@ -134,7 +132,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         max_chunks_per_doc: int | None = None,
         max_tokens_per_doc: int | None = None,
         instruction: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         # Start with the basic parameters
         optional_rerank_params: Final = {}
         if query:
@@ -160,10 +158,10 @@ class DeepinfraRerankConfig(BaseRerankConfig):
     def transform_rerank_request(
         self,
         model: str,
-        optional_rerank_params: dict,
-        headers: dict,
-        litellm_params: dict | None = None,
-    ) -> dict:
+        optional_rerank_params: Mapping[str, object],
+        headers: Mapping[str, object],
+        litellm_params: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         # Convert OptionalRerankParams to dict as expected by parent class
         if optional_rerank_params is None:
             return {}
@@ -176,9 +174,9 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         model_response: RerankResponse,
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
-        request_data: dict = {},
-        optional_params: dict = {},
-        litellm_params: dict = {},
+        request_data: dict[str, object] = {},
+        optional_params: dict[str, object] = {},
+        litellm_params: dict[str, object] = {},
     ) -> RerankResponse:
         try:
             response_json: Final = _deepinfra_rerank_body(raw_response)
@@ -198,7 +196,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
             tokens_input: Final = inference_status.get("tokens_input", 0)
 
             # Create RerankResponse
-            results: Final = []
+            results: Final[list[RerankResponseResult]] = []
             for i, score in enumerate(scores):
                 results.append(RerankResponseResult(index=i, relevance_score=float(score)))
 
@@ -213,7 +211,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
             rerank_response = RerankResponse(id=request_id or str(uuid.uuid4()), results=results, meta=meta)
 
             # Store additional information in hidden params
-            rerank_response._hidden_params = {
+            rerank_response.hidden_params = {
                 "status": status,
                 "runtime_ms": runtime_ms,
                 "cost": cost,
@@ -237,13 +235,37 @@ class DeepinfraRerankConfig(BaseRerankConfig):
                 litellm_params=litellm_params,
             )
 
-            rerank_response._hidden_params["model"] = model
+            rerank_response.hidden_params["model"] = model
             return rerank_response
 
-    def get_supported_cohere_rerank_params(self, model: str) -> list:
+    def calculate_rerank_cost(
+        self,
+        model: str,
+        custom_llm_provider: str | None = None,
+        billed_units: RerankBilledUnits | None = None,
+        model_info: ModelInfo | None = None,
+    ) -> tuple[float, float]:
+        if model_info is None or billed_units is None:
+            return 0.0, 0.0
+        if model_info.get("input_cost_per_query") is not None and billed_units.get("search_units") is not None:
+            return super().calculate_rerank_cost(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                billed_units=billed_units,
+                model_info=model_info,
+            )
+        input_cost_per_token: Final = model_info.get("input_cost_per_token")
+        total_tokens: Final = billed_units.get("total_tokens")
+        if input_cost_per_token is None or total_tokens is None:
+            return 0.0, 0.0
+        return input_cost_per_token * total_tokens, 0.0
+
+    def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return ["query", "documents"]
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         # Deepinfra errors may come as JSON: {"detail": {"error": "..."}}
         import json
 
@@ -251,7 +273,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         try:
             error_data = error_message
             if isinstance(error_message, str):
-                error_data = json.loads(error_message)
+                error_data = _DECODED_JSON.validate_python(json.loads(error_message))
             if isinstance(error_data, dict):
                 # Check for {"detail": {"error": "..."}}
                 detail: Final = error_data.get("detail")

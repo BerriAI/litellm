@@ -17,6 +17,12 @@ def _worker_threads() -> list[str]:
     return [t.name for t in threading.enumerate() if t.name.startswith("guardrail-code:")]
 
 
+def _join_worker_threads() -> None:
+    for thread in threading.enumerate():
+        if thread.name.startswith("guardrail-code:"):
+            thread.join(timeout=5)
+
+
 def _spin_forever() -> None:
     n = 0
     while True:
@@ -31,7 +37,10 @@ def _spin_swallowing_exceptions() -> None:
             continue
 
 
-async def _swallow_cancellations_for(seconds: float) -> str:
+async def _swallow_cancellations_for(seconds: float, ran_in: list[asyncio.Task[object]] | None = None) -> str:
+    task = asyncio.current_task()
+    if ran_in is not None and task is not None:
+        ran_in.append(task)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -82,7 +91,7 @@ def test_call_with_timeout_interrupts_a_busy_loop_and_reclaims_the_thread(fn):
 
     assert exc_info.value.timeout == 0.2
     assert time.monotonic() - started < 1.5
-    time.sleep(0.2)
+    _join_worker_threads()
     assert _worker_threads() == []
 
 
@@ -105,59 +114,64 @@ async def test_call_off_loop_with_timeout_keeps_the_loop_running_and_stops_the_w
         ticker.cancel()
 
     assert ticks >= 5
-    await asyncio.sleep(0.2)
+    await asyncio.to_thread(_join_worker_threads)
     assert _worker_threads() == []
-
-
-def _stragglers() -> list[asyncio.Task[object]]:
-    return [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
 
 
 @pytest.mark.asyncio
 async def test_await_with_timeout_keeps_cancelling_a_coroutine_that_swallows_cancellation():
     assert await await_with_timeout(_swallow_cancellations_for(0.0), 1.0, label="ok") == "survived"
     started = time.monotonic()
+    ran_in: list[asyncio.Task[object]] = []
 
     with pytest.raises(ExecutionTimeoutError, match=r"exceeded the 0\.1s execution timeout"):
-        await await_with_timeout(_swallow_cancellations_for(0.4), 0.1, label="stubborn")
+        await await_with_timeout(_swallow_cancellations_for(0.4, ran_in), 0.1, label="stubborn")
 
     assert time.monotonic() - started < 1.0
-    assert _stragglers() == []
+    assert [task.done() for task in ran_in] == [True]
 
 
 @pytest.mark.asyncio
 async def test_await_with_timeout_abandons_a_coroutine_that_never_stops_swallowing_cancellation():
     started = time.monotonic()
+    ran_in: list[asyncio.Task[object]] = []
 
     with pytest.raises(ExecutionTimeoutError):
-        await await_with_timeout(_swallow_cancellations_for(2.0), 0.1, label="stubborn")
+        await await_with_timeout(_swallow_cancellations_for(2.0, ran_in), 0.1, label="stubborn")
 
     elapsed = time.monotonic() - started
     assert 1.0 <= elapsed < 1.8
-    stragglers = _stragglers()
-    assert len(stragglers) == 1
+    assert [task.done() for task in ran_in] == [False]
     with pytest.raises(ExecutionTimeoutError):
-        await asyncio.gather(*stragglers)
+        await asyncio.gather(*ran_in)
 
 
 @pytest.mark.asyncio
 async def test_call_off_loop_with_timeout_stops_the_worker_when_the_caller_is_cancelled():
-    waiting = asyncio.create_task(call_off_loop_with_timeout(_spin_forever, 30.0, label="spin"))
-    await asyncio.sleep(0.1)
+    spinning = threading.Event()
+
+    def signal_then_spin() -> None:
+        spinning.set()
+        _spin_forever()
+
+    waiting = asyncio.create_task(call_off_loop_with_timeout(signal_then_spin, 30.0, label="spin"))
+    assert await asyncio.to_thread(spinning.wait, 5)
 
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiting
 
-    await asyncio.sleep(0.3)
+    await asyncio.to_thread(_join_worker_threads)
     assert _worker_threads() == []
 
 
 @pytest.mark.asyncio
 async def test_await_with_timeout_cancels_the_code_when_the_caller_is_cancelled():
+    started = asyncio.Event()
     interrupted = asyncio.Event()
 
     async def sleep_until_cancelled() -> None:
+        started.set()
         try:
             await asyncio.sleep(30)
         except asyncio.CancelledError:
@@ -165,10 +179,10 @@ async def test_await_with_timeout_cancels_the_code_when_the_caller_is_cancelled(
             raise
 
     waiting = asyncio.create_task(await_with_timeout(sleep_until_cancelled(), 30.0, label="sleep"))
-    await asyncio.sleep(0.1)
+    assert await asyncio.wait_for(started.wait(), timeout=5)
 
     waiting.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiting
 
-    await asyncio.wait_for(interrupted.wait(), timeout=1.0)
+    assert await asyncio.wait_for(interrupted.wait(), timeout=5)

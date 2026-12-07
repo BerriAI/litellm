@@ -1,11 +1,33 @@
 import builtins
-from collections.abc import Mapping
-from typing import Any, Literal
+from collections.abc import Callable, Mapping
+from typing import Final, Literal
 
-from pydantic import PrivateAttr
-from typing_extensions import ReadOnly, TypedDict
+from pydantic import PrivateAttr, TypeAdapter
+from pydantic.main import IncEx
+from typing_extensions import ReadOnly, TypedDict, Unpack
 
 from litellm.types.llms.base import LiteLLMBaseModel
+
+_ATTRIBUTE_VALUE: Final = TypeAdapter(builtins.object)
+
+
+class _ModelDumpOptions(TypedDict, total=False):
+    """Keyword arguments `json` forwards to pydantic's `BaseModel.model_dump`."""
+
+    mode: ReadOnly[str]
+    include: ReadOnly[IncEx | None]
+    exclude: ReadOnly[IncEx | None]
+    context: ReadOnly[builtins.object]
+    by_alias: ReadOnly[bool | None]
+    exclude_unset: ReadOnly[bool]
+    exclude_defaults: ReadOnly[bool]
+    exclude_none: ReadOnly[bool]
+    exclude_computed_fields: ReadOnly[bool]
+    round_trip: ReadOnly[bool]
+    warnings: ReadOnly[bool | Literal["none", "warn", "error"]]
+    fallback: ReadOnly[Callable[[builtins.object], builtins.object] | None]
+    serialize_as_any: ReadOnly[bool]
+    polymorphic_serialization: ReadOnly[bool | None]
 
 
 class ExpiresAfter(LiteLLMBaseModel):
@@ -25,7 +47,15 @@ class ContainerObject(LiteLLMBaseModel):
     expires_after: ExpiresAfter | None = None
     last_active_at: int | None = None
     name: str | None = None
-    _hidden_params: dict[str, Any] = PrivateAttr(default={})
+    _hidden_params: dict[str, builtins.object] = PrivateAttr(default={})
+
+    @property
+    def hidden_params(self) -> dict[str, builtins.object]:  # mutable-ok: API requires mutation
+        return self._hidden_params
+
+    @hidden_params.setter
+    def hidden_params(self, hidden_params: dict[str, builtins.object]) -> None:  # mutable-ok: API requires mutation
+        self._hidden_params = hidden_params
 
     def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
@@ -37,9 +67,9 @@ class ContainerObject(LiteLLMBaseModel):
 
     def __getitem__(self, key: str) -> builtins.object:
         # Allow dictionary-style access to attributes
-        return getattr(self, key)
+        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: Unpack[_ModelDumpOptions]):
         try:
             return self.model_dump(**kwargs)
         except Exception:
@@ -61,9 +91,9 @@ class DeleteContainerResult(LiteLLMBaseModel):
         return getattr(self, key, default)
 
     def __getitem__(self, key: str) -> builtins.object:
-        return getattr(self, key)
+        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: Unpack[_ModelDumpOptions]):
         try:
             return self.model_dump(**kwargs)
         except Exception:
@@ -86,9 +116,9 @@ class ContainerListResponse(LiteLLMBaseModel):
         return getattr(self, key, default)
 
     def __getitem__(self, key: str) -> builtins.object:
-        return getattr(self, key)
+        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: Unpack[_ModelDumpOptions]):
         try:
             return self.model_dump(**kwargs)
         except Exception:
@@ -144,6 +174,14 @@ class ContainerFileObject(LiteLLMBaseModel):
     source: str
     _hidden_params: dict[str, builtins.object] = PrivateAttr(default={})
 
+    @property
+    def hidden_params(self) -> dict[str, builtins.object]:  # mutable-ok: API requires mutation
+        return self._hidden_params
+
+    @hidden_params.setter
+    def hidden_params(self, hidden_params: dict[str, builtins.object]) -> None:  # mutable-ok: API requires mutation
+        self._hidden_params = hidden_params
+
     def __contains__(self, key: str) -> bool:
         return hasattr(self, key)
 
@@ -151,9 +189,9 @@ class ContainerFileObject(LiteLLMBaseModel):
         return getattr(self, key, default)
 
     def __getitem__(self, key: str) -> builtins.object:
-        return getattr(self, key)
+        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: Unpack[_ModelDumpOptions]):
         try:
             return self.model_dump(**kwargs)
         except Exception:
@@ -176,9 +214,9 @@ class ContainerFileListResponse(LiteLLMBaseModel):
         return getattr(self, key, default)
 
     def __getitem__(self, key: str) -> builtins.object:
-        return getattr(self, key)
+        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: Unpack[_ModelDumpOptions]):
         try:
             return self.model_dump(**kwargs)
         except Exception:
@@ -200,9 +238,9 @@ class DeleteContainerFileResponse(LiteLLMBaseModel):
         return getattr(self, key, default)
 
     def __getitem__(self, key: str) -> builtins.object:
-        return getattr(self, key)
+        return _ATTRIBUTE_VALUE.validate_python(getattr(self, key))
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: Unpack[_ModelDumpOptions]):
         try:
             return self.model_dump(**kwargs)
         except Exception:

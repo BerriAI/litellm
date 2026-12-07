@@ -1,7 +1,7 @@
 import asyncio
+import hashlib
 import json
 import re
-import signal
 import threading
 import uuid
 from dataclasses import dataclass
@@ -19,7 +19,10 @@ from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
+from integration._support.ports import allocate_port
 from pydantic import JsonValue, TypeAdapter
+
+pytestmark: Final = pytest.mark.shares_worker_state
 
 _BACKEND: Final = "pplx-decider-v1-27b"
 _CONFIG_MODEL: Final = "decisions-chaos"
@@ -27,7 +30,7 @@ _API_KEY: Final = "synthetic-decisions-key"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _STARTED_WORKER: Final = re.compile(r"Started server process \[(\d+)\]")
 _QUESTIONS: Final[dict[str, JsonValue]] = {"fine": {"type": "noul", "instructions": "Is the state fine?"}}
-_ROUTES: Final = ("/v1/decisions", "/decisions")
+_ROUTES: Final = ("/v1/systemone", "/systemone")
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,7 @@ class _Served:
     call: _Call
     status: int
     call_id: str
+    requested_model: str | None
     model_group: str
     text: str
 
@@ -63,13 +67,17 @@ def _marker_of(request: Request) -> str:
     return state
 
 
+def _noul_of(marker: str) -> float:
+    return int.from_bytes(hashlib.sha256(marker.encode()).digest()[:4]) / 0xFFFFFFFF
+
+
 def _reply(request: Request) -> Reply:
     marker: Final = _marker_of(request)
     if marker.startswith("fail-"):
         return Reply(status=500, body=json.dumps({"error": {"message": f"scripted outage {marker}"}}).encode())
     answer: Final = {
         "model": f"model-{marker}",
-        "answers": {"fine": {"type": "noul", "noul": 0.5}},
+        "answers": {"fine": {"type": "noul", "noul": _noul_of(marker)}},
         "usage": {"input_tokens": 12, "output_tokens": 1},
     }
     return Reply(body=json.dumps(answer).encode())
@@ -87,6 +95,7 @@ async def _send(client: httpx.AsyncClient, key: str, model: str | None, call: _C
         call=call,
         status=response.status_code,
         call_id=response.headers.get("x-litellm-call-id", ""),
+        requested_model=model,
         model_group=response.headers.get("x-litellm-model-group", ""),
         text=response.text,
     )
@@ -111,7 +120,11 @@ def _assert_served_its_own(served: _Served) -> None:
         assert served.call.marker in served.text, served.text
         return
     assert served.status == 200, (served.status, served.text)
-    assert _JSON_OBJECT.validate_json(served.text)["model"] == f"model-{served.call.marker}", served.text
+    assert _JSON_OBJECT.validate_json(served.text) == {
+        "model": served.requested_model or f"model-{served.call.marker}",
+        "answers": {"fine": {"type": "noul", "noul": _noul_of(served.call.marker)}},
+        "usage": {"input_tokens": 12, "output_tokens": 1},
+    }, served.text
 
 
 def _statuses_by_call_id(call_ids: tuple[str, ...]) -> dict[str, JsonValue]:
@@ -215,13 +228,13 @@ async def test_worker_sigkill_mid_burst_leaves_the_sibling_serving_the_default_m
             held_by: Final = MappingProxyType({pid: _open_upstream_connections(pid, wire.url) for pid in workers})
             assert sum(held_by.values()) == 20, held_by
             victim_pid, survivor_pid = sorted(workers, key=held_by.__getitem__)
-            victim: Final = psutil.Process(victim_pid)
-            victim.suspend()
-            victim.send_signal(signal.SIGKILL)
-            release.set()
-            served: Final = await burst
-            assert len(served) == held_by[survivor_pid], (held_by, len(served))
-            follow_up: Final = _Call(route="/decisions", marker=f"ok-{uuid.uuid4().hex}", fail=False)
+            with owned.replacing_worker(victim_pid) as kill:
+                kill.freeze()
+                await asyncio.to_thread(kill)
+                release.set()
+                served: Final = await burst
+                assert len(served) == held_by[survivor_pid], (held_by, len(served))
+            follow_up: Final = _Call(route="/systemone", marker=f"ok-{uuid.uuid4().hex}", fail=False)
             (answered,) = await _burst(base_url, candidate.key, None, (follow_up,))
             await asyncio.to_thread(
                 eventually,
@@ -240,10 +253,9 @@ async def test_worker_sigkill_mid_burst_leaves_the_sibling_serving_the_default_m
 @pytest.mark.timeout(180)
 async def test_upstream_outage_fails_its_calls_and_recovery_on_the_same_port_restores_them(gateway: Gateway) -> None:
     base_url: Final = str(gateway.client.base_url)
+    port: Final = allocate_port()
     with gateway.scenario() as scenario:
-        with wire_server(_reply) as wire:
-            port: Final = urlsplit(wire.url).port
-            assert port is not None
+        with wire_server(_reply, port=port) as wire:
             model: Final = scenario.model(model=f"perplexity/{_BACKEND}", api_base=wire.url, api_key=_API_KEY)
             before: Final = await _burst(base_url, gateway.key, model, _calls(5, fail=False))
             assert _health(gateway, model) == (1, 0)

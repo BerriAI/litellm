@@ -24,8 +24,8 @@ from pydantic import JsonValue
 
 if TYPE_CHECKING:
     from litellm.models.managed_files import LiteLLM_ManagedFileTable
-    from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.llms.openai import OpenAIFileObject
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 SortOrder: TypeAlias = Literal["asc", "desc"]
 ResourceKind: TypeAlias = Literal["files", "batches"]
@@ -111,6 +111,13 @@ class ManagedFileIdWriter(Protocol):
         model_mappings: dict[str, str],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> None: ...
+
+
+@runtime_checkable
+class ManagedFileIdForgetter(Protocol):
+    """Removes a recorded upload's ownership row and its cached copy."""
+
+    async def forget_unified_file_id(self, file_id: str, litellm_parent_otel_span: object) -> None: ...
 
 
 class ManagedListResponse(TypedDict):

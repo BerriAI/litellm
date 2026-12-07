@@ -5,24 +5,48 @@ All sandbox dependencies are injected: a FakeSandbox stands in for the real e2b
 config and records how it is called.
 """
 
+import asyncio
+import json
+import math
 import time
+from datetime import datetime, timezone
+from collections.abc import Callable, Mapping, Sequence
+from typing import Final
 
+import httpx
 import pytest
+from pydantic import TypeAdapter
+import respx
+
+import litellm
 
 from litellm.integrations.code_interpreter_interception.handler import (
-    CodeInterpreterInterceptionLogger,
-    LITELLM_CODE_EXECUTION_TOOL_NAME,
     _INTERCEPTION_ACTIVE_KEY as _ACTIVE_KEY,
-    _SANDBOX_KEY,
-    _SESSION_SCOPED_KEY,
 )
+from litellm.integrations.code_interpreter_interception.handler import (
+    _SANDBOX_KEY,
+    _SANDBOX_LOST_RESULT_OUTPUT,
+    _SANDBOX_UNAVAILABLE_OUTPUT,
+    _SESSION_SCOPED_KEY,
+    LITELLM_CODE_EXECUTION_TOOL_NAME,
+    CodeInterpreterInterceptionLogger,
+)
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
+from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
+from litellm.responses.streaming_iterator import MockResponsesAPIStreamingIterator, drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
+    CODE_INTERPRETER_STREAM_OPTIONS_KEY,
+    AgenticLoopPlan,
     NON_CODE_INTERPRETER_INTERCEPTION_INTERNAL_PREFIXES,
     is_interception_internal_key,
 )
-from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
-from litellm.types.utils import CallTypes
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 
 
 class FakeHandle:
@@ -516,6 +540,26 @@ async def test_pre_call_forces_non_stream_for_loop():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", (CallTypes.acompletion, CallTypes.aresponses))
+async def test_pre_call_moves_stream_options_off_the_forced_non_stream_call(call_type: CallTypes):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    stream_options: Final = {"include_usage": True}
+    kwargs: Final[dict[str, object]] = {
+        "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+        "custom_llm_provider": "azure",
+        "stream": True,
+        "stream_options": stream_options,
+    }
+
+    out: Final = await logger.async_pre_call_deployment_hook(kwargs, call_type)
+
+    assert out is not None
+    assert out["stream"] is False
+    assert "stream_options" not in out
+    assert out[CODE_INTERPRETER_STREAM_OPTIONS_KEY] == stream_options
+
+
 async def _build_plan(logger, sandbox, call_id="k1", provider="openai"):
     return await logger.async_build_agentic_loop_plan(
         tools={
@@ -694,6 +738,45 @@ async def test_chat_completion_build_plan_runs_code_and_appends_tool_message():
 
 
 @pytest.mark.asyncio
+async def test_chat_completion_build_plan_keeps_an_allowed_tools_choice_without_forcing_another_call():
+    allowed: Final = [
+        {"type": "function", "function": {"name": LITELLM_CODE_EXECUTION_TOOL_NAME}},
+        {"type": "function", "function": {"name": "get_time"}},
+    ]
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox(stdout="42"))
+
+    plan: Final = await logger.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {"id": "call_1", "name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": '{"code":"print(1)"}'}
+            ]
+        },
+        model="gpt-5",
+        messages=[{"role": "user", "content": "x"}],
+        response={"choices": [{"message": {"tool_calls": [_chat_function_call_item()]}}]},
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": allowed}},
+        },
+        logging_obj=FakeLogging(litellm_call_id="k1"),
+        stream=False,
+        kwargs={
+            "acompletion": True,
+            "litellm_call_id": "k1",
+            _ACTIVE_KEY: True,
+            _SANDBOX_KEY: "sbxkey1",
+            "_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE,
+        },
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params == {
+        "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": allowed}}
+    }
+
+
+@pytest.mark.asyncio
 async def test_pre_call_strips_client_forged_marker_on_initial_request():
     """A client cannot pre-set the active marker on the original request: with no
     native code_interpreter tool, any client-supplied interception markers in
@@ -807,11 +890,7 @@ async def test_post_hook_delete_is_idempotent_across_loop_levels():
 
 
 @pytest.mark.asyncio
-async def test_build_plan_deletes_sandbox_when_execution_raises():
-    """If sandbox execution raises before a plan is built (e.g. E2B aborts
-    output over its cap), the cached sandbox must be deleted before re-raising,
-    otherwise a caller can leak paid containers until the prune TTL."""
-
+async def test_a_failed_code_run_still_deletes_its_sandbox_once_the_loop_ends():
     class RaisingSandbox(FakeSandbox):
         async def arun_code(self, *, container, code, **kwargs):
             raise ValueError("output exceeded cap")
@@ -819,13 +898,11 @@ async def test_build_plan_deletes_sandbox_when_execution_raises():
     sandbox = RaisingSandbox()
     logger = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
 
-    with pytest.raises(ValueError, match="exceeded cap"):
-        await _build_plan(logger, sandbox, call_id="k1")
+    plan = await _build_plan(logger, sandbox, call_id="k1")
+    await logger.async_agentic_loop_cleanup_hook(plan=plan, kwargs={})
 
-    assert len(sandbox.create_calls) == 1, "the sandbox must have been created"
-    assert len(sandbox.delete_calls) == 1, (
-        "a build failure must delete the cached sandbox so it does not keep running and billing"
-    )
+    assert len(sandbox.create_calls) == 1
+    assert len(sandbox.delete_calls) == 1
     assert "sbxkey1" not in logger._container_cache
 
 
@@ -1177,6 +1254,38 @@ async def test_extract_tool_calls_reads_object_attributes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "tool_choice"),
+    [
+        (CallTypes.aresponses, {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "code_interpreter"}]}),
+        (
+            CallTypes.acompletion,
+            {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [{"type": "code_interpreter"}]}},
+        ),
+    ],
+)
+async def test_pre_call_lets_an_allowed_tools_choice_listing_code_interpreter_allow_the_run(
+    call_type: CallTypes, tool_choice: dict[str, object]
+):
+    logger: Final = CodeInterpreterInterceptionLogger()
+
+    result: Final = TypeAdapter(dict[str, object]).validate_python(
+        await logger.async_pre_call_deployment_hook(
+            {
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                "tool_choice": tool_choice,
+                "custom_llm_provider": "openai",
+            },
+            call_type,
+        )
+    )
+
+    assert tool_calls_the_choice_excludes(result["tool_choice"], (LITELLM_CODE_EXECUTION_TOOL_NAME, "get_weather")) == (
+        "get_weather",
+    )
+
+
+@pytest.mark.asyncio
 async def test_pre_call_uses_session_id_from_metadata_as_sandbox_key():
     """When session_id is in request metadata, it becomes the sandbox key so the
     container is shared across requests in the same session."""
@@ -1424,3 +1533,522 @@ async def test_per_identity_cap_evicts_lru_session():
         "the entry with the oldest last_accessed timestamp must be evicted first (LRU)"
     )
     assert len(sandbox.delete_calls) == 1, "evicted sandbox must be deleted, not just removed from cache"
+
+
+class _SandboxThatCannotStart(FakeSandbox):
+    async def acreate_sandbox(self, **kwargs):
+        raise ConnectionError("sandbox provider unreachable")
+
+
+class _SandboxThatCannotRunCode(FakeSandbox):
+    async def arun_code(self, *, container, code, **kwargs):
+        raise TimeoutError("sandbox run timed out")
+
+
+_SANDBOX_FAILURES: Final = (
+    pytest.param(None, _SANDBOX_UNAVAILABLE_OUTPUT, id="no_sandbox"),
+    pytest.param(_SandboxThatCannotStart(), _SANDBOX_UNAVAILABLE_OUTPUT, id="create_fails"),
+    pytest.param(_SandboxThatCannotRunCode(), _SANDBOX_LOST_RESULT_OUTPUT, id="run_fails"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sandbox", "expected_output"), _SANDBOX_FAILURES)
+async def test_a_sandbox_failure_answers_the_responses_tool_call_with_a_fixed_failure(sandbox, expected_output):
+    plan: Final = await _build_plan(CodeInterpreterInterceptionLogger(sandbox_config=sandbox), sandbox)
+
+    outputs: Final = [message for message in _iter_messages(plan) if message.get("type") == "function_call_output"]
+    assert plan.run_agentic_loop is True
+    assert [(output["call_id"], output["output"]) for output in outputs] == [("c1", expected_output)]
+    assert [call["status"] for call in plan.metadata["code_interpreter_calls"]] == ["failed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sandbox", "expected_output"), _SANDBOX_FAILURES)
+async def test_a_sandbox_failure_answers_the_chat_tool_call_with_a_fixed_failure(sandbox, expected_output):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    plan: Final = await logger.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {"id": "call_1", "name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": '{"code":"print(40 + 2)"}'}
+            ]
+        },
+        model="gpt-5",
+        messages=[{"role": "user", "content": "x"}],
+        response={"choices": [{"message": {"tool_calls": [_chat_function_call_item()]}}]},
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tools": []},
+        logging_obj=FakeLogging(litellm_call_id="k1"),
+        stream=False,
+        kwargs={
+            "litellm_call_id": "k1",
+            _ACTIVE_KEY: True,
+            _SANDBOX_KEY: "sbxkey1",
+            "_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE,
+        },
+    )
+
+    tool_messages: Final = [message for message in _iter_messages(plan) if message.get("role") == "tool"]
+    assert plan.run_agentic_loop is True
+    assert [(message["tool_call_id"], message["content"]) for message in tool_messages] == [
+        ("call_1", expected_output)
+    ]
+    assert [call["status"] for call in plan.metadata["code_interpreter_calls"]] == ["failed"]
+
+
+_SESSION_PLAN_SURFACES: Final = (
+    pytest.param({}, FakeResponse(output=[_function_call_item()]), id="responses"),
+    pytest.param(
+        {_ACTIVE_KEY: True, "_agentic_loop_api_surface": CHAT_COMPLETION_AGENTIC_SURFACE},
+        {"choices": [{"message": {"tool_calls": [_chat_function_call_item()]}}]},
+        id="chat",
+    ),
+)
+
+
+async def _build_session_plan(
+    logger: CodeInterpreterInterceptionLogger,
+    request_id: str,
+    surface_kwargs: Mapping[str, object] | None = None,
+    response: object | None = None,
+) -> AgenticLoopPlan:
+    return await logger.async_build_agentic_loop_plan(
+        tools={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "call_id": "c1",
+                    "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+                    "arguments": '{"code":"print(1)"}',
+                }
+            ]
+        },
+        model="gpt-5",
+        messages=[{"role": "user", "content": "x"}],
+        response=response or FakeResponse(output=[_function_call_item()]),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tools": []},
+        logging_obj=FakeLogging(litellm_call_id=request_id),
+        stream=False,
+        kwargs={
+            "litellm_call_id": request_id,
+            _SANDBOX_KEY: "conv-1",
+            _SESSION_SCOPED_KEY: True,
+            **(surface_kwargs or {}),
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("surface_kwargs", "response"), _SESSION_PLAN_SURFACES)
+async def test_a_session_sandbox_whose_code_run_fails_is_not_reused_by_the_next_request(
+    surface_kwargs: Mapping[str, object], response: object
+) -> None:
+    sandbox: Final = _SandboxThatCannotRunCode()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    await _build_session_plan(logger, "req1", surface_kwargs, response)
+    await _build_session_plan(logger, "req2", surface_kwargs, response)
+
+    assert len(sandbox.create_calls) == 2
+    assert len(sandbox.delete_calls) == 2
+
+
+class _SandboxWhoseFirstContainerDies(FakeSandbox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.handles: list[FakeHandle] = []
+        self.first_run_started = asyncio.Event()
+        self.first_run_may_finish = asyncio.Event()
+
+    async def acreate_sandbox(self, **kwargs: object) -> FakeHandle:
+        self.create_calls.append(kwargs)
+        handle: Final = FakeHandle(sandbox_id=f"sbx_{len(self.handles)}")
+        self.handles.append(handle)
+        return handle
+
+    async def arun_code(self, *, container: FakeHandle, code: str, **kwargs: object) -> CodeExecutionResult:
+        self.run_calls.append({"container": container, "code": code})
+        if len(self.run_calls) == 1:
+            self.first_run_started.set()
+            await self.first_run_may_finish.wait()
+        if container is self.handles[0]:
+            raise TimeoutError("sandbox expired")
+        return CodeExecutionResult(stdout=self.stdout)
+
+
+@pytest.mark.asyncio
+async def test_a_late_failure_on_a_dead_session_sandbox_keeps_its_healthy_replacement() -> None:
+    sandbox: Final = _SandboxWhoseFirstContainerDies()
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=sandbox)
+
+    slow_request: Final = asyncio.create_task(_build_session_plan(logger, "req-slow"))
+    await sandbox.first_run_started.wait()
+    await _build_session_plan(logger, "req-fails-fast")
+    await _build_session_plan(logger, "req-gets-replacement")
+    sandbox.first_run_may_finish.set()
+    await slow_request
+    await _build_session_plan(logger, "req-after")
+
+    assert [call["container"] for call in sandbox.delete_calls] == [sandbox.handles[0]]
+    assert [call["container"] for call in sandbox.run_calls[-2:]] == [sandbox.handles[1], sandbox.handles[1]]
+
+
+def _anthropic_message(content: list[dict[str, object]], stop_reason: str) -> dict[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_responses_request_bridged_to_claude_runs_the_code_and_ends_without_the_internal_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sandbox: Final = FakeSandbox(stdout="42")
+    monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=sandbox)])
+    provider: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=_anthropic_message(
+                    [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+                            "input": {"code": "print(40 + 2)"},
+                        }
+                    ],
+                    "tool_use",
+                ),
+            ),
+            httpx.Response(200, json=_anthropic_message([{"type": "text", "text": "The answer is 42."}], "end_turn")),
+        ]
+    )
+
+    response: Final = await litellm.aresponses(
+        model="anthropic/claude-sonnet-5-5",
+        input="compute 40 + 2",
+        api_key="sk-test",
+        tools=[{"type": "code_interpreter", "container": {"type": "auto"}}],
+    )
+
+    assert provider.call_count == 2
+    assert [run["code"] for run in sandbox.run_calls] == ["print(40 + 2)"]
+    assert not [item for item in response.output if getattr(item, "type", None) == "function_call"]
+
+
+_VLLM_API_BASE: Final = "https://fake-vllm.test/v1"
+_INPUT_COST_PER_TOKEN: Final = 0.001
+_OUTPUT_COST_PER_TOKEN: Final = 0.002
+_ROUND_USAGES: Final = ((111, 75), (254, 60), (300, 40))
+_CODE_INTERPRETER_TOOLS: Final = ({"type": "code_interpreter", "container": {"type": "auto"}},)
+
+
+def _usage_of_every_round(rounds: Sequence[tuple[int, int]]) -> tuple[int, int]:
+    return sum(served_input for served_input, _ in rounds), sum(served_output for _, served_output in rounds)
+
+
+def _price_of_every_round(rounds: Sequence[tuple[int, int]]) -> float:
+    return sum(
+        served_input * _INPUT_COST_PER_TOKEN + served_output * _OUTPUT_COST_PER_TOKEN
+        for served_input, served_output in rounds
+    )
+
+
+def _code_arguments(round_number: int) -> str:
+    return json.dumps({"code": f"print({round_number})"})
+
+
+def _chat_round(round_number: int, is_last: bool, usage: tuple[int, int]) -> httpx.Response:
+    tool_call: Final = {
+        "id": f"call_{round_number}",
+        "type": "function",
+        "function": {"name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": _code_arguments(round_number)},
+    }
+    message: Final = (
+        {"role": "assistant", "content": "done"}
+        if is_last
+        else {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": f"chatcmpl-{round_number}",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "served-model",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if is_last else "tool_calls"}],
+            "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": sum(usage)},
+        },
+    )
+
+
+def _responses_round(round_number: int, is_last: bool, usage: tuple[int, int]) -> httpx.Response:
+    answer: Final = {
+        "type": "message",
+        "id": f"msg_{round_number}",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "done", "annotations": []}],
+    }
+    code_call: Final = {
+        "type": "function_call",
+        "id": f"fc_{round_number}",
+        "call_id": f"call_{round_number}",
+        "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+        "arguments": _code_arguments(round_number),
+        "status": "completed",
+    }
+    return httpx.Response(
+        200,
+        json={
+            "id": f"resp_{round_number}",
+            "object": "response",
+            "created_at": 1,
+            "model": "served-model",
+            "status": "completed",
+            "output": [answer if is_last else code_call],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1], "total_tokens": sum(usage)},
+        },
+    )
+
+
+def _provider_replies(
+    reply: Callable[[int, bool, tuple[int, int]], httpx.Response], rounds: Sequence[tuple[int, int]]
+) -> list[httpx.Response]:
+    return [reply(number, number == len(rounds) - 1, usage) for number, usage in enumerate(rounds)]
+
+
+def _output_item_type(item: object) -> object:
+    return item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+
+
+class _SuccessLogRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[tuple[object, StandardLoggingPayload], ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
+
+    async def success_logs_of(self, litellm_call_id: str) -> tuple[StandardLoggingPayload, ...]:
+        await drain_logging_tasks(timeout=math.inf)
+        await GLOBAL_LOGGING_WORKER.flush()
+        return tuple(payload for logged_call_id, payload in self.logged if logged_call_id == litellm_call_id)
+
+
+def _intercepting_with_recorder(monkeypatch: pytest.MonkeyPatch) -> _SuccessLogRecorder:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessLogRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder]
+    )
+    return recorder
+
+
+_ROUNDS_SERVED: Final = pytest.mark.parametrize(
+    "rounds", [_ROUND_USAGES[:2], _ROUND_USAGES], ids=["one_follow_up", "nested_follow_ups"]
+)
+
+
+@pytest.mark.asyncio
+@_ROUNDS_SERVED
+@pytest.mark.parametrize("metadata", [{"k": "v"}, None], ids=["with_metadata", "without_metadata"])
+async def test_a_chat_completion_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    rounds: Sequence[tuple[int, int]],
+    metadata: Mapping[str, str] | None,
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(
+        side_effect=_provider_replies(_chat_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-chat-{len(rounds)}-{metadata is not None}"
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        messages=[{"role": "user", "content": "compute"}],
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_call_id=litellm_call_id,
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        num_retries=0,
+        max_retries=0,
+        **({} if metadata is None else {"metadata": dict(metadata)}),
+    )
+
+    assert provider.call_count == len(rounds)
+    assert response.choices[0].message.content == "done"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == _usage_of_every_round(rounds)
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+    assert response._hidden_params["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_chat_completion_reports_and_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    rounds: Final = _ROUND_USAGES[:2]
+    respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(side_effect=_provider_replies(_chat_round, rounds))
+
+    stream: Final = await litellm.acompletion(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        messages=[{"role": "user", "content": "compute"}],
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        stream_options={"include_usage": True},
+        litellm_call_id="ci-chat-stream",
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        num_retries=0,
+        max_retries=0,
+    )
+    chunks: Final = [chunk async for chunk in stream]
+
+    usage: Final = next(chunk.usage for chunk in reversed(chunks) if getattr(chunk, "usage", None))
+    assert (usage.prompt_tokens, usage.completion_tokens) == _usage_of_every_round(rounds)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "done"
+    (logged,) = await recorder.success_logs_of("ci-chat-stream")
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+@_ROUNDS_SERVED
+async def test_a_native_responses_request_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-responses-{len(rounds)}"
+
+    response: Final = await litellm.aresponses(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_call_id=litellm_call_id,
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+    )
+
+    assert provider.call_count == len(rounds)
+    output_types: Final = [_output_item_type(item) for item in response.output]
+    assert output_types.count("code_interpreter_call") == len(rounds) - 1
+    assert output_types[-1] == "message"
+    assert (response.usage.input_tokens, response.usage.output_tokens) == _usage_of_every_round(rounds)
+    assert response.usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rounds",
+    [((150_000, 10),), ((150_000, 10), (150_000, 10))],
+    ids=["no_code_run", "rounds_under_the_long_context_tier"],
+)
+async def test_a_streamed_native_responses_request_prices_each_model_call_of_the_code_interpreter_loop_at_its_own_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    litellm.register_model(
+        {
+            "hosted_vllm/tiered-model": {
+                "litellm_provider": "hosted_vllm",
+                "mode": "chat",
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "input_cost_per_token_above_200k_tokens": _INPUT_COST_PER_TOKEN * 10,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+            }
+        }
+    )
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(side_effect=_provider_replies(_responses_round, rounds))
+    litellm_call_id: Final = f"ci-responses-stream-{len(rounds)}"
+
+    stream: Final = await litellm.aresponses(
+        model="hosted_vllm/tiered-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        litellm_call_id=litellm_call_id,
+    )
+    events: Final = [event async for event in stream]
+
+    completed: Final = next(event for event in events if getattr(event, "type", None) == "response.completed")
+    usage: Final = completed.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
+    assert usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_replay_of_every_round_whose_terminal_response_has_no_usage_is_handed_back_unbilled(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    _intercepting_with_recorder(monkeypatch)
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, _ROUND_USAGES[:2])
+    )
+    billed: Final = await litellm.aresponses(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+    )
+    logging_obj: Final = Logging(
+        model="served-model",
+        messages=[{"role": "user", "content": "compute"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="ci-replay",
+        function_id="ci-replay",
+    )
+    reply: Final = _responses_round(1, True, (0, 0)).json()
+    reply_without_usage: Final = {key: value for key, value in reply.items() if key != "usage"}
+    replay: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=reply_without_usage),
+        model="served-model",
+        responses_api_provider_config=litellm.HostedVLLMResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="hosted_vllm",
+    )
+
+    assert replay_billed_for_every_round(replay, billed, logging_obj) is replay
+    terminal: Final = replay.completed_response.response
+    assert terminal.usage is None
+    assert "response_cost" not in terminal.hidden_params
+    assert logging_obj.cost_breakdown is None

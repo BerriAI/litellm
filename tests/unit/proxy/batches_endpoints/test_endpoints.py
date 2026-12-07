@@ -35,10 +35,13 @@ import logging
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from pathlib import Path
+from collections.abc import Callable
+from typing import Any, Dict, Final, Optional
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import httpx
+import openai
 import pytest
 import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
@@ -46,18 +49,21 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
 )
-from litellm.proxy.utils import ProxyLogging
+from litellm.batches.main import acreate_batch
+from litellm.proxy.utils import ProxyLogging, handle_exception_on_proxy
 from litellm.router import Router
 from litellm.types.llms.openai import BatchJobStatus
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
+from starlette.datastructures import Headers, QueryParams
 
 # --------------------------------------------------------------------------- #
 # Fixtures: distinguishable credentials per model so a wrong/hardcoded model_id
@@ -82,6 +88,18 @@ CREDS: Dict[str, Dict[str, str]] = {
         "api_key": "sk-vllm",
         "api_base": "http://vllm.test/v1",
         "model": "hosted_vllm/qwen",
+    },
+    "mistral-model": {
+        "custom_llm_provider": "mistral",
+        "api_key": "sk-mistral",
+        "api_base": "https://mistral.test/v1",
+        "model": "mistral/mistral-small-latest",
+    },
+    "bedrock-batch": {
+        "custom_llm_provider": "bedrock",
+        "model": "bedrock/us.amazon.nova-lite-v1:0",
+        "s3_bucket_name": "model-bucket",
+        "s3_output_bucket_name": "model-bucket",
     },
 }
 
@@ -123,8 +141,8 @@ class FakeRequest:
         headers: Optional[Dict[str, str]] = None,
         query: Optional[Dict[str, str]] = None,
     ):
-        self.headers = headers or {}
-        self.query_params = query or {}
+        self.headers = Headers(headers=headers or {})
+        self.query_params = QueryParams(query or {})
 
 
 @pytest.fixture
@@ -156,6 +174,7 @@ class Harness:
     router: MagicMock
     logging: MagicMock
     creds_resolver: MagicMock
+    upstream: respx.MockRouter
     upstream_files_route: respx.Route
 
     @property
@@ -178,6 +197,21 @@ def _creds_lookup(*, model_id: str, team_id: str | None = None) -> dict[str, str
     return dict(CREDS[model_id]) if model_id in CREDS else None
 
 
+def _registry_creds_lookup(id: str, *, form: str, team_id: str | None = None) -> dict[str, str] | None:
+    return _creds_lookup(model_id=id, team_id=team_id)
+
+
+def _route_credentials(by_form: dict[str, MagicMock]) -> MagicMock:
+    """registry().credentials, sending each form to its own mock so call counts stay per form;
+    a form without one returns a plain mock, as an unmocked router method did."""
+
+    def call(id: str, *, form: str = "params", **kwargs: Any) -> object:
+        target = by_form.get(form)
+        return DEFAULT if target is None else target(id, form=form, **kwargs)
+
+    return MagicMock(side_effect=call)
+
+
 @pytest.fixture
 def harness(monkeypatch: pytest.MonkeyPatch):
     """Seam harness. Patches only true I/O boundaries; pure encode/decode/merge
@@ -193,6 +227,14 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     router.model_group_alias = {}
     router.get_model_access_groups = MagicMock(return_value={})
     router.resolve_model_name_from_model_id = MagicMock(side_effect=lambda model_id: model_id)
+    registry = router.registry.return_value
+    registry.aliases = MagicMock(return_value={})
+    registry.access_groups = MagicMock(return_value={})
+    registry.resolve = MagicMock(side_effect=lambda name, **_: name)
+    registry.all = MagicMock(return_value=[])
+    registry.deployments = MagicMock(return_value=[])
+    creds_resolver = MagicMock(side_effect=_registry_creds_lookup)
+    registry.credentials = _route_credentials({"with_provider": creds_resolver})
     router.model_list = []
     router.acreate_batch = AsyncMock(return_value=make_batch())
     router.get_deployment_credentials_with_provider = MagicMock(side_effect=_creds_lookup)
@@ -206,7 +248,7 @@ def harness(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
     with ExitStack() as stack:
-        stack.enter_context(patch.object(endpoints, "_read_request_body", read_body))
+        stack.enter_context(patch.object(endpoints, "read_request_body", read_body))
         stack.enter_context(
             patch.object(
                 ProxyBaseLLMRequestProcessing,
@@ -246,7 +288,8 @@ def harness(monkeypatch: pytest.MonkeyPatch):
             litellm_acreate=litellm_acreate,
             router=router,
             logging=logging,
-            creds_resolver=router.get_deployment_credentials_with_provider,
+            creds_resolver=creds_resolver,
+            upstream=upstream,
             upstream_files_route=upstream_files_route,
         )
         yield h
@@ -315,7 +358,7 @@ async def test_create__model_encoded_file_id(harness):
     harness.router_acreate.assert_not_called()
 
     # 2. CREDENTIALS - resolved for the model decoded FROM the file id.
-    harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
     # 3. SEAM PAYLOAD - exact, whole dict. A new forwarded key breaks this.
     assert harness.acreate_kwargs() == {
@@ -371,7 +414,7 @@ async def test_create__model_encoded_file_id__resolver_gets_decoded_model(harnes
 
     await call_create(harness)
 
-    harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
 
 # =========================================================================== #
@@ -395,11 +438,86 @@ async def test_create__model_from_body(harness):
 
     assert harness.litellm_acreate.call_count == 1
     harness.router_acreate.assert_not_called()
-    harness.creds_resolver.assert_called_once_with(model_id="vertex-model")
+    harness.creds_resolver.assert_called_once_with("vertex-model", form="with_provider")
     payload = harness.acreate_kwargs()
     assert payload["custom_llm_provider"] == "vertex_ai"
     assert payload["input_file_id"] == "file-plain"
     assert resp.id == encode_file_id_with_model("batch-provider-id", "vertex-model", id_type="batch")
+
+
+_TEAM_A_KEY: Final = UserAPIKeyAuth(
+    api_key="sk-team-a", team_id="team-a", team_metadata={"allowed_s3_buckets": ["team-a-bucket"]}
+)
+
+
+def _batch_body_with_output_bucket(bucket: str) -> dict[str, object]:
+    return {
+        "input_file_id": "file-plain",
+        "endpoint": "/v1/chat/completions",
+        "completion_window": "24h",
+        "model": "vertex-model",
+        "s3_output_bucket_name": bucket,
+    }
+
+
+@pytest.mark.asyncio
+async def test_create__output_bucket_on_the_team_allowlist_reaches_the_provider(harness):
+    set_body(harness, _batch_body_with_output_bucket("team-a-bucket"))
+
+    await call_create(harness, user=_TEAM_A_KEY)
+
+    assert harness.acreate_kwargs()["s3_output_bucket_name"] == "team-a-bucket"
+
+
+@pytest.mark.asyncio
+async def test_create__team_with_an_allowlist_and_no_request_bucket_leaves_the_bucket_to_the_model(harness):
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "model": "vertex-model",
+        },
+    )
+
+    await call_create(harness, user=_TEAM_A_KEY)
+
+    assert "s3_output_bucket_name" not in harness.acreate_kwargs()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_bucket,expected_bucket", [("team-a-bucket", "team-a-bucket"), (None, "model-bucket")])
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"input_file_id": "file-plain", "model": "bedrock-batch"},
+        {"input_file_id": encode_file_id_with_model("file-plain", "bedrock-batch")},
+    ],
+    ids=["model_in_body", "model_encoded_file_id"],
+)
+async def test_create__model_routed_batch_keeps_the_team_bucket_over_the_deployment_bucket(
+    harness, routing: dict[str, str], request_bucket: str | None, expected_bucket: str
+):
+    body: Final = {"endpoint": "/v1/chat/completions", "completion_window": "24h", **routing}
+    set_body(harness, body if request_bucket is None else {**body, "s3_output_bucket_name": request_bucket})
+
+    await call_create(harness, user=_TEAM_A_KEY)
+
+    assert harness.acreate_kwargs()["s3_output_bucket_name"] == expected_bucket
+
+
+@pytest.mark.asyncio
+async def test_create__output_bucket_off_the_team_allowlist_is_rejected_before_the_provider(harness):
+    set_body(harness, _batch_body_with_output_bucket("team-b-bucket"))
+
+    with pytest.raises(ProxyException) as rejection:
+        await call_create(harness, user=_TEAM_A_KEY)
+
+    assert str(rejection.value.code) == "401"
+    assert "s3_output_bucket_name is not allowed in request body" in rejection.value.message
+    harness.litellm_acreate.assert_not_called()
+    harness.router_acreate.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -415,7 +533,7 @@ async def test_create__model_from_header(harness):
 
     await call_create(harness, headers={"x-litellm-model": "vertex-model"})
 
-    harness.creds_resolver.assert_called_once_with(model_id="vertex-model")
+    harness.creds_resolver.assert_called_once_with("vertex-model", form="with_provider")
     harness.router_acreate.assert_not_called()
 
 
@@ -432,7 +550,7 @@ async def test_create__model_from_query(harness):
 
     await call_create(harness, query={"model": "vertex-model"})
 
-    harness.creds_resolver.assert_called_once_with(model_id="vertex-model")
+    harness.creds_resolver.assert_called_once_with("vertex-model", form="with_provider")
     harness.router_acreate.assert_not_called()
 
 
@@ -455,7 +573,7 @@ async def test_create__body_model_beats_header_and_query(harness):
         query={"model": "vertex-model"},
     )
 
-    harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
 
 # =========================================================================== #
@@ -519,6 +637,29 @@ async def test_create__fallback_explicit_provider_bypasses_not_found_gate(harnes
     await call_create(harness, provider="anthropic")
 
     assert harness.acreate_kwargs()["custom_llm_provider"] == "anthropic"
+
+
+@pytest.mark.asyncio
+async def test_create__fallback_workload_identity_alone_forwards(
+    harness: Harness, no_openai_creds: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    token_file = tmp_path / "subject_token.jwt"
+    token_file.write_text("subject-token-from-file")
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "idp_test123")
+    monkeypatch.setenv("OPENAI_SERVICE_ACCOUNT_ID", "user-test456")
+    monkeypatch.setenv("OPENAI_IDENTITY_TOKEN_FILE", str(token_file))
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+    )
+
+    await call_create(harness)
+
+    assert harness.acreate_kwargs()["custom_llm_provider"] == "openai"
 
 
 @pytest.mark.asyncio
@@ -593,7 +734,7 @@ async def test_create__unified_file_id_single_model_disables_cross_model_fallbac
         },
     )
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gpt-4o-mini"]),
     ):
         resp = await call_create(harness)
@@ -620,7 +761,7 @@ async def test_create__unified_file_id_not_exactly_one_model_400(harness, models
         },
     )
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=models),
     ):
         with pytest.raises(ProxyException) as exc:
@@ -662,7 +803,7 @@ async def test_create__unified_file_id_resolves_real_storage_url(harness):
     fake_repo_cls = MagicMock(return_value=fake_repo_instance)
 
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
         patch.object(proxy_server, "prisma_client", MagicMock()),
         patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
@@ -696,7 +837,7 @@ async def test_create__unified_file_id_db_error_falls_back_to_raw_id(harness):
     fake_repo_cls = MagicMock(return_value=fake_repo_instance)
 
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
         patch.object(proxy_server, "prisma_client", MagicMock()),
         patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
@@ -728,7 +869,7 @@ async def test_create__multi_model_unified_file_with_loadbalancing_keeps_router_
 
     with (
         patch.object(litellm, "enable_loadbalancing_on_batch_endpoints", True),
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["model-a", "model-b"]),
     ):
         await call_create(harness)
@@ -759,7 +900,7 @@ async def test_create__unified_file_id_missing_row_falls_back_to_raw_id(harness)
     fake_repo_cls = MagicMock(return_value=fake_repo_instance)
 
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
         patch.object(proxy_server, "prisma_client", MagicMock()),
         patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
@@ -792,7 +933,7 @@ async def test_create__unified_file_id_legacy_row_without_storage_url_dispatches
     fake_repo_cls = MagicMock(return_value=fake_repo_instance)
 
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gemini-2.0"]),
         patch.object(proxy_server, "prisma_client", MagicMock()),
         patch.object(endpoints, "ManagedFileRepository", fake_repo_cls),
@@ -826,7 +967,7 @@ async def test_create__unified_executed_provider_runs_inside_litellm(harness, ex
 
     harness.router_acreate.assert_not_called()
     harness.litellm_acreate.assert_not_called()
-    harness.creds_resolver.assert_called_once_with(model_id="my-vllm", team_id="team-vllm")
+    harness.creds_resolver.assert_called_once_with("my-vllm", form="with_provider", team_id="team-vllm")
     factory.assert_called_once_with(harness.router, harness.logging)
     runner.create.assert_awaited_once()
     create_kwargs = runner.create.call_args.kwargs
@@ -892,7 +1033,7 @@ async def test_create__unified_provider_model_never_touches_executed_runner(harn
 
     factory.assert_not_called()
     runner.create.assert_not_called()
-    harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o", team_id=None)
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider", team_id=None)
     assert harness.router_kwargs()["model"] == "azure/gpt-4o"
 
 
@@ -911,6 +1052,42 @@ async def test_create__raw_file_with_executed_model_400_with_upload_guidance(har
     assert "x-litellm-model" in exc.value.message
     harness.litellm_acreate.assert_not_called()
     harness.router_acreate.assert_not_called()
+
+
+async def _create_with_model_headers(harness: Harness, *models: str):
+    harness.upstream_files_route.mock(return_value=httpx.Response(200, json={"object": "list", "data": []}))
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/batches",
+            "query_string": b"",
+            "headers": [(b"x-litellm-model", model.encode()) for model in models],
+        }
+    )
+    return await endpoints.create_batch(
+        request=request, fastapi_response=Response(), provider=None, user_api_key_dict=UserAPIKeyAuth(api_key="sk-test")
+    )
+
+
+@pytest.mark.asyncio
+async def test_create__model_headers_naming_different_models_are_rejected_before_anything_runs(harness):
+    with pytest.raises(ProxyException) as exc:
+        await _create_with_model_headers(harness, "vertex-model", "my-vllm")
+
+    assert exc.value.code == "400"
+    assert "x-litellm-model" in exc.value.message
+    harness.pre_call.assert_not_called()
+    harness.litellm_acreate.assert_not_called()
+    harness.router_acreate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create__the_same_model_header_twice_still_routes_to_that_model(harness):
+    await _create_with_model_headers(harness, "my-vllm", "my-vllm")
+
+    assert harness.acreate_kwargs()["api_base"] == CREDS["my-vllm"]["api_base"]
 
 
 @pytest.mark.asyncio
@@ -946,14 +1123,14 @@ async def test_create__model_encoded_beats_unified(harness):
         },
     )
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["something-else"]),
     ):
         await call_create(harness)
 
     assert harness.litellm_acreate.call_count == 1
     harness.router_acreate.assert_not_called()
-    harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
 
 # =========================================================================== #
@@ -999,7 +1176,7 @@ async def test_create__model_encoded_beats_loadbalancing(harness):
 
     assert harness.litellm_acreate.call_count == 1
     harness.router_acreate.assert_not_called()
-    harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
 
 @pytest.mark.asyncio
@@ -1035,8 +1212,8 @@ def _raw_batches_request(body: Dict[str, Any]) -> MagicMock:
     request.url.path = "/v1/batches"
     request.method = "POST"
     request.scope = {"type": "http", "method": "POST", "path": "/v1/batches"}
-    request.query_params = {}
-    request.headers = {"Content-Type": "application/json"}
+    request.query_params = QueryParams({})
+    request.headers = Headers(headers={"Content-Type": "application/json"})
     request.client = MagicMock()
     request.client.host = "127.0.0.1"
     request.body = AsyncMock(return_value=json.dumps(body).encode())
@@ -1164,6 +1341,34 @@ async def test_create__uses_acreate_batch_route_type(harness, openai_env_creds):
     assert harness.pre_call.call_args.kwargs["route_type"] == "acreate_batch"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loadbalancing", [True, False], ids=["load_balanced", "unified_branch"])
+async def test_create__pre_call_ownership_denial_stops_every_dispatch_branch(harness, loadbalancing: bool):
+    set_body(
+        harness,
+        {
+            "input_file_id": "litellm_proxy_unified_id",
+            "model": "vertex-model",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+    )
+    harness.is_known_model.return_value = True
+    harness.pre_call.side_effect = HTTPException(status_code=403, detail="does not have access to the file")
+
+    with (
+        patch.object(litellm, "enable_loadbalancing_on_batch_endpoints", loadbalancing),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "get_models_from_unified_file_id", return_value=["vertex-model"]),
+        pytest.raises(ProxyException) as exc,
+    ):
+        await call_create(harness)
+
+    assert exc.value.code == "403", exc.value
+    harness.router_acreate.assert_not_called()
+    harness.litellm_acreate.assert_not_called()
+
+
 def install_managed_files_hook(harness: Harness) -> AsyncMock:
     prisma_client = AsyncMock()
     managed_files = PROXY_LiteLLMManagedFiles(MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client)
@@ -1284,6 +1489,139 @@ async def test_create__exception_carries_the_litellm_call_id(harness, openai_env
     assert call_id in record.getMessage()
 
 
+_UPSTREAM_BATCH_CREATE: Final = httpx.Request("POST", "https://api.openai.com/v1/batches")
+_INPUT_FILE_DOWNLOAD: Final = httpx.Request("GET", "https://storage.test/batch-input/input.jsonl")
+
+
+def _raised_from(error: Exception, cause: Exception) -> Exception:
+    try:
+        raise error from cause
+    except Exception as raised:
+        return raised
+
+
+_BATCH_MAY_EXIST_NOTICE: Final = (
+    "\n\nThe provider may already have created this batch, so check your newest batches before you send it again"
+)
+
+
+@pytest.mark.parametrize(
+    "create_error, should_retry",
+    [
+        pytest.param(
+            lambda: _raised_from(
+                openai.APITimeoutError(request=_UPSTREAM_BATCH_CREATE), httpx.ReadTimeout("no answer in time")
+            ),
+            "false",
+            id="read-timeout",
+        ),
+        pytest.param(
+            lambda: _raised_from(
+                openai.APIConnectionError(request=_UPSTREAM_BATCH_CREATE),
+                httpx.RemoteProtocolError("the server closed the connection before it answered"),
+            ),
+            "false",
+            id="connection-dropped",
+        ),
+        pytest.param(
+            lambda: openai.InternalServerError(
+                "the gateway gave up waiting", response=httpx.Response(504, request=_UPSTREAM_BATCH_CREATE), body=None
+            ),
+            "false",
+            id="504",
+        ),
+        pytest.param(
+            lambda: _raised_from(
+                openai.APITimeoutError(request=_UPSTREAM_BATCH_CREATE), httpx.ConnectTimeout("no connection in time")
+            ),
+            None,
+            id="connect-timeout",
+        ),
+        pytest.param(
+            lambda: openai.APITimeoutError(request=_UPSTREAM_BATCH_CREATE), "false", id="timeout-of-unknown-phase"
+        ),
+        pytest.param(
+            lambda: openai.APIConnectionError(request=_UPSTREAM_BATCH_CREATE),
+            None,
+            id="connection-error-of-unknown-cause",
+        ),
+        pytest.param(
+            lambda: openai.RateLimitError(
+                "slow down", response=httpx.Response(429, request=_UPSTREAM_BATCH_CREATE), body=None
+            ),
+            None,
+            id="rate-limited",
+        ),
+        pytest.param(
+            lambda: openai.AuthenticationError(
+                "invalid x-api-key",
+                response=httpx.Response(401, headers={"x-should-retry": "false"}, request=_UPSTREAM_BATCH_CREATE),
+                body=None,
+            ),
+            None,
+            id="rejected-with-should-retry-false",
+        ),
+        pytest.param(
+            lambda: httpx.ReadTimeout("the input file did not download in time", request=_INPUT_FILE_DOWNLOAD),
+            None,
+            id="input-download-timed-out",
+        ),
+        pytest.param(
+            lambda: httpx.HTTPStatusError(
+                "the storage gateway gave up waiting",
+                request=_INPUT_FILE_DOWNLOAD,
+                response=httpx.Response(504, request=_INPUT_FILE_DOWNLOAD),
+            ),
+            None,
+            id="input-download-504",
+        ),
+    ],
+)
+async def test_create__tells_the_caller_not_to_resend_only_a_create_the_provider_may_have_made(
+    harness, openai_env_creds, create_error, should_retry
+):
+    set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
+    error: Final = create_error()
+    harness.litellm_acreate.side_effect = error
+    answer_without_the_notice: Final = handle_exception_on_proxy(error)
+    notice: Final = _BATCH_MAY_EXIST_NOTICE if should_retry == "false" else ""
+
+    with pytest.raises(ProxyException) as raised:
+        await call_create(harness)
+
+    assert raised.value.headers.get("x-should-retry") == should_retry
+    assert (raised.value.code, raised.value.message, raised.value.type) == (
+        answer_without_the_notice.code,
+        answer_without_the_notice.message + notice,
+        answer_without_the_notice.type,
+    )
+
+
+async def test_create__tells_the_caller_not_to_resend_a_mistral_batch_whose_post_timed_out_after_it_was_sent(
+    harness,
+):
+    set_body(
+        harness,
+        {
+            "model": "mistral-model",
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+    )
+    harness.litellm_acreate.side_effect = acreate_batch
+    create_route: Final = harness.upstream.post(url__startswith=CREDS["mistral-model"]["api_base"]).mock(
+        side_effect=httpx.ReadTimeout("no answer in time")
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await call_create(harness)
+
+    assert create_route.call_count == 1
+    assert raised.value.headers.get("x-should-retry") == "false"
+    assert raised.value.message.endswith(_BATCH_MAY_EXIST_NOTICE)
+
+
 # =========================================================================== #
 #                                                                             #
 #   GET /v1/batches/{batch_id}  -  retrieve_batch routing-contract tests      #
@@ -1365,10 +1703,20 @@ def retrieve_harness():
     router.model_group_alias = {}
     router.get_model_access_groups = MagicMock(return_value={})
     router.resolve_model_name_from_model_id = MagicMock(side_effect=lambda model_id: model_id)
+    registry = router.registry.return_value
+    registry.aliases = MagicMock(return_value={})
+    registry.access_groups = MagicMock(return_value={})
+    registry.resolve = MagicMock(side_effect=lambda name, **_: name)
+    registry.all = MagicMock(return_value=[])
+    registry.deployments = MagicMock(return_value=[])
+    creds_resolver = MagicMock(side_effect=_registry_creds_lookup)
     router.model_list = []
     router.aretrieve_batch = AsyncMock(return_value=make_batch())
     router.get_deployment_credentials_with_provider = MagicMock(side_effect=_creds_lookup)
     router.get_credential_deployment = MagicMock(return_value=None)
+    registry.credentials = _route_credentials(
+        {"with_provider": creds_resolver, "deployment": router.get_credential_deployment}
+    )
 
     pre_call = AsyncMock(side_effect=lambda **kw: (data_holder["data"], MagicMock()))
     get_headers = MagicMock(return_value={})
@@ -1424,7 +1772,7 @@ def retrieve_harness():
             litellm_aretrieve=litellm_aretrieve,
             router=router,
             logging=logging,
-            creds_resolver=router.get_deployment_credentials_with_provider,
+            creds_resolver=creds_resolver,
             get_batch_from_db=get_batch_from_db,
             update_batch_in_db=update_batch_in_db,
             ensure_managed_files=ensure_managed_files,
@@ -1468,7 +1816,7 @@ async def test_retrieve__model_encoded_id(retrieve_harness):
     retrieve_harness.router_aretrieve.assert_not_called()
 
     # 2. CREDENTIALS - resolved for the model decoded FROM the batch id.
-    retrieve_harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    retrieve_harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
     # 3. SEAM PAYLOAD - exact, whole dict forwarded to the provider call.
     #    Note `model` is the DECODED model, not the deployment from creds: the
@@ -1508,7 +1856,7 @@ async def test_retrieve__model_encoded_id__stamps_deployment_model_info_for_cost
 
     await call_retrieve(retrieve_harness, AZURE_BATCH_ID)
 
-    retrieve_harness.router.get_credential_deployment.assert_called_once_with(model_id="azure/gpt-4o")
+    retrieve_harness.router.get_credential_deployment.assert_called_once_with("azure/gpt-4o", form="deployment")
     litellm_metadata = retrieve_harness.aretrieve_kwargs()["litellm_metadata"]
     assert litellm_metadata["model_info"]["id"] == "dep-123"
     assert litellm_metadata["user_api_key_alias"] == "qa-key"
@@ -1584,7 +1932,7 @@ async def test_retrieve__model_encoded_beats_loadbalancing(retrieve_harness):
 
     assert retrieve_harness.litellm_aretrieve.call_count == 1
     retrieve_harness.router_aretrieve.assert_not_called()
-    retrieve_harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    retrieve_harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
 
 # --------------------------------------------------------------------------- #
@@ -1596,17 +1944,12 @@ async def test_retrieve__model_encoded_beats_loadbalancing(retrieve_harness):
 
 @pytest.mark.asyncio
 async def test_retrieve__unified_batch_id_routes_to_router(retrieve_harness):
-    with patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
         resp = await call_retrieve(retrieve_harness, "batch-unified-blob")
 
     # DISPATCH - router fired, direct litellm did not.
     assert retrieve_harness.router_aretrieve.call_count == 1
     retrieve_harness.litellm_aretrieve.assert_not_called()
-
-    # Credentials are resolved for the deployment behind the unified id so the batch's
-    # output file can be read for cost accounting. This id resolves to nothing here, and
-    # the retrieve must still serve the batch rather than fail on the lookup.
-    retrieve_harness.creds_resolver.assert_called_once_with(model_id="gpt-4o-mini")
 
     # router receives the (still-encoded) batch id verbatim - this layer does
     # not decode it for the unified path.
@@ -1762,7 +2105,7 @@ async def test_retrieve__db_terminal_unified_resolves_file_ids(retrieve_harness)
     db_batch_object = MagicMock()
     retrieve_harness.get_batch_from_db.return_value = (db_batch_object, db_response)
 
-    with patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
         await call_retrieve(retrieve_harness, "batch-unified-blob")
 
     # Terminal short-circuit still registers/normalizes raw provider file ids.
@@ -1787,6 +2130,71 @@ async def test_retrieve__db_non_terminal_state_syncs_with_provider(retrieve_harn
     # Provider sync happened despite the DB hit.
     assert retrieve_harness.litellm_aretrieve.call_count == 1
     assert retrieve_harness.update_batch_in_db.call_count == 1
+
+
+def _hook_rewriting_the_batch_id_to(batch_id: str) -> Callable[..., LiteLLMBatch]:
+    def hook(*, response: LiteLLMBatch, **_: object) -> LiteLLMBatch:
+        response.id = batch_id
+        return response
+
+    return hook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_endpoint", ["/v1/chat/completions", ""])
+async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_for(
+    retrieve_harness: RetrieveHarness, provider_endpoint: str
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": "/v1/embeddings"})
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
+        update={"endpoint": provider_endpoint}
+    )
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+    retrieve_harness.logging.post_call_success_hook.side_effect = _hook_rewriting_the_batch_id_to("batch-unified-blob")
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert (resp.endpoint, resp.status) == ("/v1/embeddings", "in_progress")
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert retrieve_harness.logging.post_call_success_hook.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert (provider_batch.id, provider_batch.endpoint) == ("batch-unified-blob", "/v1/embeddings")
+    assert resp._hidden_params["unified_batch_id"] == UNIFIED_BATCH_ID
+
+
+@pytest.mark.asyncio
+async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(retrieve_harness: RetrieveHarness) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": ""})
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress")
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert resp.endpoint == "/v1/chat/completions"
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_retrieve__an_embeddings_endpoint_from_the_provider_corrects_a_saved_chat_endpoint(
+    retrieve_harness: RetrieveHarness,
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/chat/completions"}
+    )
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert resp.endpoint == "/v1/embeddings"
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/embeddings"
 
 
 @pytest.mark.asyncio
@@ -1948,6 +2356,14 @@ def list_harness():
     router.model_group_alias = {}
     router.get_model_access_groups = MagicMock(return_value={})
     router.resolve_model_name_from_model_id = MagicMock(side_effect=lambda model_id: model_id)
+    registry = router.registry.return_value
+    registry.aliases = MagicMock(return_value={})
+    registry.access_groups = MagicMock(return_value={})
+    registry.resolve = MagicMock(side_effect=lambda name, **_: name)
+    registry.all = MagicMock(return_value=[])
+    registry.deployments = MagicMock(return_value=[])
+    creds_resolver = MagicMock(side_effect=_registry_creds_lookup)
+    registry.credentials = _route_credentials({"with_provider": creds_resolver})
     router.model_list = []
     router.alist_batches = AsyncMock(return_value=FakeListPage([]))
     router.get_deployment_credentials_with_provider = MagicMock(side_effect=_creds_lookup)
@@ -1960,7 +2376,7 @@ def list_harness():
     litellm_alist = AsyncMock(return_value=FakeListPage([]))
 
     with ExitStack() as stack:
-        stack.enter_context(patch.object(endpoints, "_read_request_body", read_body))
+        stack.enter_context(patch.object(endpoints, "read_request_body", read_body))
         stack.enter_context(
             patch.object(
                 ProxyBaseLLMRequestProcessing,
@@ -2000,7 +2416,7 @@ def list_harness():
             litellm_alist=litellm_alist,
             router=router,
             logging=logging,
-            creds_resolver=router.get_deployment_credentials_with_provider,
+            creds_resolver=creds_resolver,
         )
 
 
@@ -2148,7 +2564,7 @@ async def test_list__model_from_body_routes_and_encodes(list_harness):
 
     assert list_harness.litellm_alist.call_count == 1
     list_harness.router_alist.assert_not_called()
-    list_harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    list_harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
     assert resp.data[0].id == encode_file_id_with_model("batch-1", "azure/gpt-4o", id_type="batch")
     assert resp.data[1].id == encode_file_id_with_model("batch-2", "azure/gpt-4o", id_type="batch")
 
@@ -2366,6 +2782,14 @@ def cancel_harness():
     router.model_group_alias = {}
     router.get_model_access_groups = MagicMock(return_value={})
     router.resolve_model_name_from_model_id = MagicMock(side_effect=lambda model_id: model_id)
+    registry = router.registry.return_value
+    registry.aliases = MagicMock(return_value={})
+    registry.access_groups = MagicMock(return_value={})
+    registry.resolve = MagicMock(side_effect=lambda name, **_: name)
+    registry.all = MagicMock(return_value=[])
+    registry.deployments = MagicMock(return_value=[])
+    creds_resolver = MagicMock(side_effect=_registry_creds_lookup)
+    registry.credentials = _route_credentials({"with_provider": creds_resolver})
     router.model_list = []
     router.acancel_batch = AsyncMock(return_value=make_batch())
     router.get_deployment_credentials_with_provider = MagicMock(side_effect=_creds_lookup)
@@ -2423,7 +2847,7 @@ def cancel_harness():
             litellm_acancel=litellm_acancel,
             router=router,
             logging=logging,
-            creds_resolver=router.get_deployment_credentials_with_provider,
+            creds_resolver=creds_resolver,
             update_batch_in_db=update_batch_in_db,
         )
 
@@ -2462,7 +2886,7 @@ async def test_cancel__model_encoded_id(cancel_harness):
     cancel_harness.router_acancel.assert_not_called()
 
     # CREDENTIALS - resolved for the model decoded from the batch id.
-    cancel_harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    cancel_harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
     # SEAM PAYLOAD - exact dict. NOTE current behavior: `model` is the
     # DEPLOYMENT name from creds, NOT the decoded model (cancel, unlike
@@ -2495,12 +2919,12 @@ async def test_cancel__model_encoded_id_forwards_deployment_model(cancel_harness
 
 @pytest.mark.asyncio
 async def test_cancel__model_encoded_beats_unified(cancel_harness):
-    with patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
         await call_cancel(cancel_harness, AZURE_BATCH_ID)
 
     assert cancel_harness.litellm_acancel.call_count == 1
     cancel_harness.router_acancel.assert_not_called()
-    cancel_harness.creds_resolver.assert_called_once_with(model_id="azure/gpt-4o")
+    cancel_harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider")
 
 
 # --------------------------------------------------------------------------- #
@@ -2511,7 +2935,7 @@ async def test_cancel__model_encoded_beats_unified(cancel_harness):
 
 @pytest.mark.asyncio
 async def test_cancel__unified_batch_id_routes_to_router(cancel_harness):
-    with patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
         resp = await call_cancel(cancel_harness, "batch-unified-blob")
 
     # DISPATCH - router fired, litellm did not, no creds lookup.
@@ -2537,10 +2961,34 @@ async def test_cancel__db_write_receives_caller_auth(cancel_harness):
     """update_batch_in_database can only mint managed IDs for a cancelled batch's
     output files when it has an auth context, so cancel must forward the caller's."""
     caller = UserAPIKeyAuth(api_key="sk-test", user_id="user-cancel-1")
-    with patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
         await call_cancel(cancel_harness, "batch-unified-blob", user=caller)
 
     assert cancel_harness.update_batch_in_db.call_args.kwargs["user_api_key_dict"] is caller
+
+
+@pytest.mark.asyncio
+async def test_cancel__keeps_the_endpoint_the_batch_was_created_for(cancel_harness: CancelHarness) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(update={"endpoint": "/v1/embeddings"})
+    stored_row: Final = MagicMock(status="in_progress", file_object=stored.model_dump(mode="json"))
+    prisma_client: Final = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = stored_row
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="cancelling")
+    cancel_harness.router.acancel_batch.return_value = provider_batch
+    cancel_harness.logging.post_call_success_hook.side_effect = _hook_rewriting_the_batch_id_to("batch-unified-blob")
+    cancel_harness.logging.get_proxy_hook.return_value = object()
+
+    with (
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
+        patch.object(proxy_server, "prisma_client", prisma_client),
+    ):
+        resp: Final = await call_cancel(cancel_harness, "batch-unified-blob")
+
+    assert (resp.endpoint, resp.status) == ("/v1/embeddings", "cancelling")
+    written: Final = cancel_harness.update_batch_in_db.call_args.kwargs
+    assert (written["response"].endpoint, written["db_batch_object"]) == ("/v1/embeddings", stored_row)
+    assert cancel_harness.logging.post_call_success_hook.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert (provider_batch.id, provider_batch.endpoint) == ("batch-unified-blob", "/v1/embeddings")
 
 
 @pytest.mark.asyncio
@@ -2548,7 +2996,7 @@ async def test_cancel__unified_missing_model_id_400(cancel_harness):
     # unified id with no model_id segment -> get_model_id returns None -> 400.
     with patch.object(
         endpoints,
-        "_is_base64_encoded_unified_file_id",
+        "is_base64_encoded_unified_file_id",
         return_value="litellm_proxy;llm_batch_id:batch-xyz",
     ):
         with pytest.raises(ProxyException) as exc:
@@ -2563,7 +3011,7 @@ async def test_cancel__unified_missing_model_id_400(cancel_harness):
 async def test_cancel__unified_no_router_500(cancel_harness):
     with (
         patch.object(proxy_server, "llm_router", None),
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
     ):
         with pytest.raises(ProxyException) as exc:
             await call_cancel(cancel_harness, "batch-unified-blob")
@@ -2769,7 +3217,7 @@ async def test_create__unified_no_router_500(harness):
         },
     )
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
         patch.object(endpoints, "get_models_from_unified_file_id", return_value=["gpt-4o-mini"]),
         patch.object(proxy_server, "llm_router", None),
     ):
@@ -2782,7 +3230,7 @@ async def test_create__unified_no_router_500(harness):
 @pytest.mark.asyncio
 async def test_retrieve__unified_no_router_500(retrieve_harness):
     with (
-        patch.object(endpoints, "_is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
         patch.object(proxy_server, "llm_router", None),
     ):
         with pytest.raises(ProxyException) as exc:
@@ -3138,12 +3586,26 @@ async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(re
 
 
 @pytest.mark.asyncio
-async def test_retrieve__raw_batch_id_is_untouched_by_the_poller_handoff(retrieve_harness, openai_env_creds):
-    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
-        await call_retrieve(retrieve_harness, "batch-raw-xyz")
+@pytest.mark.parametrize(
+    ("poller_owns_it", "left_to_the_poller"),
+    ((True, True), (False, None)),
+    ids=("left_to_the_poller_that_bills_it", "accounted_inline_when_the_poller_does_not_bill_it"),
+)
+async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills_it(
+    retrieve_harness: RetrieveHarness, poller_owns_it: bool, left_to_the_poller: bool | None
+):
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=poller_owns_it)),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
-    metadata = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get("batch_ignore_default_logging") is None
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert metadata.get("batch_ignore_default_logging") is left_to_the_poller
+    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:
@@ -3169,7 +3631,7 @@ async def test_create__header_model_allows_key_with_model_grant(harness):
 
     await call_create(harness, user=_key_restricted_to("vertex-model"), headers={"x-litellm-model": "vertex-model"})
 
-    harness.creds_resolver.assert_called_once_with(model_id="vertex-model")
+    harness.creds_resolver.assert_called_once_with("vertex-model", form="with_provider")
     assert harness.acreate_kwargs()["custom_llm_provider"] == "vertex_ai"
 
 
@@ -3257,6 +3719,133 @@ async def test_cancel__unified_batch_id_rejects_key_without_model_grant(cancel_h
 
     assert exc_info.value.code == "403"
     cancel_harness.router_acancel.assert_not_called()
+
+
+TEAM_INTERNAL_MODEL_NAME: Final = "model_name_team-a_00000000-0000-0000-0000-000000000000"
+TEAM_PUBLIC_MODEL_NAME: Final = "team-gpt4o-mini"
+
+
+def _team_scoped_deployment() -> Deployment:
+    return Deployment(
+        model_name=TEAM_INTERNAL_MODEL_NAME,
+        litellm_params=LiteLLM_Params(model="gpt-4o-mini"),
+        model_info=ModelInfo(id="dep-team-a-1", team_id="team-a", team_public_model_name=TEAM_PUBLIC_MODEL_NAME),
+    )
+
+
+def _route_unified_batch_to_team_deployment(
+    harness: RetrieveHarness | CancelHarness, deployment: Deployment | None = None
+) -> None:
+    target: Final = deployment or _team_scoped_deployment()
+    harness.router.resolve_model_name_from_model_id = MagicMock(return_value=target.model_name)
+    harness.router.registry.return_value.resolve = MagicMock(return_value=target.model_name)
+    harness.router.registry.return_value.deployments = MagicMock(
+        side_effect=lambda *_, source="group", **__: target if source == "first_in_group" else DEFAULT
+    )
+    harness.router.get_deployment_by_model_group_name = MagicMock(return_value=target)
+
+
+@pytest.mark.asyncio
+async def test_retrieve__team_scoped_deployment_authorizes_owning_team_by_public_name(
+    retrieve_harness: RetrieveHarness,
+) -> None:
+    _route_unified_batch_to_team_deployment(retrieve_harness)
+
+    resp: Final = await call_retrieve(
+        retrieve_harness, UNIFIED_BATCH_ID_FOR_GPT4O_MINI, user=_key_restricted_to(TEAM_PUBLIC_MODEL_NAME)
+    )
+
+    assert retrieve_harness.router_aretrieve.call_count == 1
+    assert resp._hidden_params["model_id"] == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_cancel__team_scoped_deployment_authorizes_owning_team_by_public_name(
+    cancel_harness: CancelHarness,
+) -> None:
+    _route_unified_batch_to_team_deployment(cancel_harness)
+
+    await call_cancel(cancel_harness, UNIFIED_BATCH_ID_FOR_GPT4O_MINI, user=_key_restricted_to(TEAM_PUBLIC_MODEL_NAME))
+
+    assert cancel_harness.router_acancel.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment, user",
+    [
+        pytest.param(
+            _team_scoped_deployment(), _key_restricted_to("some-other-model"), id="owning-team-key-without-the-model"
+        ),
+        pytest.param(
+            _team_scoped_deployment(),
+            UserAPIKeyAuth(
+                api_key="sk-team-b",
+                team_id="team-b",
+                team_models=[TEAM_PUBLIC_MODEL_NAME],
+                models=[TEAM_PUBLIC_MODEL_NAME],
+            ),
+            id="other-team-key-granted-the-same-public-name",
+        ),
+        pytest.param(
+            Deployment(
+                model_name="model_name_team-a_ml_00000000-0000-0000-0000-000000000000",
+                litellm_params=LiteLLM_Params(model="gpt-4o-mini"),
+                model_info=ModelInfo(
+                    id="dep-team-a-ml-1", team_id="team-a_ml", team_public_model_name=TEAM_PUBLIC_MODEL_NAME
+                ),
+            ),
+            _key_restricted_to(TEAM_PUBLIC_MODEL_NAME),
+            id="team-whose-id-prefixes-the-owning-team-id",
+        ),
+    ],
+)
+async def test_retrieve__team_scoped_deployment_rejects_keys_outside_its_grant(
+    retrieve_harness: RetrieveHarness, deployment: Deployment, user: UserAPIKeyAuth
+) -> None:
+    _route_unified_batch_to_team_deployment(retrieve_harness, deployment)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await call_retrieve(retrieve_harness, UNIFIED_BATCH_ID_FOR_GPT4O_MINI, user=user)
+
+    assert exc_info.value.code == "403"
+    retrieve_harness.router_aretrieve.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment, user",
+    [
+        pytest.param(
+            _team_scoped_deployment(),
+            _key_restricted_to(TEAM_INTERNAL_MODEL_NAME),
+            id="owning-team-key-granted-the-internal-name",
+        ),
+        pytest.param(
+            Deployment(
+                model_name=TEAM_INTERNAL_MODEL_NAME,
+                litellm_params=LiteLLM_Params(model="gpt-4o-mini"),
+                model_info=ModelInfo(id="dep-team-a-1", team_id="team-a"),
+            ),
+            UserAPIKeyAuth(
+                api_key="sk-legacy",
+                team_id="team-a",
+                team_models=["legacy-team-model"],
+                models=["legacy-team-model"],
+                team_model_aliases={"legacy-team-model": TEAM_INTERNAL_MODEL_NAME},
+            ),
+            id="legacy-team-model-reached-through-a-team-alias",
+        ),
+    ],
+)
+async def test_retrieve__team_scoped_deployment_authorizes_internal_name_and_legacy_alias_grants(
+    retrieve_harness: RetrieveHarness, deployment: Deployment, user: UserAPIKeyAuth
+) -> None:
+    _route_unified_batch_to_team_deployment(retrieve_harness, deployment)
+
+    await call_retrieve(retrieve_harness, UNIFIED_BATCH_ID_FOR_GPT4O_MINI, user=user)
+
+    assert retrieve_harness.router_aretrieve.call_count == 1
 
 
 @pytest.mark.asyncio
