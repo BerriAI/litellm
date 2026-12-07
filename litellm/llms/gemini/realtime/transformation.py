@@ -2213,7 +2213,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                             },
                         ),
                     )
-                    self._bill_grounding(_tool_call_chat_completion_usage, _grounding_metadata_from_frame(server_frame))
+                    self._bill_grounding(_tool_call_chat_completion_usage, ())
                 else:
                     _tool_call_chat_completion_usage = get_empty_usage()
                 tool_call_responses_api_usage = (

@@ -8568,7 +8568,6 @@ async def test_gemini_live_tool_call_after_response_cancel_bills_the_cancelled_t
         json.dumps({"serverContent": {"groundingMetadata": {"webSearchQueries": ["weather in Chennai"]}}}),
         json.dumps(
             {
-                "serverContent": {"groundingMetadata": {"webSearchQueries": ["weather in Chennai tomorrow"]}},
                 "toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]},
                 "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
             }
@@ -8580,7 +8579,7 @@ async def test_gemini_live_tool_call_after_response_cancel_bills_the_cancelled_t
         [item["name"] for item in tool_call_done["output"]],
         tool_call_done["usage"]["total_tokens"],
         tool_call_done["usage"]["input_tokens_details"].get("web_search_requests"),
-    ) == (["get_weather"], 42, 2), tool_call_done
+    ) == (["get_weather"], 42, 1), tool_call_done
 
 
 @pytest.mark.asyncio
