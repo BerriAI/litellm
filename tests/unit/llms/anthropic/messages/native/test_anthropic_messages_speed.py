@@ -8,7 +8,8 @@ from litellm.llms.anthropic.messages.native.utils import (
 )
 
 
-def test_messages_drop_params_strips_speed_for_unsupported_models():
+@pytest.mark.parametrize("model", ("claude-sonnet-4-6", "claude-opus-4-6", "claude-opus-4-6-20260205"))
+def test_messages_drop_params_strips_speed_for_unsupported_models(model: str):
     original = litellm.drop_params
     litellm.drop_params = True
     try:
@@ -18,20 +19,20 @@ def test_messages_drop_params_strips_speed_for_unsupported_models():
                 "speed": "fast",
                 "messages": [{"role": "user", "content": "Hello"}],
             },
-            model="claude-sonnet-4-6",
+            model=model,
             drop_params=False,
         )
         config = AnthropicMessagesConfig()
         headers, _ = config.validate_anthropic_messages_environment(
             headers={},
-            model="claude-sonnet-4-6",
+            model=model,
             messages=[{"role": "user", "content": "Hello"}],
             optional_params=dict(optional_params),
             litellm_params={},
             api_key="fake-anthropic-key",
         )
         result = config.transform_anthropic_messages_request(
-            model="claude-sonnet-4-6",
+            model=model,
             messages=[{"role": "user", "content": "Hello"}],
             anthropic_messages_optional_request_params=dict(optional_params),
             litellm_params={},
@@ -51,20 +52,20 @@ def test_messages_drop_params_keeps_speed_for_supporting_models():
     try:
         optional_params = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             params={"max_tokens": 1024, "speed": "fast"},
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             drop_params=False,
         )
         config = AnthropicMessagesConfig()
         headers, _ = config.validate_anthropic_messages_environment(
             headers={},
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hello"}],
             optional_params=dict(optional_params),
             litellm_params={},
             api_key="fake-anthropic-key",
         )
         result = config.transform_anthropic_messages_request(
-            model="claude-opus-4-6",
+            model="claude-opus-5-5",
             messages=[{"role": "user", "content": "Hello"}],
             anthropic_messages_optional_request_params=dict(optional_params),
             litellm_params={},

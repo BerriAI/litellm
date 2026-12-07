@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator, Mapping
+from datetime import date
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -32,6 +33,16 @@ CostMap = Mapping[str, Mapping[str, JsonValue]]
 @pytest.fixture(scope="module")
 def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
+
+
+@pytest.mark.parametrize("retired_model", ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"))
+def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, retired_model: str) -> None:
+    bare = _ShutdownRow.model_validate(prices[retired_model])
+    qualified = _ShutdownRow.model_validate(prices[f"deepseek/{retired_model}"])
+    assert bare.deprecation_date is not None
+    assert date.fromisoformat(bare.deprecation_date).isoformat() == qualified.deprecation_date
+    assert prices[retired_model]["successor_model"] == "deepseek-flash"
+    assert prices[f"deepseek/{retired_model}"]["successor_model"] == "deepseek/deepseek-flash"
 
 
 @pytest.mark.parametrize(
