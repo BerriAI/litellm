@@ -1530,6 +1530,39 @@ def test_gate_passthrough_forwards_cache_control_ttl_only_when_deployment_opts_i
     assert captured["config"].supports_cache_control_ttl() is expected_ttl_support
 
 
+@pytest.mark.parametrize(
+    "model_info, expected_safeguards_support",
+    [
+        ({"supported_endpoints": ["/v1/messages"]}, True),
+        ({"supported_endpoints": ["/v1/messages"], "supports_safeguards": False}, False),
+        ({"supported_endpoints": ["/v1/messages"], "supports_safeguards": "false"}, True),
+        ({"supported_endpoints": ["/v1/messages"], "supports_safeguards": True}, True),
+    ],
+)
+def test_gate_passthrough_declines_safeguards_only_when_deployment_opts_out(
+    monkeypatch, model_info, expected_safeguards_support
+):
+    """The passthrough config forwards safeguards unless the deployment sets
+    model_info.supports_safeguards to exactly false."""
+    from litellm.llms.anthropic.messages.native.handler import (
+        anthropic_messages_handler,
+    )
+
+    captured, _ = _gate_stubs(monkeypatch)
+
+    result = anthropic_messages_handler(
+        max_tokens=100,
+        messages=[{"role": "user", "content": "Hello"}],
+        model="openai/some-model",
+        api_key="sk-test",
+        api_base="https://host/v1",
+        model_info=model_info,
+    )
+
+    assert result == "native-passthrough"
+    assert captured["config"].supports_safeguards() is expected_safeguards_support
+
+
 def test_first_party_claude_4_8_plus_cost_map_entries_carry_mid_conversation_system_flag():
     """Regional and provider-prefixed Claude 4.8+/5 entries carry
     ``supports_mid_conversation_system``, but the bare first-party keys
@@ -2711,6 +2744,59 @@ async def test_native_claude_route_that_drops_safeguards_gets_the_classifier_ver
         assert [delta["delta"]["safeguard_results"] for delta in message_deltas] == [_FLAGGED_CURL]
     else:
         assert list(response["safeguard_results"]) == _FLAGGED_CURL
+
+
+def _capturing_upstream(*, stream: bool, model: str, sent: list[httpx.Request]) -> AsyncHTTPHandler:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if stream:
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=_tool_use_sse(model), request=request
+            )
+        return httpx.Response(200, json=_tool_use_message(model), request=request)
+
+    upstream = AsyncHTTPHandler()
+    upstream.client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    return upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_passthrough_deployment_that_declines_safeguards_gets_the_classifier_verdict(stream: bool):
+    """An OpenAI-compatible host that answers 400 to ``safeguards`` gets neither the field nor its beta
+    once the deployment sets ``model_info.supports_safeguards: false``, and the proxy classifies instead."""
+    sent: Final[list[httpx.Request]] = []
+    response = await _native_messages(
+        "openai/claude-opus-5.5",
+        _capturing_upstream(stream=stream, model="claude-opus-5.5", sent=sent),
+        stream=stream,
+        api_base="https://host/v1",
+        model_info={"supported_endpoints": ["/v1/messages"], "supports_safeguards": False},
+    )
+
+    assert len(sent) == 1
+    assert "safeguards" not in json.loads(sent[0].content)
+    assert "dangerous-tool-use" not in sent[0].headers.get("anthropic-beta", "")
+    if stream:
+        message_deltas = [event for event in response if event["type"] == "message_delta"]
+        assert [delta["delta"]["safeguard_results"] for delta in message_deltas] == [_FLAGGED_CURL]
+    else:
+        assert list(response["safeguard_results"]) == _FLAGGED_CURL
+
+
+@pytest.mark.asyncio
+async def test_passthrough_deployment_keeps_forwarding_safeguards_by_default():
+    sent: Final[list[httpx.Request]] = []
+    await _native_messages(
+        "openai/claude-opus-5.5",
+        _capturing_upstream(stream=False, model="claude-opus-5.5", sent=sent),
+        stream=False,
+        api_base="https://host/v1",
+        model_info={"supported_endpoints": ["/v1/messages"]},
+    )
+
+    assert len(sent) == 1
+    assert json.loads(sent[0].content)["safeguards"][0]["type"] == "dangerous_tool_use"
 
 
 @pytest.mark.asyncio
