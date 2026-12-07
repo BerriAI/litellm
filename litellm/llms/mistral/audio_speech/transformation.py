@@ -129,8 +129,13 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
 
     def _model_rejects(self, model: str, field: str) -> bool:
         flag_name: Final = self.MODEL_CAPABILITY_FLAGS.get(field)
-        model_row: Final = model_cost_table.published().get(f"mistral/{model}")
-        return flag_name is not None and isinstance(model_row, Mapping) and model_row.get(flag_name) is False
+        if flag_name is None:
+            return False
+        try:
+            model_row: Final = _JSON_OBJECT.validate_python(model_cost_table.published().get(f"mistral/{model}"))
+        except ValidationError:
+            return False
+        return model_row.get(flag_name) is False
 
     def validate_environment(
         self,
