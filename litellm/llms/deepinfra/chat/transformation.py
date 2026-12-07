@@ -66,7 +66,6 @@ class DeepInfraConfig(OpenAIGPTConfig):
             "function_call",
             "functions",
             "logit_bias",
-            "logprobs",
             "max_tokens",
             "max_completion_tokens",
             "n",

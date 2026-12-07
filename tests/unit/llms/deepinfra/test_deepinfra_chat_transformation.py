@@ -266,9 +266,9 @@ def test_deepinfra_reasoning_models_support_and_forward_reasoning_effort(
 
 @pytest.mark.parametrize(
     ("param", "value"),
-    (("seed", 7), ("logprobs", True), ("user", "user-1")),
+    (("seed", 7), ("user", "user-1")),
 )
-def test_deepinfra_forwards_documented_seed_logprobs_and_user(param: str, value: object) -> None:
+def test_deepinfra_forwards_documented_seed_and_user(param: str, value: object) -> None:
     from litellm.utils import get_optional_params
 
     optional_params: Final = get_optional_params(
