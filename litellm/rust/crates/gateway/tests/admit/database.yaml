@@ -1,4 +1,6 @@
-# A database alone keeps a request Rust: the master key is checked before any key is read.
+# A database the gateway cannot reach sends even the master key to Python, since the customer app
+# definition it holds is read after the caller and may name a resource type. With a database that
+# answers and no definition, the master key stays Rust, as `customer_apps_unset.yaml` shows.
 config:
   model_list:
     - model_name: claude
@@ -14,4 +16,6 @@ requests:
   - name: plain
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: rust
+    expect: python
+    reason: customer_apps
+    over: customer_app_definition unread
