@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
@@ -111,7 +112,11 @@ from litellm.router import Router
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
-from litellm.router_rust.invoke.streaming import StreamAttempt, open_attempt_stream
+from litellm.router_rust.invoke.streaming import (
+    FallbackAwareAnthropicMessagesStream,
+    StreamAttempt,
+    open_attempt_stream,
+)
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
@@ -16131,6 +16136,21 @@ class TestResolveLitellmCallId:
         assert uuid.UUID(resolved).version == 4
 
 
+def _messages_stream_over_responses_events(
+    events: list[dict[str, object]],
+) -> FallbackAwareAnthropicMessagesStream:
+    async def no_frames() -> AsyncGenerator[bytes, None]:
+        return
+        yield b""
+
+    wrapper: Final = AnthropicResponsesStreamWrapper(responses_stream=None, model="m")
+    for event in events:
+        wrapper._process_event(event)
+    return FallbackAwareAnthropicMessagesStream(
+        no_frames(), wrapper.async_anthropic_sse_wrapper(), MagicMock(spec=StreamAttempt)
+    )
+
+
 class _FailureHookRecorder:
     """Stands in for ProxyLogging.post_call_failure_hook, recording what the detached-failure closure hands it."""
 
@@ -16428,10 +16448,20 @@ class TestDetachedStreamFailureHook:
         [
             pytest.param(SimpleNamespace(chunks=[]), [499], id="translated stream that recorded no provider chunk"),
             pytest.param(SimpleNamespace(), [], id="stream that keeps no chunk list and bills itself"),
+            pytest.param(
+                _messages_stream_over_responses_events([]),
+                [499],
+                id="Responses API stream translated to Messages that relayed no provider output",
+            ),
+            pytest.param(
+                _messages_stream_over_responses_events([{"type": "response.output_text.delta", "delta": "Hi"}]),
+                [],
+                id="Responses API stream translated to Messages that relayed provider text",
+            ),
         ],
     )
     async def test_client_leaving_after_only_a_litellm_written_opening_frame_reports_a_499_failure(
-        self, response: SimpleNamespace, reported_statuses: list[int]
+        self, response: object, reported_statuses: list[int]
     ):
         recorder: Final = _FailureHookRecorder()
 

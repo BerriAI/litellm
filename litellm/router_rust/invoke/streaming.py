@@ -1409,6 +1409,10 @@ class FallbackAwareAnthropicMessagesStream:
         return getattr(self._source_iterator, "has_buffered_provider_output", False) is True
 
     @property
+    def relayed_no_provider_output(self) -> bool:
+        return getattr(self._source_iterator, "relayed_no_provider_output", False) is True
+
+    @property
     def chunks(self) -> object:
         return getattr(self._source_iterator, "chunks", None)
 

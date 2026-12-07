@@ -442,9 +442,9 @@ def withheld_provider_output(response: object) -> bool:
 
 def _recorded_no_provider_chunk(response: object) -> bool:
     """A stream translated to another API opens with frames litellm writes itself, so a frame reaching the
-    caller does not show the provider answered. The translated stream's own chunk list does."""
+    caller does not show the provider answered. The translated stream's own record of provider output does."""
     chunks: Final[object] = getattr(response, "chunks", None)
-    return isinstance(chunks, list) and not chunks
+    return (isinstance(chunks, list) and not chunks) or getattr(response, "relayed_no_provider_output", False) is True
 
 
 async def close_guarded_stream(stream: object) -> None:
