@@ -17,6 +17,7 @@ mod prompt_estimate;
 mod redis;
 mod reload;
 mod resources;
+mod services;
 mod state;
 mod stored;
 #[cfg(test)]

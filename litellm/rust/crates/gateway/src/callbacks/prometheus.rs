@@ -44,6 +44,7 @@ use litellm_callbacks_prometheus::{
     labels::{LabelValues, Settings},
     multiproc::Files,
     ops::{self, DeploymentFailure, DeploymentState, OpFacts, ProxyFailure},
+    services::Services,
     store::OVERFLOW_LABEL_VALUE,
 };
 use litellm_config::{Config, Environment, IsTrueFlag, LitellmRole};
@@ -132,6 +133,12 @@ impl Metrics {
             exposition::is_created_written(environment.get(DISABLE_CREATED).as_deref()),
             emit_stream_label,
         )))
+    }
+
+    /// The families `prometheus_system` records Redis and Postgres calls in, registered beside
+    /// the logger's.
+    pub(crate) fn services(&self) -> Result<Services, FamiliesError> {
+        Services::register(self.logger.store().clone())
     }
 
     /// With `emit_stream_label` the logger also reads the body at the pre-call hook, for the
