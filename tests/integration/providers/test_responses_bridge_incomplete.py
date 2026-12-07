@@ -734,8 +734,12 @@ def test_chat_over_responses_deployment_folds_commentary_and_final_answer_into_o
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": 'Let me answer that.{"city": "Paris", "summary": "Sunny, 21C"}',
-                    "provider_specific_fields": {"phase": "final_answer", "openai_responses_replay": ANY},
+                    "content": '{"city": "Paris", "summary": "Sunny, 21C"}',
+                    "provider_specific_fields": {
+                        "commentary": "Let me answer that.",
+                        "phase": "final_answer",
+                        "openai_responses_replay": ANY,
+                    },
                 },
             }
         ], response.text
@@ -1139,10 +1143,10 @@ def test_chat_stream_over_responses_deployment_folds_commentary_and_final_answer
         choices: Final = [object_value(choice) for chunk in chunks for choice in list_value(chunk["choices"])]
         assert [choice["index"] for choice in choices] == [0] * len(choices), chunks
         deltas: Final = [object_value(choice["delta"]) for choice in choices]
-        assert (
-            "".join(str(delta["content"]) for delta in deltas if delta.get("content"))
-            == 'Let me answer that.{"city": "Paris", "summary": "Sunny, 21C"}'
-        ), chunks
+        answer: Final = "".join(str(delta["content"]) for delta in deltas if delta.get("content"))
+        assert json.loads(answer) == {"city": "Paris", "summary": "Sunny, 21C"}, chunks
+        fields: Final = (object_value(delta.get("provider_specific_fields") or {}) for delta in deltas)
+        assert "".join(str(field["commentary"]) for field in fields if field.get("commentary")) == "Let me answer that."
         assert not [delta for delta in deltas if delta.get("tool_calls")], chunks
         assert [choice["finish_reason"] for choice in choices if choice.get("finish_reason")] == ["stop"], chunks
         assert [(request.method, request.target) for request in wire.drain()] == [("POST", "/responses")]

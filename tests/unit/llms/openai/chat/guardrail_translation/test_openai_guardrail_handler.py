@@ -13,7 +13,6 @@ import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseFunctionWebSearch
 
-
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
@@ -21,7 +20,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
-from litellm.types.llms.openai import ChatCompletionToolCallChunk
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -2075,10 +2074,53 @@ async def test_replayed_commentary_masked_without_changing_answer_or_other_field
         "content": '{"ok":true}',
         "provider_specific_fields": {"commentary": f"Checking {marker}", "phase": "final_answer"},
     }
-    result: Final = await OpenAIChatCompletionsHandler().process_input_messages({"messages": [message]}, guardrail)
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        {"messages": [{"role": "user", "content": f"Hello {marker}"}, message, {"role": "user", "content": "Next?"}]},
+        guardrail,
+    )
     assert result["messages"] == [
-        {**message, "provider_specific_fields": {"commentary": f"Checking {masked}", "phase": "final_answer"}}
+        {"role": "user", "content": f"Hello {masked}"},
+        {**message, "provider_specific_fields": {"commentary": f"Checking {masked}", "phase": "final_answer"}},
+        {"role": "user", "content": "Next?"},
     ]
+
+
+class _StructuredHistoryRewriter(CustomGuardrail):
+    def __init__(self, rows: tuple[AllMessageValues, ...]) -> None:
+        super().__init__(guardrail_name="history-rewriter")
+        self.rows: Final = rows
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {"structured_messages": list(self.rows)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        ({"role": "assistant", "content": "Combined"},),
+        ({"role": "system", "content": "Summary"}, {"role": "assistant", "content": "Answer"}),
+        (
+            {"role": "assistant", "content": [{"type": "text", "text": "Summary"}]},
+            {"role": "assistant", "content": "Answer"},
+        ),
+    ],
+    ids=["merged-turns", "note-changed-role", "multipart-note"],
+)
+async def test_rejects_structured_rewrites_that_cannot_be_restored_to_a_commentary_field(
+    replacement: tuple[AllMessageValues, ...],
+) -> None:
+    message: Final = {"role": "assistant", "content": "Answer", "provider_specific_fields": {"commentary": "Note"}}
+    guardrail: Final = _StructuredHistoryRewriter(replacement)
+    with pytest.raises(UnappliableRequestRewrite) as error:
+        await OpenAIChatCompletionsHandler().process_input_messages({"messages": [message]}, guardrail)
+    assert error.value.guardrail_name == "history-rewriter"
 
 
 @pytest.mark.asyncio

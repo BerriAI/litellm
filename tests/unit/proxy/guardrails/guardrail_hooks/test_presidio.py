@@ -7033,6 +7033,26 @@ async def test_presidio_masks_assistant_commentary_in_chat_history(
 
 
 @pytest.mark.asyncio
+async def test_presidio_updates_the_content_and_note_on_an_sdk_assistant_message(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    assistant: Final = Message(
+        content=f"Contact {_EMAIL}",
+        provider_specific_fields={"commentary": f"Checking {_EMAIL}", "phase": "final_answer"},
+    )
+    async with _guardrail_with_in_memory_presidio(asyncio.Queue()) as guardrail:
+        result: Final = await guardrail.async_pre_call_hook(
+            mock_user_api_key, mock_cache, {"messages": [assistant]}, "acompletion"
+        )
+    assert result["messages"] == [
+        Message(
+            content="Contact <EMAIL_ADDRESS>",
+            provider_specific_fields={"commentary": "Checking <EMAIL_ADDRESS>", "phase": "final_answer"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_presidio_masks_chat_reply_commentary_and_preserves_the_json_answer(
     mock_user_api_key: UserAPIKeyAuth, stream: bool
