@@ -112,10 +112,35 @@ def test_a_price_registered_for_another_provider_leaves_the_resolution_rates() -
         model="gen4_image",
         completion_response=ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")]),
         custom_llm_provider="runwayml",
-        optional_params={},
+        optional_params={"ratio": "1920:1080"},
     )
 
     assert cost == _resolution_rate("gen4_image", "1080p")
+
+
+@pytest.mark.parametrize(("ratio", "resolution"), [("1920:1080", "1080p"), ("1280:720", "720p")])
+def test_registering_the_listed_gen4_image_row_keeps_its_resolution_rates(ratio: str, resolution: str) -> None:
+    listed_row: Final = GetModelCostMap.load_local_model_cost_map()["runwayml/gen4_image"]
+    litellm.register_model({"runwayml/gen4_image": dict(listed_row)}, persist_across_reloads=False)
+
+    cost: Final = CostCalculatorUtils.route_image_generation_cost_calculator(
+        model="gen4_image",
+        completion_response=ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")]),
+        custom_llm_provider="runwayml",
+        optional_params={"ratio": ratio},
+    )
+
+    assert cost == _resolution_rate("gen4_image", resolution)
+
+
+def test_a_response_with_no_known_ratio_bills_the_listed_price_per_image() -> None:
+    cost: Final = litellm.completion_cost(
+        completion_response=ImageResponse(created=1, data=[ImageObject(url="https://cdn.example/image.png")]),
+        model="runwayml/gen4_image",
+        call_type="image_generation",
+    )
+
+    assert cost == _flat_rate("gen4_image")
 
 
 @pytest.mark.respx()
