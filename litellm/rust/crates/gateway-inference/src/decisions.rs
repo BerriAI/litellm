@@ -23,6 +23,7 @@ use crate::{
     CallType, Checked, Error, Gateway,
     error::ErrorFormat,
     model_restamp::ReportedModel,
+    pricing,
     record::Recorder,
     request::JsonObject,
     routing::{self, Host, Prompt, RouteAttempt},
@@ -172,6 +173,7 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                 &params.model,
                 params.custom_llm_provider.as_deref(),
             ),
+            pricing: pricing::identity(deployment, cost_map.catalog(), &|_| None),
         })
     }
 }

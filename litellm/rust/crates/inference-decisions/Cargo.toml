@@ -10,7 +10,9 @@ base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 indexmap = { version = "2.14.0", features = ["serde"] }
+jiff = { version = "0.2.37", default-features = false, features = ["std"] }
 litellm-auth.workspace = true
+litellm-cost.workspace = true
 litellm-core-utils.workspace = true
 litellm-env.workspace = true
 litellm-host.workspace = true
@@ -33,6 +35,7 @@ veil.workspace = true
 litellm-http = { workspace = true, features = ["test-support"] }
 rstest.workspace = true
 litellm-inference-testing.workspace = true
+litellm-model-catalog.workspace = true
 litellm-auth.workspace = true
 tokio.workspace = true
 wiremock.workspace = true
