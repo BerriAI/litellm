@@ -209,19 +209,26 @@ class ZscalerAIGuard(CustomGuardrail):
         texts: Final = inputs.get("texts", [])
         try:
             verbose_proxy_logger.debug("ZscalerAIGuard: Checking %s text(s)", len(texts))
-            metadata: Final = request_data.get("metadata", {})
+            metadata: Final = cast(  # cast-ok: keep malformed policy metadata behavior.
+                "Mapping[str, object]", request_data.get("metadata", {})
+            )
 
-            user_api_key_metadata: Final = (
-                policy_auth.metadata if policy_auth is not None else metadata.get("user_api_key_metadata", {})
-            ) or {}
-            team_metadata: Final = (
-                policy_auth.team_metadata
-                if policy_auth is not None
-                else (
-                    metadata.get("team_metadata", {})
-                    or (metadata.get("user_api_key_team_metadata", {}) if "mcp_tool_name" in request_data else {})
+            user_api_key_metadata: Final = cast(  # cast-ok: keep malformed policy metadata behavior.
+                "Mapping[str, object]",
+                (policy_auth.metadata if policy_auth is not None else metadata.get("user_api_key_metadata", {})) or {},
+            )
+            team_metadata: Final = cast(  # cast-ok: keep malformed policy metadata behavior.
+                "Mapping[str, object]",
+                (
+                    policy_auth.team_metadata
+                    if policy_auth is not None
+                    else (
+                        metadata.get("team_metadata", {})
+                        or (metadata.get("user_api_key_team_metadata", {}) if "mcp_tool_name" in request_data else {})
+                    )
                 )
-            ) or {}
+                or {},
+            )
 
             # Precedence for policy_id:
             # 1. metadata.zguard_policy_id # request level
