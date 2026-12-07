@@ -61,7 +61,15 @@ class UnroutedCall:
 
 
 CostRoute: TypeAlias = (
-    A2ARoute | McpRoute | SearchRoute | RerankRoute | SpeechRoute | TranscriptionRoute | ImageRoute | UnroutedCall
+    A2ARoute
+    | McpRoute
+    | SearchRoute
+    | RerankRoute
+    | SpeechRoute
+    | TranscriptionRoute
+    | ImageRoute
+    | VideoRoute
+    | UnroutedCall
 )
 
 _A2A: Final = A2ARoute()
