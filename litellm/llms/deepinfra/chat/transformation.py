@@ -10,7 +10,7 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 
-DEEPINFRA_SEED: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=-(2**63), lt=2**64)])
+DEEPINFRA_SEED: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=0, lt=2**31)])
 
 
 def _is_deepinfra_seed(value: object) -> bool:
@@ -124,7 +124,7 @@ class DeepInfraConfig(OpenAIGPTConfig):
             elif param == "seed" and value is not None and not _is_deepinfra_seed(value):
                 if not (litellm.drop_params is True or drop_params is True):
                     raise litellm.utils.UnsupportedParamsError(
-                        message="Deepinfra only supports a whole number seed from -2**63 up to 2**64 - 1. To drop unsupported openai params from the call, set `litellm.drop_params = True`",
+                        message="Deepinfra only supports a whole number seed from 0 up to 2**31 - 1. To drop unsupported openai params from the call, set `litellm.drop_params = True`",
                         status_code=400,
                     )
             elif param == "max_completion_tokens":
