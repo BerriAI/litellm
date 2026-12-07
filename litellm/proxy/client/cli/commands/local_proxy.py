@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretErased,
     SecretFound,
     SecretMissing,
+    SecretRead,
     SecretStored,
     SecretVault,
 )
@@ -47,6 +48,7 @@ from .pkce_login import (
 _LOCAL_KEY: Final = KeyringVault(account="local-proxy-key")
 _GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login")
 _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in again."
+_RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
 _REQUEST_HEADERS: Final = ("accept", "anthropic-beta", "anthropic-version", "content-type", "openai-beta")
@@ -72,8 +74,7 @@ def _state_marker() -> Path:
     return Path(get_cli_token_file_path()).with_name("local-proxy-initialized")
 
 
-def _read_login(vault: SecretVault) -> CliTokenRecord | None:
-    result: Final = vault.read()
+def _parse_login(result: SecretRead) -> CliTokenRecord | None:
     if isinstance(result, SecretMissing):
         return None
     if isinstance(result, SecretFound):
@@ -133,15 +134,19 @@ def _route_allowed(method: str, target: str) -> bool:
 
 def clear_local_proxy_login() -> None:
     marker: Final = _state_marker()
-    if not marker.exists():
-        return
     try:
+        if not marker.exists() and not any(
+            isinstance(vault.read(), SecretFound) for vault in (_GATEWAY_LOGIN, _LOCAL_KEY)
+        ):
+            return
         with _lock("state", 15):
-            if not marker.exists():
+            login: Final = _GATEWAY_LOGIN.read()
+            if not (marker.exists() or isinstance(login, SecretFound) or isinstance(_LOCAL_KEY.read(), SecretFound)):
                 return
             # Retain the latest refresh token until the gateway confirms revocation.
+            marker.touch(mode=0o600)
             marker.write_text(_SIGNED_OUT, encoding="ascii")
-            record: Final = _read_login(_GATEWAY_LOGIN)
+            record: Final = _parse_login(login)
             if record is not None:
                 if _login_client_id(record) is None:
                     raise click.ClickException("The local proxy is signed out, but its saved gateway login is invalid.")
@@ -159,6 +164,10 @@ def clear_local_proxy_login() -> None:
             marker.unlink(missing_ok=True)
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
+
+
+class _GatewayLoginUnavailable(Exception):
+    pass
 
 
 class LocalProxyServer(ThreadingHTTPServer):
@@ -199,20 +208,28 @@ class LocalProxyServer(ThreadingHTTPServer):
             with _lock("state", 15), _oauth_session() as http:
                 if not _login_active():
                     return None
-                record: Final = _read_login(self.vault)
+                record: Final = _parse_login(self.vault.read())
                 if record is None or _login_client_id(record) != self.client_id:
                     return None
                 if not gateway_urls_match(record.base_url, self.base_url):
                     return None
-                return fresh_api_key(
+                key: Final = fresh_api_key(
                     record.model_dump(),
                     lambda updated: _write_login(self.vault, updated),
                     http,
                     reload=lambda: None,
                     now=self.now,
                 )
-        except (click.ClickException, OSError, Timeout):
-            return None
+        except click.ClickException as exc:
+            raise _GatewayLoginUnavailable(exc.format_message()) from None
+        except (OSError, Timeout):
+            raise _GatewayLoginUnavailable(_RETRY_LOGIN) from None
+        if key is None:
+            raise _GatewayLoginUnavailable(
+                "Could not renew the gateway credential. Retry the request. "
+                "If the problem persists, run lite logout, then restart lite local-proxy to sign in again."
+            )
+        return key
 
 
 class _LocalProxyHandler(BaseHTTPRequestHandler):
@@ -288,7 +305,11 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         body: Final = self.rfile.read(int(length))
         if len(body) != int(length):
             return
-        key: Final = self.relay.gateway_key()
+        try:
+            key: Final = self.relay.gateway_key()
+        except _GatewayLoginUnavailable as exc:
+            self._error(503, str(exc))
+            return
         if key is None:
             self._error(401, _RELOGIN)
             return
@@ -369,8 +390,8 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool) -> None:
     try:
         with _lock("run", 0):
             with _lock("state", 15):
-                saved: Final = _read_login(_GATEWAY_LOGIN)
-                if _state_marker().exists() and not _login_active():
+                saved: Final = _parse_login(_GATEWAY_LOGIN.read())
+                if (saved is not None or _state_marker().exists()) and not _login_active():
                     raise click.ClickException(_RELOGIN)
                 local_key: Final = _key(_LOCAL_KEY)
                 if saved is None:
@@ -427,9 +448,8 @@ def _login(ctx: click.Context) -> CliTokenRecord:
     )
     if not _secure_url(base_url):
         raise click.ClickException("Use an HTTPS gateway URL.")
-    click.echo("Approve the local proxy sign-in in your browser.")
     with _oauth_session() as http:
-        grant: Final = run_pkce_login(base_url, http, echo=lambda _message: None, inference_only=True)
+        grant: Final = run_pkce_login(base_url, http, echo=click.echo, inference_only=True)
         if isinstance(grant, PkceFailure):
             raise click.ClickException("Gateway sign-in failed. Check the URL and local proxy setting.")
         token: Final = pkce_token_record(base_url, grant)

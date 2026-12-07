@@ -291,7 +291,8 @@ def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
         assert first_response.startswith(b"HTTP/1.1 200 ")
         assert requests[-1].headers["Authorization"] == f"Bearer {state.gateway_key}"
     else:
-        assert first_response.startswith(b"HTTP/1.1 401 ")
+        assert first_response.startswith(b"HTTP/1.1 503 ")
+        assert b"Retry the request" in first_response
         assert not requests
 
     state.oauth.post(
@@ -318,8 +319,9 @@ def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
     )
 
 
+@pytest.mark.parametrize("state_file_missing", [False, True])
 def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_token(
-    relay: _Relay, tmp_path: Path, launch_claude: Callable[[bool], Path]
+    relay: _Relay, tmp_path: Path, launch_claude: Callable[[bool], Path], state_file_missing: bool
 ) -> None:
     send: Final = relay.send
     state: Final = relay.state
@@ -329,6 +331,8 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     settings: Final = launch_claude(False)
     state.vault.write(json.dumps({**state.record, "expires_at": _NOW}))
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
+    if state_file_missing:
+        state.marker.unlink()
     state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=503)
 
     result: Final = CliRunner().invoke(logout)
@@ -381,7 +385,9 @@ def test_local_logout_reports_failure_when_the_state_lock_is_busy(
         result: Final = CliRunner().invoke(logout)
         assert result.exit_code == 1
         assert "Could not clear the local proxy login. Run lite logout again." in result.output
-        assert send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
+        response: Final = send("GET", "/v1/models")
+        assert response.startswith(b"HTTP/1.1 503 ")
+        assert b"Retry the request" in response
         assert not state.requests
 
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 200 ")
