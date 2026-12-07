@@ -232,7 +232,9 @@ class ZscalerAIGuard(CustomGuardrail):
             zscaler_ai_guard_result = None
             direction: Final = "OUT" if input_type == "response" else "IN"
             verbose_proxy_logger.debug("direction: %s", direction)
-            mcp_request: Final = cast("Mapping[str, object]", request_data)  # cast-ok: preserve the legacy request shape.
+            mcp_request: Final = cast(  # cast-ok: preserve the legacy request shape.
+                "Mapping[str, object]", request_data
+            )
             tool_name: Final = mcp_request.get("mcp_tool_name")
             arguments: Final = (
                 mcp_request.get("mcp_arguments") or mcp_request.get("arguments")
