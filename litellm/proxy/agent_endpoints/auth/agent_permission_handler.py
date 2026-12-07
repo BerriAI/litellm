@@ -141,29 +141,24 @@ class AgentRequestHandler:
         lookup_team_access: AgentAccessLookup | None = None,
     ) -> AgentAccess:
         """The caller's grants, bounded by any invoking human or agent access group ceiling."""
-        delegated: Final = user_api_key_auth is not None and user_api_key_auth.is_delegated_user is True
-        fresh: Final = strict or delegated
-        subject_access: Final[AgentAccess]
-        if delegated and user_api_key_auth is not None:
-            human: Final = RestrictedAgentAccess(
+        human: Final = (
+            RestrictedAgentAccess(
                 await verified_human_agent_grants(user_api_key_auth.user_id, user_api_key_auth.team_id)
             )
-            if managed_agent_policy(user_api_key_auth) is not None:
-                return _intersect_agent_access(human, await _managed_actor_agent_access(user_api_key_auth))
-            subject_access = human
-        elif user_api_key_auth is not None and managed_agent_policy(user_api_key_auth) is not None:
-            return await _managed_actor_agent_access(user_api_key_auth)
-        else:
-            subject_access = await AgentRequestHandler.resolve_key_team_agent_access(
-                user_api_key_auth,
-                strict=strict,
-                lookup_key_access=lookup_key_access,
-                lookup_team_access=lookup_team_access,
-            )
-            if isinstance(subject_access, UnrestrictedAgentAccess) and (
-                strict or (not _is_proxy_admin(user_api_key_auth) and default_deny())
-            ):
-                return RestrictedAgentAccess(frozenset())
+            if user_api_key_auth is not None and user_api_key_auth.is_delegated_user is True
+            else None
+        )
+        if user_api_key_auth is not None and managed_agent_policy(user_api_key_auth) is not None:
+            managed: Final = await _managed_actor_agent_access(user_api_key_auth)
+            return managed if human is None else _intersect_agent_access(managed, human)
+        subject_access: Final = human or await AgentRequestHandler.resolve_key_team_agent_access(
+            user_api_key_auth, strict=strict, lookup_key_access=lookup_key_access, lookup_team_access=lookup_team_access
+        )
+        if isinstance(subject_access, UnrestrictedAgentAccess) and (
+            strict or (not _is_proxy_admin(user_api_key_auth) and default_deny())
+        ):
+            return RestrictedAgentAccess(frozenset())
+        fresh: Final = strict or human is not None
         caller_access: Final = await AgentRequestHandler.agent_caller_access(user_api_key_auth, strict=fresh)
         own_access: Final = _intersect_agent_access(subject_access, caller_access)
         agent_ceiling: Final = await AgentRequestHandler._agent_access_group_ceiling(
