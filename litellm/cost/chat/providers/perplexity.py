@@ -6,9 +6,8 @@ Helper util for handling perplexity-specific cost calculation
 from datetime import datetime
 from typing import Final
 
-from litellm.cost.shared.utils import call_context
+from litellm.cost.shared.utils import call_context, prices_for
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
-from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import Usage
 from litellm.utils import get_model_info
 
@@ -53,7 +52,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         except (ValueError, TypeError):
             return default
 
-    quote: Final = RustPrices(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
+    quote: Final = prices_for(model_info, "perplexity").quote(0, call_context(None, None, None, current_time))
     input_cost_per_token: Final = quote.input
     output_cost_per_token: Final = quote.output
 

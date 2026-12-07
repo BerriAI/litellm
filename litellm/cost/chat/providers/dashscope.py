@@ -18,8 +18,8 @@ from litellm.cost.shared.utils import (
     call_context,
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
+    prices_for,
 )
-from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import CacheCreationTokenDetails, Usage
 from litellm.utils import get_model_info
 
@@ -80,7 +80,7 @@ def cost_per_token(
     """
     model_info: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     breakdown: Final = _extract_token_breakdown(usage)
-    quote: Final = RustPrices(model_info, custom_llm_provider).quote(
+    quote: Final = prices_for(model_info, custom_llm_provider).quote(
         breakdown.total_input_tokens, call_context(None, None, None, current_time)
     )
     prompt_cost: Final = (
