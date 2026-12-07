@@ -84,7 +84,6 @@ from litellm.mcp_client.client import (
     UpstreamSessionClosedError,
     strip_auth_scheme,
     to_basic_credentials,
-    wait_for_abandoned_stdio_sessions,
 )
 from litellm.proxy._types import (
     LiteLLM_MCPServerTable,
@@ -6946,7 +6945,7 @@ class MCPServerManager:
             session.close()
         try:
             await asyncio.wait_for(
-                asyncio.gather(*(session.wait_closed() for session in sessions), wait_for_abandoned_stdio_sessions()),
+                asyncio.gather(*(session.wait_closed() for session in sessions)),
                 MCP_UPSTREAM_SESSION_SHUTDOWN_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:

@@ -1675,8 +1675,9 @@ async def test_cancelled_stdio_request_returns_and_lets_the_server_process_exit(
     await asyncio.wait((handler,), timeout=5)
 
     assert handler.done()
-    await manager.close_all_upstream_sessions()
-    assert server_exited.exists()
+    with anyio.fail_after(10):
+        while not server_exited.exists():
+            await anyio.sleep(0.01)
 
 
 @pytest.mark.asyncio

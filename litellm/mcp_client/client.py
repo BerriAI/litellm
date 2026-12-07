@@ -333,13 +333,6 @@ async def _await_stdio_session(call: Awaitable[TSessionResult]) -> TSessionResul
         raise
 
 
-async def wait_for_abandoned_stdio_sessions() -> None:
-    loop: Final = asyncio.get_running_loop()
-    sessions: Final = tuple(session for session in _ABANDONED_STDIO_SESSIONS if session.get_loop() is loop)
-    if sessions:
-        await asyncio.wait(sessions)
-
-
 def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> AbstractContextManager[None]:
     if transport == MCPTransport.stdio:
         return nullcontext()
