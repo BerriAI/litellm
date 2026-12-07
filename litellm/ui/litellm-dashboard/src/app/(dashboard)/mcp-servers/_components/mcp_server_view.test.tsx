@@ -123,11 +123,23 @@ describe("MCPServerView", () => {
 
   it("lets admins toggle a YAML server without making its configuration editable", async () => {
     vi.mocked(networking.setMCPServerDisabled).mockResolvedValue(undefined);
-    renderView({ is_config: true });
+    renderView({ is_config: true, config_availability_editable: true });
     await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: "Edit Settings" })).toBeDisabled();
     await userEvent.click(screen.getByRole("switch", { name: "Server enabled" }));
     expect(networking.setMCPServerDisabled).toHaveBeenCalledExactlyOnceWith("tok", "srv-1", true);
+  });
+
+  it("explains why admins cannot toggle a YAML server without database support for MCP", async () => {
+    renderView({ is_config: true, config_availability_editable: false });
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    const availability = screen.getByRole("switch", { name: "Server enabled" });
+    expect(availability).toHaveAttribute("aria-disabled", "true");
+    expect(availability).toHaveAccessibleDescription(
+      "Changing availability for YAML servers requires database support for MCP.",
+    );
+    expect(networking.setMCPServerDisabled).not.toHaveBeenCalled();
   });
 
   // Name, alias and description each label the header and a Settings row, so

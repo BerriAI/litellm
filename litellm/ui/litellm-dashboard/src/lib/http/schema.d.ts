@@ -39096,6 +39096,11 @@ export interface components {
             byok_description?: string[];
             /** Command */
             command?: string | null;
+            /**
+             * Config Availability Editable
+             * @description Whether this YAML server supports database-backed availability overrides.
+             */
+            config_availability_editable?: boolean | null;
             /** Connected App Reachable */
             connected_app_reachable?: boolean | null;
             /** Created At */

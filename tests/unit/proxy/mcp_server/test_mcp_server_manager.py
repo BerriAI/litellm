@@ -19408,6 +19408,27 @@ async def test_server_response_identifies_read_only_config(in_config, in_db, exp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "database_connected, supported_objects, expected",
+    [(True, ["mcp"], True), (True, ["models"], False), (False, ["mcp"], False)],
+    ids=["enabled", "mcp-excluded", "no-database"],
+)
+async def test_config_server_list_reports_whether_availability_is_editable(
+    monkeypatch: pytest.MonkeyPatch, database_connected: bool, supported_objects: list[str], expected: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace() if database_connected else None)
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": supported_objects})
+    manager: Final = MCPServerManager()
+    await manager.load_servers_from_config({"configured": {"url": "https://upstream.example.test/mcp"}})
+
+    (server,) = await manager.get_all_mcp_servers_unfiltered()
+
+    assert (server.is_config, server.config_availability_editable) == (True, expected)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_caller,legacy_factory", [(True, False), (False, False), (True, True)])
 async def test_client_sampling_does_not_fill_explicit_context_from_another_ambient_caller(with_caller, legacy_factory):
     from mcp.server.auth.middleware.auth_context import auth_context_var

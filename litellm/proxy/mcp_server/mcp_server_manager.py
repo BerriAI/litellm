@@ -8287,9 +8287,15 @@ class MCPServerManager:
         return [MCPEnvVar.model_validate(env_var) for env_var in env_vars]
 
     def build_mcp_server_table(self, server: MCPServer) -> LiteLLM_MCPServerTable:
+        from litellm.proxy.proxy_server import prisma_client, should_load_db_object
+
+        is_config: Final = self.is_config_declared_server(server.server_id) and server.server_id not in self.registry
         return LiteLLM_MCPServerTable(
             server_id=server.server_id,
-            is_config=self.is_config_declared_server(server.server_id) and server.server_id not in self.registry,
+            is_config=is_config,
+            config_availability_editable=(prisma_client is not None and should_load_db_object("mcp"))
+            if is_config
+            else None,
             server_name=server.server_name,
             alias=server.alias,
             description=(server.mcp_info.get("description") if server.mcp_info else None),

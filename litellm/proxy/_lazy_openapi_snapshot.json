@@ -41756,6 +41756,18 @@
               ],
               "title": "Command"
             },
+            "config_availability_editable": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether this YAML server supports database-backed availability overrides.",
+              "title": "Config Availability Editable"
+            },
             "connected_app_reachable": {
               "anyOf": [
                 {
@@ -45621,6 +45633,18 @@
                 }
               ],
               "title": "Command"
+            },
+            "config_availability_editable": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whether this YAML server supports database-backed availability overrides.",
+              "title": "Config Availability Editable"
             },
             "connected_app_reachable": {
               "anyOf": [

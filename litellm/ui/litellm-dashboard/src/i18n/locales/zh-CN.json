@@ -14649,6 +14649,7 @@
         "enabled": "启用服务器",
         "disabled": "已禁用",
         "description": "禁用此服务器会阻止 MCP 请求，但不会更改其工具权限或配置。",
+        "requiresMcpDatabase": "更改 YAML 服务器的可用状态需要启用 MCP 数据库支持。",
         "error": "无法更改 MCP 服务器的可用状态。"
       },
       "backToServers": "返回服务器列表",

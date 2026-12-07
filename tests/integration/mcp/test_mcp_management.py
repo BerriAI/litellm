@@ -400,7 +400,9 @@ def test_yaml_mcp_kill_switch_applies_to_another_proxy_and_survives_startup(gate
         with owned_proxy(
             gateway, tmp_path, {}, config=path, database_setup=(), state=OwnedState.SHARED_WITH_WORKER
         ) as first, first.scenario() as scenario:
-            initial_info: Final = _servers(first)[server_id]["mcp_info"]
+            initial_server: Final = _servers(first)[server_id]
+            assert initial_server["config_availability_editable"] is True
+            initial_info: Final = initial_server["mcp_info"]
             assert isinstance(initial_info, dict)
             assert initial_info["description"] == "YAML configuration stays intact"
             key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})

@@ -70,6 +70,7 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const canChangeAvailability = isProxyAdmin && !isViewOnly;
+  const availabilityEditable = !mcpServer.is_config || mcpServer.config_availability_editable === true;
   const canEdit = canChangeAvailability && !mcpServer.is_config;
   const [editing, setEditing] = useState(() => isEditing || isReturningFromEditOAuth(canEdit, mcpServer.server_id));
   const [showFullUrl, setShowFullUrl] = useState(false);
@@ -300,14 +301,16 @@ export const MCPServerView: React.FC<MCPServerViewProps> = ({
                     {t("mcpServers.serverView.availability.enabled")}
                   </label>
                   <p id="mcp-server-availability-description" className="text-sm text-muted-foreground">
-                    {t("mcpServers.serverView.availability.description")}
+                    {availabilityEditable
+                      ? t("mcpServers.serverView.availability.description")
+                      : t("mcpServers.serverView.availability.requiresMcpDatabase")}
                   </p>
                 </div>
                 <Switch
                   id="mcp-server-enabled"
                   aria-describedby="mcp-server-availability-description"
                   checked={!disabled}
-                  disabled={!accessToken || availabilityMutation.isPending}
+                  disabled={!availabilityEditable || !accessToken || availabilityMutation.isPending}
                   onCheckedChange={(enabled) => {
                     if (accessToken) availabilityMutation.mutate({ token: accessToken, nextDisabled: !enabled });
                   }}

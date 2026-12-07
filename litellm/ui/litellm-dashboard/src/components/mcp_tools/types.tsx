@@ -431,6 +431,7 @@ export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescripti
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
+  config_availability_editable?: boolean | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;

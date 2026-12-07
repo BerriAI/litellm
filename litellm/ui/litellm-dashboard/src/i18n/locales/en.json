@@ -14681,6 +14681,7 @@
         "enabled": "Server enabled",
         "disabled": "Disabled",
         "description": "Disabling this server blocks MCP requests without changing its tool permissions or configuration.",
+        "requiresMcpDatabase": "Changing availability for YAML servers requires database support for MCP.",
         "error": "Could not change MCP server availability."
       },
       "backToServers": "Back to All Servers",
