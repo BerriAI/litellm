@@ -96,7 +96,11 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         priced_model_info: Final = (
             model_info if _has_rerank_price(model_info) else _short_name_model_info(model) or model_info
         )
-        price_per_token: Final = priced_model_info.get("input_cost_per_token") if priced_model_info else None
+        price_per_token: Final = (
+            priced_model_info.get("input_cost_per_token")
+            if priced_model_info and priced_model_info.get("input_cost_per_query") is None
+            else None
+        )
         billed_tokens: Final = billed_units.get("search_units") if billed_units else None
         if not price_per_token or not billed_tokens:
             return super().calculate_rerank_cost(

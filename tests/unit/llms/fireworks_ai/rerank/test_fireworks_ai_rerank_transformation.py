@@ -534,3 +534,25 @@ def test_deployment_with_its_own_token_price_is_billed_at_that_price_not_the_cat
     )
 
     assert (prompt_cost, completion_cost) == (pytest.approx(expected_cost), 0.0)
+
+
+def test_deployment_with_a_query_price_keeps_query_billing_when_it_also_sets_a_token_price():
+    billed_units: Final = _transform(_BILLED_RESPONSE).meta["billed_units"]
+    config: Final = FireworksAIRerankConfig()
+    model: Final = "fireworks_ai/fireworks/qwen3-reranker-8b"
+
+    query_only_cost: Final = config.calculate_rerank_cost(
+        model=model,
+        custom_llm_provider="fireworks_ai",
+        billed_units=billed_units,
+        model_info=ModelInfo(key=model, mode="rerank", input_cost_per_query=0.002),
+    )
+    both_prices_cost: Final = config.calculate_rerank_cost(
+        model=model,
+        custom_llm_provider="fireworks_ai",
+        billed_units=billed_units,
+        model_info=ModelInfo(key=model, mode="rerank", input_cost_per_query=0.002, input_cost_per_token=0.00001),
+    )
+
+    assert query_only_cost[0] > 0
+    assert both_prices_cost == query_only_cost
