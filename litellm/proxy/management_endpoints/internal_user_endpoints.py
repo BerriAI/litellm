@@ -1646,8 +1646,7 @@ _BLOCK_REQUIRES_PROXY_ADMIN: Final = "Only proxy admins can block or unblock use
 def _validate_user_status(user: UpdateUserRequest) -> None:
     if user.blocked is None or user.metadata is None:
         return
-    metadata: Final[Mapping[str, object]] = user.metadata
-    if metadata.get("scim_active") is user.blocked:
+    if user.metadata.get("scim_active") is user.blocked:
         raise HTTPException(status_code=400, detail="blocked and metadata.scim_active must have opposite values.")
 
 
