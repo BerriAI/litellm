@@ -12710,13 +12710,12 @@ class ProviderConfigManager:
             return GoogleGenAIConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             from litellm.llms.vertex_ai.common_utils import uses_vertex_gemini_api
-            from litellm.llms.vertex_ai.google_genai.transformation import (
-                VertexAIGoogleGenAIConfig,
-            )
 
             if not uses_vertex_gemini_api(model, litellm_params):
                 return None
-            return VertexAIGoogleGenAIConfig()
+            from litellm.llms.vertex_ai.google_genai.transformation import VERTEX_AI_GOOGLE_GENAI_CONFIG
+
+            return VERTEX_AI_GOOGLE_GENAI_CONFIG
         return None
 
 

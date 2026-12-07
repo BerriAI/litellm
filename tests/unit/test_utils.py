@@ -9628,6 +9628,28 @@ def test_vertex_generate_content_config_follows_model_route(
         assert config is None
 
 
+@pytest.mark.asyncio
+async def test_vertex_generate_content_reuses_oauth_token_across_models() -> None:
+    from google.auth.credentials import Credentials, TokenState
+
+    project: Final = f"test-project-{uuid.uuid4()}"
+    token: Final = "<ACCESS_TOKEN>"
+    credentials: Final = Mock(spec=Credentials, token=token, token_state=TokenState.FRESH)
+
+    with patch("google.auth.default", return_value=(credentials, project)):
+        for model in ("gemini-4-hydrogen", "gemini-4-neon"):
+            config: Final = ProviderConfigManager.get_provider_google_genai_generate_content_config(
+                model=model, provider=LlmProviders.VERTEX_AI
+            )
+            assert config is not None
+            headers, _ = await config.get_auth_token_and_url(
+                api_base=None, model=model, litellm_params={"vertex_project": project}, stream=False
+            )
+            assert headers["Authorization"] == f"Bearer {token}"
+
+    credentials.refresh.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("max_parallel_requests", "rpm", "tpm", "default_max_parallel_requests", "expected"),
     [

@@ -114,3 +114,6 @@ class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):
             result["generationConfig"] = generate_content_config_dict
 
         return result
+
+
+VERTEX_AI_GOOGLE_GENAI_CONFIG: Final = VertexAIGoogleGenAIConfig()
