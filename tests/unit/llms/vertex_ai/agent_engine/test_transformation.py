@@ -12,13 +12,13 @@ from typing import Final
 import httpx
 import pytest
 
-
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, get_async_httpx_client
 from litellm.llms.vertex_ai.agent_engine.sse_iterator import (
     VertexAgentEngineResponseIterator,
 )
 from litellm.llms.vertex_ai.agent_engine.transformation import VertexAgentEngineConfig
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import LlmProviders
 from litellm.utils import CustomStreamWrapper
 
@@ -215,3 +215,43 @@ async def _streamed_text(sync_stream: bool) -> str:
 @pytest.mark.parametrize("sync_stream", [True, False])
 async def test_stream_keeps_unicode_line_separators_inside_the_text(sync_stream: bool) -> None:
     assert await _streamed_text(sync_stream) == _LINE_SEPARATED_TEXT
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_estimated_usage_leaves_out_the_audio_agent_engine_never_sends():
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            VertexAgentEngineConfig()
+            .transform_response(
+                model="vertex_ai/agent_engine/123",
+                raw_response=httpx.Response(
+                    200, text=json.dumps({"content": {"parts": [{"text": "It asks for Friday."}], "role": "model"}})
+                ),
+                model_response=ModelResponse(),
+                logging_obj=None,
+                request_data={},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

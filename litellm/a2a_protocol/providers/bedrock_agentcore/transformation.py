@@ -14,11 +14,13 @@ from litellm._logging import verbose_logger
 from litellm.a2a_protocol.litellm_completion_bridge.handler import (
     A2A_USER_API_KEY_HASH_PARAM,
 )
+from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams, token_headers
 from litellm.a2a_protocol.utils import (
     get_session_id_from_a2a_params,
     scope_session_to_principal,
 )
 from litellm.exceptions import BadRequestError
+from litellm.llms.bedrock.base_aws_llm import bedrock_bearer_token
 from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 
@@ -231,6 +233,20 @@ class BedrockAgentCoreA2ATransformation:
         if safe_extra_headers:
             headers.update(safe_extra_headers)
 
+        if isinstance(litellm_params, CallerTokenParams):
+            approved_model: Final = agentcore_model == f"agentcore/{litellm_params.runtime_arn}"
+            sigv4: Final = configured_api_key in (None, "") and not bedrock_bearer_token(signing_api_key)
+            if not approved_model or optional_params.get("aws_bedrock_runtime_endpoint") or not sigv4:
+                raise BadRequestError(
+                    message="AgentCore caller-token forwarding requires the approved AWS runtime and SigV4",
+                    model=model,
+                    llm_provider="bedrock",
+                )
+            try:
+                headers.update(token_headers(litellm_params.token))
+            except ValueError as exc:
+                raise BadRequestError(message=str(exc), model=model, llm_provider="bedrock") from None
+
         # Sign the request (SigV4 or JWT depending on api_key presence)
         signed_headers, signed_body = agentcore_config.sign_request(
             headers=headers,
@@ -249,7 +265,9 @@ class BedrockAgentCoreA2ATransformation:
         return url, signed_headers, signed_body
 
     @staticmethod
-    async def parse_sse_events(response: _SSELineSource) -> AsyncIterator[dict[str, object]]:
+    async def parse_sse_events(
+        response: _SSELineSource, *, log_invalid_data: bool = True
+    ) -> AsyncIterator[dict[str, object]]:
         """
         Parse SSE events from an httpx streaming response.
 
@@ -257,6 +275,7 @@ class BedrockAgentCoreA2ATransformation:
 
         Args:
             response: httpx streaming response
+            log_invalid_data: Include malformed event text in debug output.
 
         Yields:
             Parsed JSON dicts from SSE data lines
@@ -274,5 +293,6 @@ class BedrockAgentCoreA2ATransformation:
                     event = json.loads(data_str)
                     yield event
                 except json.JSONDecodeError:
-                    verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
+                    if log_invalid_data:
+                        verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
                     continue
