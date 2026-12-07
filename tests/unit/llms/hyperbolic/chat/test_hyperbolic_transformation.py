@@ -158,3 +158,25 @@ _SCALAR_DEFAULTS = {
     "api_key": getattr(litellm, "api_key", None),
     "cohere_key": getattr(litellm, "cohere_key", None),
 }
+
+
+@pytest.fixture
+def local_model_cost_map(monkeypatch):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.get_model_info.cache_clear()
+    yield
+    litellm.get_model_info.cache_clear()
+
+
+def test_hyperbolic_current_model_is_priced_with_cheaper_cached_input(local_model_cost_map):
+    # https://hyperbolic.ai/docs/inference/overview.md, read 2026-12-07: glm-5.3-flash is a current model ID
+    model = "hyperbolic/glm-5.3-flash"
+
+    uncached_cost, output_cost = litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=1000)
+    cached_cost, _ = litellm.cost_per_token(
+        model=model, prompt_tokens=1000, completion_tokens=1000, cache_read_input_tokens=1000
+    )
+
+    assert 0 < cached_cost < uncached_cost
+    assert output_cost > 0
