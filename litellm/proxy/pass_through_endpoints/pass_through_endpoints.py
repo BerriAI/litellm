@@ -126,7 +126,6 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route,
     request_dispatched_to_pass_through_endpoint,
 )
-from litellm.proxy.auth.dpop import is_dpop_session
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
@@ -1954,10 +1953,8 @@ async def pass_through_request(
             general_settings_view,
         )
 
-        hosted_response: Final = (
-            await HostedResponseOwner.for_request(url, request.method, hooked_body, user_api_key_dict)
-            if not builtin_provider_route and is_dpop_session(user_api_key_dict)
-            else None
+        hosted_response: Final = await HostedResponseOwner.for_request(
+            url, request.method, hooked_body, user_api_key_dict, configured_alias=not builtin_provider_route
         )
         _managed_id_provider: Final = resolve_passthrough_managed_id_provider(custom_llm_provider)
 
@@ -2396,10 +2393,7 @@ async def pass_through_request(
         _content_modified = False
         response_body: dict | None = get_response_body(response)
 
-        if hosted_response is not None and response.is_success and response_body is not None:
-            response_id: Final = response_body.get("id")
-            if isinstance(response_id, str) and response_body.get("object") == "response":
-                await hosted_response.record(response_id, {})
+        await HostedResponseOwner.observe_body(hosted_response, response, response_body)
 
         failure_request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,

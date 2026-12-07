@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Final,
+    TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # prisma stubs type Json columns as fields.Json but de-serialize them on read
     overload,
@@ -56,6 +57,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.proxy._types import UserAPIKeyAuth, hash_token
+from litellm.proxy.auth.dpop import is_dpop_session
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.repositories.managed_file_repository import ManagedFileRepository
@@ -850,7 +852,7 @@ def _first_streamed_response(frames: bytes) -> tuple[str, Mapping[str, JsonValue
     return None
 
 
-_AdvertiseResponseId = Callable[[str, Mapping[str, JsonValue]], Awaitable[str]]
+_AdvertiseResponseId: TypeAlias = Callable[[str, Mapping[str, JsonValue]], Awaitable[str]]
 
 
 class _StreamedResponseIdRewriter:
@@ -957,13 +959,15 @@ class HostedResponseOwner:
 
     @classmethod
     async def for_request(
-        cls, url: httpx.URL, method: str, body: Mapping[str, object], caller: UserAPIKeyAuth
+        cls, url: httpx.URL, method: str, body: Mapping[str, object], caller: UserAPIKeyAuth, *, configured_alias: bool
     ) -> HostedResponseOwner | None:
-        from litellm.proxy.proxy_server import prisma_client
-
+        if not configured_alias or not is_dpop_session(caller):
+            return None
         op: Final = response_operation(url.path, method)
         if op is None:
             return None
+        from litellm.proxy.proxy_server import prisma_client
+
         if not caller.user_id or prisma_client is None:
             raise HTTPException(503, "Gateway response ownership is unavailable")
         collection, addressed = op
@@ -1007,6 +1011,16 @@ class HostedResponseOwner:
     async def record(self, raw_id: str, _snapshot: Mapping[str, JsonValue]) -> str:
         await self._check_owner(raw_id, record=True)
         return raw_id
+
+    @staticmethod
+    async def observe_body(owner: HostedResponseOwner | None, response: httpx.Response, body: object) -> None:
+        if owner is None or not response.is_success:
+            return
+        payload: Final = as_str_mapping(body)
+        if payload is not None and payload.get("object") == "response":
+            response_id: Final = payload.get("id")
+            if isinstance(response_id, str):
+                await owner.record(response_id, {})
 
     def observe_stream(self, stream: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
         return _stream_response_ids(stream, self.record)
