@@ -1367,6 +1367,16 @@ class TestDerivedTraceFields:
 
         assert json.loads(str(attributes["langfuse.trace.tags"])) == expected
 
+    def test_a_string_tags_value_that_replaced_the_body_tags_is_not_joined_by_the_body_tags(self) -> None:
+        attributes: Final = _emitted(
+            {
+                "call_type": "acompletion",
+                "litellm_params": {"metadata": {"tags": "new", "requester_metadata": {"tags": "old"}}},
+            }
+        )
+
+        assert json.loads(str(attributes["langfuse.trace.tags"])) == ["new"]
+
     def test_no_tags_anywhere_leaves_trace_tags_unset(self) -> None:
         attributes: Final = _emitted({"call_type": "acompletion", "litellm_params": {"metadata": {}}})
 

@@ -439,7 +439,7 @@ class LangfuseOtelLogger(OpenTelemetry):
         candidates: Final = (
             (
                 tuple(tag for tag in _caller_tag_list(sent_tags) if not tag.startswith(SYSTEM_TAG_PREFIX))
-                if isinstance(sent_tags, str)
+                if isinstance(sent_tags, str) and not isinstance(caller_tags, str)
                 else ()
             )
             + _caller_tag_list(caller_tags)
