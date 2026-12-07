@@ -126,6 +126,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
+from litellm.proxy.common_utils.strict_cache_refill import strict_cache_refill
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -3020,7 +3021,7 @@ async def get_team_membership(
 
     _key: Final = AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id)
 
-    if check_db_only:
+    if check_db_only or strict_cache_refill():
         if prisma_client is None:
             _raise_no_db_connected()
         return await _fetch_team_membership_from_db(
@@ -3218,10 +3219,14 @@ async def get_user_object(
         raise Exception("No db connected")
     try:
         db_access_time_key: Final = _user_db_access_key(user_id)
-        should_check_db: Final = bool(check_db_only) or _should_check_db(
-            key=db_access_time_key,
-            last_db_access_time=last_db_access_time,
-            db_cache_expiry=db_cache_expiry,
+        should_check_db: Final = (
+            bool(check_db_only)
+            or strict_cache_refill()
+            or _should_check_db(
+                key=db_access_time_key,
+                last_db_access_time=last_db_access_time,
+                db_cache_expiry=db_cache_expiry,
+            )
         )
 
         if should_check_db:
@@ -3232,7 +3237,7 @@ async def get_user_object(
                     user_email=user_email,
                     email_verified=email_verified,
                     links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only),
+                    use_writer=bool(check_db_only) or strict_cache_refill(),
                 ),
                 name="user",
             )
@@ -3809,7 +3814,10 @@ async def _get_team_object_from_user_api_key_cache(
     )
     if should_check_db:
         response = await _get_team_db_check(
-            team_id=team_id, prisma_client=prisma_client, team_id_upsert=team_id_upsert, use_writer=use_writer
+            team_id=team_id,
+            prisma_client=prisma_client,
+            team_id_upsert=team_id_upsert,
+            use_writer=use_writer or strict_cache_refill(),
         )
         # The database answered and the row is not there. Distinct from every
         # other failure here, which leaves the team's grant unknown.
@@ -3836,7 +3844,7 @@ async def _get_team_object_from_user_api_key_cache(
                 check_db_only=use_writer,
             )
         except Exception as e:
-            if use_writer:
+            if use_writer or strict_cache_refill():
                 raise
             verbose_proxy_logger.debug(
                 "Failed to load object_permission for team %s with object_permission_id=%s: %s",
@@ -4055,6 +4063,7 @@ async def get_access_object(
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
 
     key: Final = AuthObject.access_group(access_group_id)
+    fails_closed: Final = check_db_only or strict_cache_refill()
 
     cached_access_obj: Final = (
         None
@@ -4067,7 +4076,7 @@ async def get_access_object(
     # Not in cache - fetch from DB
     try:
         _response: Final = await bounded_db_lookup(
-            AccessGroupRepository(prisma_client).find_by_access_group_id(access_group_id, use_writer=check_db_only),
+            AccessGroupRepository(prisma_client).find_by_access_group_id(access_group_id, use_writer=fails_closed),
             name="access_group",
         )
 
@@ -4091,10 +4100,10 @@ async def get_access_object(
             access_group_id,
         )
         raise HTTPException(
-            status_code=503 if check_db_only else 404,
+            status_code=503 if fails_closed else 404,
             detail=(
                 "Access group policy is unavailable"
-                if check_db_only
+                if fails_closed
                 else {"error": f"Access group doesn't exist in db. Access group={access_group_id}. Error: {e}"}
             ),
         )
@@ -4462,7 +4471,7 @@ async def load_key_object(
     as it is.
     """
     found: Final = await bounded_db_lookup(
-        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only),
+        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()),
         name="key",
         deadline_seconds=deadline_seconds,
     )
@@ -4680,7 +4689,7 @@ async def get_object_permission(
         return deserialized_perm
 
     # else, check db
-    use_writer: Final = check_db_only or require_profile_grants
+    use_writer: Final = check_db_only or require_profile_grants or strict_cache_refill()
     try:
         lease: Final = await user_api_key_cache.lease(key) if require_profile_grants else None
         _perm_obj: Final = await bounded_db_lookup(
@@ -4936,7 +4945,7 @@ async def get_access_group_tables(
             verbose_proxy_logger.debug("One of the requested access groups does not exist, it grants nothing")
             return None
         except Exception:
-            if check_db_only or unreadable == "raise":
+            if check_db_only or unreadable == "raise" or strict_cache_refill():
                 raise
             verbose_proxy_logger.debug("Could not fetch one of the requested access groups")
             return None
@@ -6062,7 +6071,7 @@ async def get_authorized_resources_from_key_access_groups(
                 raise
             continue
         except Exception:
-            if check_db_only or strict_errors:
+            if check_db_only or strict_errors or strict_cache_refill():
                 raise
             continue
         if _group_grants_key(ag, valid_token, team_object):
