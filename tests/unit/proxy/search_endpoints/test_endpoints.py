@@ -208,10 +208,11 @@ def test_form_labelled_json_body_that_is_still_readable_runs_the_search(
     assert tavily.call_count == 1
 
 
-def test_form_fields_under_a_form_label_starlette_does_not_parse_are_a_415(tavily: respx.Route) -> None:
+@pytest.mark.parametrize("body", [b"query=what+is+litellm", b"[1,2]", b'"what is litellm"'])
+def test_non_object_body_under_a_form_label_starlette_does_not_parse_is_a_415(body: bytes, tavily: respx.Route) -> None:
     response: Final = _client(UserAPIKeyAuth(api_key="<API_KEY>")).post(
         "/v1/search/search-a",
-        content=b"query=what+is+litellm",
+        content=body,
         headers={"content-type": "Application/X-WWW-Form-Urlencoded; charset=utf-8"},
     )
 
