@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.anthropic_beta_gated_fields import log_beta_gated_strips, strip_beta_gated_thinking
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RESPONSE_FORMAT_TOOL_NAME
@@ -1036,6 +1037,10 @@ class DatabricksConfig(DatabricksBase, OpenAILikeChatConfig, AnthropicConfig):
         )
 
 
+class _DatabricksStreamOptions(TypedDict, total=False):
+    service_tier: ReadOnly[str]
+
+
 class DatabricksChatResponseIterator(BaseModelResponseIterator):
     def __init__(
         self,
@@ -1202,7 +1207,7 @@ class DatabricksChatResponseIterator(BaseModelResponseIterator):
                     choice["finish_reason"] = "stop"
                 translated_choices.append(choice)
             service_tier: Final = chunk.get("service_tier")
-            service_tier_fields: Final = (
+            service_tier_fields: Final[_DatabricksStreamOptions] = (
                 {"service_tier": service_tier} if isinstance(service_tier, str) and service_tier else {}
             )
             response: Final = ModelResponseStream(
