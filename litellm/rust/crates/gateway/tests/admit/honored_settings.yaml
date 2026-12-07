@@ -1,4 +1,4 @@
-# Settings the native app reads as Python does, so a plain request stays native.
+# Settings the Rust app reads as Python does, so a plain request stays in Rust.
 config:
   model_list:
     - model_name: claude
@@ -30,6 +30,8 @@ config:
       - claude-down: [claude]
   litellm_settings:
     drop_params: true
+    cost_discount_config: {anthropic: 0.1, vertex_ai/claude-*: 0.2}
+    prometheus_emit_stream_label: true
   general_settings:
     master_key: gateway-key
     max_request_size_mb: 1
@@ -38,7 +40,9 @@ config:
     enable_jwt_auth: true
     store_model_in_db: false
     supported_db_objects: [models]
+    require_key_mcp_access_defined: false
     token_rate_limit_type: output
+    disable_budget_reservation: true
   environment_variables:
     SOME_KEY: value
   credential_list:

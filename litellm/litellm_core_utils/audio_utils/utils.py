@@ -11,6 +11,8 @@ import os
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import reduce
+from itertools import accumulate, pairwise, repeat, takewhile
 from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -421,21 +423,32 @@ def estimate_audio_tokens(data: str | None, models: Sequence[str] = (), fallback
 
 
 def audio_duration_tokens(data: str, models: Sequence[str], fallback_model: str | None) -> int | None:
+    duration: Final = audio_duration_seconds(data)
+    return None if duration is None else audio_seconds_tokens(duration, audio_token_rate(models, fallback_model))
+
+
+def audio_duration_seconds(data: str) -> float | None:
     padding: Final = 2 if data.endswith("==") else 1 if data.endswith("=") else 0
     if len(data) * 3 // 4 - padding > _MAX_AUDIO_ESTIMATE_BYTES:
         return None
     try:
-        duration: Final = calculate_request_duration(base64.b64decode(data, validate=True))
+        audio: Final = base64.b64decode(data, validate=True)
+        duration: Final = _mp3_duration(audio) or calculate_request_duration(audio) or _wav_duration(audio)
     except (ValueError, binascii.Error):
         return None
-    if duration is None or not math.isfinite(duration) or duration <= 0:
-        return None
+    return duration if duration is not None and math.isfinite(duration) and duration > 0 else None
+
+
+def audio_token_rate(models: Sequence[str], fallback_model: str | None) -> int:
     fallback_rate: Final = _audio_token_rate(fallback_model) if fallback_model is not None else None
-    rate: Final = max(
+    return max(
         (_audio_token_rate(model) or fallback_rate or AUDIO_TOKENS_PER_SECOND for model in models),
         default=fallback_rate or AUDIO_TOKENS_PER_SECOND,
     )
-    return max(1, math.ceil(duration * rate))
+
+
+def audio_seconds_tokens(seconds: float, rate: int) -> int:
+    return max(1, math.ceil(seconds * rate))
 
 
 DEFAULT_SPEECH_MEDIA_TYPE: Final = "audio/mpeg"
@@ -522,6 +535,72 @@ def _strict_b64decode(data: str) -> bytes | None:
         return None
 
 
+def _wav_duration(audio: bytes) -> float | None:
+    try:
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            frame_bytes: Final = wav.getsampwidth() * wav.getnchannels()
+            return len(wav.readframes(wav.getnframes())) // frame_bytes / wav.getframerate()
+    except (wave.Error, EOFError, RuntimeError, ZeroDivisionError):
+        return None
+
+
+_MP3_SAMPLE_RATES: Final = ((11025, 12000, 8000), (), (22050, 24000, 16000), (44100, 48000, 32000))
+_MP3_MPEG1_KBPS: Final = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+_MP3_MPEG2_KBPS: Final = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
+_MPEG1: Final = 3
+_LAYER_III: Final = 1
+
+
+def _id3_tag_end(audio: bytes) -> int:
+    if len(audio) < 10 or audio[:3] != b"ID3":
+        return 0
+    size: Final = audio[6] << 21 | audio[7] << 14 | audio[8] << 7 | audio[9]
+    footer: Final = 10 if audio[5] & 0x10 else 0
+    return 10 + size + footer
+
+
+def _mp3_header(audio: bytes, offset: int) -> int:
+    return int.from_bytes(audio[offset : offset + 4], "big") if len(audio) >= offset + 4 else 0
+
+
+def _mp3_frame_length(audio: bytes, offset: int) -> int:
+    header: Final = _mp3_header(audio, offset)
+    version, layer = header >> 19 & 3, header >> 17 & 3
+    bitrate_index, rate_index = header >> 12 & 15, header >> 10 & 3
+    layer3_frame: Final = header >> 21 == 0x7FF and layer == _LAYER_III and version != 1
+    if not layer3_frame or bitrate_index in (0, 15) or rate_index == 3:
+        return 0
+    kbps: Final = (_MP3_MPEG1_KBPS if version == _MPEG1 else _MP3_MPEG2_KBPS)[bitrate_index]
+    slot_bytes: Final = 144 if version == _MPEG1 else 72
+    length: Final = slot_bytes * kbps * 1000 // _MP3_SAMPLE_RATES[version][rate_index] + (header >> 9 & 1)
+    return length if offset + length <= len(audio) else 0
+
+
+def _mp3_frames(audio: bytes, start: int) -> tuple[int, int]:
+    offsets: Final = accumulate(repeat(0), lambda offset, _: offset + _mp3_frame_length(audio, offset), initial=start)
+    frame_ends: Final = (end for _, end in takewhile(lambda bounds: bounds[0] < bounds[1], pairwise(offsets)))
+    return reduce(lambda _, counted: counted, enumerate(frame_ends, 1), (0, start))
+
+
+def _mp3_duration(audio: bytes) -> float | None:
+    start: Final = _id3_tag_end(audio)
+    if _mp3_frame_length(audio, start) == 0:
+        return None
+    header: Final = _mp3_header(audio, start)
+    version: Final = header >> 19 & 3
+    samples_per_frame: Final = 1152 if version == _MPEG1 else 576
+    sample_rate: Final = _MP3_SAMPLE_RATES[version][header >> 10 & 3]
+    mono: Final = header >> 6 & 3 == 3
+    side_info: Final = (17 if mono else 32) if version == _MPEG1 else (9 if mono else 17)
+    tag_start: Final = start + 4 + (0 if header >> 16 & 1 else 2) + side_info
+    tag: Final = audio[tag_start : tag_start + 12]
+    if tag[:4] in (b"Xing", b"Info") and int.from_bytes(tag[4:8], "big") & 1:
+        return int.from_bytes(tag[8:12], "big") * samples_per_frame / sample_rate
+    frames, end = _mp3_frames(audio, start)
+    kbps: Final = (_MP3_MPEG1_KBPS if version == _MPEG1 else _MP3_MPEG2_KBPS)[header >> 12 & 15]
+    return frames * samples_per_frame / sample_rate + (len(audio) - end) * 8 / (kbps * 1000)
+
+
 def _wav_shape(audio: bytes) -> tuple[int, int, int] | None:
     try:
         with wave.open(io.BytesIO(audio), "rb") as wav:
@@ -579,3 +658,12 @@ def as_wav_base64(media_type: str, audio_base64: str) -> str:
         wav.setframerate(_media_type_count(media_type, "rate", default_rate))
         wav.writeframes(frames)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def parse_google_duration_seconds(offset: str | None) -> float | None:
+    if offset is None or not offset.endswith("s"):
+        return None
+    try:
+        return float(offset[:-1])
+    except ValueError:
+        return None

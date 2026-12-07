@@ -4,6 +4,31 @@ Modern Email Templates for LiteLLM Email Service with professional styling
 
 from typing import Final
 
+KEY_CREATED_MESSAGE: Final = """                <p>Great news! Your LiteLLM API key is ready to use.</p>"""
+
+KEY_CREATED_INSTRUCTIONS: Final = """            <p>Here's how to use your key with the OpenAI SDK:</p>
+            
+            <div class="code-block">
+<span class="code-keyword">import</span> openai<br>
+<br>
+client = openai.OpenAI(<br>
+&nbsp;&nbsp;api_key=<span class="code-string">"{key_token}"</span>,<br>
+&nbsp;&nbsp;base_url=<span class="code-string">"{base_url}"</span><br>
+)<br>
+<br>
+response = client.chat.completions.create(<br>
+&nbsp;&nbsp;model=<span class="code-string">"gpt-3.5-turbo"</span>, <span class="code-comment"># model to send to the proxy</span><br>
+&nbsp;&nbsp;messages = [<br>
+&nbsp;&nbsp;&nbsp;&nbsp;{{<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"role"</span>: <span class="code-string">"user"</span>,<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"content"</span>: <span class="code-string">"this is a test request, write a short poem"</span><br>
+&nbsp;&nbsp;&nbsp;&nbsp;}}<br>
+&nbsp;&nbsp;]<br>
+)
+            </div>
+            
+            <a href="https://docs.litellm.ai/docs/proxy/user_keys" class="btn" style="color: #ffffff;">View Documentation</a>"""
+
 KEY_CREATED_EMAIL_TEMPLATE: Final = """
 <!DOCTYPE html>
 <html lang="en">
@@ -166,7 +191,7 @@ KEY_CREATED_EMAIL_TEMPLATE: Final = """
             </div>
             
             <div class="message">
-                <p>Great news! Your LiteLLM API key is ready to use.</p>
+{message}
             </div>
             
             <div class="budget-info">
@@ -179,28 +204,7 @@ KEY_CREATED_EMAIL_TEMPLATE: Final = """
             </div>
             
             <h2>Quick Start Guide</h2>
-            <p>Here's how to use your key with the OpenAI SDK:</p>
-            
-            <div class="code-block">
-<span class="code-keyword">import</span> openai<br>
-<br>
-client = openai.OpenAI(<br>
-&nbsp;&nbsp;api_key=<span class="code-string">"{key_token}"</span>,<br>
-&nbsp;&nbsp;base_url=<span class="code-string">"{base_url}"</span><br>
-)<br>
-<br>
-response = client.chat.completions.create(<br>
-&nbsp;&nbsp;model=<span class="code-string">"gpt-3.5-turbo"</span>, <span class="code-comment"># model to send to the proxy</span><br>
-&nbsp;&nbsp;messages = [<br>
-&nbsp;&nbsp;&nbsp;&nbsp;{{<br>
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"role"</span>: <span class="code-string">"user"</span>,<br>
-&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="code-string">"content"</span>: <span class="code-string">"this is a test request, write a short poem"</span><br>
-&nbsp;&nbsp;&nbsp;&nbsp;}}<br>
-&nbsp;&nbsp;]<br>
-)
-            </div>
-            
-            <a href="https://docs.litellm.ai/docs/proxy/user_keys" class="btn" style="color: #ffffff;">View Documentation</a>
+{instructions}
             
             <div class="separator"></div>
             

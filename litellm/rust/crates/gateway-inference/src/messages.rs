@@ -10,10 +10,11 @@ use litellm_framer::sse;
 use litellm_host::call::CallOutput;
 use litellm_host_http::Sse;
 use litellm_inference_messages::{
-    MessagesBody, MessagesCall, MessagesRoute, MessagesSettings, MessagesShaping, messages_body,
-    route::Messages,
+    MessagesBody, MessagesCall, MessagesRoute, MessagesSettings, MessagesShaping, VertexShaping,
+    messages_body, route::Messages,
 };
 use litellm_llms::anthropic::model_capabilities::messages_route_capabilities;
+use litellm_llms::vertex_ai::common_utils::supported_regions;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_llms_types::formats::messages::{
     MessagesOptionalParams,
@@ -27,15 +28,16 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    Checked, Error, Gateway, JsonObject,
+    CallType, Checked, Error, Gateway, JsonObject,
     error::ErrorFormat,
-    hooks::CallType,
     model_restamp::{ReportedModel, Stamp},
-    record::{self, Recorder},
+    observed_stream::ObservedStream,
+    pricing,
+    record::{self, Recorder, ServedMessage},
     routing::{self, Host, Prompt, RouteAttempt, RouteChunks},
     serve::{self, Call, Endpoint},
-    stream_event::{Counts, Kind, Read, Reading},
-    stream_outcome::{self, Streamed},
+    stream_event::{Counts, Kind, Reading},
+    stream_outcome::{self, RouteOutput, Streamed},
 };
 
 /// Client headers Python forwards to Anthropic-speaking providers on every call.
@@ -45,13 +47,24 @@ const OPENROUTER_API_HEADERS: [&str; 2] = [
     "x-openrouter-experimental-metadata",
 ];
 const ANTHROPIC_API_HEADER_PROVIDERS: &str =
-    "anthropic,bedrock,bedrock_mantle,vertex_ai,openrouter,deepseek";
+    "anthropic,bedrock,bedrock_mantle,vertex_ai,azure_ai,openrouter,deepseek";
 const TOOLS: &str = "tools";
+const VERTEX_AI: &str = "vertex_ai";
 /// The keys a request sets its own messages settings by. Python reads them from the call's kwargs
 /// and never sends them on.
 pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "additional_drop_params"];
+/// Python's `INCLUDE_COST_IN_STREAMING_USAGE_HEADER`, which asks for `usage.cost` on the call's stream.
+pub const INCLUDE_COST_HEADER: &str = "x-litellm-include-cost-in-streaming-usage";
 
 pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> Response {
+    if let Ok(JsonObject(body)) = &body {
+        let max_base64_length = call.gateway.max_base64_length_for_logging;
+        record::write(|entries| {
+            entries
+                .logged_request
+                .record_request_body(body, max_base64_length)
+        });
+    }
     serve::run(&call, body.map(|JsonObject(body)| body), |body| {
         MessagesAttempt::new(&call, body)
     })
@@ -85,17 +98,18 @@ struct MessagesAttempt<'a, H> {
     route: MessagesRoute,
     body: Map<String, Value>,
     headers: &'a HeaderMap,
+    forwarded_headers: Option<&'a Map<String, Value>>,
     policy: CachePolicy,
 }
 
 impl<'a, H: Host> MessagesAttempt<'a, H> {
     fn new(call: &'a Call<H>, body: Map<String, Value>) -> Result<Self, Error> {
         let gateway = &*call.gateway;
-        let (body, cache_options) = crate::caching::prepare(&call.identity, body)?;
+        let (body, cache_options) = crate::caching::prepare(&call.identity, &call.headers, body)?;
         let route = gateway.messages.clone();
-        let route = match &gateway.cache {
+        let route = match gateway.cache.as_ref().filter(|cache| cache.takes(&body)) {
             Some(cache) => route.with_cache(litellm_cache_response::ScopedCache::new(
-                cache.clone(),
+                cache.service.clone(),
                 cache_options.scope,
             )),
             None => route,
@@ -105,6 +119,7 @@ impl<'a, H: Host> MessagesAttempt<'a, H> {
             route,
             body,
             headers: &call.headers,
+            forwarded_headers: call.forwarded_headers.as_ref(),
             policy: cache_options.policy,
         })
     }
@@ -122,18 +137,11 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
 
     fn response_id(ran: &Self::Output) -> Option<String> {
         match ran {
-            CallOutput::Complete(MessagesBody::Message(message)) => Some(message.id.clone()),
-            CallOutput::Complete(MessagesBody::Unchecked(fields)) => {
+            RouteOutput::Complete(MessagesBody::Message(message)) => Some(message.id.clone()),
+            RouteOutput::Complete(MessagesBody::Unchecked(fields)) => {
                 fields.get("id").and_then(Value::as_str).map(str::to_owned)
             }
-            CallOutput::Stream { .. } => None,
-        }
-    }
-
-    fn stream_response_id(data: &str) -> Option<String> {
-        match serde_json::from_str(data) {
-            Ok(MessagesStreamEvent::MessageStart { message }) => message.id,
-            _ => None,
+            RouteOutput::Stream { .. } => None,
         }
     }
 
@@ -141,10 +149,24 @@ impl<H: Host> Endpoint for MessagesAttempt<'_, H> {
         gateway.messages_settings.request_timeout()
     }
 
+    fn keep_output(ran: &Self::Output) {
+        let body = match ran {
+            RouteOutput::Complete(MessagesBody::Message(message)) => {
+                match serde_json::to_value(message) {
+                    Ok(Value::Object(body)) => body,
+                    _ => return,
+                }
+            }
+            RouteOutput::Complete(MessagesBody::Unchecked(fields)) => fields.clone(),
+            RouteOutput::Stream { .. } => return,
+        };
+        record::write(|entries| entries.served_message = Some(ServedMessage::Complete(body)));
+    }
+
     fn render(ran: Self::Output, reported: ReportedModel<'_>) -> Result<Response, Error> {
         let stream =
             Sse::<Messages, _, _>::new(Json, |error| Bytes::from(Error::from(error).sse_frame()));
-        let ran = reported.answer(ran, message_start);
+        let ran = reported.restamp(ran, message_start);
         Ok(litellm_host_http::render(
             stream,
             stream_outcome::bytes(ran),
@@ -161,34 +183,43 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
 
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
         let deployment = &attempt.deployment;
-        let shaping = shaping(
+        let cost_map = self.gateway.cost_map();
+        let mut shaping = shaping(
             deployment,
-            self.gateway.cost_map().catalog(),
+            cost_map.catalog(),
             &self.gateway.messages_settings,
         );
+        shaping.settings.pricing = pricing::priced_as(
+            deployment,
+            cost_map.catalog(),
+            self.gateway.secrets.as_ref(),
+        )
+        .await?;
         let call = MessagesCall {
             timeout: routing::timeout(
                 deployment,
                 attempt.timeout,
-                <Self as Endpoint>::streamed(&self.body),
+                <Self as Endpoint>::is_streaming(&self.body),
                 shaping.settings.request_timeout(),
             ),
+            extra_headers: self.forwarded_headers.cloned(),
             ..project(
                 deployment,
                 shaping,
                 routing::attempt_body(&self.body, attempt),
                 self.headers,
+                self.gateway.max_base64_length_for_logging,
             )?
         };
         let machine = self.route.clone().machine(call, self.policy);
         let ran = litellm_host_http::run(machine, (), Recorder, None).await?;
         Ok(match ran {
-            CallOutput::Complete(body) => CallOutput::Complete(body),
+            CallOutput::Complete(body) => RouteOutput::Complete(body),
             CallOutput::Stream { head, chunks } => {
                 record::stream_head(head.headers.clone());
-                CallOutput::Stream {
+                RouteOutput::Stream {
                     head,
-                    chunks: sse::blocks(chunks).boxed(),
+                    chunks: Box::new(ObservedStream::new(sse::blocks(chunks).boxed(), read_event)),
                 }
             }
         })
@@ -198,11 +229,22 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
         counts(ran)
     }
 
-    fn held(ran: &mut Self::Output) -> Option<(&mut RouteChunks, Read)> {
+    fn stream_chunks(ran: &mut Self::Output) -> Option<&mut RouteChunks> {
         match ran {
-            CallOutput::Stream { chunks, .. } => Some((chunks, read_event)),
-            CallOutput::Complete(_) => None,
+            RouteOutput::Stream { chunks, .. } => Some(chunks.as_mut()),
+            RouteOutput::Complete(_) => None,
         }
+    }
+
+    fn stream_response_id(data: &str) -> Option<String> {
+        match serde_json::from_str(data) {
+            Ok(MessagesStreamEvent::MessageStart { message }) => message.id,
+            _ => None,
+        }
+    }
+
+    fn keep_event(data: &str) {
+        record::write(|entries| ServedMessage::see(&mut entries.served_message, data));
     }
 }
 
@@ -215,8 +257,9 @@ fn is_set(flag: Option<&Spelled<bool>>) -> bool {
 }
 
 /// How the messages route shapes a call to `deployment`: the `configured` settings under its own
-/// `drop_params` and `additional_drop_params`, and the capabilities `catalog` and its
-/// `model_info` declare.
+/// `drop_params` and `additional_drop_params`, the capabilities `catalog` and its `model_info`
+/// declare, and for Claude on Vertex AI the model's `supported_regions`, which route the call as
+/// they route it in Python.
 fn shaping(
     deployment: &Deployment,
     catalog: &Catalog,
@@ -250,7 +293,12 @@ fn shaping(
                     .and_then(Value::as_bool)
             },
         ),
-        ..MessagesShaping::default()
+        vertex: match deployment.provider() {
+            VERTEX_AI => VertexShaping {
+                supported_regions: supported_regions(catalog, &params.model),
+            },
+            _ => VertexShaping::default(),
+        },
     }
 }
 
@@ -259,8 +307,10 @@ fn project(
     deployment_shaping: MessagesShaping,
     body: Map<String, Value>,
     headers: &HeaderMap,
+    max_base64_length: usize,
 ) -> Result<MessagesCall, Error> {
-    let shaping = requested(deployment_shaping, &body);
+    let shaping =
+        with_header_stream_cost(with_request_settings(deployment_shaping, &body), headers);
     let tools = merged_tools(deployment, body.get(TOOLS)).map(|tools| (TOOLS.to_owned(), tools));
     let params = &deployment.params;
     let client_params = body
@@ -274,6 +324,14 @@ fn project(
         .chain(client_params)
         .chain(tools)
         .collect();
+    record::write(|entries| {
+        entries.logged_request.record_attempt_body(
+            &body,
+            &shaping.settings.additional_drop_params,
+            shaping.settings.reasoning_auto_summary,
+            max_base64_length,
+        );
+    });
     Ok(MessagesCall {
         body: messages_body(body)?,
         api_key: routing::api_key(deployment),
@@ -291,7 +349,7 @@ fn project(
 /// kwargs over the deployment's (`{**deployment, **request}`). The request's `drop_params` turns
 /// dropping on or off for its call, and `litellm_settings.drop_params` keeps it on whatever the
 /// request says (`litellm.drop_params or drop_params`).
-fn requested(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesShaping {
+fn with_request_settings(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesShaping {
     let settings = shaping.settings;
     let drops = body
         .get("drop_params")
@@ -303,6 +361,26 @@ fn requested(shaping: MessagesShaping, body: &Map<String, Value>) -> MessagesSha
             drops_unsupported_params: drops.unwrap_or(settings.drops_unsupported_params),
             additional_drop_params: additional_drop_params
                 .unwrap_or(settings.additional_drop_params),
+            ..settings
+        },
+        ..shaping
+    }
+}
+
+/// `include_cost_in_streaming_usage` turned on for the call by its own header, as Python's
+/// `stream_cost_injection_requested` reads it, except that the header is read by the one flag rule
+/// where Python takes only `true`.
+fn with_header_stream_cost(shaping: MessagesShaping, headers: &HeaderMap) -> MessagesShaping {
+    let requested = headers
+        .get(INCLUDE_COST_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| lax_bool(&text.into()))
+        == Some(true);
+    let settings = shaping.settings;
+    MessagesShaping {
+        settings: MessagesSettings {
+            whole_sse_frames: settings.whole_sse_frames || requested,
+            inject_stream_cost: settings.inject_stream_cost || requested,
             ..settings
         },
         ..shaping
@@ -385,9 +463,9 @@ fn anthropic_api_headers(headers: &HeaderMap) -> Option<ProviderSpecificHeaders>
 /// What a complete answer's `usage` counts. A stream's is read from its events.
 fn counts(ran: &Streamed<Messages>) -> Option<Counts> {
     let usage = match ran {
-        CallOutput::Complete(MessagesBody::Message(message)) => message.usage.as_ref(),
-        CallOutput::Complete(MessagesBody::Unchecked(fields)) => fields.get("usage"),
-        CallOutput::Stream { .. } => None,
+        RouteOutput::Complete(MessagesBody::Message(message)) => message.usage.as_ref(),
+        RouteOutput::Complete(MessagesBody::Unchecked(fields)) => fields.get("usage"),
+        RouteOutput::Stream { .. } => None,
     }?;
     MessagesStreamUsage::deserialize(usage)
         .ok()
@@ -399,6 +477,9 @@ fn counts(ran: &Streamed<Messages>) -> Option<Counts> {
 /// and an `error` event is answered as its error type is before a stream, with the event's own
 /// data as the body (`parse_anthropic_error_event`).
 pub(crate) fn read_event(data: &str) -> Reading {
+    if MessagesStreamEvent::is_content_block_delta(data) {
+        return Reading::of(Kind::Content);
+    }
     match serde_json::from_str(data) {
         Ok(MessagesStreamEvent::MessageStart { message }) => Reading::lifecycle(message.usage),
         Ok(
@@ -408,7 +489,7 @@ pub(crate) fn read_event(data: &str) -> Reading {
         Ok(MessagesStreamEvent::ContentBlockDelta { .. }) => Reading::of(Kind::Content),
         Ok(MessagesStreamEvent::Error { error }) => Reading::of(Kind::Failed {
             status: error.error_type.status(),
-            answer: data.to_owned(),
+            data: data.to_owned(),
         }),
         Ok(
             MessagesStreamEvent::ContentBlockStart { .. }
@@ -433,14 +514,11 @@ impl From<MessagesStreamUsage> for Counts {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use litellm_router_core::{DeploymentSpec, RouterConfig};
-    use litellm_router_types::RouterSettings;
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::deployment;
 
     fn deployment_shaping(global: bool, drop_params: bool) -> MessagesShaping {
         MessagesShaping {
@@ -474,7 +552,7 @@ mod tests {
         #[case] deployment: bool,
         #[case] expected: bool,
     ) {
-        let settings = requested(
+        let settings = with_request_settings(
             deployment_shaping(global, deployment),
             body.as_object().unwrap(),
         )
@@ -499,7 +577,8 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         let settings =
-            requested(deployment_shaping(false, false), body.as_object().unwrap()).settings;
+            with_request_settings(deployment_shaping(false, false), body.as_object().unwrap())
+                .settings;
 
         assert_eq!(settings.additional_drop_params, expected);
     }
@@ -515,27 +594,9 @@ mod tests {
         let body: MessagesBody =
             serde_json::from_str(&body.replace("USAGE", CACHED_USAGE)).unwrap();
         assert_eq!(
-            counts(&CallOutput::Complete(body)).map(Counts::total),
+            counts(&RouteOutput::Complete(body)).map(Counts::total),
             Some(132)
         );
-    }
-
-    fn deployment(litellm_params: Value, model_info: Value) -> Arc<Deployment> {
-        let (config, dynamic) = RouterConfig::from_settings(&RouterSettings::default()).unwrap();
-        let router = litellm_router_core::Router::new(
-            RouterConfig {
-                model_list: vec![DeploymentSpec {
-                    model_name: "public-model".into(),
-                    litellm_params: litellm_params.as_object().cloned().unwrap(),
-                    model_info: model_info.as_object().cloned().unwrap(),
-                    ..DeploymentSpec::default()
-                }],
-                ..config
-            },
-            dynamic,
-        )
-        .unwrap();
-        router.registry().group("public-model").unwrap().remove(0)
     }
 
     fn catalog() -> Catalog {
@@ -711,6 +772,31 @@ mod tests {
         Kind::Content,
         None
     )]
+    #[case::a_delta_without_an_index_is_no_content(
+        r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}"#,
+        Kind::Lifecycle,
+        None
+    )]
+    #[case::a_delta_with_a_text_index_is_no_content(
+        r#"{"type":"content_block_delta","index":"0","delta":{"type":"text_delta","text":"hi"}}"#,
+        Kind::Lifecycle,
+        None
+    )]
+    #[case::a_delta_without_its_delta_is_no_content(
+        r#"{"type":"content_block_delta","index":0}"#,
+        Kind::Lifecycle,
+        None
+    )]
+    #[case::a_null_delta_is_content(
+        r#"{"type":"content_block_delta","index":0,"delta":null}"#,
+        Kind::Content,
+        None
+    )]
+    #[case::a_delta_with_escapes_in_its_type_is_content(
+        r#"{"type":"content_block\u005fdelta","index":0,"delta":{}}"#,
+        Kind::Content,
+        None
+    )]
     #[case::an_error_without_a_type_is_no_failure(r#"{"type":"error"}"#, Kind::Lifecycle, None)]
     #[case::data_that_is_no_event_says_nothing("[DONE]", Kind::Lifecycle, None)]
     fn a_messages_event_that_is_no_error_says_whether_content_began_and_what_it_counts(
@@ -748,7 +834,7 @@ mod tests {
             read_event(data),
             Reading::of(Kind::Failed {
                 status,
-                answer: data.to_owned()
+                data: data.to_owned()
             })
         );
     }

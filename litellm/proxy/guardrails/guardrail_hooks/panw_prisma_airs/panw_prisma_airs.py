@@ -46,6 +46,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_slot_texts,
     role_out_of_guardrail_scope,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -1710,12 +1711,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
     @staticmethod
     def _message_texts(message: AllMessageValues) -> tuple[str, ...]:
         """Text entries the framework flattens out of one structured message."""
-        content: Final = message.get("content")
-        if isinstance(content, str):
-            return (content,)
-        if not isinstance(content, list):
-            return ()
-        return tuple(text for item in content if isinstance(item, dict) and isinstance(text := item.get("text"), str))
+        return message_slot_texts(message)
 
     @classmethod
     def _text_source_message_indices(
