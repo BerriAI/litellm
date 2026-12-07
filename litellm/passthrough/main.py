@@ -7,13 +7,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Coroutine, Generator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Coroutine, Generator, Iterator, Mapping
 from functools import partial
 from types import TracebackType
 from typing import Final, cast
 
 import httpx
 from httpx._types import CookieTypes, QueryParamTypes, RequestContent, RequestFiles
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -26,6 +27,8 @@ from litellm.utils import client, get_base_model_from_metadata
 
 base_llm_http_handler = BaseLLMHTTPHandler()
 from .utils import BasePassthroughUtils
+
+_PRICE_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
 _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSet()
 
@@ -582,6 +585,12 @@ def llm_passthrough_route(
 
     # Update logging object with streaming status
     litellm_logging_obj.stream = is_streaming_request
+
+    litellm_logging_obj.set_price_region(
+        provider_config.price_region(
+            model=model, endpoint=endpoint, api_base=api_base, litellm_params=_PRICE_PARAMS.validate_python(kwargs)
+        )
+    )
 
     ## LOGGING PRE-CALL
     request_data: Final = data if data else json

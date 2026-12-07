@@ -654,6 +654,7 @@ class Logging(LiteLLMLoggingBaseClass):
     a2a_agent_id: str | None = None
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
+    price_region: str | None = None
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
@@ -1100,6 +1101,16 @@ class Logging(LiteLLMLoggingBaseClass):
             web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(kwargs or {}),
             file_search=StandardBuiltInToolCostTracking.get_file_search_tool_call(kwargs or {}),
         )
+
+    def set_price_region(self, region: str | None) -> None:
+        self.price_region = region
+
+    def region_for_cost(self, custom_llm_provider: str | None) -> str | None:
+        mantle_region: Final = _resolve_mantle_region_for_cost(
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=self.model_call_details.get("litellm_params"),
+        )
+        return mantle_region or (self.price_region if custom_llm_provider == "bedrock" else None)
 
     def get_router_model_id(self) -> str | None:
         """Extract the router deployment model_id from litellm_params.
@@ -2184,10 +2195,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     optional_params=self.optional_params,
                     model=model_value,
                 ),
-                "region_name": _resolve_mantle_region_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=self.model_call_details.get("litellm_params"),
-                ),
+                "region_name": self.region_for_cost(cost_custom_llm_provider),
             }
         except Exception as e:  # error creating kwargs for cost calculation
             debug_info = StandardLoggingModelCostFailureDebugInformation(
@@ -2338,10 +2346,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=self.custom_pricing_for(result),
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-            ),
+            region_name=self.region_for_cost(custom_llm_provider),
             litellm_logging_obj=self,
         )
         if pricing is None:

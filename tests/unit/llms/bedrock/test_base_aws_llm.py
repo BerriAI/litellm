@@ -4426,13 +4426,13 @@ def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
         pytest.param(
             {"api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com"},
             r"https://bedrock-runtime\.eu-central-1\.amazonaws\.com/model/[^/]+/converse",
-            "minimax.minimax-m2.5",
-            id="no-aws-region-name-keeps-the-model-price",
+            "bedrock/eu-central-1/minimax.minimax-m2.5",
+            id="no-aws-region-name-prices-the-aws-host-region",
         ),
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
-def test_a_chat_call_is_priced_for_its_aws_host_region_only_when_it_overrides_aws_region_name(
+def test_a_chat_call_is_priced_for_its_aws_host_region(
     endpoint_params: dict[str, str],
     url_pattern: str,
     priced_model: str,

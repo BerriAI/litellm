@@ -29,6 +29,8 @@ from ..common_utils import (
     BedrockEventStreamDecoderBase,
     BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     split_bedrock_region_path,
     strip_bedrock_routing_prefix,
 )
@@ -46,7 +48,11 @@ BEDROCK_STREAMING_ACTIONS: Final = frozenset({"invoke-with-response-stream", "co
 
 
 def is_bedrock_streaming_endpoint(endpoint: str) -> bool:
-    return endpoint.partition("?")[0].rstrip("/").rsplit("/", 1)[-1] in BEDROCK_STREAMING_ACTIONS
+    return _endpoint_action(endpoint) in BEDROCK_STREAMING_ACTIONS
+
+
+def _endpoint_action(endpoint: str) -> str:
+    return endpoint.partition("?")[0].rstrip("/").rsplit("/", 1)[-1]
 
 
 def bedrock_passthrough_model_id(model: str) -> str:
@@ -328,6 +334,16 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
 
     def is_streaming_request(self, endpoint: str, request_data: dict) -> bool:
         return "stream" in endpoint
+
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return bedrock_price_region(
+            "converse" if _endpoint_action(endpoint) in _CONVERSE_ACTIONS else "invoke",
+            model,
+            api_base or bedrock_runtime_endpoint(litellm_params),
+            litellm_params,
+        )
 
     def _encode_model_id_for_endpoint(self, model_id: str) -> str:
         """

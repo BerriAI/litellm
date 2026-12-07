@@ -169,6 +169,11 @@ class BasePassthroughConfig(BaseLLMModelInfo):
 
         return url
 
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return None
+
     @abstractmethod
     def get_complete_url(
         self,

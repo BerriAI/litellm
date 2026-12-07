@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gc
 import json
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -1427,4 +1429,83 @@ def test_invoke_chat_body_stream_is_logged_with_the_usage_and_content_bedrock_re
 
     _assert_logged_as_bedrock_returned(
         model, collector.build_logged_response(_stream_logging_obj(endpoint, model=model))
+    )
+
+
+_STANDARD_LOGGING_OBJECT: Final = TypeAdapter(Mapping[str, object])
+LLAMA3_8B: Final = "meta.llama3-8b-instruct-v1:0"
+CONVERSE_REPLY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "OK"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000},
+}
+LLAMA3_8B_INVOKE_REPLY: Final = {"generation": "OK", "prompt_token_count": 1000, "generation_token_count": 1000}
+
+
+class _AwaitableSuccessCallback(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Future[dict[str, object]]] = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if not self.logged.done():
+            self.logged.set_result(kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "reply"),
+    [
+        pytest.param("converse", httpx.Response(200, json=CONVERSE_REPLY), id="converse"),
+        pytest.param("invoke", httpx.Response(200, json=LLAMA3_8B_INVOKE_REPLY), id="invoke"),
+        pytest.param(
+            "converse-stream",
+            httpx.Response(
+                200,
+                content=_converse_text_stream(["OK"]),
+                headers={"content-type": "application/vnd.amazon.eventstream"},
+            ),
+            id="converse-stream",
+        ),
+    ],
+)
+async def test_a_bedrock_passthrough_call_is_priced_for_the_aws_host_that_served_it(
+    action: str, reply: httpx.Response, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    callback: Final = _AwaitableSuccessCallback()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    served_hosts: Final[list[str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        served_hosts.append(request.url.host)
+        return reply
+
+    response: Final = await litellm.allm_passthrough_route(
+        model=f"bedrock/{LLAMA3_8B}",
+        method="POST",
+        endpoint=f"/model/{LLAMA3_8B}/{action}",
+        json={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+        api_base="https://bedrock-runtime.eu-west-2.amazonaws.com",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        aws_region_name="us-east-1",
+    )
+    if not isinstance(response, httpx.Response):
+        _ = [chunk async for chunk in response]
+        assert await response.wait_for_spend_flush()
+    logged: Final = _STANDARD_LOGGING_OBJECT.validate_python(
+        (await asyncio.wait_for(callback.logged, timeout=10))["standard_logging_object"]
+    )
+    price: Final = litellm.model_cost[f"bedrock/eu-west-2/{LLAMA3_8B}"]
+    prompt_tokens: Final = logged["prompt_tokens"]
+    completion_tokens: Final = logged["completion_tokens"]
+
+    assert served_hosts == ["bedrock-runtime.eu-west-2.amazonaws.com"]
+    assert isinstance(prompt_tokens, int) and isinstance(completion_tokens, int) and prompt_tokens > 0
+    assert logged["response_cost"] == pytest.approx(
+        prompt_tokens * price["input_cost_per_token"] + completion_tokens * price["output_cost_per_token"]
     )
