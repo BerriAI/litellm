@@ -5,6 +5,7 @@ Unit tests for Perplexity embedding transformation logic.
 import base64
 import datetime
 import struct
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -456,7 +457,7 @@ def _perplexity_returning(embedding: str) -> httpx.MockTransport:
 
 
 async def _embed(sync_mode: bool, upstream_embedding: str, **params: str) -> EmbeddingResponse:
-    transport = _perplexity_returning(upstream_embedding)
+    transport: Final = _perplexity_returning(upstream_embedding)
     if sync_mode:
         return litellm.embedding(
             model="perplexity/pplx-embed-v1-0.6b",
@@ -475,19 +476,23 @@ async def _embed(sync_mode: bool, upstream_embedding: str, **params: str) -> Emb
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
-async def test_perplexity_base64_binary_embedding_is_returned_packed_instead_of_decoded_as_int8(sync_mode):
-    packed = base64.b64encode(bytes([0b10110000, 0b00001111])).decode()
+async def test_perplexity_base64_binary_embedding_is_returned_packed_instead_of_decoded_as_int8(
+    sync_mode: bool,
+) -> None:
+    packed: Final = base64.b64encode(bytes([0b10110000, 0b00001111])).decode()
 
-    response = await _embed(sync_mode, packed, encoding_format="base64_binary")
+    response: Final = await _embed(sync_mode, packed, encoding_format="base64_binary")
 
     assert response.data[0]["embedding"] == packed
 
 
 @pytest.mark.parametrize("params", [{}, {"encoding_format": "base64_int8"}])
 @pytest.mark.parametrize("sync_mode", [True, False])
-async def test_perplexity_base64_int8_embedding_is_still_decoded_to_floats(sync_mode, params):
-    encoded = base64.b64encode(struct.pack("3b", 127, 0, -127)).decode()
+async def test_perplexity_base64_int8_embedding_is_still_decoded_to_floats(
+    sync_mode: bool, params: dict[str, str]
+) -> None:
+    encoded: Final = base64.b64encode(struct.pack("3b", 127, 0, -127)).decode()
 
-    response = await _embed(sync_mode, encoded, **params)
+    response: Final = await _embed(sync_mode, encoded, **params)
 
     assert response.data[0]["embedding"] == [1.0, 0.0, -1.0]
