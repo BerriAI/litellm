@@ -647,8 +647,8 @@ def test_image_edit_goes_to_the_model_id_arn_region_over_the_model_path_region(
         image=io.BytesIO(b"img-bytes"),
         prompt="Add a lighthouse",
         model_id="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
-        aws_access_key_id="test-access-key-id",
-        aws_secret_access_key="image-secret",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
     )
 
     assert response.data[0].b64_json == "aW1hZ2U="

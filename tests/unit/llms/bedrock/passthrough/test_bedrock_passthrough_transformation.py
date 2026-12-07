@@ -112,8 +112,8 @@ async def test_bedrock_passthrough_router_sends_region_path_models_to_their_regi
                 "model_name": "residency-pinned-model",
                 "litellm_params": {
                     "model": f"{route}{deployment_model}",
-                    "aws_access_key_id": "test-access-key-id",
-                    "aws_secret_access_key": "router-secret",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
                     **({"aws_region_name": aws_region_name} if aws_region_name else {}),
                 },
             }
@@ -150,8 +150,8 @@ async def test_bedrock_passthrough_plain_model_id_keeps_the_model_path_region(mo
                 "litellm_params": {
                     "model": "bedrock/eu-central-1/eu.anthropic.claude-sonnet-5-5",
                     "model_id": "eu.anthropic.claude-sonnet-5-5",
-                    "aws_access_key_id": "test-access-key-id",
-                    "aws_secret_access_key": "router-secret",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
                 },
             }
         ]
