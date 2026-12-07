@@ -5700,7 +5700,7 @@ class TestStreamCloseOnDisconnect:
             released.append(budget_reservation)
 
         with patch(
-            "litellm.proxy.spend_tracking.budget_reservation.release_budget_reservation_on_cancel",
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel",
             new=record_release,
         ):
             await gen.__anext__()
@@ -16385,6 +16385,42 @@ class TestDetachedStreamFailureHook:
         await stream.aclose()
 
         assert [call["original_exception"] for call in recorder.calls] == [upstream_failure]
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_before_the_first_chunk_reports_a_499_failure_before_the_budget_is_released(
+        self, monkeypatch
+    ):
+        recorder = _FailureHookRecorder()
+        provider_is_working = asyncio.Event()
+        failures_reported_when_budget_released: list[int] = []
+
+        async def record_release(_budget_reservation: object) -> None:
+            failures_reported_when_budget_released.append(len(recorder.calls))
+
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_release
+        )
+
+        def iterator_hook_for(_logging_obj):
+            async def iterator_hook(**_kwargs):
+                provider_is_working.set()
+                await asyncio.Event().wait()
+                yield b"event: message_start\n\n"
+
+            return iterator_hook
+
+        logging_obj, stream = self._armed_stream(recorder, iterator_hook_for)
+
+        first_chunk = asyncio.create_task(stream.__anext__())
+        await asyncio.wait_for(provider_is_working.wait(), timeout=5)
+        first_chunk.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_chunk
+
+        reported = [call["original_exception"] for call in recorder.calls]
+        assert [(type(error), error.status_code) for error in reported] == [(HTTPException, 499)], reported
+        assert recorder.calls[0]["request_data"]["litellm_logging_obj"] is logging_obj
+        assert failures_reported_when_budget_released == [1]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failure_before_disconnect", [True, False])
