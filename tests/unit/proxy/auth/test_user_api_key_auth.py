@@ -1696,7 +1696,7 @@ async def test_auth_object_carries_the_key_owners_parallel_request_cap(cap: int 
         parent_otel_span=None,
         valid_token_dict={"token": "hash", "max_parallel_requests": 7},
         route="/chat/completions",
-        start_time=datetime(2026, 1, 1),
+        start_time=datetime.now(),
     )
 
     assert (auth_obj.user_max_parallel_requests, auth_obj.max_parallel_requests) == (cap, 7)

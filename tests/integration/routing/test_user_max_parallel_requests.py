@@ -129,7 +129,8 @@ def test_user_slot_is_freed_after_the_client_drops_a_stream(gateway: Gateway) ->
                 headers={"Authorization": f"Bearer {key}"},
             ) as stream:
                 assert stream.status_code == 200
-                assert next(stream.iter_lines()).startswith("data: ")
+                lines: Final = stream.iter_lines()
+                assert next(lines).startswith("data: ")
                 assert _status(gateway, model, key) == 429, "the open stream must hold the user's only slot"
             eventually(lambda: _status(gateway, model, key), lambda status: status == 200, seconds=30)
         finally:
