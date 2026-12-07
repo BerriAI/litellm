@@ -589,7 +589,10 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if not isinstance(model, str) or thinking is None:
             return
         if not openai_thinking_routes_to_responses(
-            model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, thinking
+            model,
+            custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            thinking,
+            model_info_with_request_base_model(completion_kwargs),
         ):
             return
 
