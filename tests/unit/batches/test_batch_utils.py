@@ -17,6 +17,7 @@ deterministic stand-ins so the arithmetic under test is the only variable.
 import asyncio
 import json
 import logging
+import threading
 import time
 from types import MappingProxyType
 from typing import Final, Literal
@@ -1296,21 +1297,24 @@ async def test_pricing_a_finished_batch_leaves_the_event_loop_free_to_serve_othe
     async def fake_fetch(batch, custom_llm_provider, litellm_params=None):
         return _vertex_jsonl([_success_row(model="gpt-4o", usage=_usage(10, 5))])
 
-    def slow_batch_cost_calculator(**kwargs):
-        time.sleep(1.0)
+    pricing_started: Final = threading.Event()
+    other_request_served: Final = threading.Event()
+
+    def batch_cost_calculator_that_waits_for_another_request(**kwargs):
+        pricing_started.set()
+        if not other_request_served.wait(timeout=30):
+            return 0.0, 0.0
         return 2.0, 1.3
 
     import litellm.cost_calculator as cc
 
     monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
-    monkeypatch.setattr(cc, "batch_cost_calculator", slow_batch_cost_calculator)
+    monkeypatch.setattr(cc, "batch_cost_calculator", batch_cost_calculator_that_waits_for_another_request)
 
     pricing: Final = asyncio.create_task(bu.handle_completed_batch(_batch("of"), custom_llm_provider="openai"))
-    started: Final = time.monotonic()
-    await asyncio.sleep(0.05)
-    waited: Final = time.monotonic() - started
+    await asyncio.to_thread(pricing_started.wait)
+    other_request_served.set()
 
-    assert waited < 0.5
     assert (await pricing).cost == 3.3
 
 
