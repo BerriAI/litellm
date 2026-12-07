@@ -51,9 +51,12 @@ def test_get_str_from_messages_includes_replayed_commentary(commentary: object) 
         {"role": "assistant", "content": "Paris", "provider_specific_fields": {"commentary": commentary}},
         {"role": "user", "content": "Tomorrow?"},
     ]
+    expected: Final = (commentary if isinstance(commentary, str) else "") + "ParisTomorrow?"
     assert (
         get_str_from_messages(messages) == "Paris" + (commentary if isinstance(commentary, str) else "") + "Tomorrow?"
     )
+    assert get_str_from_messages(messages, preserve_responses_order=True) == expected
+    assert get_semantic_cache_prompt_from_messages(messages) == expected
 
 
 def test_handle_any_messages_to_chat_completion_str_messages_conversion_list():

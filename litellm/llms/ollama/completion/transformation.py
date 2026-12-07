@@ -447,7 +447,7 @@ class OllamaConfig(BaseConfig):
                 template=model_prompt_details, messages=messages, model=model, llm_provider="ollama"
             )
         elif text_completion_request:  # handle `/completions` requests
-            ollama_prompt = get_str_from_messages(messages=messages)
+            ollama_prompt = get_str_from_messages(messages=messages, preserve_responses_order=True)
         else:  # handle `/chat/completions` requests
             modified_prompt: Final = ollama_pt(model=model, messages=messages)
             if isinstance(modified_prompt, dict):

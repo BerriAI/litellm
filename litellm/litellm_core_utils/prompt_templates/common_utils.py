@@ -529,10 +529,31 @@ def _replayed_commentary(message: object) -> str:
             return ""
 
 
-def get_str_from_messages(messages: list[AllMessageValues]) -> str:
-    """
-    Converts a list of messages to a string
-    """
+def _ordered_prompt_text(message: Mapping[str, object], rendered: str) -> str:
+    if message.get("role") != "assistant":
+        return rendered
+    commentary: Final = _replayed_commentary(message)
+    if not commentary and "\n\n" not in rendered:
+        return rendered
+    fields: Final = as_str_mapping(message.get("provider_specific_fields"))
+    if fields is None or not isinstance(fields.get("openai_responses_replay"), Mapping):
+        return commentary + rendered
+
+    from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+
+    replay: Final = replay_items(message, replay_tool_search=True)
+    if replay is None:
+        return commentary + rendered
+    text: Final = "".join(
+        _semantic_cache_content_text(item.get("content")) for item in replay.items if item["type"] == "message"
+    )
+    return text + extract_search_results_text(message.get("search_results"))
+
+
+def get_str_from_messages(messages: list[AllMessageValues], *, preserve_responses_order: bool = False) -> str:
+    """Convert messages to a text prompt."""
+    if preserve_responses_order:
+        return "".join(_ordered_prompt_text(message, convert_content_list_to_str(message)) for message in messages)
     return "".join(convert_content_list_to_str(message=message) + _replayed_commentary(message) for message in messages)
 
 
@@ -542,8 +563,11 @@ def get_semantic_cache_prompt_from_messages(messages: Sequence[Mapping[str, obje
     Messages API `tool_result` blocks, so a tool turn does not embed identically to the turn before it
     """
     return "".join(
-        _semantic_cache_content_text(message.get("content"))
-        + extract_search_results_text(message.get("search_results"))
+        _ordered_prompt_text(
+            message,
+            _semantic_cache_content_text(message.get("content"))
+            + extract_search_results_text(message.get("search_results")),
+        )
         for message in messages
     )
 

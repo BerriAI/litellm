@@ -12,9 +12,11 @@ from openai.lib.streaming.chat import ChatCompletionStreamState
 from openai.types.chat import ChatCompletionChunk
 
 import litellm
+from litellm.caching.redis_semantic_cache import RedisSemanticCache
 from litellm.completion_extras.litellm_responses_transformation import history
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import convert_to_streaming_response
+from litellm.llms.ollama.completion.transformation import OllamaConfig
 from litellm.types.llms.openai import ChatCompletionToolMessage
 from litellm.types.utils import ChatCompletionMessageToolCall, ModelResponseStream
 
@@ -448,6 +450,20 @@ def test_saved_turn_with_old_separators_preserves_empty_and_multipart_message_bo
 
 def _with_text(item: Mapping[str, object], text: str) -> Mapping[str, object]:
     return {**item, "content": [{"type": "output_text", "text": text, "annotations": []}]}
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "edited"])
+def test_cache_and_ollama_flatten_a_replayed_turn_in_provider_order(edited: bool) -> None:
+    first: Final = _with_text(COMMENTARY, "First note. ")
+    answer: Final = _with_text(FINAL_ANSWER, "Answer. ")
+    later: Final = {**_with_text(COMMENTARY, "Later note."), "id": "msg_later"}
+    assistant: Final = _assistant_turn((first, answer, later), stream=False)
+    fields: Final = {**_replayed_fields(assistant), "commentary": "Edited note. "}
+    turn: Final = {**assistant, "provider_specific_fields": fields} if edited else assistant
+    expected: Final = "Edited note. Answer. " if edited else "First note. Answer. Later note."
+    assert RedisSemanticCache._get_prompt_from_kwargs(messages=[turn]) == expected
+    prompt: Final = OllamaConfig().transform_request("local-model", [turn], {}, {"text_completion": True}, {})
+    assert prompt["prompt"] == expected
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
