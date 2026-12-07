@@ -1270,6 +1270,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "supports_speech_metadata": {"type": "boolean"},
+            "supports_speech_expressiveness": {"type": "boolean"},
+            "supports_speech_phoneme_hints": {"type": "boolean"},
             "prompt_cache_min_tokens": {"type": "number"},
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
@@ -3674,7 +3676,9 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
                 False,
                 id="dropped-thinking-takes-the-edit",
             ),
-            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"),
+            pytest.param(
+                "claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"
+            ),
             pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
         ],
     )
@@ -6447,7 +6451,9 @@ class _RomeReaskingDeploymentV2(CustomLoggerV2):
     @on(Hook.post_deployment_success, reads={Field.response}, writes={Field.response})
     async def post_success(self, view: object, ctx: CallContext[object]) -> Patch | None:
         rome: Final = await _ReaskingDeploymentHook().async_post_call_success_deployment_hook(
-            {}, getattr(view, "response"), None  # noqa: B009  # the view's declared field
+            {},
+            getattr(view, "response"),
+            None,  # noqa: B009  # the view's declared field
         )
         return None if rome is None else Patch().set(Field.response, rome)
 
@@ -9517,7 +9523,11 @@ def test_register_model_over_a_builtin_row_bills_explicit_cache_hits(
         ),
         pytest.param({"max_tokens": 4096}, None, id="unpriced"),
         pytest.param(
-            {"input_cost_per_token": 1e-06, "output_cost_per_token": 5e-06, "cache_creation_input_token_cost": 1.25e-06},
+            {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 5e-06,
+                "cache_creation_input_token_cost": 1.25e-06,
+            },
             "cache_read_input_token_cost",
             id="cache-write-priced",
         ),
@@ -9594,7 +9604,9 @@ def test_router_deployment_with_custom_token_prices_on_a_builtin_model_with_a_ca
                     }
                 ]
             )
-        assert [record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()] == []
+        assert [
+            record.getMessage() for record in caplog.records if "register_model: model=" in record.getMessage()
+        ] == []
     finally:
         publish(litellm.model_cost)
 
@@ -10654,7 +10666,10 @@ def _wav_clip(seconds: int) -> dict[str, object]:
         wav.setsampwidth(2)
         wav.setframerate(8000)
         wav.writeframes(b"\x00\x00" * 8000 * seconds)
-    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"}}
+    return {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
 
 
 def test_trimming_shortens_an_older_turn_with_text_and_an_image_instead_of_dropping_it() -> None:
@@ -11002,7 +11017,9 @@ def test_validate_environment_takes_any_together_ai_key_name_for_bare_and_prefix
 def test_validate_environment_keeps_the_wandb_key_check_for_bare_ids_wandb_shares_with_together_ai(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    shared_bare_ids: Final = tuple(sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model)))
+    shared_bare_ids: Final = tuple(
+        sorted(model for model in litellm.wandb_models if not _resolves_to_a_provider(model))
+    )
     monkeypatch.setattr(
         litellm,
         "together_ai_models",
@@ -12292,7 +12309,8 @@ def test_check_valid_key_never_counts_a_global_fallback_answer_as_a_valid_key(
 
     with respx.mock(assert_all_called=False) as upstream:
         _ = upstream.post("https://api.openai.com/v1/chat/completions").respond(
-            401, json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}}
+            401,
+            json={"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
         )
         fallback_route: Final = upstream.post("https://api.anthropic.com/v1/messages").respond(
             200,

@@ -222,6 +222,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
+    supports_speech_expressiveness: ReadOnly[bool | None]
+    supports_speech_phoneme_hints: ReadOnly[bool | None]
     supports_native_streaming: bool | None
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
