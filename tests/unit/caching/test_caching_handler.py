@@ -2923,7 +2923,7 @@ def _forget_requested_dimensions(cache: Cache) -> None:
     """Rewrite every stored embedding the way a release that did not record the requested size stored it."""
     stored: Final = cache.cache.cache_dict
     for key, entry in tuple(stored.items()):
-        response = entry["response"]
+        response: Final = entry["response"]
         stored[key] = {
             **{name: value for name, value in entry.items() if name != "requested_dimensions"},
             "response": {name: value for name, value in response.items() if name != "requested_dimensions"}
