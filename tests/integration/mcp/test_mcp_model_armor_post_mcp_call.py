@@ -136,6 +136,7 @@ def _config(armor_url: str, root: Path) -> Path:
         .decode()
     )
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config.setdefault("litellm_settings", {})["personal_key_model_access_from_teams"] = True
     config["guardrails"] = [
         _guardrail(STRICT, armor_url, private_key, fail_on_error=True),
         _guardrail(FAIL_OPEN, armor_url, private_key, fail_on_error=False),
@@ -256,18 +257,28 @@ class Rig:
         )
 
     def respond_with_lookup(
-        self, record: str, marker: str, guardrails: tuple[str, ...], requested: tuple[str, ...] = ()
+        self,
+        record: str,
+        marker: str,
+        guardrails: tuple[str, ...] = (),
+        requested: tuple[str, ...] = (),
+        *,
+        key: str | None = None,
     ) -> tuple[str, str]:
         seen: Final[list[str]] = []
         with wire_server(_model_calling_lookup(self.alias, record, marker, seen)) as model_wire:
             model: Final = self.scenario.model(model="openai/responses/gpt-4o-mini", api_base=model_wire.url + "/v1")
-            key: Final = self.scenario.key(
-                object_permission={"mcp_servers": [self.server_id]},
-                **({"metadata": {"guardrails": list(guardrails)}} if guardrails else {}),
+            caller_key: Final = (
+                key
+                if key is not None
+                else self.scenario.key(
+                    object_permission={"mcp_servers": [self.server_id]},
+                    **({"metadata": {"guardrails": list(guardrails)}} if guardrails else {}),
+                )
             )
             response: Final = self.proxy.client.post(
                 "/v1/responses",
-                headers={"Authorization": f"Bearer {key}"},
+                headers={"Authorization": f"Bearer {caller_key}"},
                 json={
                     "model": model,
                     "input": "look up the record",
@@ -430,6 +441,19 @@ def test_a_default_off_guardrail_is_not_called_on_the_responses_api_for_a_key_th
 
     assert tool_output == f"{BLOCK_MARK} {marker}"
     assert rig.scans(marker) == []
+
+
+def test_responses_auto_mcp_runs_the_inherited_teams_post_guardrail(rig: Rig) -> None:
+    team: Final = rig.scenario.team(
+        object_permission={"mcp_servers": [rig.server_id]},
+        metadata={"guardrails": [STRICT]},
+    )
+    key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
+    marker: Final = "mark-" + uuid.uuid4().hex
+    _, tool_output = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key)
+
+    assert rig.scans(marker) == [(_sanitize_target(STRICT), f"account {SENSITIVE} {marker}")], tool_output
+    assert tool_output == f"account {REDACTED} {marker}"
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

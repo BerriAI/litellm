@@ -924,9 +924,11 @@ class LiteLLM_Proxy_MCP_Handler:
         from litellm._uuid import uuid
         from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
         from litellm.proxy.hooks.parallel_request_limiter_v3 import mark_parallel_slot_reused_by_tool_calls
+        from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
+        from litellm.proxy.mcp_server.operations import _run_post_mcp_call_guardrails
         from litellm.proxy.proxy_server import proxy_logging_obj
 
         mark_parallel_slot_reused_by_tool_calls()
@@ -1073,6 +1075,20 @@ class LiteLLM_Proxy_MCP_Handler:
                     litellm_logging_obj.model = f"MCP: {tool_name}"
                     litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
 
+                guardrail_auth: UserAPIKeyAuth | None = None
+                if typed_user_api_key_auth is not None and MCPRequestHandler.is_personal_key_inheriting_team_grants(
+                    typed_user_api_key_auth
+                ):
+                    execution_server = global_mcp_server_manager._resolve_mcp_server_for_tool_call(  # pyright: ignore[reportPrivateUsage]  # use the same server as call_tool
+                        server_name, sanitized_tool_name
+                    )
+                    guardrail_auth = await MCPRequestHandler.billing_auth_for_tool_call(
+                        typed_user_api_key_auth,
+                        sanitized_tool_name,
+                        scoped_server=execution_server,
+                        native_tool_name=sanitized_tool_name,
+                    )
+
                 result = await url_elicitation_as_error_result(
                     global_mcp_server_manager.call_tool(
                         server_name=server_name,
@@ -1086,6 +1102,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         proxy_logging_obj=proxy_logging_obj,
                         litellm_logging_obj=litellm_logging_obj,
                         guardrail_context=guardrail_context,
+                        guardrail_auth=guardrail_auth,
                         listed_tool=(
                             next((tool for tool in served_tools if tool.name == tool_name), None)
                             if served_tools is not None
@@ -1095,8 +1112,11 @@ class LiteLLM_Proxy_MCP_Handler:
                 )
 
                 if proxy_logging_obj:
-                    result = await proxy_logging_obj.post_mcp_call_hook(
-                        response=result,
+                    result = await _run_post_mcp_call_guardrails(
+                        result=result,  # pyright: ignore[reportArgumentType]  # preserve the existing Responses post hook input
+                        litellm_logging_obj=None,
+                        original_auth=typed_user_api_key_auth,
+                        guardrail_auth=guardrail_auth,
                         request_data={
                             **(
                                 litellm_logging_obj.model_call_details
@@ -1105,7 +1125,6 @@ class LiteLLM_Proxy_MCP_Handler:
                             ),
                             "metadata": logging_metadata,
                         },
-                        user_api_key_dict=typed_user_api_key_auth,
                     )
 
                 if litellm_logging_obj:
