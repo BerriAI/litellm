@@ -659,6 +659,7 @@ class CustomStreamWrapper:
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
         self._openai_handler_receives_chunk_objects = False
         self._failure_logging: asyncio.Task[None] | None = None
+        self._failure_logged_to_every_callback: bool = False
         self._closed = False
         self._stream_created_time: float = time.time()
 
@@ -3238,6 +3239,7 @@ class CustomStreamWrapper:
             else:
                 self._record_partial_usage_for_failure()
         finally:
+            self._failure_logged_to_every_callback = self.logging_obj.should_run_logging(event_type="async_failure")
             self._failure_logging = asyncio.create_task(
                 self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
             )
@@ -3245,6 +3247,10 @@ class CustomStreamWrapper:
     @property
     def has_dispatched_failure_logging(self) -> bool:
         return self._failure_logging is not None
+
+    @property
+    def failure_logged_to_every_callback(self) -> bool:
+        return self._failure_logging is not None and self._failure_logged_to_every_callback
 
     async def wait_for_failure_logging(self, timeout: float | None) -> None:
         """Let this stream's failure log read its own deployment before a fallback reuses the logging object."""

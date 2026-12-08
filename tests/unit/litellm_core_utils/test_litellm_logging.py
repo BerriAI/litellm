@@ -13523,7 +13523,7 @@ def test_sync_success_handler_logs_a_stream_under_the_id_the_client_saw(
     logging_obj.client_facing_response_id = client_facing_response_id
     if continued_response_id is not None:
         logging_obj.record_continued_partial(
-            Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2), 0.0, continued_response_id
+            Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2), 0.0, 0.0, continued_response_id
         )
     now: Final = datetime.datetime.now()
 

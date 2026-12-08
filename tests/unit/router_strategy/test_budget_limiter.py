@@ -6,7 +6,8 @@ anthropic_messages, embedding and rerank surfaces leave it unset, which used to 
 the callback raise before any spend was recorded, so those budgets never moved.
 """
 
-from collections.abc import Mapping
+import json
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -251,7 +252,9 @@ async def test_a_continuation_counts_the_cut_streams_billed_partial_once(disable
     cut_stream.record_partial_usage_for_failure(*_EARLIER_ATTEMPT)
     await cut_stream.async_failure_handler(Exception("overloaded"), "", now, now)
     after_failure: Final = await _provider_spend(limiter)
-    continuation.record_continued_partial(*_EARLIER_ATTEMPT, response_id="chatcmpl-cut-stream")
+    continuation.record_continued_partial(
+        *_EARLIER_ATTEMPT, failure_logged_cost=_EARLIER_ATTEMPT[1], response_id="chatcmpl-cut-stream"
+    )
     await continuation.async_success_handler(_SERVED, now, now)
 
     assert after_failure == pytest.approx(_EARLIER_ATTEMPT[1])
@@ -843,7 +846,7 @@ _BILLED_REFUSAL: Final = {
 }
 
 
-class _ServedImageCost(CustomLogger):
+class _ServedCost(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.cost: float | None = None
@@ -863,7 +866,7 @@ def _upstream_answer(answer: Mapping[str, object], request: httpx.Request) -> ht
 
 async def _billed_image_request(
     router: Router,
-    served: _ServedImageCost,
+    served: _ServedCost,
     call_id: str,
     answers: tuple[Mapping[str, object], ...],
     request_fields: Mapping[str, object] = MappingProxyType({}),
@@ -889,7 +892,7 @@ async def _billed_image_request(
     return served.cost
 
 
-def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _ServedImageCost, RouterBudgetLimiting]:
+def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _ServedCost, RouterBudgetLimiting]:
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     groups: Final = _IMAGE_GROUPS[:deployments]
@@ -909,7 +912,7 @@ def _budgeted_image_router(monkeypatch, deployments: int = 2) -> tuple[Router, _
         num_retries=0,
         provider_budget_config={"gemini": {"budget_limit": 100, "time_period": "1d"}},
     )
-    served: Final = _ServedImageCost()
+    served: Final = _ServedCost()
     litellm.logging_callback_manager.add_litellm_callback(served)
     limiter: Final = router.get_router_deployment_budget_limiter()
     assert limiter is not None
@@ -951,6 +954,109 @@ async def test_each_refusal_before_a_served_fallback_counts_once_toward_router_b
     assert await limiter._get_current_provider_spend("gemini") == pytest.approx(
         served_alone + after_one_refusal + after_two_refusals
     )
+
+
+def _chat_chunk(content: str, finish_reason: str | None = None) -> str:
+    chunk: Final = {
+        "id": "chatcmpl-cut",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "gpt-4o-mini",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+class _StreamCutAfterContent(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield "".join(_chat_chunk(word) for word in ("Once ", "upon ", "a ")).encode()
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+def _cut_stream() -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StreamCutAfterContent())
+
+
+def _overloaded() -> httpx.Response:
+    return httpx.Response(500, json={"error": {"message": "overloaded", "type": "server_error"}})
+
+
+def _continued_answer(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text=_chat_chunk("time.") + _chat_chunk("", "stop") + "data: [DONE]\n\n",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary_answers",
+    ((_cut_stream,), (_overloaded, _cut_stream)),
+    ids=("cut-on-the-first-attempt", "cut-on-the-retry-after-a-failure"),
+)
+async def test_a_continuation_counts_the_cut_partial_toward_router_budgets_once(
+    disable_budget_sync, monkeypatch, primary_answers
+):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-key",
+                    "api_base": "https://primary.invalid/v1",
+                },
+            },
+            {
+                "model_name": "prefill",
+                "litellm_params": {
+                    "model": "deepseek/deepseek-v4-flash",
+                    "api_key": "test-key",
+                    "api_base": "https://prefill.invalid/v1",
+                },
+            },
+        ],
+        fallbacks=[{"primary": ["prefill"]}],
+        num_retries=1,
+        retry_after=0,
+        enable_mid_stream_fallback_continuation=True,
+        provider_budget_config={
+            "openai": {"budget_limit": 100, "time_period": "1d"},
+            "deepseek": {"budget_limit": 100, "time_period": "1d"},
+        },
+    )
+    served: Final = _ServedCost()
+    litellm.logging_callback_manager.add_litellm_callback(served)
+    limiter: Final = router.get_router_deployment_budget_limiter()
+    assert limiter is not None
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        messages=[{"role": "user", "content": "Tell me a story"}],
+        stream=True,
+        litellm_call_id="continued-after-cut",
+    )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post("https://primary.invalid/v1/chat/completions").mock(
+            side_effect=[answer() for answer in primary_answers]
+        )
+        upstream.post("https://prefill.invalid/v1/chat/completions").mock(side_effect=_continued_answer)
+        response: Final = await router.acompletion(**request, litellm_logging_obj=logging_obj)
+        text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in response])
+        await asyncio.wait_for(served.logged.wait(), 10)
+
+    counted: Final = await limiter._get_current_provider_spend("openai") + await limiter._get_current_provider_spend(
+        "deepseek"
+    )
+    assert text == "Once upon a time."
+    assert served.cost is not None and served.cost > 0
+    assert counted == pytest.approx(served.cost)
 
 
 @pytest.mark.asyncio

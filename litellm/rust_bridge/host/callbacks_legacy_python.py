@@ -677,6 +677,8 @@ def stream_success(
             stream_context=None,
         )
         return
+    if logger.refusal_closes_stream:
+        logger.record_refused_stream_relayed(chunks)
     if first_chunk is not None:
         logger.completion_start_time = first_chunk
         logger.model_call_details["completion_start_time"] = first_chunk

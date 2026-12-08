@@ -945,6 +945,7 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     details: Final = cut_logging.model_call_details
     inherited_usage: Final = details.get("continued_partial_usage")
     inherited_cost: Final = details.get("continued_partial_cost")
+    inherited_failure_logged_cost: Final = details.get("continued_partial_failure_logged_cost")
     inherited_id: Final = details.get("continued_response_id")
     priced_partial: Final = partial_response.model_copy(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # a ModelResponse
         update={"model": cut_stream.model} if cut_stream.model else {}  # pyright: ignore[reportUnknownMemberType]  # untyped attribute
@@ -952,12 +953,14 @@ def _price_cut_partial(cut_stream: CustomStreamWrapper, partial_response: object
     priced_partial._hidden_params = without(  # pyright: ignore[reportUnknownMemberType]  # no public accessor
         get_hidden_params_dict(partial_response), "response_cost"
     )
+    cut_cost: Final = cut_logging.response_cost_calculator(result=priced_partial) or 0.0  # pyright: ignore[reportUnknownArgumentType]  # a ModelResponse
     return ContinuedPartial(
         usage=BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[partial_usage, inherited_usage] if isinstance(inherited_usage, Usage) else [partial_usage]
         ),
-        response_cost=(cut_logging.response_cost_calculator(result=priced_partial) or 0.0)  # pyright: ignore[reportUnknownArgumentType]  # a ModelResponse
-        + (inherited_cost if isinstance(inherited_cost, float) else 0.0),
+        response_cost=cut_cost + (inherited_cost if isinstance(inherited_cost, float) else 0.0),
+        failure_logged_cost=(cut_cost if cut_stream.failure_logged_to_every_callback else 0.0)
+        + (inherited_failure_logged_cost if isinstance(inherited_failure_logged_cost, float) else 0.0),
         response_id=inherited_id if isinstance(inherited_id, str) else str(getattr(partial_response, "id", "")),
     )
 
@@ -972,6 +975,7 @@ def _carry_partial_spend_to_fallback(fallback_response: object, cut_partial: "Co
     fallback_logging.record_continued_partial(
         usage=cut_partial.usage,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # a Usage
         response_cost=cut_partial.response_cost,
+        failure_logged_cost=cut_partial.failure_logged_cost,
         response_id=cut_partial.response_id,
     )
 

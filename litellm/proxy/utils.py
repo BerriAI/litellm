@@ -5821,6 +5821,7 @@ class ProxyLogging:
                     original_exception=e,
                     user_api_key_dict=user_api_key_dict,
                 ),
+                billing_closes_provider_stream=read_tap is not None and unlogged_billing is not None,
             )
             raise
 
@@ -6226,7 +6227,7 @@ class ProxyLogging:
                 pass
             case _:
                 return False
-        logging_obj.refuse_stream_success()
+        logging_obj.refuse_stream_success(closes_stream=True)
         logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
         logging_obj._deferred_stream_complete_args = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
         return True
@@ -6237,24 +6238,40 @@ class ProxyLogging:
         served_chunks: Sequence[object],
         unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
         fail_request: Callable[[], Awaitable[HTTPException | None]],
+        *,
+        billing_closes_provider_stream: bool,
     ) -> None:
         """Record what a refused stream served and bill what the provider sent that no parked response accounts for.
-        A client disconnect meanwhile leaves no caller to log the refusal, so its failure log runs detached once the
-        billing ends. A billing failure is logged and never replaces the refusal."""
+        Billing that closes the provider stream can wait for the provider to finish sending, so it and a client
+        disconnect meanwhile leave the refusal's failure log to run detached once the billing ends, and the client
+        hears the refusal right away. A billing failure is logged and never replaces the refusal."""
         billing: Final = asyncio.ensure_future(
             ProxyLogging._record_refused_stream(request_data, served_chunks, unlogged_billing)
         )
+        if billing_closes_provider_stream and ProxyLogging._report_refused_stream_after_billing(
+            request_data, billing, fail_request
+        ):
+            return
         try:
             await asyncio.wait((billing,))
         except asyncio.CancelledError:
-            logging_obj: Final = request_data.get("litellm_logging_obj")
-            if not isinstance(logging_obj, Logging) or not logging_obj.claim_stream_failure_report():
-                raise
-            ProxyLogging._detach_failure_report(
-                asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_disconnect(billing, fail_request))
-            )
+            ProxyLogging._report_refused_stream_after_billing(request_data, billing, fail_request)
             raise
         ProxyLogging._warn_if_billing_failed(billing)
+
+    @staticmethod
+    def _report_refused_stream_after_billing(
+        request_data: Mapping[str, object],
+        billing: "asyncio.Future[None]",
+        fail_request: Callable[[], Awaitable[HTTPException | None]],
+    ) -> bool:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(logging_obj, Logging) or not logging_obj.claim_stream_failure_report():
+            return False
+        ProxyLogging._detach_failure_report(
+            asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_billing(billing, fail_request))
+        )
+        return True
 
     @staticmethod
     async def _record_refused_stream(
@@ -6304,13 +6321,15 @@ class ProxyLogging:
         pricing_request: Final[Mapping[str, object]] = (
             {"speed": request_data["speed"]} if "speed" in request_data else {}
         )
-        read_text: Final = b"".join(read_tap.read).decode("utf-8", errors="replace")
+        read_text: Final = b"".join(logging_obj.refused_stream_relayed or read_tap.read).decode(
+            "utf-8", errors="replace"
+        )
         await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
             litellm_logging_obj=logging_obj, request_body=pricing_request, all_chunks=(read_text,) if read_text else ()
         )
 
     @staticmethod
-    async def _fail_refused_stream_after_disconnect(
+    async def _fail_refused_stream_after_billing(
         billing: "asyncio.Future[None]", fail_request: Callable[[], Awaitable[HTTPException | None]]
     ) -> HTTPException | None:
         await asyncio.wait((billing,))

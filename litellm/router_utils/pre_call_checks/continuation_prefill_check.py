@@ -212,6 +212,7 @@ def _drop_leading_text(chunks: tuple[ModelResponseStream, ...], count: int) -> t
 class ContinuedPartial:
     usage: Usage
     response_cost: float
+    failure_logged_cost: float
     response_id: str
 
 

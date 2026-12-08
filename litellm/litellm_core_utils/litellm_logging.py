@@ -1394,6 +1394,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
+        self._refusal_closes_stream: bool = False
+        self._refused_stream_relayed: tuple[bytes, ...] = ()
         self._stream_success_claimed: bool = False
         self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
@@ -3677,15 +3679,19 @@ class Logging(LiteLLMLoggingBaseClass):
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True
 
-    def record_continued_partial(self, usage: Usage, response_cost: float, response_id: str) -> None:
+    def record_continued_partial(
+        self, usage: Usage, response_cost: float, failure_logged_cost: float, response_id: str
+    ) -> None:
         """Bill what a cut stream already consumed on this continuation's success log, under the id the caller saw."""
         self.model_call_details["continued_partial_usage"] = usage
         self.model_call_details["continued_partial_cost"] = response_cost
+        self.model_call_details["continued_partial_failure_logged_cost"] = failure_logged_cost
         self.model_call_details["continued_response_id"] = response_id
 
     def _add_continued_partial_spend(self, response: object) -> Usage | None:
         partial_usage: Final = self.model_call_details.get("continued_partial_usage")
         partial_cost: Final = self.model_call_details.get("continued_partial_cost")
+        partial_failure_logged_cost: Final = self.model_call_details.get("continued_partial_failure_logged_cost")
         own_usage: Final = (
             _image_usage(response.usage) if isinstance(response, ImageResponse) else getattr(response, "usage", None)
         )
@@ -3697,7 +3703,9 @@ class Logging(LiteLLMLoggingBaseClass):
         if not isinstance(own_cost, (int, float)):
             return combined_usage
         self.model_call_details["response_cost"] = own_cost + partial_cost
-        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
+        self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
+            partial_failure_logged_cost if isinstance(partial_failure_logged_cost, float) else 0.0
+        )
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
                 total_cost=own_cost + partial_cost,
@@ -3762,14 +3770,27 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed = True
         return True
 
-    def refuse_stream_success(self) -> None:
+    def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
-        stream bills later, at teardown, is dropped."""
+        stream bills later, at teardown, is dropped. A refusal that ``closes_stream`` closes the provider stream itself
+        and bills what the close relays."""
         self._stream_success_refused = True
+        self._refusal_closes_stream = closes_stream
 
     @property
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
+
+    @property
+    def refusal_closes_stream(self) -> bool:
+        return self._refusal_closes_stream
+
+    def record_refused_stream_relayed(self, chunks: Sequence[bytes]) -> None:
+        self._refused_stream_relayed = tuple(chunks)
+
+    @property
+    def refused_stream_relayed(self) -> tuple[bytes, ...]:
+        return self._refused_stream_relayed
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):

@@ -839,7 +839,9 @@ async def _settle_detached_stream(
 async def _close_stream_and_settle_cache_estimate(
     response: object, logging_obj: LiteLLMLoggingObj | None, completed: bool
 ) -> None:
-    if has_attributes(response, _ClosesAsync, "aclose"):
+    if has_attributes(response, _ClosesAsync, "aclose") and not (
+        logging_obj is not None and logging_obj.refusal_closes_stream
+    ):
         try:
             await response.aclose()
         except BaseException as e:  # noqa: BLE001
