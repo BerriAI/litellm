@@ -1627,24 +1627,29 @@ def _tripo_rate_limit_with_caller_headers(
     )
 
 
+def _access_model_field(access_model: str | None) -> Mapping[str, str]:
+    return {} if access_model is None else {"model": access_model}
+
+
 def _with_access_model(body: Mapping[str, object], access_model: str | None) -> Mapping[str, object]:
-    return body if access_model is None else {**body, "model": access_model}
+    return {**body, **_access_model_field(access_model)}
 
 
 async def _pre_call_hooked_body(
     proxy_logging_obj: "ProxyLogging",
     request: Request,
-    body: Mapping[str, object],
+    body: dict[str, object],  # mutable-ok: pre-call hooks write into the dict the failure callbacks read
     client_body: Mapping[str, object],
     access_model: str | None,
     user_api_key_dict: UserAPIKeyAuth,
     endpoint_type: EndpointType,
     llm_router: litellm.Router | None,
 ) -> Mapping[str, object]:
+    body.update(_access_model_field(access_model))
     hooked: Final = TypeAdapter(Mapping[str, object]).validate_python(
         await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
-            data=dict(_with_access_model(body, access_model)),
+            data=body,
             call_type="pass_through_endpoint",
             endpoint_type=endpoint_type,
         )
@@ -1953,7 +1958,7 @@ async def pass_through_request(
             await _pre_call_hooked_body(
                 proxy_logging_obj,
                 request,
-                cast(Mapping[str, object], _parsed_body),  # cast-ok: the guarded JSON body
+                cast(dict[str, object], _parsed_body),  # cast-ok: the guarded JSON body
                 client_body.body,
                 access_model,
                 user_api_key_dict,

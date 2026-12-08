@@ -2078,6 +2078,39 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("access_model", [None, "tripo-global"])
+async def test_pass_through_request_failure_callbacks_see_what_a_rejecting_pre_call_hook_wrote(
+    access_model: str | None,
+) -> None:
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    def reject(**kwargs: object) -> None:
+        data: Final = kwargs["data"]
+        assert isinstance(data, dict)
+        data["written_by_hook"] = data.get("model")
+        raise RuntimeError("blocked by a pre-call hook")
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=reject)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        with pytest.raises(ProxyException):
+            await pass_through_request(
+                request=mock_request,
+                target="http://test.com",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(),
+                custom_body={"model": "v3.0-20250812", "prompt": "a chair"},
+                access_model=access_model,
+            )
+
+    failure_data: Final = mock_proxy_logging.post_call_failure_hook.call_args.kwargs["request_data"]
+    assert failure_data["written_by_hook"] == (access_model or "v3.0-20250812")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("currency", ["EUR", "USD"])
 async def test_pass_through_request_rejects_pricing_currency_before_any_hook_or_upstream(currency: str) -> None:
     mock_request: Final = MagicMock(spec=Request)
