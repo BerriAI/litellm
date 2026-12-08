@@ -4389,6 +4389,7 @@ async def test_bridged_messages_stream_keeps_its_failure_row_when_the_client_dis
     await _eventually(lambda: len(spend_rows.rows) == 2)
 
     assert [(status, cost > 0) for status, _, _, cost in spend_rows.rows] == [("success", True), ("failure", False)]
+    assert spend_rows.failure_errors == [("400", "HTTPException")]
 
 
 async def _bridged_stream_refused_after(
