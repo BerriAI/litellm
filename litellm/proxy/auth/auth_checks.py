@@ -846,6 +846,7 @@ async def _run_project_checks(
     skip_budget_checks: bool,
     valid_token: UserAPIKeyAuth | None,
     proxy_logging_obj: ProxyLogging,
+    team_object: LiteLLM_TeamTable | None = None,
 ) -> None:
     """
     Run all project-level checks: blocked, model access, budget, soft budget.
@@ -862,11 +863,12 @@ async def _run_project_checks(
 
     # 2.2 If project can call model
     if _model and len(project_object.models) > 0:
-        can_project_access_model(
+        await can_project_access_model(
             model=_model,
             project_object=project_object,
             llm_router=llm_router,
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+            team_object=team_object,
         )
 
     if not skip_budget_checks:
@@ -1678,6 +1680,7 @@ async def common_checks(
             skip_budget_checks=skip_all_budget_checks,
             valid_token=valid_token,
             proxy_logging_obj=proxy_logging_obj,
+            team_object=team_object,
         )
 
     # 2.3 Which model access groups authorized this request
@@ -5918,11 +5921,12 @@ async def _can_key_call_resolved_model(
             proxy_logging_obj=proxy_logging_obj,
         )
         if project_object is not None and len(project_object.models) > 0:
-            can_project_access_model(
+            await can_project_access_model(
                 model=model,
                 project_object=project_object,
                 llm_router=llm_router,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                team_object=team_object if team_object_from_lookup else None,
             )
 
     if valid_token.end_user_id is not None and prisma_client is not None:
@@ -6108,22 +6112,51 @@ async def key_access_group_grants_model(
 _key_access_group_grants_model: Final = key_access_group_grants_model
 
 
-def can_project_access_model(
+async def can_project_access_model(
     model: str | list[str],
     project_object: LiteLLM_ProjectTable,
     llm_router: RegistryReader | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    *,
+    team_object: LiteLLM_TeamTable | None = None,
 ) -> Literal[True]:
     """
     Returns True if the project can access a specific model.
 
     Raises ProxyException if access is denied.
     """
+    if project_object.team_id is not None and SpecialModelNames.all_team_models.value in project_object.models:
+        from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+        parent: Final = (
+            team_object
+            if team_object is not None
+            and not isinstance(team_object, LiteLLM_TeamRebuiltFromToken)
+            and team_object.team_id == project_object.team_id
+            else await get_team_object(
+                team_id=project_object.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+            )
+        )
+        if parent.models and SpecialModelNames.all_proxy_models.value not in parent.models:
+            group_models: Final = await get_models_from_access_groups(
+                parent.access_group_ids or (), prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+            )
+            resolved_models: Final = [
+                grant for grant in (*parent.models, *group_models) if grant != SpecialModelNames.all_team_models.value
+            ]
+            return can_object_call_model(
+                model=model,
+                llm_router=llm_router,
+                models=resolved_models or [SpecialModelNames.no_default_models.value],
+                team_id=project_object.team_id,
+                key_model_aliases=key_model_aliases,
+                object_type="project",
+            )
     return can_object_call_model(
         model=model,
         llm_router=llm_router,
-        models=project_object.models if project_object else [],
-        team_id=project_object.team_id if project_object else None,
+        models=project_object.models,
+        team_id=project_object.team_id,
         key_model_aliases=key_model_aliases,
         object_type="project",
     )

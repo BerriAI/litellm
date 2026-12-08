@@ -1276,6 +1276,44 @@ def test_project_key_uses_inherited_team_models(
                 assert candidate.status_code == status, candidate.text
 
 
+@pytest.mark.parametrize("team_models", [["no-default-models"], [], ["all-proxy-models"]])
+def test_project_inheritance_does_not_expand_team_scope(gateway: Gateway, team_models: list[str]) -> None:
+    with gateway.scenario() as scenario:
+        allowed: Final = scenario.model()
+        outside: Final = scenario.model()
+        team: Final = scenario.team(models=list(team_models))
+        project: Final = scenario.project(team, models=["all-team-models"])
+        key: Final = scenario.key(team_id=team, project_id=project)
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": allowed, "access_model_names": [allowed], "assigned_team_ids": [team]},
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        own_group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": outside,
+                "access_model_names": [outside],
+                "assigned_key_ids": [sha256(key.encode()).hexdigest()],
+            },
+        )
+        assert own_group.status_code == 201, own_group.text
+        own_group_id: Final = string_value(JSON_OBJECT.validate_json(own_group.content)["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{own_group_id}")
+        assert gateway.chat(allowed, key=key)["model"] == allowed
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": outside, "messages": [{"role": "user", "content": "control"}]},
+            key=key,
+        )
+        assert response.status_code == (403 if team_models == ["no-default-models"] else 200), response.text
+
+
 def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()

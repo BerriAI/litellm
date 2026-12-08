@@ -1054,11 +1054,12 @@ async def _is_fallback_model_authorized(
                 object_type="team",
             )
         if project_object is not None and len(project_object.models) > 0:
-            can_project_access_model(
+            await can_project_access_model(
                 model=model,
                 project_object=project_object,
                 llm_router=llm_router,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                team_object=team_object,
             )
     except ProxyException:
         return False
