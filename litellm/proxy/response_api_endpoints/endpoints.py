@@ -37,6 +37,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -2329,13 +2330,7 @@ _UNTRUSTED_TURN_FIELDS: Final = frozenset(
     (*_UNTRUSTED_ROOT_CONTROL_FIELDS, "standard_callback_dynamic_params", "litellm_params")
 )
 _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
-    "agent_id",
-    "actor_agent_id",
-    "target_agent_id",
-    "billing_agent_id",
-    "agent_execution_mode",
-    "verified_human_user_id",
-    "agent_actor_chain",
+    *AGENT_ATTRIBUTION_METADATA_KEYS,
     "session_id",
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
