@@ -1536,6 +1536,37 @@ def test_key_generate_rejects_foreign_inherited_project_before_model_validation(
             ) in string_value(error["message"])
 
 
+def test_key_update_requires_destination_team_membership_before_inherited_project_validation(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        granted: Final = scenario.model()
+        outside: Final = scenario.model()
+        source: Final = scenario.team()
+        admin: Final = scenario.member(source, role="admin")
+        destination: Final = scenario.team(models=["no-default-models"])
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {"access_group_name": granted, "access_model_names": [granted], "assigned_team_ids": [destination]},
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        project: Final = scenario.project(destination, models=["all-team-models"])
+        key: Final = scenario.key(team_id=source, user_id=admin)
+        before: Final = _key_rows(key)
+        expected: Final = f"User={admin} is not a member of the team={destination}. Check team members via `/team/info`."
+        for model in (granted, outside):
+            response: Final = gateway.request(
+                "POST",
+                "/key/update",
+                {"key": key, "team_id": destination, "project_id": project, "models": [model]},
+                key=key,
+            )
+            assert response.status_code == 403, f"Expected destination membership denial, got {response.status_code}"
+            assert object_value(JSON_OBJECT.validate_json(response.content)["error"])["message"] == expected
+        assert _key_rows(key) == before
+
+
 def test_key_generate_rejects_missing_team_for_owned_project(ownership_gateway: Gateway) -> None:
     with ownership_gateway.scenario() as scenario:
         model: Final = scenario.model()

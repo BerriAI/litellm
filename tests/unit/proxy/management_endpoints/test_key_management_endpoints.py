@@ -65,6 +65,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     _check_org_key_limits,
     _check_project_key_limits,
     _check_team_key_limits,
+    _authorize_key_team_change,
     _common_key_generation_helper,
     _effective_key_after_update,
     _effective_key_for_generate,
@@ -85,6 +86,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     _transform_verification_tokens_to_deleted_records,
     _update_key_row_assigning_project,
     _validate_end_user_budget_id_change,
+    _validate_key_team_change_limits,
     _validate_max_budget,
     _validate_reset_spend_value,
     _validate_update_key_data,
@@ -111,7 +113,6 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     reset_key_spend_fn,
     update_key_fn,
     validate_key_list_check,
-    validate_key_team_change,
 )
 from litellm.proxy.proxy_server import app, budget_windows_absent_cache_key
 from litellm.redis.stores.auth_cache import AuthObject
@@ -3840,9 +3841,9 @@ async def test_block_and_unblock_write_no_audit_row_when_the_key_update_fails(mo
 
 
 @pytest.mark.asyncio
-async def test_validate_key_team_change_with_member_permissions():
+async def test_authorize_key_team_change_with_member_permissions():
     """
-    Test validate_key_team_change function with team member permissions.
+    Test destination-team authorization with team member permissions.
 
     This test covers the new logic that allows team members with specific
     permissions to update keys, not just team admins.
@@ -3867,8 +3868,6 @@ async def test_validate_key_team_change_with_member_permissions():
     mock_change_initiator = MagicMock()
     mock_change_initiator.user_id = "test-user-123"
 
-    mock_router = MagicMock()
-
     # Mock the member object returned by _get_user_in_team
     mock_member_object = MagicMock()
 
@@ -3886,11 +3885,10 @@ async def test_validate_key_team_change_with_member_permissions():
                 mock_has_perms.return_value = True
 
                 # This should not raise an exception due to member permissions
-                await validate_key_team_change(
+                await _authorize_key_team_change(
                     key=mock_key,
                     team=mock_team,
                     change_initiated_by=mock_change_initiator,
-                    llm_router=mock_router,
                 )
 
                 # Verify the permission check was called with correct parameters
@@ -3902,9 +3900,9 @@ async def test_validate_key_team_change_with_member_permissions():
 
 
 @pytest.mark.asyncio
-async def test_validate_key_team_change_skips_all_team_models_sentinel():
+async def test_validate_key_team_change_limits_skips_all_team_models_sentinel():
     """
-    Test that validate_key_team_change skips the 'all-team-models' sentinel
+    Test that team change limit validation skips the 'all-team-models' sentinel
     value when checking if the target team can access the key's models.
 
     Keys with models=["all-team-models"] mean "use whatever models the team
@@ -3925,31 +3923,21 @@ async def test_validate_key_team_change_skips_all_team_models_sentinel():
     mock_team.tpm_limit = None
     mock_team.rpm_limit = None
 
-    mock_change_initiator = MagicMock()
-    mock_change_initiator.user_id = "test-user-123"
-    mock_change_initiator.user_role = LitellmUserRoles.PROXY_ADMIN.value
-
     mock_router = MagicMock()
 
     with patch(
         "litellm.proxy.management_endpoints.key_management_endpoints.can_team_access_model",
         new_callable=AsyncMock,
     ) as mock_can_access:
-        with patch(
-            "litellm.proxy.management_endpoints.key_management_endpoints._get_user_in_team"
-        ) as mock_get_user:
-            mock_get_user.return_value = MagicMock()
+        await _validate_key_team_change_limits(
+            key=mock_key,
+            team=mock_team,
+            llm_router=mock_router,
+        )
 
-            await validate_key_team_change(
-                key=mock_key,
-                team=mock_team,
-                change_initiated_by=mock_change_initiator,
-                llm_router=mock_router,
-            )
-
-            # can_team_access_model should NOT have been called since
-            # "all-team-models" is a sentinel that should be skipped
-            mock_can_access.assert_not_called()
+        # can_team_access_model should NOT have been called since
+        # "all-team-models" is a sentinel that should be skipped
+        mock_can_access.assert_not_called()
 
 
 def test_key_rotation_fields_helper():

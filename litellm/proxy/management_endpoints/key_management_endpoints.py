@@ -4396,6 +4396,21 @@ async def _validate_update_key_data(
             user_api_key_cache=user_api_key_cache,
             route=("/key/update (max_budget/spend)" if _is_budget_change else "/key/update"),
         )
+    team_changed: Final = is_different_team(data=data, existing_key_row=existing_key_row)
+    _team_id_to_check: Final = data.team_id or existing_key_row.team_id
+    destination_team: Final = (
+        await get_team_object(
+            team_id=_team_id_to_check,
+            prisma_client=checked_prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            check_db_only=True,
+        )
+        if team_changed and _team_id_to_check is not None
+        else None
+    )
+    if destination_team is not None:
+        await _authorize_key_team_change(existing_key_row, destination_team, user_api_key_dict)
+
     await _validate_project_assignment(
         data=data,
         existing_key_row=existing_key_row,
@@ -4415,30 +4430,27 @@ async def _validate_update_key_data(
         license_first=True,
     )
 
-    # Check team limits if key has a team_id (from request or existing key)
-    team_obj: LiteLLM_TeamTableCachedObj | None = None
-    _team_id_to_check: Final = data.team_id or getattr(existing_key_row, "team_id", None)
-    if _team_id_to_check is not None:
-        team_obj = await get_team_object(
+    team_obj: Final = (
+        await get_team_object(
             team_id=_team_id_to_check,
             prisma_client=checked_prisma_client,
             user_api_key_cache=user_api_key_cache,
             check_db_only=True,
         )
-
-        # Validate team exists when non-admin sets a new team_id (LIT-1884)
-        if team_obj is None and data.team_id is not None and not _is_proxy_admin:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Team not found for team_id={data.team_id}. Non-admin users cannot set keys to non-existent teams.",
-            )
-
-        if team_obj is not None:
-            await _check_team_key_limits(
-                team_table=team_obj,
-                data=data,
-                prisma_client=checked_prisma_client,
-            )
+        if not team_changed and _team_id_to_check is not None
+        else destination_team
+    )
+    if team_obj is None and data.team_id is not None and not _is_proxy_admin:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Team not found for team_id={data.team_id}. Non-admin users cannot set keys to non-existent teams.",
+        )
+    if team_obj is not None:
+        await _check_team_key_limits(
+            team_table=team_obj,
+            data=data,
+            prisma_client=checked_prisma_client,
+        )
 
     TeamMemberPermissionChecks.enforce_member_can_assign_access_groups(
         user_api_key_dict=user_api_key_dict,
@@ -4500,7 +4512,7 @@ async def _validate_update_key_data(
         )
 
     # if team change - check if this is possible
-    if is_different_team(data=data, existing_key_row=existing_key_row):
+    if team_changed:
         if llm_router is None:
             raise HTTPException(
                 status_code=400,
@@ -4513,10 +4525,9 @@ async def _validate_update_key_data(
                 status_code=500,
                 detail={"error": "Team object not found for team change validation"},
             )
-        await validate_key_team_change(
+        await _validate_key_team_change_limits(
             key=existing_key_row,
             team=team_obj,
-            change_initiated_by=user_api_key_dict,
             llm_router=llm_router,
         )
 
@@ -5476,20 +5487,11 @@ async def bulk_update_team_keys(
     )
 
 
-async def validate_key_team_change(
+async def _validate_key_team_change_limits(
     key: LiteLLM_VerificationToken,
     team: LiteLLM_TeamTable,
-    change_initiated_by: UserAPIKeyAuth,
     llm_router: Router,
-):
-    """
-    Validate that a key can be moved to a new team.
-
-    - The team must have access to the key's models
-    - The key's user_id must be a member of the team
-    - The key's tpm/rpm limit must be less than the team's tpm/rpm limit
-    - The person initiating the change must be either Proxy Admin or Team Admin
-    """
+) -> None:
     # Check if the team has access to the key's models
     if len(key.models) > 0:
         for model in key.models:
@@ -5516,10 +5518,14 @@ async def validate_key_team_change(
                 detail=f"Key={key.token} has a rpm_limit={key.rpm_limit} which is greater than the team's rpm_limit={team.rpm_limit}.",
             )
 
-    team_table: Final = cast(LiteLLM_TeamTableCachedObj, team)
 
+async def _authorize_key_team_change(
+    key: LiteLLM_VerificationToken,
+    team: LiteLLM_TeamTableCachedObj,
+    change_initiated_by: UserAPIKeyAuth,
+) -> None:
     # Check if the key's user_id is a member of the team
-    member_object: Final = _get_user_in_team(team_table=team_table, user_id=key.user_id)
+    member_object: Final = _get_user_in_team(team_table=team, user_id=key.user_id)
     if key.user_id is not None:
         if not member_object:
             raise HTTPException(
@@ -5531,7 +5537,7 @@ async def validate_key_team_change(
     initiator_is_admin: Final = await get_team_access().allows(change_initiated_by, team, TEAM_ADMIN_ONLY)
     if initiator_is_admin or TeamMemberPermissionChecks.does_team_member_have_permissions_for_endpoint(
         team_member_role=None if member_object is None else member_object.role,
-        team_table=team_table,
+        team_table=team,
         route=KeyManagementRoutes.KEY_UPDATE.value,
     ):
         return
