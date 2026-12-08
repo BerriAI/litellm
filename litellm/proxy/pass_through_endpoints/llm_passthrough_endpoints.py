@@ -4709,7 +4709,7 @@ async def _soniox_default_group(
 
 
 async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
-    from litellm.proxy.proxy_server import llm_router
+    from litellm.proxy.proxy_server import current_general_settings, llm_router
 
     requested: Final = websocket.query_params.get("model") or ""
     if not _soniox_is_single_model_group(requested):
@@ -4724,10 +4724,12 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
         )
     names: Final = frozenset(name for name, _ in candidates)
     only_group: Final = next(iter(names)) if len(names) == 1 else ""
+    configured_key_header: Final = current_general_settings().get("litellm_key_header_name")
     auth, model_group = await user_api_key_auth_websocket_with_model(
         websocket,
         requested or only_group,
         fixed_model=True,
+        custom_key_header=configured_key_header if isinstance(configured_key_header, str) else None,
         select_default=partial(_soniox_default_group, candidates, llm_router),
     )
     return _SonioxAdmission(auth, model_group)

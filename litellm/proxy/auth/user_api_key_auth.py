@@ -1644,6 +1644,7 @@ async def user_api_key_auth_websocket_with_model(
     *,
     close_on_auth_error: bool = True,
     fixed_model: bool = False,
+    custom_key_header: str | None = None,
     select_default: Callable[[UserAPIKeyAuth], Awaitable[str]] | None = None,
 ) -> tuple[UserAPIKeyAuth, str]:
     ws_scope: Final = websocket.scope or {}
@@ -1670,8 +1671,13 @@ async def user_api_key_auth_websocket_with_model(
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
 
     authorization: Final = websocket.headers.get("authorization")
-    # If no Authorization header, try the api-key header
-    if not authorization:
+    if custom_key_header is not None and custom_key_header in request.headers:
+        # Match the HTTP auth builder's precedence and bearer parsing.
+        api_key = get_api_key_from_custom_header(request, custom_key_header)
+        if not api_key:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            raise HTTPException(status_code=403, detail="Invalid configured API key header format")
+    elif not authorization:
         api_key = websocket.headers.get("api-key")
         if not api_key:
             # Try extracting from WebSocket subprotocol (browser clients)

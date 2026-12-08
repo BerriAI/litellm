@@ -237,9 +237,12 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
 
 
 async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budgets(tmp_path: Path) -> None:
+    key_header: Final = "x-proxy-virtual-key"
     setup_models: Final = asyncio.Queue[str]()
 
     async def soniox(upstream: ServerConnection) -> None:
+        assert upstream.request is not None
+        assert key_header not in upstream.request.headers
         frame: Final = JSON_OBJECT.validate_json(await upstream.recv())
         setup_models.put_nowait(string_value(frame["model"]))
         await upstream.recv()
@@ -252,9 +255,15 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
         }
+        proxy_config: Final = tmp_path / "proxy.yaml"
+        proxy_config.write_text(
+            PROXY_CONFIG.read_text().replace(
+                "general_settings:\n", f"general_settings:\n  litellm_key_header_name: {key_header}\n"
+            )
+        )
         with (
             gateway_from_environment() as base,
-            owned_proxy(base, tmp_path, provider_env) as proxy,
+            owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
             proxy.scenario() as scenario,
         ):
             alias: Final = scenario.model(name="soniox-rt", model=MODEL, api_key=None, api_base=None)
@@ -278,14 +287,12 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             key: Final = scenario.key(models=[alias, v6, speech_group, chat_group])
             alias_key: Final = scenario.key(models=[alias])
             with pytest.raises(InvalidStatus) as denied_v6:
-                async with connect(
-                    f"{endpoint}?model={v6}", additional_headers={"Authorization": f"Bearer {alias_key}"}
-                ):
+                async with connect(f"{endpoint}?model={v6}", additional_headers={key_header: f"Bearer {alias_key}"}):
                     pytest.fail("A v5-only key upgraded with a v6 query")
             assert denied_v6.value.response.status_code == 403
             assert setup_models.empty()
 
-            async with connect(endpoint, additional_headers={"Authorization": f"Bearer {alias_key}"}) as native:
+            async with connect(endpoint, additional_headers={key_header: f"Bearer {alias_key}"}) as native:
                 await native.send('{"model":"stt-rt-v5"}')
                 await native.send("")
                 assert await native.recv() == FINISHED
