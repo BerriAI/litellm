@@ -27,7 +27,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
-    BUDGET_HOLD_MAX_PDF_OPERATORS,
+    BUDGET_HOLD_MAX_PDF_WORK,
     DEFAULT_IMAGE_TOKEN_COUNT,
     OPENAI_CHAT_PDF_FILE_TOKENS,
     PDF_DATA_URL_PREFIX,
@@ -96,7 +96,8 @@ _OWN_HUGGINGFACE_TOKENIZERS: Final = frozenset({"cohere", "deepseek", "llama2", 
 class _Counting:
     custom_tokenizer: SelectTokenizerResponse | None = None
     use_default_image_token_count: bool = False
-    max_pdf_operators: int = BUDGET_HOLD_MAX_PDF_OPERATORS
+    max_pdf_work: int = BUDGET_HOLD_MAX_PDF_WORK
+    pdf_size_bound_past_budget: bool = False
 
 
 _ESTIMATE: Final = _Counting()
@@ -112,6 +113,7 @@ _UTF8_BYTE_BOUND: Final = _Counting(
         ),
     },
     use_default_image_token_count=True,
+    pdf_size_bound_past_budget=True,
 )
 
 _UNREAD_INPUT_FIELDS: Final = MappingProxyType(
@@ -476,7 +478,7 @@ def count_input_tokens_for_model(
 ) -> int | None:
     tokenizer: Final = counting.custom_tokenizer
     try:
-        with pdf_count_budget(counting.max_pdf_operators):
+        with pdf_count_budget(counting.max_pdf_work, counting.pdf_size_bound_past_budget):
             if "messages" in request_body:
                 messages: Final = _as_object(request_body.get("messages"))
                 try:
@@ -546,9 +548,10 @@ def _count_responses_input_tokens(model: str, value: object, counting: _Counting
 def _input_image_tokens(part: Mapping[str, object], model: str, counting: _Counting) -> int:
     if counting.use_default_image_token_count:
         return DEFAULT_IMAGE_TOKEN_COUNT
-    url: Final = part.get("image_url")
+    image: Final = _forwarded_image(part)
+    url: Final = image.get("url")
     data: Final = url if isinstance(url, str) else ""
-    detail: Final = part.get("detail")
+    detail: Final = image.get("detail")
     generic_tokens: Final = calculate_img_tokens(data=data, mode="low" if detail == "low" else "auto")
     model_tokens: Final = estimate_image_tokens(model, data, detail if isinstance(detail, str) else "auto")
     return max(generic_tokens or DEFAULT_IMAGE_TOKEN_COUNT, model_tokens)
@@ -609,22 +612,36 @@ def _without_media_parts(value: object) -> object:
 
 
 def _is_media(part: Mapping[str, object]) -> bool:
-    if _is_inline_pdf_input_file(part):
-        return _forwarded_media(part) is not None
+    if _forwarded_pdf_file(part) is not None:
+        return True
     url: Final = _forwarded_image_url(part) if _is_input_image(part) else None
     return url is not None and (not url.startswith("data:") or url.startswith(("data:image/", PDF_DATA_URL_PREFIX)))
 
 
 def _inline_pdf(part: Mapping[str, object]) -> Mapping[str, object] | None:
-    if _is_inline_pdf_input_file(part):
-        return part
+    pdf_file: Final = _forwarded_pdf_file(part)
+    if pdf_file is not None:
+        return pdf_file
     url: Final = _forwarded_image_url(part) if _is_input_image(part) else None
     return {"file_data": url} if url is not None and url.startswith(PDF_DATA_URL_PREFIX) else None
 
 
-def _forwarded_image_url(part: Mapping[str, object]) -> str | None:
+def _forwarded_pdf_file(part: Mapping[str, object]) -> Mapping[str, object] | None:
+    forwarded: Final = str_keyed(_forwarded_media(part))
+    if forwarded.get("type") != "file":
+        return None
+    file: Final = str_keyed(forwarded.get("file"))
+    file_data: Final = file.get("file_data")
+    return file if isinstance(file_data, str) and file_data.startswith(PDF_DATA_URL_PREFIX) else None
+
+
+def _forwarded_image(part: Mapping[str, object]) -> Mapping[str, object]:
     source: Final = str_keyed(_forwarded_media(part)).get("image_url")
-    url: Final = source if isinstance(source, str) else str_keyed(source).get("url")
+    return {"url": source} if isinstance(source, str) else str_keyed(source)
+
+
+def _forwarded_image_url(part: Mapping[str, object]) -> str | None:
+    url: Final = _forwarded_image(part).get("url")
     return url if isinstance(url, str) else None
 
 
@@ -638,11 +655,6 @@ def _forwarded_media(part: Mapping[str, object]) -> object:
 def _is_input_image(part: Mapping[str, object]) -> bool:
     part_type: Final = part.get("type")
     return isinstance(part_type, str) and part_type in _RESPONSES_IMAGE_TYPES
-
-
-def _is_inline_pdf_input_file(part: Mapping[str, object]) -> bool:
-    file_data: Final = part.get("file_data")
-    return part.get("type") == "input_file" and isinstance(file_data, str) and file_data.startswith(PDF_DATA_URL_PREFIX)
 
 
 def _count_contents_tokens(

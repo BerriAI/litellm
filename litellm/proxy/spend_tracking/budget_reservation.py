@@ -406,14 +406,30 @@ async def _estimate_hold(
         if fail_closed_budget_enforcement
         else input_token_counts
     )
+    reservation_cost: Final = estimate_request_max_cost(
+        request_body=request_body,
+        route=route,
+        llm_router=llm_router,
+        input_token_counts=held_token_counts,
+        path_params=path_params,
+    )
     return _HoldEstimate(
         input_token_counts=input_token_counts,
-        reservation_cost=estimate_request_max_cost(
-            request_body=request_body,
-            route=route,
-            llm_router=llm_router,
-            input_token_counts=held_token_counts,
-            path_params=path_params,
+        reservation_cost=(
+            estimate_request_max_cost(
+                request_body=request_body,
+                route=route,
+                llm_router=llm_router,
+                input_token_counts=await _bound_uncounted_input_tokens(
+                    request_body=request_body,
+                    llm_router=llm_router,
+                    team_id=team_id,
+                    input_token_counts=held_token_counts,
+                ),
+                path_params=path_params,
+            )
+            if reservation_cost is None and fail_closed_budget_enforcement
+            else reservation_cost
         ),
         input_cost=estimate_request_input_cost(
             request_body=request_body,
@@ -1739,6 +1755,40 @@ async def hold_request_input_tokens(
                 _largest_count(unread, counted_models.get(model, ()), 0),
                 _largest_count(bounds, held_models.get(model, ()), 0),
             )
+            for model, tokens in input_token_counts.items()
+        }
+    )
+
+
+async def _bound_uncounted_input_tokens(
+    request_body: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+    input_token_counts: Mapping[str, int | None],
+) -> Mapping[str, int | None]:
+    """`input_token_counts` with each uncounted model held at one token per UTF-8 byte, for a fail-closed hold on a
+    deployment with no context window to fall back on."""
+    uncounted: Final = tuple(model for model, tokens in input_token_counts.items() if tokens is None)
+    if not uncounted:
+        return input_token_counts
+    names: Final = MappingProxyType(
+        {
+            model: tuple(
+                dict.fromkeys(
+                    (*models_counted_for(model, llm_router, team_id), *models_held_for(model, llm_router, team_id))
+                )
+            )
+            for model in uncounted
+        }
+    )
+    bounds: Final = await count_input_token_bounds(
+        request_body=request_body,
+        models=tuple(dict.fromkeys(chain.from_iterable(names.values()))),
+        served_models=_served_models(request_body, uncounted, llm_router, team_id),
+    )
+    return MappingProxyType(
+        {
+            model: tokens if tokens is not None else _largest_count(bounds, names[model], 0)
             for model, tokens in input_token_counts.items()
         }
     )

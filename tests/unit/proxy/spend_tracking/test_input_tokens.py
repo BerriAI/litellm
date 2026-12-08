@@ -8,7 +8,9 @@ import io
 import json
 import struct
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from functools import partial
 from types import MappingProxyType
 from typing import Final
 
@@ -21,6 +23,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
     _Counting,
+    _UTF8_BYTE_BOUND,
     count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
@@ -375,6 +378,20 @@ async def test_a_responses_image_is_held_at_least_at_the_serving_models_image_es
     assert image_tokens >= calculate_img_tokens(data=image_url, mode="low" if detail == "low" else "auto")
 
 
+@pytest.mark.asyncio
+async def test_a_responses_image_is_held_at_the_url_and_detail_the_bridge_forwards() -> None:
+    model: Final = "gpt-4o-mini"
+    image_url: Final = _png_header_data_url(2048, 2048)
+    nested: Final = {"type": "input_image", "image_url": {"url": image_url, "detail": "high"}, "detail": "low"}
+    flat: Final = {"type": "input_image", "image_url": image_url, "detail": "high"}
+
+    async def held(image: Mapping[str, object]) -> int:
+        body: Final = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Describe it."}, image]}]}
+        return (await count_input_tokens(request_body=body, raw_body=None, models=(model,)))[model]
+
+    assert await held(nested) == await held(flat)
+
+
 @pytest.mark.parametrize("model", ["gpt-4o-mini", "claude-sonnet-5-5"])
 @pytest.mark.parametrize(
     "tool_output",
@@ -462,18 +479,35 @@ async def test_a_small_request_with_an_inline_pdf_is_counted_off_the_event_loop(
     assert (await counting)[model] > 0 and (await bounding)[model] > 0
 
 
-@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
-@pytest.mark.asyncio
-async def test_a_pdf_sent_as_a_responses_image_is_held_like_the_same_pdf_sent_as_a_file(model: str) -> None:
-    pdf: Final = f"data:application/pdf;base64,{_pdf_base64(page_count=40)}"
+_FORTY_PAGE_PDF: Final = f"{PDF_DATA_URL_PREFIX}{_pdf_base64(page_count=40)}"
 
-    async def held(part: dict[str, str]) -> tuple[int, int]:
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    ("same_pdf", "as_a_file"),
+    [
+        (
+            {"type": "input_image", "image_url": _FORTY_PAGE_PDF},
+            {"type": "input_file", "file_data": _FORTY_PAGE_PDF},
+        ),
+        (
+            {"type": "input_file", "file": {"filename": "r.pdf", "file_data": _FORTY_PAGE_PDF}},
+            {"type": "input_file", "filename": "r.pdf", "file_data": _FORTY_PAGE_PDF},
+        ),
+    ],
+    ids=["as_an_image_url", "nested_under_file"],
+)
+@pytest.mark.asyncio
+async def test_a_pdf_in_another_shape_responses_accepts_is_held_like_the_same_pdf_sent_as_a_file(
+    model: str, same_pdf: Mapping[str, object], as_a_file: Mapping[str, object]
+) -> None:
+    async def held(part: Mapping[str, object]) -> tuple[int, int]:
         body: Final = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Sum."}, part]}]}
         counted: Final = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
         bound: Final = await count_input_token_bounds(body, (model,))
         return counted[model], bound[model]
 
-    assert await held({"type": "input_image", "image_url": pdf}) == await held({"type": "input_file", "file_data": pdf})
+    assert await held(same_pdf) == await held(as_a_file)
 
 
 def _pdf_with_a_form_drawn_on_its_page(form_operations: int) -> str:
@@ -518,43 +552,166 @@ _PDF_REQUEST_SHAPES: Final = pytest.mark.parametrize(
     [_chat_pdf, _responses_pdf, _anthropic_tool_result_pdf, _responses_tool_output_pdf],
     ids=["chat_file", "responses_input_file", "anthropic_tool_result", "responses_tool_output"],
 )
-_PDFS_AND_THEIR_OPERATIONS: Final = pytest.mark.parametrize(
-    ("pdf", "operations"),
-    [
-        (f"{PDF_DATA_URL_PREFIX}{_pdf_base64(page_count=40)}", 40 * 5),
-        (_pdf_with_a_form_drawn_on_its_page(form_operations=200), 6 + 200),
-    ],
+_PDFS: Final = pytest.mark.parametrize(
+    "pdf",
+    [_FORTY_PAGE_PDF, _pdf_with_a_form_drawn_on_its_page(form_operations=200)],
     ids=["forty_text_pages", "one_page_drawing_a_form"],
 )
 
 
+def _counted_within(
+    body: dict[str, object], model: str, counting: _Counting = _Counting()
+) -> Callable[[int], int | None]:
+    return lambda max_pdf_work: count_input_tokens_for_model(
+        request_body=body, model=model, counting=replace(counting, max_pdf_work=max_pdf_work)
+    )
+
+
+def _least_pdf_work_that_counts(counted: Callable[[int], int | None], low: int = 0, high: int = 10**7) -> int:
+    if high - low <= 1:
+        return high
+    middle: Final = (low + high) // 2
+    if counted(middle) is None:
+        return _least_pdf_work_that_counts(counted, middle, high)
+    return _least_pdf_work_that_counts(counted, low, middle)
+
+
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
-@_PDF_REQUEST_SHAPES
-@_PDFS_AND_THEIR_OPERATIONS
-def test_a_pdf_is_counted_as_without_a_limit_up_to_the_operations_the_count_allows_and_left_unsized_past_them(
-    model: str, request_with_pdf: Callable[[str], dict[str, object]], pdf: str, operations: int
+@_PDFS
+def test_a_pdf_needs_the_same_work_in_every_request_shape_and_counts_as_without_a_limit_once_it_has_it(
+    model: str, pdf: str
 ) -> None:
-    body: Final = request_with_pdf(pdf)
+    shapes: Final = (_chat_pdf, _responses_pdf, _anthropic_tool_result_pdf, _responses_tool_output_pdf)
+    counters: Final = tuple(_counted_within(shape(pdf), model) for shape in shapes)
+    least_work: Final = {_least_pdf_work_that_counts(counted) for counted in counters}
 
-    def counted_within(max_pdf_operators: int) -> int | None:
-        counting: Final = _Counting(max_pdf_operators=max_pdf_operators)
-        return count_input_tokens_for_model(request_body=body, model=model, counting=counting)
-
-    assert counted_within(10**9) is not None
-    assert counted_within(operations) == counted_within(10**9)
-    assert counted_within(operations - 1) is None
+    assert len(least_work) == 1
+    assert all(counted(min(least_work)) == counted(10**12) is not None for counted in counters)
 
 
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
-def test_the_operation_limit_covers_every_pdf_in_a_request_together(model: str) -> None:
+def test_the_pdf_work_limit_covers_every_pdf_in_a_request_together(model: str) -> None:
     pdf: Final = f"{PDF_DATA_URL_PREFIX}{_pdf_base64(page_count=12)}"
-    one_pdf: Final = _chat_pdf(pdf)
     file_part: Final = {"type": "file", "file": {"filename": "r.pdf", "file_data": pdf}}
     five_pdfs: Final = {"messages": [{"role": "user", "content": [file_part] * 5}]}
-    counting: Final = _Counting(max_pdf_operators=5 * 12 * 5 - 1)
 
-    assert count_input_tokens_for_model(request_body=one_pdf, model=model, counting=counting) is not None
-    assert count_input_tokens_for_model(request_body=five_pdfs, model=model, counting=counting) is None
+    one: Final = _least_pdf_work_that_counts(_counted_within(_chat_pdf(pdf), model))
+
+    assert _least_pdf_work_that_counts(_counted_within(five_pdfs, model)) == 5 * one
+
+
+_FIRST_OBJECT_AFTER_ONE_PAGE: Final = 6
+
+
+def _stream(dictionary: str, data: bytes) -> bytes:
+    return f"<< {dictionary} /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream"
+
+
+def _font_with_a_unicode_map(codes: int, map_id: int) -> tuple[bytes, ...]:
+    unicode_map: Final = (
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+        b"1 begincodespacerange <00> <FF> endcodespacerange\n"
+        + f"1 beginbfrange <20> <{0x20 + codes - 1:02X}> <0020> endbfrange\n".encode()
+        + b"endcmap CMapName currentdict /CMap defineresource pop end end"
+    )
+    return (
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {map_id} 0 R >>".encode(),
+        _stream("", unicode_map),
+    )
+
+
+def _font_with_glyph_names(names: int, encoding_id: int) -> tuple[bytes, ...]:
+    differences: Final = " ".join(f"/g{code}" for code in range(names))
+    return (
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding {encoding_id} 0 R >>".encode(),
+        f"<< /Type /Encoding /Differences [ 0 {differences} ] >>".encode(),
+    )
+
+
+def _font_with_glyph_widths(widths: int, descendant_id: int) -> tuple[bytes, ...]:
+    return (
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Sans /Encoding /Identity-H "
+        + f"/DescendantFonts [ {descendant_id} 0 R ] >>".encode(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Sans "
+        + b"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+        + f"/W [ 0 {widths - 1} 500 ] >>".encode(),
+    )
+
+
+def _pdf_reading_a_font(font: Callable[[int], tuple[bytes, ...]], form_depth: int, draws: int) -> str:
+    """One page that reads `font`'s text itself, or through `form_depth` nested forms it draws `draws` times."""
+    font_id: Final = _FIRST_OBJECT_AFTER_ONE_PAGE + form_depth
+    font_resources: Final = f"/Font << /F1 {font_id} 0 R >>"
+    forms: Final = tuple(
+        _stream(
+            f"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << {font_resources} >>",
+            b"BT /F1 12 Tf 72 700 Td (Appendix row.) Tj ET",
+        )
+        if depth == form_depth - 1
+        else _stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+            f"/Resources << /XObject << /X0 {_FIRST_OBJECT_AFTER_ONE_PAGE + depth + 1} 0 R >> >>",
+            b"/X0 Do",
+        )
+        for depth in range(form_depth)
+    )
+    page_resources: Final = (
+        f"<< /Font << /F1 3 0 R >> /XObject << /X0 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>"
+        if form_depth
+        else f"<< {font_resources} >>"
+    )
+    pdf: Final = pdf_base64(
+        ("Cover page.",),
+        xobjects=(*forms, *font(font_id + 1)),
+        drawing=b" /X0 Do" * draws,
+        page_resources=page_resources,
+    )
+    return f"{PDF_DATA_URL_PREFIX}{pdf}"
+
+
+def _least_pdf_work_reading_a_font(
+    font: Callable[[int, int], tuple[bytes, ...]], size: int, form_depth: int, draws: int
+) -> int:
+    pdf: Final = _pdf_reading_a_font(partial(font, size), form_depth, draws)
+    return _least_pdf_work_that_counts(_counted_within(_chat_pdf(pdf), CL100K_MODEL))
+
+
+@pytest.mark.parametrize(
+    "font",
+    [_font_with_a_unicode_map, _font_with_glyph_names, _font_with_glyph_widths],
+    ids=["unicode_map", "glyph_names", "glyph_widths"],
+)
+@pytest.mark.parametrize(
+    ("form_depth", "draws"),
+    [(1, 1), (1, 2), (2, 1), (2, 3)],
+    ids=["in_a_form", "in_a_form_drawn_twice", "in_a_form_inside_a_form", "in_nested_forms_drawn_three_times"],
+)
+def test_a_bigger_font_needs_more_pdf_work_each_time_its_text_is_read(
+    font: Callable[[int, int], tuple[bytes, ...]], form_depth: int, draws: int
+) -> None:
+    def extra_work(form_depth: int, draws: int) -> int:
+        return _least_pdf_work_reading_a_font(font, 95, form_depth, draws) - _least_pdf_work_reading_a_font(
+            font, 1, form_depth, draws
+        )
+
+    on_the_page: Final = extra_work(form_depth=0, draws=0)
+
+    assert on_the_page > 0
+    assert extra_work(form_depth, draws) == draws * on_the_page
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@_PDF_REQUEST_SHAPES
+@_PDFS
+def test_a_pdf_bounded_past_the_work_limit_is_bounded_at_least_as_high_as_without_a_limit(
+    model: str, request_with_pdf: Callable[[str], dict[str, object]], pdf: str
+) -> None:
+    bounded_within: Final = _counted_within(request_with_pdf(pdf), model, _UTF8_BYTE_BOUND)
+    without_a_limit: Final = bounded_within(10**12)
+    past_the_limit: Final = bounded_within(1)
+
+    assert without_a_limit is not None and past_the_limit is not None
+    assert past_the_limit >= without_a_limit
 
 
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])

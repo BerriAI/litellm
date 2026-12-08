@@ -11,10 +11,9 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from itertools import accumulate, chain, islice
-from operator import length_hint
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -816,6 +815,14 @@ class _PdfContent(Protocol):
     def get_data(self) -> bytes: ...
 
 
+class _PdfReference(Protocol):
+    def get_object(self) -> object: ...
+
+
+class _PdfInheriting(Protocol):
+    def get_inherited(self, key: str, default: object) -> object: ...
+
+
 _PdfOperatorVisitor: TypeAlias = Callable[[object, object, object, object], None]
 
 
@@ -823,7 +830,12 @@ class _PdfPage(Protocol):
     @property
     def mediabox(self) -> _PdfBox: ...
 
-    def extract_text(self, *, visitor_operand_before: _PdfOperatorVisitor | None = None) -> str: ...
+    def extract_text(
+        self,
+        *,
+        visitor_operand_before: _PdfOperatorVisitor | None = None,
+        visitor_operand_after: _PdfOperatorVisitor | None = None,
+    ) -> str: ...
 
     def get_contents(self) -> _PdfContent | None: ...
 
@@ -1876,36 +1888,309 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
 
 
 class PdfCountBudgetExceeded(Exception):
-    """An inline PDF runs more content operators than `pdf_count_budget` allows, so it has no count."""
+    """Reading an inline PDF's text needs more work than `pdf_count_budget` allows, so it has no count."""
 
 
-_pdf_operators_left: Final[ContextVar[Iterator[int] | None]] = ContextVar("pdf_operators_left", default=None)
+@dataclass(frozen=True, slots=True)
+class _PdfFrame:
+    form_id: int | None
+    resources: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class _PdfReading:
+    work_left: int
+    size_bound_past_budget: bool
+    frames: tuple[_PdfFrame, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _PdfWidthScan:
+    skip: int
+    entries: int
+
+
+_pdf_reading: Final[ContextVar[_PdfReading | None]] = ContextVar("pdf_reading", default=None)
+_NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
+_SKIPPED_PDF_FORM: Final = _PdfFrame(None, _NO_PDF_RESOURCES)
+_PDF_FONT_PROGRAMS: Final = (("/FontFile", 128), ("/FontFile3", 16))
+_PDF_FONT_WORK: Final = 64
+_PDF_FORM_DRAW_WORK: Final = 128
+_PDF_CMAP_RANGE_ENTRY_WORK: Final = 3
+_PDF_CMAP_MAX_CODE_HEX_DIGITS: Final = 16
+_PDF_CID_WIDTHS_PER_WORK: Final = 8
+_PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 
 
 @contextmanager
-def pdf_count_budget(max_operators: int) -> Generator[None]:
-    """Counts inline PDFs only while their pages and form XObjects run at most `max_operators` content operators."""
-    token: Final = _pdf_operators_left.set(iter(range(max_operators, -1, -1)))
+def pdf_count_budget(max_work: int, size_bound_past_budget: bool = False) -> Generator[None]:
+    """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content or CMap byte
+    pypdf parses plus its font and form work. Past that, a PDF counts as its size when `size_bound_past_budget`."""
+    token: Final = _pdf_reading.set(_PdfReading(max_work, size_bound_past_budget))
     try:
         yield
     finally:
-        _pdf_operators_left.reset(token)
+        _pdf_reading.reset(token)
 
 
-def _spend_pdf_operator(operators_left: Iterator[int], *_: object) -> None:
-    if next(operators_left, 0) == 0:
+def _spend_pdf_work(units: int) -> bool:
+    reading: Final = _pdf_reading.get()
+    if reading is None:
+        return True
+    _ = _pdf_reading.set(replace(reading, work_left=reading.work_left - units))
+    return reading.work_left >= units
+
+
+def _charge_pdf_work(work: Iterable[int]) -> None:
+    if not all(map(_spend_pdf_work, work)):
         raise PdfCountBudgetExceeded
+
+
+def _pdf_object(node: object) -> object:
+    return node.get_object() if has_attributes(node, _PdfReference, "get_object") else node
+
+
+def _pdf_resources(node: object) -> Mapping[str, object]:
+    """The resources pypdf reads a page or form XObject's text with, inherited ones included."""
+    if not has_attributes(node, _PdfInheriting, "get_inherited"):
+        return _NO_PDF_RESOURCES
+    return _pdf_dictionary(_pdf_object(node.get_inherited("/Resources", None))) or _NO_PDF_RESOURCES
+
+
+def _pdf_stream_bytes(node: object) -> bytes:
+    return node.get_data() if has_attributes(node, _PdfContent, "get_data") else b""
+
+
+def _pdf_cmap_lines(data: bytes) -> tuple[bytes, ...]:
+    """`data` split into the lines pypdf's `prepare_cm` and `process_cm_line` read a ToUnicode CMap as."""
+    marked: Final = (
+        data.strip()
+        .replace(b"beginbfchar", b"\nbeginbfchar\n")
+        .replace(b"endbfchar", b"\nendbfchar\n")
+        .replace(b"beginbfrange", b"\nbeginbfrange\n")
+        .replace(b"endbfrange", b"\nendbfrange\n")
+        .replace(b"<<", b"\n{\n")
+        .replace(b">>", b"\n}\n")
+    )
+    pieces: Final = (_pdf_cmap_piece(piece) for piece in marked.split(b"<"))
+    joined: Final = b" ".join(pieces).replace(b"[", b" [ ").replace(b"]", b" ]\n ").replace(b"\r", b"\n")
+    return tuple(line.strip(b" \t") for line in joined.split(b"\n"))
+
+
+def _pdf_cmap_piece(piece: bytes) -> bytes:
+    end: Final = piece.find(b">")
+    if end < 0:
+        return piece
+    return (b"." if end == 0 else piece[:end].replace(b" ", b"")) + b" " + piece[end + 1 :]
+
+
+def _pdf_cmap_in_ranges(in_ranges: bool, line: bytes) -> bool:
+    if not line or line.startswith(b"%"):
+        return in_ranges
+    if b"beginbfrange" in line:
+        return True
+    if b"endbfrange" in line:
+        return False
+    return in_ranges
+
+
+def _pdf_hex(token: bytes) -> int | None:
+    try:
+        return int(token, 16)
+    except ValueError:
+        return None
+
+
+def _pdf_cmap_code(token: bytes) -> int | None:
+    return _pdf_hex(token) if len(token) <= _PDF_CMAP_MAX_CODE_HEX_DIGITS else None
+
+
+def _pdf_cmap_range_size(line: bytes) -> int:
+    tokens: Final = line.split(maxsplit=3)
+    if len(tokens) < 3 or tokens[2] == b"[" or _pdf_hex(tokens[2]) is None:
+        return 0
+    low: Final = _pdf_cmap_code(tokens[0])
+    high: Final = _pdf_cmap_code(tokens[1])
+    if low is None or high is None or low < 0:
+        return 0
+    return max(0, high - low + 1)
+
+
+def _pdf_cmap_range_entries(data: bytes) -> int:
+    """How many codes the CMap's `lo hi dst` bfrange lines map, each one pypdf decodes and stores on its own."""
+    lines: Final = _pdf_cmap_lines(data)
+    in_ranges: Final = accumulate(lines, _pdf_cmap_in_ranges, initial=False)
+    ranged: Final = (line for line, ranging in zip(lines, in_ranges) if ranging and not line.startswith(b"%"))
+    return sum(map(_pdf_cmap_range_size, ranged))
+
+
+def _pdf_to_unicode_work(font: Mapping[str, object]) -> Iterator[int]:
+    data: Final = _pdf_stream_bytes(_pdf_value(font, "/ToUnicode"))
+    yield len(data)
+    yield _PDF_CMAP_RANGE_ENTRY_WORK * _pdf_cmap_range_entries(data)
+
+
+def _pdf_differences_work(font: Mapping[str, object]) -> int:
+    encoding: Final = _pdf_dictionary(_pdf_value(font, "/Encoding"))
+    differences: Final = as_object_list(_pdf_value(encoding, "/Differences")) if encoding is not None else None
+    return len(differences) // 2 if differences is not None else 0
+
+
+def _pdf_char_procs_work(font: Mapping[str, object]) -> int:
+    char_procs: Final = _pdf_dictionary(_pdf_value(font, "/CharProcs"))
+    return len(char_procs) // 16 if char_procs is not None else 0
+
+
+def _pdf_width_number(widths: Sequence[object], index: int) -> int | None:
+    width: Final = widths[index] if index < len(widths) else None
+    return int(width) if isinstance(width, (int, float)) else None
+
+
+def _pdf_width_range(low: int, high: int) -> int:
+    return min(max(0, high - low), _PDF_MAX_CID_WIDTH_RANGE)
+
+
+def _pdf_width_step(widths: Sequence[object], scan: _PdfWidthScan, index: int) -> _PdfWidthScan:
+    """One step of pypdf's /W walk: `c [w ...]` sets one width per listed entry, `lo hi w` one per code in range."""
+    if scan.skip:
+        return _PdfWidthScan(scan.skip - 1, scan.entries)
+    first: Final = _pdf_width_number(widths, index)
+    following: Final = as_object_list(widths[index + 1]) if index + 1 < len(widths) else None
+    if first is None:
+        return scan
+    if following is not None:
+        return _PdfWidthScan(1, scan.entries + len(following))
+    last: Final = _pdf_width_number(widths, index + 1)
+    if last is None or _pdf_width_number(widths, index + 2) is None:
+        return scan
+    return _PdfWidthScan(2, scan.entries + _pdf_width_range(first, last + 1))
+
+
+def _pdf_cid_widths_work(font: Mapping[str, object]) -> Iterator[int]:
+    descendants: Final = as_object_list(_pdf_value(font, "/DescendantFonts"))
+    descendant: Final = _pdf_dictionary(_pdf_object(descendants[0])) if descendants else None
+    widths: Final = as_object_list(_pdf_value(descendant, "/W")) if descendant is not None else None
+    if widths is None:
+        return
+    yield len(widths)
+    resolved: Final = tuple(map(_pdf_object, widths))
+    scans: Final = accumulate(range(len(resolved)), partial(_pdf_width_step, resolved), initial=_PdfWidthScan(0, 0))
+    yield max(scan.entries for scan in scans) // _PDF_CID_WIDTHS_PER_WORK
+
+
+def _pdf_font_program_work(font: Mapping[str, object]) -> int:
+    """The embedded Type1 font program pypdf parses for its encoding when the font names no base encoding."""
+    encoding: Final = _pdf_value(font, "/Encoding")
+    names_base_encoding: Final = isinstance(encoding, str) or (
+        isinstance(encoding, Mapping) and "/BaseEncoding" in encoding
+    )
+    descriptor: Final = _pdf_dictionary(_pdf_value(font, "/FontDescriptor"))
+    if _pdf_value(font, "/Subtype") != "/Type1" or names_base_encoding or descriptor is None:
+        return 0
+    programs: Final = (
+        (_pdf_stream_bytes(_pdf_value(descriptor, key)), per_work) for key, per_work in _PDF_FONT_PROGRAMS
+    )
+    return next((len(data) // per_work for data, per_work in programs if data), 0)
+
+
+def _pdf_font_work(font_resource: object) -> Iterator[int]:
+    font: Final = _pdf_dictionary(_pdf_object(font_resource))
+    if font is None:
+        return
+    yield _PDF_FONT_WORK
+    yield from _pdf_to_unicode_work(font)
+    yield _pdf_differences_work(font)
+    yield _pdf_char_procs_work(font)
+    yield from _pdf_cid_widths_work(font)
+    yield _pdf_font_program_work(font)
+
+
+def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], bytes]) -> Iterator[int]:
+    """The work pypdf does to read text with `resources`: every font's encoding and widths, then the content."""
+    if not resources:
+        return
+    fonts: Final = _pdf_dictionary(_pdf_value(resources, "/Font"))
+    if fonts is not None:
+        yield from chain.from_iterable(_pdf_font_work(_pdf_value(fonts, name)) for name in fonts)
+    yield len(content())
+
+
+def _pdf_drawn_form(frames: tuple[_PdfFrame, ...], operands: object) -> Mapping[str, object] | None:
+    """The form XObject pypdf reads text from for a `Do` with `operands`, or None where it reads none."""
+    names: Final = as_object_list(operands)
+    name: Final = names[0] if names else None
+    xobjects: Final = _pdf_dictionary(_pdf_value(frames[-1].resources, "/XObject")) if frames else None
+    form: Final = (
+        _pdf_dictionary(_pdf_value(xobjects, name)) if xobjects is not None and isinstance(name, str) else None
+    )
+    if form is None or "/Subtype" not in form or _pdf_value(form, "/Subtype") == "/Image":
+        return None
+    return None if any(frame.form_id == id(form) for frame in frames) else form
+
+
+def _pdf_form_frame(frames: tuple[_PdfFrame, ...], operands: object) -> _PdfFrame:
+    try:
+        form: Final = _pdf_drawn_form(frames, operands)
+        if form is None:
+            return _SKIPPED_PDF_FORM
+        resources: Final = _pdf_resources(form)
+        _charge_pdf_work(
+            chain((_PDF_FORM_DRAW_WORK,), _pdf_extraction_work(resources, partial(_pdf_stream_bytes, form)))
+        )
+        return _PdfFrame(id(form), resources)
+    except PdfCountBudgetExceeded:
+        raise
+    except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
+        return _SKIPPED_PDF_FORM
+
+
+def _before_pdf_operator(operator: object, operands: object, *_matrices: object) -> None:
+    reading: Final = _pdf_reading.get()
+    if reading is None:
+        return
+    if reading.work_left < 0:
+        raise PdfCountBudgetExceeded
+    if operator != b"Do":
+        return
+    frame: Final = _pdf_form_frame(reading.frames, operands)
+    charged: Final = _pdf_reading.get() or reading
+    _ = _pdf_reading.set(replace(charged, frames=(*charged.frames, frame)))
+
+
+def _after_pdf_operator(operator: object, *_operands_and_matrices: object) -> None:
+    reading: Final = _pdf_reading.get()
+    if reading is None or operator != b"Do":
+        return
+    _ = _pdf_reading.set(replace(reading, frames=reading.frames[:-1]))
 
 
 def _page_text(page: _PdfPage) -> str:
-    operators_left: Final = _pdf_operators_left.get()
-    if operators_left is None:
+    reading: Final = _pdf_reading.get()
+    if reading is None:
         return page.extract_text() or ""
-    text: Final = page.extract_text(visitor_operand_before=partial(_spend_pdf_operator, operators_left)) or ""
-    # pypdf logs and skips a form XObject whose extraction raised, so a budget the page's last form ran out shows here
-    if length_hint(operators_left) == 0:
+    resources: Final = _pdf_resources(page)
+    _charge_pdf_work(_pdf_extraction_work(resources, lambda: _pdf_page_content(page)))
+    charged: Final = _pdf_reading.get() or reading
+    _ = _pdf_reading.set(replace(charged, frames=(_PdfFrame(None, resources),)))
+    text: Final = (
+        page.extract_text(visitor_operand_before=_before_pdf_operator, visitor_operand_after=_after_pdf_operator) or ""
+    )
+    read: Final = _pdf_reading.get()
+    # pypdf logs and skips a form XObject whose extraction raised, so a budget a page's last form ran out shows here
+    if read is not None and read.work_left < 0:
         raise PdfCountBudgetExceeded
     return text
+
+
+def _pdf_page_content(page: _PdfPage) -> bytes:
+    contents: Final = page.get_contents()
+    return contents.get_data() if contents is not None else b""
+
+
+def _pdf_size_tokens(data_url: str, pages: int) -> int:
+    """A PDF's decoded size in bytes plus a full-size page image per page, for one past its counting budget."""
+    decoded_bytes: Final = (len(data_url) - len(PDF_DATA_URL_PREFIX)) * 3 // 4
+    return decoded_bytes + pages * _anthropic_rendered_page_image_tokens(1, 1)
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -1944,7 +2229,13 @@ def _count_inline_pdf_tokens(
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
-    return _pdf_or_none(lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages))
+    try:
+        return _pdf_or_none(lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages))
+    except PdfCountBudgetExceeded:
+        reading: Final = _pdf_reading.get()
+        if reading is None or not reading.size_bound_past_budget:
+            raise
+        return _pdf_or_none(lambda: _pdf_size_tokens(data_url, len(reader.pages)))
 
 
 @dataclass(frozen=True, slots=True)

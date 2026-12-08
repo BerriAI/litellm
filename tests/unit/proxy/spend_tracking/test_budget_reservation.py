@@ -18,6 +18,7 @@ from fastapi import Request
 
 import litellm
 from litellm.caching import DualCache
+from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, PDF_DATA_URL_PREFIX
 from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.proxy import proxy_server
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -52,6 +53,7 @@ from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_c
 from litellm.router import Router
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+from tests.unit.litellm_core_utils.handbuilt_pdf import pdf_base64
 
 TOKEN_COUNTING_ROUTES: Final = (
     "/responses/input_tokens",
@@ -2325,6 +2327,28 @@ async def test_a_long_prompt_holds_a_token_per_byte_while_its_cancel_floor_keeps
     assert reservation is not None
     assert reservation["reserved_cost"] >= len(_LONG_PROMPT) * _LONG_PROMPT_INPUT_RATE
     assert reservation["input_cost"] == pytest.approx(counted[group] * _LONG_PROMPT_INPUT_RATE)
+    await reconcile_budget_reservation(reservation, actual_cost=0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_strict_key_holds_a_pdf_too_big_to_read_at_its_size_on_a_deployment_with_no_context_window(
+    spend_counter_store: SpendCounterStore,
+) -> None:
+    group: Final = "self-hosted"
+    pdf: Final = pdf_base64(("Cover page.",), drawing=b" n" * (BUDGET_HOLD_MAX_PDF_WORK // 2 + 1))
+    pdf_part: Final = {"type": "file", "file": {"filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}}
+    body: Final = {"model": group, "messages": [{"role": "user", "content": [pdf_part]}], "max_tokens": 16}
+
+    reservation: Final = await _reserve_long_prompt(
+        _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
+        group,
+        max_budget=1000.0,
+        fail_closed=True,
+        request_body=body,
+    )
+
+    assert reservation is not None
+    assert reservation["reserved_cost"] >= len(base64.b64decode(pdf)) * _LONG_PROMPT_INPUT_RATE
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 
 
