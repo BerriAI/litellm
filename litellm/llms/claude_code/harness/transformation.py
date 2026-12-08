@@ -25,6 +25,7 @@ from litellm.harness.types import (
     Compaction,
     Event,
     Harness,
+    McpServer,
     Reasoning,
     Text,
     ToolCall,
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
 
 CLAUDE_BINARY: Final = "claude"
+MCP_CONFIG_FILENAME: Final = "mcp.json"
 SYNTHETIC_MODEL: Final = "<synthetic>"
 _BLOCK: Final = TypeAdapter(Mapping[object, object], config=ConfigDict(hide_input_in_errors=True))
 
@@ -270,6 +272,19 @@ def build_system_prompt(instructions: str | None, output_schema: Mapping[str, ob
     return "\n\n".join(parts) if parts else None
 
 
+def mcp_config(servers: Mapping[str, McpServer]) -> bytes:
+    """The `--mcp-config` file, so server headers stay in the private dir and out of argv."""
+    entries: Final = {
+        name: {"type": "http", "url": server.url, "headers": dict(server.headers)} for name, server in servers.items()
+    }
+    return json.dumps({"mcpServers": entries}).encode("utf-8")
+
+
+def mcp_args(servers: Mapping[str, McpServer], private_dir: str) -> tuple[str, ...]:
+    """Load only the session's MCP servers."""
+    return ("--mcp-config", f"{private_dir}/{MCP_CONFIG_FILENAME}", "--strict-mcp-config") if servers else ()
+
+
 class ClaudeCodeHarnessConfig(BaseCLIHarnessConfig[ClaudeCodeOptions, ClaudeCodeStreamState]):
     harness = Harness.CLAUDE_CODE
     options_type = ClaudeCodeOptions
@@ -282,6 +297,7 @@ class ClaudeCodeHarnessConfig(BaseCLIHarnessConfig[ClaudeCodeOptions, ClaudeCode
         skills=True,
         resume=True,
         permission_modes=frozenset({"read-only", "edit", "full"}),
+        mcp_servers=True,
     )
 
     def get_binary(self) -> str:
@@ -325,6 +341,7 @@ class ClaudeCodeHarnessConfig(BaseCLIHarnessConfig[ClaudeCodeOptions, ClaudeCode
             }
         )
         return HarnessSessionSetup(
+            files=MappingProxyType({MCP_CONFIG_FILENAME: mcp_config(ctx.mcp_servers)} if ctx.mcp_servers else {}),
             persisted_dirs=[("projects", "claude_code/projects")],  # mutable-ok: tests compare to a list
             skills_dir="skills",
             env=env,
@@ -354,6 +371,7 @@ class ClaudeCodeHarnessConfig(BaseCLIHarnessConfig[ClaudeCodeOptions, ClaudeCode
             "--setting-sources",
             "user",
             *(("--settings", settings) if settings else ()),
+            *mcp_args(ctx.mcp_servers, private_dir),
             *(("--append-system-prompt", system_prompt) if system_prompt else ()),
             *(("--max-turns", str(ctx.max_turns)) if ctx.max_turns is not None else ()),
             *(("--disallowedTools", ",".join(disallowed)) if disallowed else ()),

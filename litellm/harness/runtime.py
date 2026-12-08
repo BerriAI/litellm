@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import logging
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ from litellm.harness.types import (
     Event,
     FileChange,
     Harness,
+    McpServer,
     PermissionMode,
     Result,
     State,
@@ -61,6 +63,7 @@ from litellm.llms.base_llm.harness.utils import last_json_object
 
 PERMISSION_MODES: Final = frozenset(get_args(PermissionMode))
 SKILL_FILE: Final = "SKILL.md"
+MCP_SERVER_NAME: Final = re.compile(r"[A-Za-z0-9_-]+")
 # Adapter errors that mean "misconfigured", not "the runtime crashed": re-raised to the caller.
 verbose_logger: Final = logging.getLogger("LiteLLM")
 
@@ -80,6 +83,7 @@ class SessionConfig:
     instructions: str | None = None
     tools: Sequence[Callable[..., object]] = ()
     skills: Sequence[str] = ()
+    mcp_servers: Mapping[str, McpServer] = field(default_factory=dict[str, McpServer])
     disable_tools: Sequence[str] = ()
     permissions: PermissionMode = "full"
     on_approval: ApprovalHandler | None = None
@@ -134,6 +138,9 @@ def _check_basic(config: SessionConfig) -> None:
         raise ValueError("max_turns must be >= 1")
     if config.timeout is not None and config.timeout <= 0:
         raise ValueError("timeout must be > 0")
+    invalid_names: Final = sorted(name for name in config.mcp_servers if not MCP_SERVER_NAME.fullmatch(name))
+    if invalid_names:
+        raise ValueError(f"mcp_servers names may only use letters, digits, _ and -, got {invalid_names}")
     if config.install:
         raise CapabilityUnsupported("install=True is not supported yet; put the runtime binary on PATH in the sandbox")
 
@@ -164,6 +171,10 @@ def _check_capabilities(config: SessionConfig, caps: Capabilities, interactive: 
         raise CapabilityUnsupported(f"{name} does not support custom tools=")
     if config.skills and not caps.skills:
         raise CapabilityUnsupported(f"{name} does not support skills=")
+    if config.mcp_servers and not caps.mcp_servers:
+        raise CapabilityUnsupported(f"{name} does not support mcp_servers=")
+    if config.mcp_servers and config.permissions != "full":
+        raise CapabilityUnsupported("mcp_servers= needs permissions='full'")
     if config.disable_tools and not caps.tool_filtering:
         raise CapabilityUnsupported(f"{name} does not support disable_tools=")
 
@@ -185,6 +196,7 @@ def build_config(
     instructions: str | None = None,
     tools: Sequence[Callable[..., object]] = (),
     skills: Sequence[str | os.PathLike[str]] = (),
+    mcp_servers: Mapping[str, McpServer] | None = None,
     disable_tools: Sequence[str] = (),
     permissions: PermissionMode = "full",
     on_approval: ApprovalHandler | None = None,
@@ -208,6 +220,7 @@ def build_config(
         instructions=instructions,
         tools=tuple(tools),
         skills=tuple(_normalize_skills(skills)),
+        mcp_servers=MappingProxyType(dict(mcp_servers or ())),
         disable_tools=tuple(disable_tools),
         permissions=permissions,
         on_approval=on_approval,
@@ -232,6 +245,7 @@ def _context_for(config: SessionConfig) -> SessionContext:
         instructions=config.instructions,
         tools=config.tools,
         skills=config.skills,
+        mcp_servers=config.mcp_servers,
         disable_tools=config.disable_tools,
         permissions=config.permissions,
         on_approval=config.on_approval,
@@ -801,6 +815,7 @@ def aagent_session(
     instructions: str | None = None,
     tools: Sequence[Callable[..., object]] = (),
     skills: Sequence[str | os.PathLike[str]] = (),
+    mcp_servers: Mapping[str, McpServer] | None = None,
     disable_tools: Sequence[str] = (),
     permissions: PermissionMode = "full",
     on_approval: ApprovalHandler | None = None,
@@ -821,6 +836,7 @@ def aagent_session(
         instructions=instructions,
         tools=tools,
         skills=skills,
+        mcp_servers=mcp_servers,
         disable_tools=disable_tools,
         permissions=permissions,
         on_approval=on_approval,
@@ -845,6 +861,7 @@ async def arun_agent(
     instructions: str | None = None,
     tools: Sequence[Callable[..., object]] = (),
     skills: Sequence[str | os.PathLike[str]] = (),
+    mcp_servers: Mapping[str, McpServer] | None = None,
     disable_tools: Sequence[str] = (),
     permissions: PermissionMode = "full",
     on_approval: ApprovalHandler | None = None,
@@ -865,6 +882,7 @@ async def arun_agent(
         instructions=instructions,
         tools=tools,
         skills=skills,
+        mcp_servers=mcp_servers,
         disable_tools=disable_tools,
         permissions=permissions,
         on_approval=on_approval,
@@ -890,6 +908,7 @@ def astream_agent(
     instructions: str | None = None,
     tools: Sequence[Callable[..., object]] = (),
     skills: Sequence[str | os.PathLike[str]] = (),
+    mcp_servers: Mapping[str, McpServer] | None = None,
     disable_tools: Sequence[str] = (),
     permissions: PermissionMode = "full",
     on_approval: ApprovalHandler | None = None,
@@ -910,6 +929,7 @@ def astream_agent(
         instructions=instructions,
         tools=tools,
         skills=skills,
+        mcp_servers=mcp_servers,
         disable_tools=disable_tools,
         permissions=permissions,
         on_approval=on_approval,
@@ -942,6 +962,7 @@ def aagent_resume(
     instructions: str | None = None,
     tools: Sequence[Callable[..., object]] = (),
     skills: Sequence[str | os.PathLike[str]] = (),
+    mcp_servers: Mapping[str, McpServer] | None = None,
     disable_tools: Sequence[str] = (),
     permissions: PermissionMode = "full",
     on_approval: ApprovalHandler | None = None,
@@ -965,6 +986,7 @@ def aagent_resume(
         instructions=instructions,
         tools=tools,
         skills=skills,
+        mcp_servers=mcp_servers,
         disable_tools=disable_tools,
         permissions=permissions,
         on_approval=on_approval,
@@ -995,6 +1017,7 @@ def aagent(
     instructions: str | None = None,
     tools: Sequence[Callable[..., object]] = (),
     skills: Sequence[str | os.PathLike[str]] = (),
+    mcp_servers: Mapping[str, McpServer] | None = None,
     disable_tools: Sequence[str] = (),
     permissions: PermissionMode = "full",
     on_approval: ApprovalHandler | None = None,
@@ -1021,6 +1044,7 @@ def aagent(
         instructions=instructions,
         tools=tools,
         skills=skills,
+        mcp_servers=mcp_servers,
         disable_tools=disable_tools,
         permissions=permissions,
         on_approval=on_approval,

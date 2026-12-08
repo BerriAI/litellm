@@ -28,6 +28,7 @@ from litellm.harness.sandbox.base import CompletedRun
 from litellm.harness.types import (
     Compaction,
     Harness,
+    McpServer,
     Reasoning,
     Text,
     ToolCall,
@@ -59,6 +60,11 @@ SESSION_ID = "5ef64ff1-d2af-4c38-a7ca-17b4a9d07d34"
 TOKEN = "per-session-token-abc"
 PORT = 53211
 PRIV = "/priv"
+MCP_SERVERS = {
+    "docs": McpServer(
+        url="https://mcp.example/docs", headers={"X-Team": "team-header-value"}
+    )
+}
 
 
 def fixture_lines(name: str) -> list[str]:
@@ -729,3 +735,26 @@ def test_options_config_cannot_set_managed_keys(tmp_path, key):
 
 def test_no_settings_flag_without_config(tmp_path):
     assert "--settings" not in list(request_for(pure_ctx(tmp_path), None).argv)
+
+
+def test_mcp_servers_load_from_a_private_file(tmp_path):
+    ctx = pure_ctx(tmp_path, mcp_servers=MCP_SERVERS)
+    cfg = ClaudeCodeHarnessConfig()
+    setup = cfg.transform_session_setup(ctx, PRIV)
+    argv = list(cfg.transform_turn_request(ctx, setup, PRIV, "hi", None).argv)
+    assert json.loads(setup.files["mcp.json"]) == {
+        "mcpServers": {
+            "docs": {
+                "type": "http",
+                "url": "https://mcp.example/docs",
+                "headers": {"X-Team": "team-header-value"},
+            }
+        }
+    }
+    at = argv.index("--mcp-config")
+    assert argv[at : at + 3] == [
+        "--mcp-config",
+        f"{PRIV}/mcp.json",
+        "--strict-mcp-config",
+    ]
+    assert "team-header-value" not in " ".join(argv)

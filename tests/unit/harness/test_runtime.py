@@ -26,6 +26,7 @@ from litellm.harness.types import (
     Event,
     FileChange,
     Harness,
+    McpServer,
     State,
     Text,
     ToolCall,
@@ -80,6 +81,7 @@ async def test_options_mismatch(monkeypatch, sandbox):
         {"tools": [print]},
         {"disable_tools": ["bash"]},
         {"permissions": "ask", "on_approval": lambda a: True},
+        {"mcp_servers": {"docs": McpServer(url="https://mcp.example/docs")}},
     ],
 )
 async def test_capability_errors_before_start(monkeypatch, sandbox, kwargs):
@@ -98,6 +100,30 @@ async def test_skills_capability_error_before_start(monkeypatch, sandbox, tmp_pa
     with pytest.raises(CapabilityUnsupported, match="skills"):
         await runtime.aagent(Harness.CLAUDE_CODE, "hi", sandbox=sandbox, skills=[skill])
     assert adapter_cls.instances == []
+
+
+async def test_mcp_servers_reach_a_full_permission_session_only(monkeypatch, sandbox):
+    install_adapter(monkeypatch)
+    servers = {"docs": McpServer(url="https://mcp.example/docs", headers={"X": "1"})}
+    async with runtime.aagent_session(
+        Harness.CLAUDE_CODE, sandbox=sandbox, mcp_servers=servers
+    ) as session:
+        assert session.ctx.mcp_servers == servers
+    with pytest.raises(CapabilityUnsupported, match="permissions='full'"):
+        await runtime.aagent(
+            Harness.CLAUDE_CODE,
+            "hi",
+            sandbox=sandbox,
+            mcp_servers=servers,
+            permissions="read-only",
+        )
+    with pytest.raises(ValueError, match="mcp_servers names"):
+        await runtime.aagent(
+            Harness.CLAUDE_CODE,
+            "hi",
+            sandbox=sandbox,
+            mcp_servers={"my docs": servers["docs"]},
+        )
 
 
 async def test_skill_folder_without_skill_md_rejected(monkeypatch, sandbox, tmp_path):

@@ -19,7 +19,14 @@ from litellm.harness.errors import (
 from litellm.harness.handlers.cli_handler import PERSIST_DIR_SCRIPT, CLIHarnessHandler
 from litellm.harness.options import CodexOptions, OpenCodeOptions
 from litellm.harness.sandbox.base import CompletedRun
-from litellm.harness.types import Harness, Reasoning, Text, ToolCall, ToolResult
+from litellm.harness.types import (
+    Harness,
+    McpServer,
+    Reasoning,
+    Text,
+    ToolCall,
+    ToolResult,
+)
 from litellm.llms.base_llm.harness.transformation import (
     HarnessSessionSetup,
     HarnessTurnError,
@@ -43,6 +50,11 @@ FIXTURES = Path(__file__).parent / "fixtures"
 TOKEN = "tok-secret-123"
 SESSION = "ses_f0cb977cdffeoCMeplOiw1KY25"
 PRIVATE = "/tmp/oc-1"
+MCP_SERVERS = {
+    "docs": McpServer(
+        url="https://mcp.example/docs", headers={"X-Team": "team-header-value"}
+    )
+}
 CONFIG = OpenCodeHarnessConfig()
 
 
@@ -912,3 +924,19 @@ def test_endpoint_request_fixture_documents_contract():
     assert {r["path"] for r in requests} == {"/v1/chat/completions"}
     assert all(r["stream"] is True for r in requests)
     assert all(r["stream_options"] == {"include_usage": True} for r in requests)
+
+
+def test_mcp_servers_config_references_header_files():
+    own = {"own": {"type": "local", "command": ["own-server"]}}
+    ctx = make_ctx(mcp_servers=MCP_SERVERS, options=OpenCodeOptions(config={"mcp": own}))
+    setup = setup_for(ctx)
+    assert setup_config(setup)["mcp"] == {
+        **own,
+        "docs": {
+            "type": "remote",
+            "url": "https://mcp.example/docs",
+            "headers": {"X-Team": "{file:" + PRIVATE + "/mcp-header-0}"},
+        },
+    }
+    assert setup.files["mcp-header-0"] == b"team-header-value"
+    assert "team-header-value" not in setup.env["OPENCODE_CONFIG_CONTENT"]

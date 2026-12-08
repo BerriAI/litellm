@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from litellm.harness.options import HarnessOptions
 from litellm.harness.sandbox.base import Sandbox
-from litellm.harness.types import Approval, Harness, PermissionMode
+from litellm.harness.types import Approval, Harness, McpServer, PermissionMode
 
 if TYPE_CHECKING:
     from litellm.harness.endpoint import ModelEndpoint
@@ -60,6 +60,7 @@ class SessionContext:
     instructions: str | None = None
     tools: Sequence[Callable[..., object]] = ()
     skills: Sequence[str] = ()
+    mcp_servers: Mapping[str, McpServer] = field(default_factory=dict[str, McpServer])
     disable_tools: Sequence[str] = ()
     permissions: PermissionMode = "full"
     on_approval: ApprovalHandler | None = None

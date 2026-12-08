@@ -37,6 +37,7 @@ FULL_CAPS = Capabilities(
     skills=True,
     resume=True,
     permission_modes=ALL_MODES,
+    mcp_servers=True,
 )
 NARROW_CAPS = Capabilities(
     structured_output=False,

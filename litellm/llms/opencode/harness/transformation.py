@@ -39,6 +39,7 @@ from litellm.harness.types import (
     Capabilities,
     Event,
     Harness,
+    McpServer,
     PermissionMode,
     Reasoning,
     Text,
@@ -58,6 +59,7 @@ from litellm.llms.base_llm.harness.transformation import (
 from litellm.llms.base_llm.harness.utils import (
     build_instructions,
     last_json_object,
+    mcp_header_slots,
     native_tool_names,
     normalize_tool_name,
     stderr_tail_text,
@@ -73,6 +75,7 @@ OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
 # A fixed title skips opencode's extra title-generation model call on the first turn.
 OPENCODE_SESSION_TITLE: Final = "litellm-harness"
 TOKEN_FILENAME: Final = "token"
+MCP_HEADER_FILENAME: Final = "mcp-header"
 RESUME_COPY_FILENAME: Final = "resume-session.json"
 ID_ORDERED_PREFIX_LENGTH: Final = 16
 ID_RANDOM_LENGTH: Final = 14
@@ -347,6 +350,23 @@ def permission_rules(permissions: PermissionMode, disable_tools: Sequence[str]) 
     return dict(rules)  # mutable-ok: opencode config JSON
 
 
+def mcp_config(servers: Mapping[str, McpServer], private_dir: str) -> Mapping[str, object]:
+    """The opencode `mcp` entries; each header value is a `{file:}` reference, like the provider token."""
+    slots: Final = mcp_header_slots(servers)
+    return {
+        name: {
+            "type": "remote",
+            "url": server.url,
+            "headers": {
+                header: "{file:" + f"{private_dir}/{MCP_HEADER_FILENAME}-{i}" + "}"
+                for i, owner, header, _ in slots
+                if owner == name
+            },
+        }
+        for name, server in servers.items()
+    }
+
+
 def build_opencode_config(
     *,
     model: str,
@@ -357,6 +377,7 @@ def build_opencode_config(
     user_config: Mapping[str, object] | None = None,
     instructions_path: str | None = None,
     skills_path: str | None = None,
+    mcp: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
     """The full opencode config: user config underneath, LiteLLM-managed keys on top."""
     user: Final = user_config or MappingProxyType({})
@@ -391,7 +412,8 @@ def build_opencode_config(
         "share": "disabled",
     }
     skills: Final = {**user_skills, "paths": skill_paths}  # mutable-ok: opencode config JSON
-    optional: Final = (("instructions", instructions), ("skills", skills if skill_paths else None))
+    servers: Final = {**_as_dict(user.get("mcp")), **(mcp or {})}
+    optional: Final = (("instructions", instructions), ("skills", skills if skill_paths else None), ("mcp", servers))
     present: Final = ((key, value) for key, value in optional if value)
     return {**user, **managed, **dict(present)}  # mutable-ok: opencode config JSON
 
@@ -408,6 +430,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         skills=True,
         resume=True,
         permission_modes=frozenset({"read-only", "edit", "full"}),
+        mcp_servers=True,
     )
 
     def get_binary(self) -> str:
@@ -429,10 +452,15 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         options: OpenCodeOptions = self.get_options(ctx)
         instructions = build_instructions(ctx)
         token: Final = ctx.endpoint.token.encode("utf-8")
-        files: Final = (
-            MappingProxyType({TOKEN_FILENAME: token, INSTRUCTIONS_FILENAME: instructions.encode("utf-8")})
-            if instructions is not None
-            else MappingProxyType({TOKEN_FILENAME: token})
+        files: Final = MappingProxyType(
+            {
+                TOKEN_FILENAME: token,
+                **({INSTRUCTIONS_FILENAME: instructions.encode("utf-8")} if instructions is not None else {}),
+                **{
+                    f"{MCP_HEADER_FILENAME}-{i}": value.encode("utf-8")
+                    for i, _, _, value in mcp_header_slots(ctx.mcp_servers)
+                },
+            }
         )
         config = build_opencode_config(
             model=model,
@@ -443,6 +471,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
             user_config=options.config,
             instructions_path=f"{private_dir}/{INSTRUCTIONS_FILENAME}" if instructions is not None else None,
             skills_path=f"{private_dir}/skills" if ctx.skills else None,
+            mcp=mcp_config(ctx.mcp_servers, private_dir),
         )
         xdg: Final = MappingProxyType(
             {f"XDG_{sub.upper()}_HOME": f"{private_dir}/{XDG_DIRNAME}/{sub}" for sub in XDG_SUBDIRS}

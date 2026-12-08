@@ -16,6 +16,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 
 if typing.TYPE_CHECKING:
     from litellm.harness.context import SessionContext
+    from litellm.harness.types import McpServer
 
 # A decoded JSON document: what json.loads / model_json_schema() produce.
 JSONValue: TypeAlias = "dict[str, JSONValue] | list[JSONValue] | str | int | float | bool | None"
@@ -146,3 +147,11 @@ def read_skill_files(skill_dir: str) -> tuple[tuple[str, bytes], ...]:
     if not os.path.isfile(os.path.join(root, SKILL_MANIFEST)):
         raise ValueError(f"skill folder {skill_dir!r} has no {SKILL_MANIFEST}")
     return tuple((os.path.relpath(path, root), _read_bytes(path)) for path in _walk_files(root))
+
+
+def mcp_header_slots(servers: Mapping[str, McpServer]) -> Sequence[tuple[int, str, str, str]]:
+    """(index, server, header, value) per MCP header, so a config can keep each value out of argv by index."""
+    headers: Final = itertools.chain.from_iterable(
+        ((name, header, value) for header, value in server.headers.items()) for name, server in servers.items()
+    )
+    return tuple((index, name, header, value) for index, (name, header, value) in enumerate(headers))

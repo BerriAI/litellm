@@ -19,7 +19,14 @@ from litellm.harness.handlers.cli_handler import CLIHarnessHandler
 from litellm.harness.options import ClaudeCodeOptions, CodexOptions
 from litellm.harness.sandbox.base import CompletedRun
 from litellm.harness.sandbox.docker import DockerSandbox
-from litellm.harness.types import Harness, Reasoning, Text, ToolCall, ToolResult
+from litellm.harness.types import (
+    Harness,
+    McpServer,
+    Reasoning,
+    Text,
+    ToolCall,
+    ToolResult,
+)
 from litellm.llms.base_llm.harness.transformation import (
     HarnessTurnError,
     HarnessTurnRequest,
@@ -39,6 +46,11 @@ from litellm.llms.codex.harness.transformation import (
 FIXTURES = Path(__file__).parent / "fixtures"
 TOKEN = "tok-secret-123"
 HOME = "/tmp/codex-home"
+MCP_SERVERS = {
+    "docs": McpServer(
+        url="https://mcp.example/docs", headers={"X-Team": "team-header-value"}
+    )
+}
 THREAD_ID = "01a0f341-fe37-7072-93b3-055358e8147f"
 
 
@@ -698,3 +710,16 @@ def test_capabilities():
         caps.tool_approval or caps.tool_filtering or caps.custom_tools or caps.history
     )
     assert caps.permission_modes == frozenset({"read-only", "full"})
+
+
+def test_mcp_servers_overrides_keep_header_values_in_env():
+    request = request_for(make_ctx(FakeSandbox(), mcp_servers=MCP_SERVERS))
+    values = config_values(list(request.argv))
+    assert 'mcp_servers.docs.url="https://mcp.example/docs"' in values
+    assert (
+        'mcp_servers.docs.env_http_headers={X-Team = "LITELLM_HARNESS_MCP_TOKEN_0"}'
+        in values
+    )
+    assert "mcp_servers.docs.default_tools_approval_mode=approve" in values
+    assert request.env["LITELLM_HARNESS_MCP_TOKEN_0"] == "team-header-value"
+    assert "team-header-value" not in " ".join(request.argv)

@@ -26,6 +26,7 @@ from litellm.harness.types import (
     Capabilities,
     Event,
     Harness,
+    McpServer,
     Reasoning,
     Text,
     ToolCall,
@@ -40,7 +41,7 @@ from litellm.llms.base_llm.harness.transformation import (
     HarnessTurnResponse,
     event_list,
 )
-from litellm.llms.base_llm.harness.utils import stderr_tail_text, strict_json_schema
+from litellm.llms.base_llm.harness.utils import mcp_header_slots, stderr_tail_text, strict_json_schema
 
 if TYPE_CHECKING:
     from litellm.harness.context import SessionContext
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 CODEX_BINARY: Final = "codex"
 CODEX_PROVIDER_ID: Final = "litellm"
 CODEX_TOKEN_ENV: Final = "LITELLM_HARNESS_TOKEN"
+CODEX_MCP_HEADER_ENV: Final = "LITELLM_HARNESS_MCP_TOKEN"
 CODEX_SCHEMA_FILENAME: Final = "output_schema.json"
 # Top-level config keys LiteLLM sets itself; users may not override them via options.config.
 MANAGED_CONFIG_KEYS: Final = frozenset(
@@ -192,6 +194,31 @@ def config_overrides(config: Mapping[str, object]) -> Sequence[str]:
     return list(overrides)  # mutable-ok: public helper; tests compare to a list
 
 
+def mcp_header_env(servers: Mapping[str, McpServer]) -> Mapping[str, str]:
+    """Env that carries MCP header values; argv only names the variables."""
+    return MappingProxyType({f"{CODEX_MCP_HEADER_ENV}_{i}": value for i, _, _, value in mcp_header_slots(servers)})
+
+
+def mcp_overrides(servers: Mapping[str, McpServer]) -> tuple[str, ...]:
+    """`-c mcp_servers.<name>...` overrides. Tools are pre-approved: codex refuses them under approval_policy=never."""
+    slots: Final = mcp_header_slots(servers)
+    return tuple(
+        itertools.chain.from_iterable(
+            (
+                f"mcp_servers.{toml_key(name)}.url={toml_value(server.url)}",
+                f"mcp_servers.{toml_key(name)}.default_tools_approval_mode=approve",
+                f"mcp_servers.{toml_key(name)}.env_http_headers="
+                + toml_value(
+                    MappingProxyType(
+                        {header: f"{CODEX_MCP_HEADER_ENV}_{i}" for i, owner, header, _ in slots if owner == name}
+                    )
+                ),
+            )
+            for name, server in servers.items()
+        )
+    )
+
+
 def _flag_pairs(flag: str, values: Sequence[str]) -> tuple[str, ...]:
     return tuple(itertools.chain.from_iterable((flag, value) for value in values))
 
@@ -208,6 +235,7 @@ class CodexHarnessConfig(BaseCLIHarnessConfig[CodexOptions, CodexStreamState]):
         skills=True,
         resume=True,
         permission_modes=frozenset({"read-only", "full"}),
+        mcp_servers=True,
     )
 
     def get_binary(self) -> str:
@@ -235,7 +263,14 @@ class CodexHarnessConfig(BaseCLIHarnessConfig[CodexOptions, CodexStreamState]):
             files=files,
             persisted_dirs=[("sessions", "codex/sessions")],  # mutable-ok: tests compare to a list
             skills_dir="skills",
-            env=MappingProxyType({**options.env, CODEX_TOKEN_ENV: ctx.endpoint.token, "CODEX_HOME": private_dir}),
+            env=MappingProxyType(
+                {
+                    **options.env,
+                    **mcp_header_env(ctx.mcp_servers),
+                    CODEX_TOKEN_ENV: ctx.endpoint.token,
+                    "CODEX_HOME": private_dir,
+                }
+            ),
         )
 
     def transform_turn_request(
@@ -260,6 +295,7 @@ class CodexHarnessConfig(BaseCLIHarnessConfig[CodexOptions, CodexStreamState]):
             *_flag_pairs("-c", self._provider_overrides(ctx)),
             *self._permission_args(ctx, native_session_id),
             *_flag_pairs("-c", self._feature_overrides(ctx, options)),
+            *_flag_pairs("-c", mcp_overrides(ctx.mcp_servers)),
             *_flag_pairs("-c", config_overrides(options.config)),
             *(
                 ("--output-schema", f"{private_dir}/{CODEX_SCHEMA_FILENAME}")

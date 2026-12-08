@@ -168,6 +168,14 @@ Event = Text | Reasoning | ToolCall | ToolResult | FileChange | Compaction | App
 
 
 @dataclass(frozen=True)
+class McpServer:
+    """A remote MCP server (streamable HTTP) the agent can call. `headers` carry its credentials."""
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
+@dataclass(frozen=True)
 class Capabilities:
     structured_output: bool
     tool_approval: bool
@@ -177,6 +185,7 @@ class Capabilities:
     skills: bool
     resume: bool
     permission_modes: frozenset[str]
+    mcp_servers: bool = False
 
 
 @dataclass(frozen=True)
