@@ -13,7 +13,6 @@ from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
 from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
 from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import VertexAIGeminiImageGenerationConfig
 from litellm.llms.vertex_ai.multimodal_embeddings.transformation import VertexAIMultimodalEmbeddingConfig
-from litellm.llms.vertex_ai.request_labels import vertex_partner_metadata_labels
 from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.llms.vertex_ai.vertex_embeddings.transformation import VertexAITextEmbeddingConfig
@@ -487,6 +486,28 @@ def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_in_any_case(
     assert claude_labels(metadata(requester_metadata={"team": "triage", **logging_ids}), {}) == {"team": "triage"}
 
 
+@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
+def test_claude_leaves_the_end_user_ip_out_of_requester_metadata_labels(
+    setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    end_user_ip: Final = {"User_IP": "203.0.113.9", "requester_ip_address": "203.0.113.9"}
+
+    assert claude_labels(metadata(requester_metadata={"team": "triage", **end_user_ip}), {}) == {"team": "triage"}
+
+
+@pytest.mark.parametrize("surface", [gemini_labels, claude_labels])
+def test_requester_metadata_labels_come_from_metadata_before_litellm_metadata(surface: LabelSource):
+    from_both: Final[dict[str, JsonValue]] = {
+        "metadata": {"requester_metadata": {"team": "from-metadata"}},
+        "litellm_metadata": {"requester_metadata": {"team": "from-litellm-metadata"}},
+    }
+    no_text_in_metadata: Final[dict[str, JsonValue]] = {**from_both, "metadata": {"requester_metadata": {"count": 3}}}
+
+    assert surface(from_both, {}) == {"team": "from-metadata"}
+    assert surface(no_text_in_metadata, {}) == {"team": "from-litellm-metadata"}
+
+
 def test_claude_requester_metadata_cannot_replace_or_crowd_out_operator_labels(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
     requester_metadata: Final = {
@@ -548,15 +569,18 @@ def test_claude_caller_labels_and_header_pass_through_verbatim_past_128_bytes(
     assert decoded_labels(claude_headers(metadata(), {}, {"X-Vertex-AI-Labels": encoded(long_label)})) == long_label
 
 
-def test_claude_metadata_labels_cost_the_same_for_huge_metadata():
+@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
+def test_claude_metadata_labels_cost_the_same_for_huge_metadata(setting: object, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
     huge_metadata: Final = {
         "team": "Ж" * 3_000_000,
         **{f"user_api_key_{index}": "forged" for index in range(100_000)},
         "env": "prod",
     }
+    params: Final = metadata(requester_metadata=huge_metadata, **huge_metadata)
 
     tracemalloc.start()
-    labels: Final = vertex_partner_metadata_labels(huge_metadata)
+    labels: Final = claude_labels(params, {})
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 

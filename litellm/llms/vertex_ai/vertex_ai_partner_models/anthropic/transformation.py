@@ -13,7 +13,6 @@ from litellm.anthropic_beta_headers_manager import get_header_only_betas
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, inline_remote_image_urls
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
-from litellm.llms.vertex_ai.common_utils import vertex_request_labels_from_litellm_params
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_LABELS_HEADER,
     is_vertex_labels_header,
@@ -154,9 +153,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         typed_litellm_params: Final = _NON_DEFAULT_PARAMS.validate_python(litellm_params)
         explicit_labels: Final = dict(string_labels(params.get("labels")))
         metadata_labels: Final[Mapping[str, str]] = (
-            {}
-            if explicit_labels
-            else vertex_partner_metadata_labels(vertex_request_labels_from_litellm_params(typed_litellm_params) or {})
+            {} if explicit_labels else vertex_partner_metadata_labels(typed_litellm_params)
         )
         allowed_fields: Final = vertex_request_label_fields()
         labels_header, replaced_headers = (

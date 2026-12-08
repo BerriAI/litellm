@@ -19,10 +19,12 @@ from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
 from pydantic import TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 import litellm
 from litellm.constants import (
     AGENT_ATTRIBUTION_METADATA_KEYS,
+    END_USER_IP_METADATA_KEYS,
     LITELLM_CALL_ID_METADATA_KEYS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
@@ -49,6 +51,7 @@ _LITELLM_METADATA_KEYS: Final = (
     | LITELLM_CALL_ID_METADATA_KEYS
     | frozenset(AGENT_ATTRIBUTION_METADATA_KEYS)
     | LOGGING_INTEGRATION_ID_METADATA_KEYS
+    | END_USER_IP_METADATA_KEYS
 )
 
 Label: TypeAlias = tuple[str, str]
@@ -84,15 +87,19 @@ def _is_reserved(key: str) -> bool:
     return key.strip().lower().startswith(VERTEX_REQUEST_LABEL_IDENTITY_PREFIX)
 
 
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: reads client metadata without copying it
+    return isinstance(value, Mapping)
+
+
 def vertex_metadata_sources(litellm_params: Mapping[str, object]) -> tuple[Mapping[object, object], ...]:
     candidates: Final = (litellm_params.get(name) for name in _METADATA_PARAM_NAMES)
-    return tuple(_ANY_MAPPING.validate_python(source) for source in candidates if isinstance(source, Mapping))
+    return tuple(source for source in candidates if _is_mapping(source))
 
 
-def string_labels(source: object) -> tuple[Label, ...]:
-    if not isinstance(source, Mapping):
+def string_labels(source: object, max_pairs: int | None = None) -> tuple[Label, ...]:
+    if not _is_mapping(source):
         return ()
-    pairs: Final = _ANY_MAPPING.validate_python(source).items()
+    pairs: Final = islice(source.items(), max_pairs)
     return tuple((key, value) for key, value in pairs if isinstance(key, str) and isinstance(value, str))
 
 
@@ -107,16 +114,21 @@ def _partner_label(key: str, value: str) -> Label | None:
     return _within_partner_bytes(label[0]), _within_partner_bytes(label[1])
 
 
-def vertex_partner_metadata_labels(metadata_labels: Mapping[str, str]) -> Mapping[str, str]:
+def vertex_partner_metadata_labels(litellm_params: Mapping[str, object]) -> Mapping[str, str]:
     """
-    ``requester_metadata`` labels for a partner model, minus the trace, agent and logging ids LiteLLM reads or writes
-    there and the reserved ``user_api_key_`` keys, rewritten like identity text and cut to the 128 UTF-8 bytes
-    rawPredict accepts. rawPredict rejects the whole request with a 400 for one label that breaks Google's rules, where
-    Gemini's generateContent accepts it. Only the first 256 pairs and the first 256 characters of each key and value
-    are read, so a huge ``metadata`` costs no more than a normal one.
+    ``requester_metadata`` labels for a partner model, from ``metadata`` before ``litellm_metadata`` as Gemini picks
+    them, minus the trace, agent and logging ids and the end user's IP that LiteLLM reads or writes there and the
+    reserved ``user_api_key_`` keys, rewritten like identity text and cut to the 128 UTF-8 bytes rawPredict accepts.
+    rawPredict rejects the whole request with a 400 for one label that breaks Google's rules, where Gemini's
+    generateContent accepts it. Only the first 256 pairs and the first 256 characters of each key and value are read,
+    so a huge ``metadata`` costs no more than a normal one.
     """
-    candidates: Final = islice(metadata_labels.items(), _PARTNER_METADATA_CANDIDATES_MAX)
-    rewritten: Final = (_partner_label(key, value) for key, value in candidates)
+    sources: Final = vertex_metadata_sources(litellm_params)
+    candidates: Final = (
+        string_labels(source.get("requester_metadata"), _PARTNER_METADATA_CANDIDATES_MAX) for source in sources
+    )
+    pairs: Final = next((labels for labels in candidates if labels), ())
+    rewritten: Final = (_partner_label(key, value) for key, value in pairs)
     kept: Final = tuple(label for label in rewritten if label is not None)
     return MappingProxyType(dict(_first_occurrences(kept, VERTEX_PARTNER_REQUEST_LABELS_MAX)))
 
