@@ -755,3 +755,51 @@ def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
     }
 
     assert served == {operation.name: operation.operation_id for operation in OPERATIONS}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.asyncio
+async def test_hosted_gate_holds_a_personal_key_of_an_admin_owner_to_internal_user_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.admin_mcp import (
+        _authorize_hosted_caller,  # pyright: ignore[reportPrivateUsage]  # the hosted gate has no public entry point
+    )
+    from litellm.proxy.mcp_server import bridge_token_flow
+
+    roles: Final = {"admin-owner": "proxy_admin", "internal-owner": "internal_user"}
+
+    class Users:
+        async def get_data(self, *, user_id: str, **_: object) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=user_id, user_role=roles[user_id], teams=[])
+
+    monkeypatch.setattr(proxy_server, "prisma_client", Users())
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"admin_only_routes": ["/key/info", "/user/daily/activity", "/v1/model/info"]},
+    )
+
+    async def gate(owner: str, allowed_scope: str | None) -> tuple[frozenset[str], bool]:
+        async def stored_key(*_: object, **__: object) -> UserAPIKeyAuth:
+            return UserAPIKeyAuth(token="a" * 64, user_id=owner, allowed_scope=allowed_scope)
+
+        monkeypatch.setattr(bridge_token_flow, "resolve_mcp_request_auth", stored_key)
+        granted: Final = await _authorize_hosted_caller(
+            Request({"type": "http", "method": "POST", "path": "/admin/mcp", "headers": [], "app": proxy_server.app}),
+            "sk-presented",
+            None,
+            None,
+        )
+        return frozenset(granted.tools), granted.allow_snapshots
+
+    admin_personal: Final = await gate("admin-owner", "personal")
+    internal_personal: Final = await gate("internal-owner", "personal")
+    admin_unscoped_tools, admin_unscoped_snapshots = await gate("admin-owner", None)
+
+    assert admin_personal == internal_personal
+    assert admin_personal[1] is False
+    assert admin_unscoped_snapshots is True
+    assert admin_unscoped_tools > admin_personal[0]
+    assert len(admin_unscoped_tools) > len((await gate("internal-owner", None))[0])

@@ -243,6 +243,7 @@ async def _authorize_hosted_caller(
     from litellm.proxy._types import hash_token
     from litellm.proxy.auth import jwt as proxy_jwt
     from litellm.proxy.auth.auth_checks import get_user_role
+    from litellm.proxy.auth.key_scope import with_scope_permissions
     from litellm.proxy.auth.user_api_key_auth import (
         _resolve_request_principal,  # pyright: ignore[reportPrivateUsage]  # reuse the gateway principal projection
     )
@@ -284,7 +285,7 @@ async def _authorize_hosted_caller(
         )
         if stored and _SETTINGS.validate_python(getattr(stored, "metadata", None) or {}).get("scim_active") is False:
             raise AdminError("Gateway user is blocked.", 403)
-        auth: Final = (
+        auth: Final = with_scope_permissions(
             identity.model_copy(update={"user_role": get_user_role(stored)})
             if identity.user_role is None and stored is not None
             else identity
