@@ -208,6 +208,7 @@ from litellm.types.utils import (
 from litellm.types.videos.main import VideoObject
 from litellm.utils import get_base_model_from_metadata, print_verbose
 
+from ..integrations.additional_logging_utils import billed_stream_failure_usage
 from ..integrations.argilla import ArgillaLogger
 from ..integrations.arize.arize_phoenix import ArizePhoenixLogger
 from ..integrations.athina import AthinaLogger
@@ -4219,13 +4220,34 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self._handle_callback_failure(callback=callback)
 
-    def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        return tuple(
-            self.get_combined_callback_list(
-                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-                global_callbacks=litellm._async_failure_callback,
+    def _async_failure_callbacks(
+        self, *, include_billing_callbacks: bool = False
+    ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
+        callbacks: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+            global_callbacks=litellm._async_failure_callback,
+        )
+        if not include_billing_callbacks:
+            return tuple(callbacks)
+        sync_success: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_success_callbacks,
+            global_callbacks=litellm.success_callback,
+        )
+        async_success: Final = self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+        )
+        billing_loggers: Final = (
+            openMeterLogger if callback == "openmeter" else callback for callback in (*sync_success, *async_success)
+        )
+        billed_failure_callbacks: Final = tuple(
+            dict.fromkeys(
+                logger
+                for logger in billing_loggers
+                if isinstance(logger, CustomLogger) and logger.logs_billed_stream_failures
             )
         )
+        return (*callbacks, *(logger for logger in billed_failure_callbacks if logger not in callbacks))
 
     def _handle_callback_failure(self, callback: object):
         """
@@ -4265,6 +4287,8 @@ class Logging(LiteLLMLoggingBaseClass):
         ):
             return start_time, self.model_call_details["end_time"]
 
+        if self.stream_success_refused and not self.stream_success_claimed:
+            self.model_call_details["stream_success_refused"] = True
         self.model_call_details["log_event_type"] = "failed_api_call"
         self.model_call_details["exception"] = exception
         self.model_call_details["traceback_exception"] = (
@@ -4567,7 +4591,9 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
         )
 
-        callbacks: Final = self._async_failure_callbacks()
+        callbacks: Final = self._async_failure_callbacks(
+            include_billing_callbacks=billed_stream_failure_usage(self.model_call_details) is not None,
+        )
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 
