@@ -13,7 +13,7 @@ import threading
 import wave
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
@@ -58,6 +58,12 @@ from litellm.proxy.hooks.cache_control_check import PROXY_CacheControlCheck
 from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
+from litellm.router_utils.fallback_event_handlers import RetriedAttemptsSpend
+from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    billed_deployment_tokens,
+    success_tokens_not_counted_on_failure,
+)
 from litellm.types.llms.openai import ResponseAPIUsage, ResponseCompletedEvent, ResponsesAPIResponse
 from litellm.types.utils import (
     CallTypes,
@@ -12857,3 +12863,118 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+_BLOCKED_ATTEMPT: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-4o-mini", llm_provider="openai"
+)
+_BLOCKED_ATTEMPT_USAGE: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+_SERVED_AFTER_A_BLOCK: Final = ModelResponse(
+    model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+)
+
+
+def _routed_attempt(call_type: str, stream: bool = False) -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=time.time(),
+        litellm_call_id="blocked-then-served",
+        function_id="blocked-then-served",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        user="",
+        optional_params={},
+        litellm_params={
+            "metadata": {"model_group": "pool", "deployment": "gpt-4o-mini", "model_info": {"id": "blocked"}},
+            "model_info": {"id": "blocked"},
+            **({call_type: True} if call_type == CallTypes.acompletion.value else {}),
+        },
+        custom_llm_provider="openai",
+    )
+    return logging_obj
+
+
+async def _log_like_an_async_call(logging_obj: LitellmLogging) -> None:
+    logging_obj.failure_handler(_BLOCKED_ATTEMPT, "")
+    await logging_obj.async_failure_handler(_BLOCKED_ATTEMPT, "")
+
+
+async def _log_like_a_sync_call(logging_obj: LitellmLogging) -> None:
+    logging_obj.failure_handler(_BLOCKED_ATTEMPT, "")
+
+
+async def _log_no_failure(logging_obj: LitellmLogging) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "log_failure", "uncounted_tokens"),
+    [
+        pytest.param("acompletion", _log_like_an_async_call, 15, id="async_failure_log"),
+        pytest.param("completion", _log_like_a_sync_call, 15, id="sync_failure_log"),
+        pytest.param("acompletion", _log_no_failure, 1515, id="no_failure_log"),
+    ],
+)
+async def test_a_success_after_a_blocked_attempt_leaves_only_its_own_tokens_uncounted(
+    call_type: str, log_failure: Callable[[LitellmLogging], Awaitable[None]], uncounted_tokens: int
+) -> None:
+    logging_obj: Final = _routed_attempt(call_type)
+    logging_obj.record_partial_usage_for_failure(_BLOCKED_ATTEMPT_USAGE, 0.02)
+    await log_failure(logging_obj)
+    RetriedAttemptsSpend(logging_obj).set_aside_last_attempt()
+    now: Final = datetime.datetime.now()
+
+    await logging_obj.async_success_handler(_SERVED_AFTER_A_BLOCK, now, now)
+
+    logged_tokens: Final = logging_obj.model_call_details["standard_logging_object"]["total_tokens"]
+    assert logged_tokens == 1515
+    assert success_tokens_not_counted_on_failure(logging_obj.model_call_details, logged_tokens) == uncounted_tokens
+
+
+def _sync_failure_callback(*args: object, **kwargs: object) -> None:
+    return None
+
+
+def _run_inline(function: Callable[..., object], *args: object) -> None:
+    function(*args)
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turns_billed_failure_counts_once_in_usage_based_routing() -> None:
+    usage_cache: Final = DualCache()
+    usage_based_routing: Final = LowestTPMLoggingHandler(router_cache=usage_cache)
+    turn: Final = _routed_attempt(CallTypes.aresponses_websocket.value)
+    turn.record_partial_usage_for_failure(_BLOCKED_ATTEMPT_USAGE, 0.02)
+
+    with (
+        patch.object(litellm, "failure_callback", [usage_based_routing, _sync_failure_callback]),
+        patch.object(litellm, "_async_failure_callback", [usage_based_routing]),
+        patch("litellm.litellm_core_utils.litellm_logging.executor.submit", side_effect=_run_inline),
+    ):
+        await turn.dispatch_failure_handlers(_BLOCKED_ATTEMPT, "", prefer_async_handlers=True)
+
+    minute: Final = datetime.datetime.now().strftime("%H-%M")
+    assert usage_cache.get_cache(key=f"pool:tpm:{minute}") == {"blocked": 1500}
+    assert usage_cache.get_cache(key=f"pool:rpm:{minute}") == {"blocked": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_stream_fallback_after_an_interrupted_stream_never_counts_more_tokens_than_were_billed() -> None:
+    logging_obj: Final = _routed_attempt(CallTypes.acompletion.value, stream=True)
+    logging_obj.record_partial_usage_for_failure(_BLOCKED_ATTEMPT_USAGE, 0.02)
+    await logging_obj.async_failure_handler(_BLOCKED_ATTEMPT, "")
+    counted_on_failure: Final = billed_deployment_tokens(logging_obj.model_call_details)
+    now: Final = datetime.datetime.now()
+
+    await logging_obj.async_success_handler(_SERVED_AFTER_A_BLOCK, now, now)
+
+    logged_tokens: Final = logging_obj.model_call_details["standard_logging_object"]["total_tokens"]
+    counted_on_success: Final = success_tokens_not_counted_on_failure(logging_obj.model_call_details, logged_tokens)
+    assert counted_on_failure is not None
+    assert counted_on_failure.tokens == 1500
+    assert counted_on_failure.tokens + counted_on_success <= 1500 + 15

@@ -10,8 +10,13 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.router_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.router_utils.deployment_pricing import deployment_pricing_models, str_keyed
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    billed_deployment_tokens,
+    failure_counted_by_the_async_hook,
+)
 from litellm.utils import refresh_scheduled_pricing
 
 
@@ -37,6 +42,35 @@ def _declares_token_price(row: Mapping[str, object]) -> bool:
 
 def _as_rate(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _as_count(value: object) -> int | float:
+    return value if isinstance(value, (int, float)) else 0
+
+
+def _with_minute_usage(cost_map: object, deployment_id: str, minute: str, tokens: int) -> Mapping[str, object]:
+    deployments: Final = as_str_mapping(cost_map) or {}
+    minutes: Final = as_str_mapping(deployments.get(deployment_id)) or {}
+    usage: Final = as_str_mapping(minutes.get(minute)) or {}
+    return {
+        **deployments,
+        deployment_id: {
+            **minutes,
+            minute: {**usage, "tpm": _as_count(usage.get("tpm")) + tokens, "rpm": _as_count(usage.get("rpm")) + 1},
+        },
+    }
+
+
+def _cached(cache: DualCache, key: str) -> object:
+    return cache.get_cache(key=key)
+
+
+async def _async_cached(cache: DualCache, key: str) -> object:
+    return await cache.async_get_cache(key=key)
+
+
+def _precise_minute() -> str:
+    return datetime.now().strftime("%Y-%m-%d-%H-%M")
 
 
 class LowestCostLoggingHandler(CustomLogger):
@@ -66,24 +100,6 @@ class LowestCostLoggingHandler(CustomLogger):
                 elif isinstance(id, int):
                     id = str(id)
 
-                # ------------
-                # Setup values
-                # ------------
-                """
-                {
-                    cost_map:{model_group}: {
-                        id: {
-                            f"{date:hour:minute}" : {"tpm": 34, "rpm": 3}
-                        }
-                    }
-                }
-                """
-                current_date: Final = datetime.now().strftime("%Y-%m-%d")
-                current_hour: Final = datetime.now().strftime("%H")
-                current_minute: Final = datetime.now().strftime("%M")
-                precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
-                cost_key: Final = f"cost_map:{model_group}"
-
                 total_tokens = 0
 
                 if isinstance(response_obj, ModelResponse):
@@ -91,29 +107,7 @@ class LowestCostLoggingHandler(CustomLogger):
                     if _usage is not None and isinstance(_usage, litellm.Usage):
                         total_tokens = _usage.total_tokens
 
-                # ------------
-                # Update usage
-                # ------------
-
-                request_count_dict: Final = self.router_cache.get_cache(key=cost_key) or {}
-
-                # check local result first
-
-                if id not in request_count_dict:
-                    request_count_dict[id] = {}
-
-                if precise_minute not in request_count_dict[id]:
-                    request_count_dict[id][precise_minute] = {}
-
-                ## TPM
-                request_count_dict[id][precise_minute]["tpm"] = (
-                    request_count_dict[id][precise_minute].get("tpm", 0) + total_tokens
-                )
-
-                ## RPM
-                request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
-
-                self.router_cache.set_cache(key=cost_key, value=request_count_dict)
+                self._count_usage(f"{model_group}", f"{id}", total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -142,25 +136,6 @@ class LowestCostLoggingHandler(CustomLogger):
                 elif isinstance(id, int):
                     id = str(id)
 
-                # ------------
-                # Setup values
-                # ------------
-                """
-                {
-                    cost_map:{model_group}: {
-                        id: {
-                            f"{date:hour:minute}" : {"tpm": 34, "rpm": 3}
-                        }
-                    }
-                }
-                """
-                cost_key: Final = f"cost_map:{model_group}"
-
-                current_date: Final = datetime.now().strftime("%Y-%m-%d")
-                current_hour: Final = datetime.now().strftime("%H")
-                current_minute: Final = datetime.now().strftime("%M")
-                precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
-
                 total_tokens = 0
 
                 if isinstance(response_obj, ModelResponse):
@@ -168,28 +143,7 @@ class LowestCostLoggingHandler(CustomLogger):
                     if _usage is not None and isinstance(_usage, litellm.Usage):
                         total_tokens = _usage.total_tokens
 
-                # ------------
-                # Update usage
-                # ------------
-
-                request_count_dict: Final = await self.router_cache.async_get_cache(key=cost_key) or {}
-
-                if id not in request_count_dict:
-                    request_count_dict[id] = {}
-                if precise_minute not in request_count_dict[id]:
-                    request_count_dict[id][precise_minute] = {}
-
-                ## TPM
-                request_count_dict[id][precise_minute]["tpm"] = (
-                    request_count_dict[id][precise_minute].get("tpm", 0) + total_tokens
-                )
-
-                ## RPM
-                request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
-
-                await self.router_cache.async_set_cache(
-                    key=cost_key, value=request_count_dict
-                )  # reset map within window
+                await self._async_count_usage(f"{model_group}", f"{id}", total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -198,6 +152,40 @@ class LowestCostLoggingHandler(CustomLogger):
             verbose_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
+
+    @with_service_target("router_usage")
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if failure_counted_by_the_async_hook(kwargs):
+            return
+        billed: Final = billed_deployment_tokens(kwargs)
+        if billed is None or billed.model_group is None:
+            return
+        self._count_usage(billed.model_group, billed.deployment_id, billed.tokens)
+
+    @with_service_target("router_usage")
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        billed: Final = billed_deployment_tokens(kwargs)
+        if billed is None or billed.model_group is None:
+            return
+        await self._async_count_usage(billed.model_group, billed.deployment_id, billed.tokens)
+
+    def _count_usage(self, model_group: str, deployment_id: str, tokens: int) -> None:
+        cost_key: Final = f"cost_map:{model_group}"
+        cost_map: Final = _cached(self.router_cache, cost_key)
+        self.router_cache.set_cache(
+            key=cost_key, value=_with_minute_usage(cost_map, deployment_id, _precise_minute(), tokens)
+        )
+
+    async def _async_count_usage(self, model_group: str, deployment_id: str, tokens: int) -> None:
+        cost_key: Final = f"cost_map:{model_group}"
+        cost_map: Final = await _async_cached(self.router_cache, cost_key)
+        await self.router_cache.async_set_cache(
+            key=cost_key, value=_with_minute_usage(cost_map, deployment_id, _precise_minute(), tokens)
+        )
 
     @with_service_target("router_usage")
     async def async_get_available_deployments(

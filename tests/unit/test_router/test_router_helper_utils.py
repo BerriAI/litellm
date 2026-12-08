@@ -16,6 +16,7 @@ from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS, ROUTER_USAGE_
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.router_utils.router_callbacks.track_deployment_metrics import TOKENS_COUNTED_ON_FAILURE
 from litellm.types.router import Deployment, DeploymentTypedDict, LiteLLM_Params, ModelInfo
 from litellm.types.utils import (
     ModelResponse,
@@ -1138,6 +1139,121 @@ async def test_a_fallback_serving_a_refused_image_counts_the_same_model_group_us
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
     assert await _backup_usage_after_serving("refuser") == await _backup_usage_after_serving("backup")
+
+
+_GUARDRAIL_BLOCK: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-4o-mini", llm_provider="openai"
+)
+
+
+def _primary_and_fallback_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": model_group,
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake-key", "tpm": 100000},
+                "model_info": {"id": model_group},
+            }
+            for model_group in ("primary", "fallback")
+        ],
+        num_retries=0,
+    )
+
+
+def _routed_call(model_group: str, total_tokens: int, is_async: bool, **extra: object) -> dict[str, object]:
+    return {
+        "litellm_params": {
+            "metadata": {"model_group": model_group, "deployment": "openai/gpt-4o-mini"},
+            "model_info": {"id": model_group},
+            **({"acompletion": True} if is_async else {}),
+        },
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "model_group": model_group,
+            "model_id": model_group,
+            "total_tokens": total_tokens,
+        },
+        **extra,
+    }
+
+
+async def _log_blocked_call(router: Router, total_tokens: int, is_async: bool) -> None:
+    blocked: Final = _routed_call("primary", total_tokens, is_async, exception=_GUARDRAIL_BLOCK)
+    router.deployment_callback_on_failure(blocked, None, None, None)
+    if is_async:
+        await router.async_deployment_callback_on_failure(blocked, None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+@pytest.mark.parametrize(
+    ("is_async", "billed_tokens", "usage"),
+    [
+        pytest.param(True, 250, (250, 1), id="async_billed"),
+        pytest.param(False, 250, (250, None), id="sync_billed"),
+        pytest.param(True, 0, (None, 1), id="async_unbilled"),
+        pytest.param(False, 0, (None, None), id="sync_unbilled"),
+    ],
+)
+async def test_a_blocked_call_counts_its_billed_tokens_once_in_the_model_group_usage(
+    is_async: bool, billed_tokens: int, usage: tuple[int | None, int | None]
+) -> None:
+    router: Final = _primary_and_fallback_router()
+    try:
+        await _log_blocked_call(router, billed_tokens, is_async)
+
+        assert await router.get_model_group_usage("primary") == usage
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+async def test_a_fallback_after_a_blocked_call_counts_only_its_own_tokens_in_its_model_group_usage(
+    is_async: bool,
+) -> None:
+    router: Final = _primary_and_fallback_router()
+    try:
+        await _log_blocked_call(router, 250, is_async)
+
+        await router.deployment_callback_on_success(
+            _routed_call("fallback", 265, is_async, **{TOKENS_COUNTED_ON_FAILURE: 250}), None, None, None
+        )
+
+        assert await router.get_model_group_usage("primary") == (250, 1 if is_async else None)
+        assert await router.get_model_group_usage("fallback") == (15, 1)
+    finally:
+        router.discard()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+@pytest.mark.parametrize(
+    ("call_type", "tpm"),
+    [
+        pytest.param("acompletion", 250, id="request"),
+        pytest.param("_aresponses_websocket", None, id="responses_websocket_turn"),
+        pytest.param("_arealtime", None, id="realtime_session"),
+    ],
+)
+async def test_a_blocked_call_counts_its_billed_tokens_where_a_served_call_would(call_type: str, tpm: int | None) -> None:
+    served_router: Final = _primary_and_fallback_router()
+    blocked_router: Final = _primary_and_fallback_router()
+    try:
+        await served_router.deployment_callback_on_success(
+            _routed_call("primary", 250, True, call_type=call_type), None, None, None
+        )
+        await blocked_router.async_deployment_callback_on_failure(
+            _routed_call("primary", 250, True, call_type=call_type, exception=_GUARDRAIL_BLOCK), None, None, None
+        )
+
+        served_tpm, _ = await served_router.get_model_group_usage("primary")
+        blocked_tpm, _ = await blocked_router.get_model_group_usage("primary")
+        assert served_tpm == blocked_tpm == tpm
+    finally:
+        served_router.discard()
+        blocked_router.discard()
 
 
 @pytest.mark.asyncio

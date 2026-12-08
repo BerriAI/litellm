@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
+from litellm.router_utils.router_callbacks.track_deployment_metrics import TOKENS_COUNTED_ON_FAILURE
 
 TPM_DEPLOYMENT = {
     "tpm": 1000,
@@ -42,6 +43,80 @@ def _dual_cache_with_local_tpm(local_tpm: int, redis_cache: MagicMock | None) ->
         tpm_key, _ = check._get_cache_keys(TPM_DEPLOYMENT, minute.strftime("%H-%M"))
         dual_cache.set_cache(key=tpm_key, value=local_tpm, local_only=True)
     return dual_cache
+
+
+_GUARDRAIL_BLOCK: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-4", llm_provider="openai"
+)
+_CAPPED_DEPLOYMENT: Final = {
+    "tpm": 300,
+    "litellm_params": {"model": "gpt-4"},
+    "model_info": {"id": "capped"},
+    "model_name": "test-model",
+}
+
+
+def _logged_call(deployment_id: str, total_tokens: int, **extra: object) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": "test-model", "deployment": "gpt-4"}},
+        "standard_logging_object": {
+            "model_group": "test-model",
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+            "hidden_params": {"litellm_model_name": "gpt-4"},
+        },
+        **extra,
+    }
+
+
+async def _log_blocked_call(check: ModelRateLimitingCheck, kwargs: dict[str, object], use_async: bool) -> None:
+    if use_async:
+        await check.async_log_failure_event(kwargs, None, None, None)
+        return
+    check.log_failure_event(kwargs, None, None, None)
+
+
+def _tokens_counted(cache: DualCache, deployment_id: str) -> object:
+    return cache.get_cache(key=f"{deployment_id}:gpt-4:tpm:{litellm.utils.get_utc_datetime().strftime('%H-%M')}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_blocked_calls_billed_tokens_use_up_the_deployment_tpm(use_async: bool) -> None:
+    check: Final = ModelRateLimitingCheck(dual_cache=DualCache())
+
+    await _log_blocked_call(check, _logged_call("capped", 300, exception=_GUARDRAIL_BLOCK), use_async)
+
+    with pytest.raises(litellm.RateLimitError, match="current usage=300"):
+        check.pre_call_check(_CAPPED_DEPLOYMENT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_an_unbilled_blocked_call_leaves_the_deployment_tpm_untouched(use_async: bool) -> None:
+    cache: Final = DualCache()
+    check: Final = ModelRateLimitingCheck(dual_cache=cache)
+
+    await _log_blocked_call(check, _logged_call("capped", 0, exception=_GUARDRAIL_BLOCK), use_async)
+
+    assert _tokens_counted(cache, "capped") is None
+    assert check.pre_call_check(_CAPPED_DEPLOYMENT) == _CAPPED_DEPLOYMENT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_fallback_after_a_blocked_call_counts_only_its_own_tokens_toward_its_tpm(use_async: bool) -> None:
+    cache: Final = DualCache()
+    check: Final = ModelRateLimitingCheck(dual_cache=cache)
+    await _log_blocked_call(check, _logged_call("capped", 250, exception=_GUARDRAIL_BLOCK), use_async)
+    served: Final = _logged_call("roomy", 265, **{TOKENS_COUNTED_ON_FAILURE: 250})
+
+    if use_async:
+        await check.async_log_success_event(served, None, None, None)
+    else:
+        check.log_success_event(served, None, None, None)
+
+    assert (_tokens_counted(cache, "capped"), _tokens_counted(cache, "roomy")) == (250, 15)
 
 
 class TestModelRateLimitingCheck:

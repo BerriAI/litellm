@@ -1,5 +1,6 @@
 import asyncio, copy, importlib, os, time
 from datetime import datetime
+from typing import Final
 
 import pytest
 
@@ -9,6 +10,7 @@ from litellm.router_strategy.lowest_cost import LowestCostLoggingHandler
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 DEPLOYMENT_ID = "9876"
 COST_KEY = "cost_map:gpt-5.5-pool"
@@ -104,6 +106,102 @@ async def test_async_log_success_event_counts_a_response_with_no_completion_toke
     )
 
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
+
+
+PRICIER_DEPLOYMENT_ID: Final = "pricier"
+_GUARDRAIL_BLOCK: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-5.5", llm_provider="azure"
+)
+
+
+def _priced_deployment(deployment_id: str, cost_per_token: float, limit: dict[str, int]) -> dict[str, object]:
+    return {
+        "model_name": "gpt-5.5-pool",
+        "litellm_params": {
+            "model": f"azure/{deployment_id}",
+            "input_cost_per_token": cost_per_token,
+            "output_cost_per_token": cost_per_token,
+            **limit,
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _blocked_call(total_tokens: int) -> dict[str, object]:
+    return {
+        "exception": _GUARDRAIL_BLOCK,
+        "litellm_params": {"metadata": {"model_group": "gpt-5.5-pool", "deployment": f"azure/{DEPLOYMENT_ID}"}},
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": "gpt-5.5-pool",
+            "model_id": DEPLOYMENT_ID,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+async def _log_blocked_call(handler: LowestCostLoggingHandler, total_tokens: int, use_async: bool) -> None:
+    if use_async:
+        await handler.async_log_failure_event(_blocked_call(total_tokens), None, None, None)
+        return
+    handler.log_failure_event(_blocked_call(total_tokens), None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limit", "billed_tokens", "picked"),
+    [
+        pytest.param({"tpm": 150}, 149, PRICIER_DEPLOYMENT_ID, id="billed_tokens_use_up_the_tpm"),
+        pytest.param({"rpm": 1}, 1, PRICIER_DEPLOYMENT_ID, id="billed_request_uses_up_the_rpm"),
+        pytest.param({"rpm": 1}, 0, DEPLOYMENT_ID, id="unbilled_failure_counts_nothing"),
+    ],
+)
+async def test_cost_based_routing_counts_a_blocked_calls_billed_tokens_toward_the_deployment_limits(
+    use_async: bool, limit: dict[str, int], billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestCostLoggingHandler(router_cache=DualCache())
+
+    await _log_blocked_call(handler, billed_tokens, use_async)
+
+    chosen: Final = await handler.async_get_available_deployments(
+        model_group="gpt-5.5-pool",
+        healthy_deployments=[
+            _priced_deployment(DEPLOYMENT_ID, 0.000001, limit),
+            _priced_deployment(PRICIER_DEPLOYMENT_ID, 0.00001, {}),
+        ],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert chosen["model_info"]["id"] == picked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_cost_based_routing_counts_a_retry_after_a_blocked_call_by_its_own_tokens(use_async: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    await _log_blocked_call(handler, 250, use_async)
+    retried: Final = {**KWARGS, "standard_logging_object": {"total_tokens": 262}}
+
+    if use_async:
+        await handler.async_log_success_event(retried, _chat_response_with_no_completion_tokens(), None, None)
+    else:
+        handler.log_success_event(retried, _chat_response_with_no_completion_tokens(), None, None)
+
+    assert _recorded_minute_counters(cache) == {"tpm": 262, "rpm": 2}
+
+
+@pytest.mark.asyncio
+async def test_cost_based_routing_counts_an_image_edit_failure_once_though_both_failure_hooks_log_it() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    blocked: Final = {**_blocked_call(250), "call_type": "aimage_edit"}
+
+    handler.log_failure_event(blocked, None, None, None)
+    await handler.async_log_failure_event(blocked, None, None, None)
+
+    assert _recorded_minute_counters(cache) == {"tpm": 250, "rpm": 1}
 
 
 @pytest.fixture()

@@ -22,11 +22,6 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.gemini.empty_image_response import (
-    SETTLED_BY_THE_ASYNC_FAILURE_HOOK,
-    billed_deployment_tokens,
-    success_tokens_without_failed_image_answers,
-)
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     ITPM_RESERVED_KEY,
     async_io_token_pre_call_check,
@@ -37,6 +32,11 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     io_token_pre_call_check,
     io_token_reconcile_success,
     io_token_refund_failure,
+)
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    billed_deployment_tokens,
+    failure_counted_by_the_async_hook,
+    success_tokens_not_counted_on_failure,
 )
 from litellm.router_utils.routing_read_batch import ROUTER_USAGE_TARGET
 from litellm.types.router import RouterErrors
@@ -369,7 +369,7 @@ class ModelRateLimitingCheck(CustomLogger):
             if model_id is None:
                 return
 
-            total_tokens: Final = success_tokens_without_failed_image_answers(
+            total_tokens: Final = success_tokens_not_counted_on_failure(
                 kwargs, standard_logging_object.get("total_tokens", 0)
             )
             model: Final = standard_logging_object.get("hidden_params", {}).get("litellm_model_name")
@@ -441,7 +441,7 @@ class ModelRateLimitingCheck(CustomLogger):
             if model_id is None:
                 return
 
-            total_tokens: Final = success_tokens_without_failed_image_answers(
+            total_tokens: Final = success_tokens_not_counted_on_failure(
                 kwargs, standard_logging_object.get("total_tokens", 0)
             )
             model: Final = standard_logging_object.get("hidden_params", {}).get("litellm_model_name")
@@ -462,7 +462,7 @@ class ModelRateLimitingCheck(CustomLogger):
             if billed is None:
                 io_token_refund_failure(self.dual_cache, kwargs)
                 return
-            if kwargs.get("call_type") in SETTLED_BY_THE_ASYNC_FAILURE_HOOK:
+            if failure_counted_by_the_async_hook(kwargs):
                 return
             io_token_reconcile_success(self.dual_cache, kwargs, None)
             self._count_tokens(billed.deployment_id, billed.deployment_name, billed.tokens)

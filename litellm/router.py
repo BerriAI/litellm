@@ -143,12 +143,7 @@ from litellm.llms.base_llm.vector_store.transformation import (
 )
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client
-from litellm.llms.gemini.empty_image_response import (
-    IMAGE_ANSWER_ERRORS,
-    SETTLED_BY_THE_ASYNC_FAILURE_HOOK,
-    billed_deployment_tokens,
-    success_tokens_without_failed_image_answers,
-)
+from litellm.llms.gemini.empty_image_response import IMAGE_ANSWER_ERRORS
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.llms.openai_like.model_info import (
     MODEL_INFO_DISCOVERY_PROVIDERS,
@@ -321,10 +316,14 @@ from litellm.router_utils.reasoning_effort_capability import (
     resolve_supported_reasoning_efforts,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    BilledDeploymentTokens,
+    billed_deployment_tokens,
+    failure_counted_by_the_async_hook,
     find_deployment_metadata,
     get_counted_usage_tokens,
     increment_deployment_failures_for_current_minute,
     increment_deployment_successes_for_current_minute,
+    success_tokens_not_counted_on_failure,
 )
 from litellm.router_utils.routing_groups import (
     apply_routing_group_priority,
@@ -384,6 +383,7 @@ from litellm.types.services import ServiceTypes
 from litellm.types.utils import (
     AUTOROUTER_CLASSIFIER_CALL_ORIGIN,
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
+    CallTypes,
     CustomPricingLiteLLMParams,
     GenericBudgetConfigType,
     LiteLLMBatch,
@@ -863,6 +863,15 @@ def _anthropic_stream_error_is_gateway_verdict(chunk: object) -> bool:
     )
 
     return is_server_fulfilled_tool_leak_error(chunk)
+
+
+_CONNECTION_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value, CallTypes.arealtime.value})
+
+
+def _billed_tokens_the_router_counts(call_details: Mapping[str, object]) -> BilledDeploymentTokens | None:
+    if call_details.get("call_type") in _CONNECTION_CALL_TYPES:
+        return None
+    return billed_deployment_tokens(call_details)
 
 
 def _anthropic_stream_should_decline_fallback(has_generated_content: bool, error: "MidStreamFallbackError") -> bool:
@@ -9108,7 +9117,7 @@ class Router:
         """
         try:
             # WS session wrappers fire with result=None; per-turn costs tracked by inner calls.
-            if kwargs.get("call_type") in ("_aresponses_websocket", "_arealtime"):
+            if kwargs.get("call_type") in _CONNECTION_CALL_TYPES:
                 return
             if is_batch_retrieve_call_type(kwargs.get("call_type")):
                 return
@@ -9131,7 +9140,7 @@ class Router:
                 deployment_id=str(deployment_id),
             )
 
-            total_tokens: Final = success_tokens_without_failed_image_answers(
+            total_tokens: Final = success_tokens_not_counted_on_failure(
                 kwargs, standard_logging_object.get("total_tokens", 0)
             )
             counted_tokens: Final = get_counted_usage_tokens(litellm_params)
@@ -9251,10 +9260,12 @@ class Router:
             RouterCacheEnum.RPM.value.format(id=deployment_id, current_minute=current_minute, model=deployment_name),
         )
 
-    def _count_sync_image_answer_usage(self, call_details: Mapping[str, object]) -> None:
-        if call_details.get("call_type") in SETTLED_BY_THE_ASYNC_FAILURE_HOOK:
-            return
+    def _count_sync_failure_usage(self, call_details: Mapping[str, object], counts_request: bool) -> None:
         call_params: Final = as_str_mapping(call_details.get("litellm_params")) or {}
+        if failure_counted_by_the_async_hook(call_details):
+            return
+        if not LiteLLMLogging.is_sync_litellm_request(call_params):
+            return
         router_metadata: Final = (
             as_str_mapping(call_params.get("litellm_metadata")) or as_str_mapping(call_params.get("metadata")) or {}
         )
@@ -9264,7 +9275,7 @@ class Router:
             return
         deployment_name: Final = router_metadata.get("deployment")
         current_minute: Final = get_utc_datetime().strftime("%H-%M")
-        billed: Final = billed_deployment_tokens(call_details)
+        billed: Final = _billed_tokens_the_router_counts(call_details)
         keys: Final = (
             None
             if billed is None
@@ -9273,9 +9284,9 @@ class Router:
         rpm_key: Final = RouterCacheEnum.RPM.value.format(
             id=deployment_id, current_minute=current_minute, model=deployment_name
         )
-        increments: Final = (
-            ((rpm_key, 1),) if billed is None or keys is None else ((rpm_key, 1), (keys[0], billed.tokens))
-        )
+        request_increments: Final = ((rpm_key, 1),) if counts_request else ()
+        token_increments: Final = () if billed is None or keys is None else ((keys[0], billed.tokens),)
+        increments: Final = request_increments + token_increments
         with service_target(ROUTER_USAGE_TARGET):
             for key, value in increments:
                 _ = self.cache.increment_cache(key=key, value=value, ttl=RoutingArgs.ttl.value)
@@ -9336,6 +9347,10 @@ class Router:
         verbose_router_logger.debug("Router: Entering 'deployment_callback_on_failure'")
         try:
             exception: Final = kwargs.get("exception", None)
+            self._count_sync_failure_usage(
+                cast("Mapping[str, object]", kwargs),  # cast-ok: untyped kwargs dict
+                counts_request=isinstance(exception, IMAGE_ANSWER_ERRORS),
+            )
 
             if is_failure_outside_selected_deployment(exception):
                 verbose_router_logger.debug(
@@ -9345,9 +9360,6 @@ class Router:
                 return False
 
             if isinstance(exception, IMAGE_ANSWER_ERRORS):
-                self._count_sync_image_answer_usage(
-                    cast("Mapping[str, object]", kwargs)  # cast-ok: untyped kwargs dict
-                )
                 verbose_router_logger.debug(
                     "Router: Exiting 'deployment_callback_on_failure' without cooldown. "
                     "The deployment answered without an image, which is not a deployment failure."
@@ -9496,7 +9508,7 @@ class Router:
                 parent_otel_span=parent_otel_span,
                 ttl=RoutingArgs.ttl.value,
             )
-        billed: Final = billed_deployment_tokens(call_details)
+        billed: Final = _billed_tokens_the_router_counts(call_details)
         if billed is not None:
             await self._increment_deployment_usage(
                 deployment_id=f"{id}",

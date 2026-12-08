@@ -138,12 +138,14 @@ from litellm.litellm_core_utils.tool_fields import (
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.llms.gemini.empty_image_response import (
-    IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE,
     IMAGE_ANSWERS_BILLED_ON_FAILURE,
     image_answer_cost_on_failure,
-    image_answer_tokens_counted_on_failure,
 )
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    TOKENS_COUNTED_ON_FAILURE,
+    billed_deployment_tokens,
+)
 from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.containers.main import ContainerObject
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -362,7 +364,7 @@ _PREVIOUS_ATTEMPT_FAILURE_DETAILS: Final = (
     "traceback_exception",
 )
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
-    {IMAGE_ANSWERS_BILLED_ON_FAILURE, IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE, "failed_attempts_billed_on_success"}
+    {IMAGE_ANSWERS_BILLED_ON_FAILURE, TOKENS_COUNTED_ON_FAILURE, "failed_attempts_billed_on_success"}
 )
 
 
@@ -849,8 +851,9 @@ class Logging(LiteLLMLoggingBaseClass):
         self._provider_reported_cost: float | None = None
         self._failed_attempts_owed_on_success: tuple[tuple[Usage, float], ...] = ()
         self._image_answers_billed_on_failure: float = 0.0
-        self._image_answer_tokens_counted_on_failure: int = 0
-        self._last_failure_counted_for_image_answers: object = None
+        self._tokens_counted_on_failure: int = 0
+        self._usage_counted_on_failure: object = None
+        self._last_failure_counted: object = None
 
         # Init Caching related details
         self.caching_details: CachingDetails | None = None
@@ -2625,13 +2628,23 @@ class Logging(LiteLLMLoggingBaseClass):
             total_cost,
         )
 
-    def _count_image_answer_billed_on_failure(self) -> None:
+    def _count_billed_failure(self) -> None:
         failure: Final = self.model_call_details.get("exception")
-        if failure is self._last_failure_counted_for_image_answers:
+        if failure is self._last_failure_counted:
             return
-        self._last_failure_counted_for_image_answers = failure
+        self._last_failure_counted = failure
         self._image_answers_billed_on_failure += image_answer_cost_on_failure(self.model_call_details)
-        self._image_answer_tokens_counted_on_failure += image_answer_tokens_counted_on_failure(self.model_call_details)
+        billed: Final = billed_deployment_tokens(self.model_call_details)
+        if billed is None:
+            return
+        self._tokens_counted_on_failure += billed.tokens
+        self._usage_counted_on_failure = self.model_call_details.get("combined_usage_object")
+
+    def _stamp_failure_usage_logged_again(self) -> None:
+        logged_usage: Final = self.model_call_details.get("combined_usage_object")
+        if logged_usage is None or logged_usage is not self._usage_counted_on_failure:
+            return
+        self.model_call_details[TOKENS_COUNTED_ON_FAILURE] = self._tokens_counted_on_failure
 
     def _add_failed_attempts_spend(self, served_response: object, image_usage: Usage | None) -> None:
         failed_attempts: Final = self._failed_attempts_owed_on_success
@@ -2645,7 +2658,7 @@ class Logging(LiteLLMLoggingBaseClass):
         failed_attempts_cost: Final = sum(cost for _, cost in failed_attempts)
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details[IMAGE_ANSWERS_BILLED_ON_FAILURE] = self._image_answers_billed_on_failure
-        self.model_call_details[IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE] = self._image_answer_tokens_counted_on_failure
+        self.model_call_details[TOKENS_COUNTED_ON_FAILURE] = self._tokens_counted_on_failure
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
             usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
         )
@@ -2960,6 +2973,7 @@ class Logging(LiteLLMLoggingBaseClass):
     ) -> StandardLoggingPayload | None:
         """Build StandardLoggingPayload and accumulate its construction time."""
         _start: Final = time.time()
+        self._stamp_failure_usage_logged_again()
         payload: Final = get_standard_logging_object_payload(
             kwargs=dict(self.model_call_details) if isolate_call_details else self.model_call_details,
             init_response_obj=init_response_obj,
@@ -4389,7 +4403,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 start_time=start_time,
                 end_time=end_time,
             )
-            self._count_image_answer_billed_on_failure()
+            self._count_billed_failure()
             callbacks: Final = self.get_combined_callback_list(
                 dynamic_success_callbacks=self.dynamic_failure_callbacks,
                 global_callbacks=litellm.failure_callback,
@@ -4591,7 +4605,7 @@ class Logging(LiteLLMLoggingBaseClass):
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 
         self.mark_logging_complete(event_type="async_failure")
-        self._count_image_answer_billed_on_failure()
+        self._count_billed_failure()
         for callback in callbacks:
             try:
                 litellm_params = self.model_call_details.get("litellm_params", {})

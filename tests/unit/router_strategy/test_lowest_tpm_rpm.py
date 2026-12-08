@@ -5,10 +5,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import litellm
 from litellm import Router, token_counter
 from litellm.caching.dual_cache import DualCache
+from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
+from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 MODEL_GROUP: Final = "lowest-tpm-router"
 HIGH_USAGE_DEPLOYMENT_ID: Final = "highest-usage"
@@ -209,3 +212,130 @@ def test_usage_based_routing_v1_rejects_a_deployment_that_reached_its_recorded_r
     router: Final = _router_with_recorded_rpm(recorded=RPM_LIMIT, enable_pre_call_checks=enable_pre_call_checks)
     with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
         router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
+
+
+_GUARDRAIL_BLOCK: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-4o", llm_provider="openai"
+)
+
+
+def _blocked_call(deployment_id: str, total_tokens: int) -> dict[str, object]:
+    return {
+        "exception": _GUARDRAIL_BLOCK,
+        "litellm_params": {
+            "metadata": {"model_group": MODEL_GROUP, "deployment": "gpt-4o"},
+            "model_info": {"id": deployment_id},
+        },
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": MODEL_GROUP,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+def _served_call(deployment_id: str) -> dict[str, object]:
+    return {"litellm_params": {"metadata": {"model_group": MODEL_GROUP}, "model_info": {"id": deployment_id}}}
+
+
+async def _log_blocked_call(handler: LowestTPMLoggingHandler, kwargs: dict[str, object], use_async: bool) -> None:
+    if use_async:
+        await handler.async_log_failure_event(kwargs, None, None, None)
+        return
+    handler.log_failure_event(kwargs, None, None, None)
+
+
+async def _log_served_call(
+    handler: LowestTPMLoggingHandler, kwargs: dict[str, object], total_tokens: int, use_async: bool
+) -> None:
+    response: Final = {"usage": {"total_tokens": total_tokens}}
+    if use_async:
+        await handler.async_log_success_event(kwargs, response, None, None)
+        return
+    handler.log_success_event(kwargs, response, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limit", "billed_tokens", "picked"),
+    [
+        pytest.param({"tpm": 300}, 299, HIGH_USAGE_DEPLOYMENT_ID, id="billed_tokens_use_up_the_tpm"),
+        pytest.param({"rpm": 1}, 1, HIGH_USAGE_DEPLOYMENT_ID, id="billed_request_uses_up_the_rpm"),
+        pytest.param({"rpm": 1}, 0, LOW_USAGE_DEPLOYMENT_ID, id="unbilled_failure_counts_nothing"),
+    ],
+)
+async def test_usage_based_routing_v1_counts_a_blocked_calls_billed_tokens_toward_the_deployment_limits(
+    use_async: bool, limit: dict[str, int], billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    await _log_served_call(handler, _served_call(HIGH_USAGE_DEPLOYMENT_ID), 1000, use_async)
+
+    await _log_blocked_call(handler, _blocked_call(LOW_USAGE_DEPLOYMENT_ID, billed_tokens), use_async)
+
+    chosen: Final = handler.get_available_deployments(
+        model_group=MODEL_GROUP,
+        healthy_deployments=[{**_deployment(LOW_USAGE_DEPLOYMENT_ID), **limit}, _deployment(HIGH_USAGE_DEPLOYMENT_ID)],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert chosen["model_info"]["id"] == picked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_usage_based_routing_v1_counts_a_retry_after_a_blocked_call_by_its_own_tokens(use_async: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestTPMLoggingHandler(router_cache=cache)
+    await _log_blocked_call(handler, _blocked_call(LOW_USAGE_DEPLOYMENT_ID, 250), use_async)
+
+    await _log_served_call(
+        handler,
+        {**_served_call(LOW_USAGE_DEPLOYMENT_ID), "standard_logging_object": {"total_tokens": 265}},
+        15,
+        use_async,
+    )
+
+    minute: Final = datetime.now().strftime("%H-%M")
+    assert cache.get_cache(key=f"{MODEL_GROUP}:tpm:{minute}") == {LOW_USAGE_DEPLOYMENT_ID: 265}
+    assert cache.get_cache(key=f"{MODEL_GROUP}:rpm:{minute}") == {LOW_USAGE_DEPLOYMENT_ID: 2}
+
+
+@pytest.mark.asyncio
+async def test_usage_based_routing_v1_counts_an_image_edit_failure_once_though_both_failure_hooks_log_it() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestTPMLoggingHandler(router_cache=cache)
+    blocked: Final = {**_blocked_call(LOW_USAGE_DEPLOYMENT_ID, 250), "call_type": "aimage_edit"}
+
+    handler.log_failure_event(blocked, None, None, None)
+    await handler.async_log_failure_event(blocked, None, None, None)
+
+    minute: Final = datetime.now().strftime("%H-%M")
+    assert cache.get_cache(key=f"{MODEL_GROUP}:tpm:{minute}") == {LOW_USAGE_DEPLOYMENT_ID: 250}
+    assert cache.get_cache(key=f"{MODEL_GROUP}:rpm:{minute}") == {LOW_USAGE_DEPLOYMENT_ID: 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_usage_based_routing_v1_counts_nothing_for_a_billed_failure_that_names_no_deployment(
+    use_async: bool,
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestTPMLoggingHandler(router_cache=cache)
+    unattributed: Final = {
+        **_blocked_call(LOW_USAGE_DEPLOYMENT_ID, 250),
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": MODEL_GROUP,
+            "model_id": None,
+            "total_tokens": 250,
+        },
+    }
+
+    await _log_blocked_call(handler, unattributed, use_async)
+
+    minute: Final = datetime.now().strftime("%H-%M")
+    assert cache.get_cache(key=f"{MODEL_GROUP}:tpm:{minute}") is None
+    assert cache.get_cache(key=f"{MODEL_GROUP}:rpm:{minute}") is None

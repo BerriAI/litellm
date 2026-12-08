@@ -14,6 +14,7 @@ from typing import Dict, Final, Iterator
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 from unittest.mock import patch
 
@@ -29,6 +30,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.router_strategy.lowest_tpm_rpm_v2 import (
     LowestTPMLoggingHandler_v2 as LowestTPMLoggingHandler,
 )
+from litellm.router_utils.router_callbacks.track_deployment_metrics import TOKENS_COUNTED_ON_FAILURE
 from litellm.types.router import DeploymentTypedDict
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_utc_datetime
@@ -973,3 +975,87 @@ def test_a_sync_fallback_serving_a_refused_image_counts_only_its_own_tokens_towa
             router.image_generation(model="backup", prompt="a single small red dot")
 
     assert serving.call_count == 2
+
+
+_GUARDRAIL_BLOCK: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-4.1-mini", llm_provider="azure"
+)
+_POOL: Final = "pool"
+_POOL_MODEL: Final = "azure/gpt-4.1-mini"
+_CAPPED: Final = "capped"
+_ROOMY: Final = "roomy"
+_POOL_DEPLOYMENTS: Final = [
+    {"model_name": _POOL, "litellm_params": {"model": _POOL_MODEL, "tpm": 300}, "model_info": {"id": _CAPPED}},
+    {"model_name": _POOL, "litellm_params": {"model": _POOL_MODEL, "tpm": 100000}, "model_info": {"id": _ROOMY}},
+]
+
+
+def _logged_call(
+    deployment_id: str, total_tokens: int, status: str = "success", extra: Dict[str, object] | None = None
+) -> Dict[str, object]:
+    payload: Final = create_standard_logging_payload()
+    return {
+        "litellm_params": {"metadata": {"model_group": _POOL, "deployment": _POOL_MODEL}},
+        "standard_logging_object": {
+            **payload,
+            "status": status,
+            "model_group": _POOL,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+            "hidden_params": {**payload["hidden_params"], "litellm_model_name": _POOL_MODEL},
+        },
+        **(extra or {}),
+    }
+
+
+def _blocked_call(deployment_id: str, total_tokens: int) -> Dict[str, object]:
+    return _logged_call(deployment_id, total_tokens, status="failure", extra={"exception": _GUARDRAIL_BLOCK})
+
+
+async def _log_failure(handler: LowestTPMLoggingHandler, kwargs: Dict[str, object], use_async: bool) -> None:
+    if use_async:
+        await handler.async_log_failure_event(kwargs, None, None, None)
+        return
+    handler.log_failure_event(kwargs, None, None, None)
+
+
+async def _log_success(handler: LowestTPMLoggingHandler, kwargs: Dict[str, object], use_async: bool) -> None:
+    if use_async:
+        await handler.async_log_success_event(kwargs, None, None, None)
+        return
+    handler.log_success_event(kwargs, None, None, None)
+
+
+def _tokens_counted(handler: LowestTPMLoggingHandler, deployment_id: str) -> object:
+    minute: Final = get_utc_datetime().strftime("%H-%M")
+    return handler.router_cache.get_cache(key=f"{deployment_id}:{_POOL_MODEL}:tpm:{minute}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("billed_tokens", "picked"), [pytest.param(299, _ROOMY, id="billed"), pytest.param(0, _CAPPED, id="unbilled")]
+)
+async def test_a_blocked_call_counts_its_billed_tokens_toward_the_deployment_tpm(
+    use_async: bool, billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    await _log_success(handler, _logged_call(_ROOMY, 1000), use_async)
+
+    await _log_failure(handler, _blocked_call(_CAPPED, billed_tokens), use_async)
+
+    chosen: Final = handler.get_available_deployments(
+        model_group=_POOL, healthy_deployments=_POOL_DEPLOYMENTS, messages=[{"role": "user", "content": "hi"}]
+    )
+    assert chosen["model_info"]["id"] == picked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_fallback_after_a_blocked_call_counts_only_its_own_tokens_toward_its_tpm(use_async: bool) -> None:
+    handler: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    await _log_failure(handler, _blocked_call(_CAPPED, 250), use_async)
+
+    await _log_success(handler, _logged_call(_ROOMY, 265, extra={TOKENS_COUNTED_ON_FAILURE: 250}), use_async)
+
+    assert (_tokens_counted(handler, _CAPPED), _tokens_counted(handler, _ROOMY)) == (250, 15)

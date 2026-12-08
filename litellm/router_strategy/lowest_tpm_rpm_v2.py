@@ -16,12 +16,12 @@ from litellm._logging import verbose_logger, verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs
-from litellm.llms.gemini.empty_image_response import (
-    SETTLED_BY_THE_ASYNC_FAILURE_HOOK,
-    billed_deployment_tokens,
-    success_tokens_without_failed_image_answers,
-)
 from litellm.router_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    billed_deployment_tokens,
+    failure_counted_by_the_async_hook,
+    success_tokens_not_counted_on_failure,
+)
 from litellm.types.router import RouterErrors
 from litellm.types.utils import LiteLLMPydanticObjectBase, StandardLoggingPayload
 from litellm.utils import get_utc_datetime, print_verbose
@@ -276,7 +276,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             elif isinstance(id, int):
                 id = str(id)
 
-            total_tokens: Final = success_tokens_without_failed_image_answers(
+            total_tokens: Final = success_tokens_not_counted_on_failure(
                 kwargs, standard_logging_object.get("total_tokens", 0)
             )
 
@@ -320,7 +320,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
                 return
             elif isinstance(id, int):
                 id = str(id)
-            total_tokens: Final = success_tokens_without_failed_image_answers(
+            total_tokens: Final = success_tokens_not_counted_on_failure(
                 kwargs, standard_logging_object.get("total_tokens", 0)
             )
             # ------------
@@ -355,7 +355,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
     def log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if kwargs.get("call_type") in SETTLED_BY_THE_ASYNC_FAILURE_HOOK:
+        if failure_counted_by_the_async_hook(kwargs):
             return
         billed: Final = billed_deployment_tokens(kwargs)
         if billed is None:
