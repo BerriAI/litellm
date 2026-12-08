@@ -54,6 +54,23 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _entra_error_codes(response: httpx.Response) -> tuple[int, ...]:
+    try:
+        codes: Final = _JSON_OBJECT.validate_python(response.json()).get("error_codes")
+    except ValueError:
+        return ()
+    return tuple(code for code in codes if isinstance(code, int)) if isinstance(codes, list) else ()
+
+
+def _assertion_exchange_failed(response: httpx.Response) -> SSOLoginError:
+    verbose_proxy_logger.error(
+        "Microsoft SSO token exchange with a client assertion failed: HTTP %s, AADSTS error codes %s",
+        response.status_code,
+        _entra_error_codes(response),
+    )
+    return SSOLoginError(401, "Microsoft SSO token exchange failed")
+
+
 def _required_endpoint(endpoint: str | None, name: str) -> str:
     if endpoint is None:
         raise SSOLoginError(500, f"SSO provider has no {name}")
@@ -178,10 +195,10 @@ class LiteLLMHttpClientSSO(SSOBase):
             param="token_exchange",
         )
         if assertion is not None and not token_response.is_success:
-            raise SSOLoginError(401, "Microsoft SSO token exchange failed")
+            raise _assertion_exchange_failed(token_response)
         token_content: Final = _JSON_OBJECT.validate_python(token_response.json())
         if assertion is not None and "error" in token_content:
-            raise SSOLoginError(401, "Microsoft SSO token exchange failed")
+            raise _assertion_exchange_failed(token_response)
         self._refresh_token = _optional_str(token_content.get("refresh_token"))
         self._id_token = _optional_str(token_content.get("id_token"))
         self.oauth_client.parse_request_body_response(json.dumps(token_content))

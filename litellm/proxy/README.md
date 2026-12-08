@@ -42,10 +42,11 @@ You can then remove `MICROSOFT_CLIENT_SECRET`. Existing installations use client
 | Proxy environment | `MICROSOFT_CLIENT_AUTH_METHOD` | Assertion source and Entra trust |
 | --- | --- | --- |
 | Kubernetes pod | `projected_token` | Set `AZURE_FEDERATED_TOKEN_FILE` to the mounted service-account JWT. Match the cluster's OIDC issuer and the subject `system:serviceaccount:<namespace>:<service-account>`. Project the token with the same audience as the federated credential, typically `api://AzureADTokenExchange`. |
-| Azure host with a user-assigned managed identity, public cloud | `managed_identity` | Attach the identity to the host. Set `MICROSOFT_MANAGED_IDENTITY_CLIENT_ID` to its client ID. Configure the issuer as `https://login.microsoftonline.com/<tenant-id>/v2.0`, the subject as the identity's principal (object) ID and the audience as `api://AzureADTokenExchange`. |
+| Azure host with a user-assigned managed identity, public cloud | `managed_identity` | Attach the identity to the host. It must belong to the same tenant as the app registration. Set `MICROSOFT_MANAGED_IDENTITY_CLIENT_ID` to its client ID. Configure the issuer as `https://login.microsoftonline.com/<tenant-id>/v2.0`, the subject as the identity's principal (object) ID and the audience as `api://AzureADTokenExchange`. |
 
 The proxy reads the projected file on each code exchange. For managed identity it obtains a current token through Azure Identity.
 Both sources send the assertion to the configured HTTPS token endpoint. Employee roles and teams still come from the employee's sign-in.
+When Entra rejects the assertion, the browser gets a generic error and the proxy log has the HTTP status and the AADSTS error codes.
 Delegated MCP refresh currently requires secret-based Microsoft SSO. Keep that configuration if you depend on background renewal for MCP.
 
 [Microsoft Kubernetes federation guide](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview) · [Microsoft managed identity federation guide](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity)

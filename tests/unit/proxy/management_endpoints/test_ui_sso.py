@@ -4,6 +4,7 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
 from urllib.parse import parse_qs, urlparse
@@ -14,6 +15,7 @@ import httpx
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
+from fastapi_sso.sso.base import SSOLoginError
 from pydantic import SecretStr, ValidationError
 
 import litellm
@@ -9778,6 +9780,55 @@ async def test_non_pkce_generic_login_exchanges_tokens_on_litellm_sso_client():
     assert "code=abc" in token_request.content.decode()
     assert userinfo_request.headers["authorization"] == "Bearer at-9445"
     assert "authorization" not in handler.client.headers
+
+
+@pytest.mark.parametrize(
+    ("entra_reply", "logged_codes"),
+    [
+        (
+            httpx.Response(
+                400,
+                json={
+                    "error": "invalid_client",
+                    "error_description": "AADSTS700212: no federated identity record matches workload.jwt",
+                    "error_codes": [700212, "workload.jwt"],
+                },
+            ),
+            "(700212,)",
+        ),
+        (httpx.Response(200, json={"error": "invalid_client", "error_description": "workload.jwt"}), "()"),
+        (httpx.Response(502, text="workload.jwt"), "()"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_rejected_microsoft_client_assertion_logs_entra_error_codes_without_the_assertion(
+    entra_reply: httpx.Response,
+    logged_codes: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token_file: Final = tmp_path / "projected"
+    token_file.write_text("workload.jwt")
+    monkeypatch.delenv("MICROSOFT_TOKEN_ENDPOINT", raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "projected_token")
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    caplog.set_level(logging.DEBUG)
+
+    with (
+        patch(_SSO_HTTP_CLIENT_FACTORY, return_value=_sso_http_handler(lambda _request: entra_reply)),
+        pytest.raises(SSOLoginError) as rejected,
+    ):
+        await MicrosoftSSOHandler.get_microsoft_callback_response(
+            _generic_sso_callback_request(), "sso-app", "https://proxy.example.com/sso/callback"
+        )
+
+    assert rejected.value.status_code == 401
+    assert rejected.value.detail == "Microsoft SSO token exchange failed"
+    assert f"HTTP {entra_reply.status_code}, AADSTS error codes {logged_codes}" in caplog.text
+    assert "workload.jwt" not in caplog.text
 
 
 @pytest.mark.asyncio
