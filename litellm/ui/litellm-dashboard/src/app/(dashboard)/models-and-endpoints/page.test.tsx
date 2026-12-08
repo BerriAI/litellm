@@ -26,9 +26,6 @@ vi.mock("./detailNavigation", () => ({
   useModelDetailRouting: () => ({ ...detailState, close: vi.fn(), openModel: vi.fn(), openTeam: vi.fn() }),
 }));
 
-vi.mock("@/components/molecules/DecisionModelsBanner", () => ({
-  default: () => <section aria-label="Decision models" />,
-}));
 vi.mock("@/components/model_info_view", () => ({
   default: ({ modelId }: { modelId: string }) => <div data-testid="model-info">model:{modelId}</div>,
 }));
@@ -87,6 +84,11 @@ describe("ModelsAndEndpointsPage", () => {
     };
   });
 
+  it("titles the page with its sidebar label", () => {
+    renderPage();
+    expect(screen.getByRole("heading", { level: 1, name: "Model Management" })).toBeInTheDocument();
+  });
+
   it("renders the admin tab bar and the Deployed Models panel by default", () => {
     renderPage();
     expect(screen.getByRole("tab", { name: "Deployed Models" })).toBeInTheDocument();
@@ -101,12 +103,6 @@ describe("ModelsAndEndpointsPage", () => {
     await user.click(screen.getByRole("tab", { name: "Health Status" }));
     expect(screen.getByTestId("panel-health")).toBeInTheDocument();
     expect(screen.queryByTestId("panel-all-models")).not.toBeInTheDocument();
-  });
-
-  it("does not show a view-only session the decision models banner, whose Playground it cannot open", () => {
-    mockUseAuthorized.mockReturnValue(VIEW_ONLY_ADMIN);
-    renderPage();
-    expect(screen.queryByRole("region", { name: "Decision models" })).not.toBeInTheDocument();
   });
 
   it("renders the model detail overlay from the ?model drill-in and hides the tabs", () => {
@@ -154,20 +150,17 @@ describe("ModelsAndEndpointsPage", () => {
     expect(screen.queryByRole("tab", { name: "LLM Credentials" })).not.toBeInTheDocument();
   });
 
-  it("keeps the full admin tab order for a real admin", () => {
+  it("keeps common destinations in the tab bar and model creation in the header", () => {
     renderPage();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Deployed Models",
-      "Add Model",
       "Auto-Routers Beta",
       "LLM Credentials",
       "Pass-Through Endpoints",
       "Health Status",
-      "Model Retry Settings",
-      "Model Group Alias",
-      "Model Access Group Budgets Beta",
-      "Price Data Reload",
     ]);
+    expect(screen.getByRole("button", { name: "Add Model" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
   });
 
   it("hides the admin write-form tabs from a view-only admin, keeping the read views", () => {
@@ -187,7 +180,8 @@ describe("ModelsAndEndpointsPage", () => {
   it("hides the Add Model tab for a view-only admin session", () => {
     mockUseAuthorized.mockReturnValue(VIEW_ONLY_ADMIN);
     renderPage();
-    expect(screen.queryByRole("tab", { name: "Add Model" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Add Model" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Settings" })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Deployed Models" })).toBeInTheDocument();
   });
 
@@ -202,15 +196,14 @@ describe("ModelsAndEndpointsPage", () => {
   // Auto-routers are excluded from the Deployed Models table, so this tab is their home: the only
   // place in the product to list, create, edit or delete one.
   describe("Auto-Routers tab", () => {
-    it("sits third, after Deployed Models and Add Model", () => {
+    it("sits after Deployed Models", () => {
       renderPage();
 
       const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
       expect(tabs[0]).toContain("Deployed Models");
-      expect(tabs[1]).toBe("Add Model");
-      expect(tabs[2]).toContain("Auto-Routers");
+      expect(tabs[1]).toContain("Auto-Routers");
       // Badged Beta while the tab settles; BetaBadge renders the label text.
-      expect(tabs[2]).toContain("Beta");
+      expect(tabs[1]).toContain("Beta");
     });
 
     it("renders its panel when selected", async () => {
@@ -230,10 +223,38 @@ describe("ModelsAndEndpointsPage", () => {
   });
 
   describe("tab from the URL", () => {
+    it("opens a settings deep link and keeps its name visible", () => {
+      renderPage({ searchParams: "?tab=retry-settings" });
+
+      expect(screen.getByRole("button", { name: "Model Retry Settings" })).toBeInTheDocument();
+      expect(screen.getByTestId("panel-retry")).toBeInTheDocument();
+    });
+
+    it("opens settings from the menu and writes the selection to the URL", async () => {
+      const user = userEvent.setup();
+      const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+      renderPage({ onUrlUpdate });
+
+      await user.click(screen.getByRole("button", { name: "Settings" }));
+      await user.click(await screen.findByRole("menuitemradio", { name: "Model Group Alias" }));
+
+      expect(screen.getByTestId("panel-alias")).toBeInTheDocument();
+      await waitFor(() => expect(lastUrlParams(onUrlUpdate)?.get("tab")).toBe("model-group-alias"));
+    });
+
+    it("opens the Add Model form from the header action", async () => {
+      const user = userEvent.setup();
+      renderPage();
+
+      await user.click(screen.getByRole("button", { name: "Add Model" }));
+
+      expect(screen.getByTestId("panel-add")).toBeInTheDocument();
+    });
+
     it("opens the Add Model tab from ?tab=add for an admin", () => {
       renderPage({ searchParams: "?tab=add" });
 
-      expect(screen.getByRole("tab", { name: "Add Model" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("button", { name: "Add Model" })).toHaveAttribute("aria-pressed", "true");
       expect(screen.getByTestId("panel-add")).toBeInTheDocument();
       expect(screen.queryByTestId("panel-all-models")).not.toBeInTheDocument();
     });

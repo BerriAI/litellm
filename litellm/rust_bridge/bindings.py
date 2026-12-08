@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Final, Generic, TypeVar
 
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
 
 BindingT = TypeVar("BindingT")
 
@@ -19,7 +19,7 @@ class NativeBinding(Generic[BindingT]):
     """Resolve one native attribute with an explicit, resettable test override."""
 
     def __init__(
-        self, attribute: str, *, validate: Callable[[object], BindingT | None], source: object = _native
+        self, attribute: str, *, validate: Callable[[object], BindingT | None], source: object = _rust
     ) -> None:
         self._attribute: Final = attribute
         self._validate: Final = validate
