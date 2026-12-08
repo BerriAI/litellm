@@ -852,10 +852,16 @@ class OpenAIChatCompletionTextObject(TypedDict):
     text: str
 
 
+class ChatCompletionSpeechMetadata(TypedDict, total=False):
+    style: ReadOnly[str]
+    speaker: ReadOnly[str]
+
+
 class ChatCompletionTextObject(
     OpenAIChatCompletionTextObject, total=False
 ):  # litellm wrapper on top of openai object for handling cached content
     cache_control: ChatCompletionCachedContent
+    speech_metadata: ReadOnly[ChatCompletionSpeechMetadata]
 
 
 class ChatCompletionGuardedTextObject(TypedDict):
@@ -869,6 +875,7 @@ class ChatCompletionImageUrlObject(TypedDict, total=False):
     detail: str
     format: str
     video_metadata: ReadOnly[Mapping[str, object]]
+    audio_metadata: ReadOnly[Mapping[str, object]]
 
 
 class ChatCompletionImageObject(TypedDict):
@@ -889,11 +896,13 @@ class ChatCompletionVideoObject(TypedDict):
 class ChatCompletionInputAudio(TypedDict):
     data: ReadOnly[str]
     format: ReadOnly[str]
+    audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
 
 
 class ChatCompletionAudioObject(TypedDict):
     type: ReadOnly[Literal["input_audio"]]
     input_audio: ReadOnly[ChatCompletionInputAudio]
+    audio_metadata: NotRequired[ReadOnly[Mapping[str, object]]]
     cache_control: NotRequired[ChatCompletionCachedContent]  # writable-ok: [LIT012] cache hook mutates blocks
 
 
