@@ -175,7 +175,10 @@ async def test_mcp_server_tool_call_body_contains_request_data(_mcp_request_ctx)
 
 
 @pytest.mark.asyncio
-async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tool_name,proxy_mode", [("qa_paid", False), ("get_tool_schema", True)])
+async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, proxy_mode: bool
+) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams
 
     from litellm.models.budget import LiteLLM_BudgetTable
@@ -215,15 +218,19 @@ async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(monke
     monkeypatch.setattr(
         proxy_server,
         "general_settings",
-        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": "qa_*", "tag": tag}]},
+        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": "*", "tag": tag}]},
     )
     result: Final = await mcp_operations.GatewayOperations().execute(
-        CallToolRequest(params=CallToolRequestParams(name="qa_paid")),
-        OperationContext(UserAPIKeyAuth(api_key="qa-key"), mcp_servers=("qa_tools",)),
+        CallToolRequest(params=CallToolRequestParams(name=tool_name)),
+        OperationContext(UserAPIKeyAuth(api_key="qa-key"), mcp_servers=("qa_tools",), mcp_proxy_mode=proxy_mode),
     )
     assert isinstance(result, CallToolResult) and result.is_error
     content: Final = result.content[0]
-    assert isinstance(content, TextContent) and f"Tag={tag}" in content.text
+    assert isinstance(content, TextContent)
+    if proxy_mode:
+        assert content.text == "Unknown or unauthorized tool_id"
+    else:
+        assert f"Tag={tag}" in content.text
 
 
 @pytest.mark.asyncio

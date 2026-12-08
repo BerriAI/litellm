@@ -20381,7 +20381,6 @@ async def async_queue_request(
     try:
         request_body = _QUEUE_BODY.validate_python(await read_request_body(request))  # rebind-ok: retain parsed input
         data: Final = request_body.copy()
-        requested_model: Final = _require_queued_chat_model(data)
         data.pop("_litellm_strip_stream_usage", None)
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         await refuse_s3_media_the_key_may_not_read(
@@ -20396,12 +20395,13 @@ async def async_queue_request(
             "body": copy.copy(data),  # use copy instead of deepcopy
         }
 
-        data["model"] = (
+        queued_model: Final = _require_queued_chat_model(
             general_settings.get("completion_model", None)  # server default
             or user_model  # model name passed via cli args
             or model  # for azure deployments
             or data.get("model", None)  # default passed in http request
         )
+        data["model"] = queued_model
 
         # users can pass in 'user' param to /chat/completions. Don't override it
         if data.get("user", None) is None and user_api_key_dict.user_id is not None:
@@ -20465,10 +20465,10 @@ async def async_queue_request(
 
         data.update(
             router.health().priority_header_fields(
-                model=requested_model, kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
+                model=queued_model, kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
             )
         )
-        queued_priority, _ = router.health().split_priority(requested_model, data)
+        queued_priority, _ = router.health().split_priority(queued_model, data)
         queued_headers: Final = {"x-litellm-priority": str(queued_priority), LITELLM_CALL_ID_HEADER: litellm_call_id}
 
         async def schedule_queued_call() -> object:
@@ -20521,8 +20521,7 @@ async def async_queue_request(
         raise failure from e
 
 
-def _require_queued_chat_model(data: Mapping[str, object]) -> str:
-    model: Final = data.get("model")
+def _require_queued_chat_model(model: object) -> str:
     if not isinstance(model, str) or not model:
         raise HTTPException(status_code=400, detail="A model is required for queued chat completions")
     return model

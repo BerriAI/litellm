@@ -2501,14 +2501,7 @@ class LiteLLMProxyRequestSetup:
             *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
             *caller_tags,
         )
-        return tuple(
-            dict.fromkeys(
-                (
-                    *(tag for tag in candidates if not is_system_tag(tag)),
-                    *LiteLLMProxyRequestSetup.authenticated_mapped_tags(request),
-                )
-            )
-        )
+        return tuple(dict.fromkeys(tag for tag in candidates if not is_system_tag(tag)))
 
     @staticmethod
     def proxy_stamped_agent_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
@@ -4331,9 +4324,10 @@ def request_routing_metadata(
         for bucket in (as_str_mapping(body.get("metadata")), as_str_mapping(body.get("litellm_metadata")))
         if bucket is not None
     )
-    tags: Final = LiteLLMProxyRequestSetup.merged_request_tags(
+    caller_tags: Final = LiteLLMProxyRequestSetup.merged_request_tags(
         request=request, metadata_buckets=metadata_buckets, body_tags=body.get("tags"), user_api_key_dict=caller
     )
+    tags: Final = tuple(dict.fromkeys((*caller_tags, *LiteLLMProxyRequestSetup.authenticated_mapped_tags(request))))
     return {
         "user_agent": request.headers.get("user-agent", ""),
         **({"session_id": session_id} if session_id else {}),

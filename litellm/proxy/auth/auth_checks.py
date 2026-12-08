@@ -1247,11 +1247,10 @@ def request_skips_budget_checks(
 ) -> bool:
     if route_skips_budget_checks(route=route) or is_video_retrieval_request(route=route, http_method=http_method):
         return True
-    if request_body is not None and (
-        is_mcp_discovery_request(route=route, request_body=request_body)
-        or is_zero_cost_mcp_tool_call(route=route, request_body=request_body)
-    ):
+    if request_body is not None and is_mcp_discovery_request(route=route, request_body=request_body):
         return True
+    if _is_mcp_tool_call(route, request_body or {}):
+        return request_body is not None and is_zero_cost_mcp_tool_call(route, request_body)
     return is_model_cost_zero(model=model, llm_router=llm_router)
 
 

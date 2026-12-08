@@ -536,7 +536,7 @@ async def _dispatch_virtual_mcp_tool(
     raw_headers: dict[str, str] | None = None,
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
-    pattern_request: Request | None = None,
+    pattern_request_for: Callable[[str], Awaitable[Request]] | None = None,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -616,7 +616,11 @@ async def _dispatch_virtual_mcp_tool(
                 logging_auth=proxy_guardrail_auth,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
-                pattern_request=pattern_request,
+                pattern_request=(
+                    await pattern_request_for(proxy_target_tool.name)
+                    if pattern_request_for is not None and proxy_target_tool is not None
+                    else None
+                ),
             )
             if name == MCP_PROXY_CALL_TOOL_NAME
             else None
@@ -721,7 +725,7 @@ async def _dispatch_virtual_mcp_tool(
         logging_auth=tool_guardrail_auth,
         raw_headers=raw_headers,
         client_ip=client_ip,
-        pattern_request=pattern_request,
+        pattern_request=await pattern_request_for(tool_request.name) if pattern_request_for is not None else None,
     )
     return await handle_mcp_tool_call(
         tool_name=tool_request.name,
@@ -3686,11 +3690,8 @@ async def _discover_tools_listing(
 
 async def _mcp_request_with_pattern_budget(
     params: CallToolRequestParams,
-    user_api_key_auth: UserAPIKeyAuth | None,
-    mcp_servers: Sequence[str] | None,
-    raw_headers: Mapping[str, str] | None,
-    client_ip: str | None,
-    http_headers: tuple[tuple[bytes, bytes], ...] | None,
+    context: OperationContext,
+    tool_name: str,
 ) -> Request:
     from starlette.datastructures import Headers
 
@@ -3698,18 +3699,20 @@ async def _mcp_request_with_pattern_budget(
     from litellm.proxy.auth.auth_checks import is_zero_cost_mcp_tool_call, tag_max_budget_check_for_tags
     from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_logging_obj, user_api_key_cache
 
-    request: Final = build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip)
+    request: Final = build_synthetic_mcp_request(
+        path="/mcp/tools/call", raw_headers=context.raw_headers, client_ip=context.client_ip
+    )
     settings: Final = general_settings_view()
     if not settings.get("request_pattern_tag_mappings"):
         return request
     body: Final = dict[str, object](
         method="tools/call",
         params=params.model_dump(mode="json", by_alias=True, exclude_none=True),
-        mcp_servers=tuple(mcp_servers or ()),
+        mcp_servers=context.mcp_servers or (),
     )
-    if is_zero_cost_mcp_tool_call("/mcp", body):
+    if is_zero_cost_mcp_tool_call("/mcp", {**body, "params": {"name": tool_name}}):
         return request
-    headers: Final = Headers(raw=list(http_headers)) if http_headers is not None else request.headers
+    headers: Final = Headers(raw=list(context.http_headers)) if context.http_headers is not None else request.headers
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
         request,
         body,
@@ -3719,6 +3722,7 @@ async def _mcp_request_with_pattern_budget(
         include_baggage=False,
         pattern_headers=headers,
     )
+    user_api_key_auth: Final = context.user_api_key_auth
     try:
         await tag_max_budget_check_for_tags(
             LiteLLMProxyRequestSetup.authenticated_mapped_tags(request),
@@ -3761,9 +3765,7 @@ async def _execute_mcp_server_tool_call(
     verbose_logger.debug("MCP mcp_server_tool_call - User API Key Auth from context: %s", user_api_key_auth)
 
     try:
-        request: Final = await _mcp_request_with_pattern_budget(
-            params, user_api_key_auth, mcp_servers, raw_headers, _client_ip, context.http_headers
-        )
+        pattern_request_for: Final = partial(_mcp_request_with_pattern_budget, params, context)
         # Inside this try so virtual-tool errors convert to isError
         # CallToolResult instead of raising out of the protocol handler.
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
@@ -3778,10 +3780,11 @@ async def _execute_mcp_server_tool_call(
             raw_headers=raw_headers,
             mcp_proxy_mode=context.mcp_proxy_mode,
             incoming_bearer_token=context.incoming_bearer_token,
-            pattern_request=request,
+            pattern_request_for=pattern_request_for,
         )
         if virtual_tool_result is not None:
             return virtual_tool_result
+        request: Final = await pattern_request_for(params.name)
 
         # Create a body date for logging
         body_data: Final = {"name": params.name, "arguments": params.arguments}

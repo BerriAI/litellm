@@ -4380,9 +4380,9 @@ async def test_queue_request_uses_the_admission_body_and_preserves_upstream_stat
     from litellm.proxy._types import ProxyException
     from litellm.proxy.proxy_server import async_queue_request
 
-    body: Final = json.dumps(
-        {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "hi"}], "priority": 0}
-    ).encode(encoding)
+    body: Final = json.dumps({"model": "caller-model", "messages": [{"role": "user", "content": "hi"}]}).encode(
+        encoding
+    )
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -4392,7 +4392,7 @@ async def test_queue_request_uses_the_admission_body_and_preserves_upstream_stat
             "type": "http",
             "method": "POST",
             "path": "/queue/chat/completions",
-            "headers": [(b"content-type", media_type)],
+            "headers": [(b"content-type", media_type), (b"x-litellm-priority", b"invalid")],
             "query_string": b"",
             "scheme": "http",
             "server": ("testserver", 80),
@@ -4408,12 +4408,15 @@ async def test_queue_request_uses_the_admission_body_and_preserves_upstream_stat
                     "model": "openai/gpt-5.4-mini",
                     "api_key": "sk-test",
                     "mock_response": "litellm.InternalServerError",
+                    "drop_params": True,
                 },
             }
         ],
         num_retries=0,
+        default_priority=0,
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {"completion_model": "gpt-5.4-mini"})
 
     with pytest.raises(ProxyException) as exc_info:
         await async_queue_request(
@@ -4425,6 +4428,46 @@ async def test_queue_request_uses_the_admission_body_and_preserves_upstream_stat
     assert exc_info.value.code == expected_code
     if expected_code == "500":
         assert exc_info.value.type == "internal_server_error"
+
+
+@pytest.mark.asyncio
+async def test_anonymous_queued_completion_keeps_its_assigned_budget_for_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import unattributed_pattern_budget_tags
+
+    tag: Final = "litellm:budget:assigned-queue"
+    body: Final = {
+        "model": "qa-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"tags": ["unrelated"]},
+        "priority": 0,
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/queue/chat/completions", "headers": []}, receive
+    )
+    request.state.litellm_baggage_mapped_tags = (tag,)
+    request.state.litellm_has_budgeted_mapped_tags = True
+    router: Final = litellm.Router()
+    schedule: Final = AsyncMock(return_value={"id": "queued-completion"})
+    monkeypatch.setattr(router, "schedule_acompletion", schedule)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+
+    response: Final = await proxy_server.async_queue_request(request, Response(), user_api_key_dict=UserAPIKeyAuth())
+
+    assert response == {"id": "queued-completion"}
+    metadata: Final = schedule.await_args.kwargs["metadata"]
+    spend_input: Final = {"litellm_params": {"metadata": metadata}}
+    assert unattributed_pattern_budget_tags(spend_input, metadata, None, "acompletion") == (tag,)
 
 
 @pytest.mark.asyncio
