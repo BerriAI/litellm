@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Final
 
 import httpx
-from pydantic import ConfigDict, NonNegativeInt, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm._uuid import uuid
@@ -31,9 +31,9 @@ from litellm.types.utils import ModelInfo
 class _FireworksAIUsageFields(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    total_tokens: NonNegativeInt | None = 0
-    prompt_tokens: NonNegativeInt | None = 0
-    completion_tokens: NonNegativeInt | None = 0
+    total_tokens: int | None = 0
+    prompt_tokens: int | None = 0
+    completion_tokens: int | None = 0
 
 
 class _FireworksAIResultFields(LiteLLMBaseModel):
@@ -102,6 +102,8 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
             else None
         )
         billed_tokens: Final = billed_units.get("search_units") if billed_units else None
+        if billed_tokens is not None and billed_tokens < 0:
+            return 0.0, 0.0
         if not price_per_token or not billed_tokens:
             return super().calculate_rerank_cost(
                 model=model,
