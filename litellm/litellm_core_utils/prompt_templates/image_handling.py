@@ -610,11 +610,11 @@ def _inlined_file(file: Mapping[str, object], url: str, data_url: str) -> Mappin
 
 
 def _base64_source(url: str, data_url: str) -> Mapping[str, str]:
-    fetched: Final = parse_data_uri(data_url)
-    if fetched is None:
+    header, marker, data = data_url.rpartition(_BASE64_SEPARATOR)
+    if not (marker and header.startswith("data:")):
         raise litellm.ImageFetchError(f"Error: Fetched media is not a base64 data URI. url={url}")
-    media_type: Final = "application/pdf" if url.lower().endswith(".pdf") else fetched.media_type
-    return {"type": "base64", "media_type": media_type, "data": fetched.data}
+    media_type: Final = "application/pdf" if url.lower().endswith(".pdf") else _bare_media_type(header[5:])
+    return {"type": "base64", "media_type": media_type, "data": data}
 
 
 def _inline(remote: _RemoteImage | _RemoteFile | _RemoteSource, data_url: str) -> Mapping[str, object]:

@@ -1130,3 +1130,23 @@ def test_is_pdf_base64_source_does_not_copy_a_huge_media_type() -> None:
         tracemalloc.stop()
 
     assert peak < 64_000
+
+
+@pytest.mark.parametrize(
+    "fetched_content_type, media_type",
+    [("image/png", "image/png"), ("Image/PNG; charset=binary", "image/png"), ("image/png,x", "image/png,x")],
+)
+def test_a_fetched_document_source_keeps_the_downloaded_payload_whatever_the_content_type(
+    monkeypatch: pytest.MonkeyPatch, fetched_content_type: str, media_type: str
+) -> None:
+    image_url: Final = f"http://img.example/{uuid.uuid4()}.png"
+    monkeypatch.setattr(
+        image_handling, "convert_url_to_base64", lambda url: f"data:{fetched_content_type};base64,iVBORw0KGgo="
+    )
+    messages: Final = [
+        {"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": image_url}}]},
+    ]
+
+    inlined: Final = inline_remote_media(messages, should_inline=image_handling.inline_every_remote_url)
+
+    assert inlined[0]["content"][0]["source"] == {"type": "base64", "media_type": media_type, "data": "iVBORw0KGgo="}
