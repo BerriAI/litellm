@@ -1335,6 +1335,7 @@ OpenAIImageGenerationOptionalParams = Literal[
     "raw",
     "num_images",
     "image_url",
+    "image_prompt",
     "image_prompt_strength",
     "aspect_ratio",
     "area",
