@@ -389,6 +389,18 @@ def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bo
     return isinstance(request_input, list) and any(map(_is_earlier_reply, request_input))
 
 
+def _sent_call_id(input_item: object) -> str:
+    if message_field(input_item, "type") not in _TOOL_CALL_ITEM_TYPES:
+        return ""
+    return str(message_field(input_item, "call_id") or message_field(input_item, "id") or "")
+
+
+def call_ids_the_client_sent(request_input: str | ResponseInputParam) -> frozenset[str]:
+    if not isinstance(request_input, list):
+        return frozenset()
+    return frozenset(filter(None, map(_sent_call_id, request_input)))
+
+
 def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
     item_type: Final = input_item.get("type")
     if item_type in TOOL_CALL_OUTPUT_ITEM_TYPES:
@@ -776,6 +788,7 @@ class _ToolCallTurns:
     call_turns: Mapping[str, tuple[int, ...]]
     output_turns: Mapping[str, tuple[int, ...]]
     user_turns: tuple[int, ...]
+    text_answers: tuple[int, ...]
 
     def _repeats_an_earlier_call(self, call: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
         call_id: Final = _str_field(call, "id") or ""
@@ -789,7 +802,8 @@ class _ToolCallTurns:
         output_turns: Final = self.output_turns.get(call_id, ())
         next_output: Final = bisect_right(output_turns, earlier)
         first_output: Final = output_turns[next_output] if next_output < len(output_turns) else turn
-        answered_before: Final = first_output < turn and not _has_turn_between(self.user_turns, earlier, turn)
+        answered_in_text: Final = _has_turn_between(self.text_answers, first_output, turn)
+        answered_before: Final = answered_in_text and not _has_turn_between(self.user_turns, earlier, turn)
         still_open: Final = turn <= first_output and latest_turn_outside_tool_runs <= earlier
         return answered_before or still_open
 
@@ -820,6 +834,14 @@ def _is_a_user_turn(message: object) -> bool:
     return message_field(message, "role") == "user"
 
 
+def _is_a_text_answer(message: object) -> bool:
+    return (
+        message_field(message, "role") == "assistant"
+        and bool(message_field(message, "content"))
+        and not _assistant_tool_calls(message)
+    )
+
+
 def _signatures_since_the_last_user_turn(
     history: Sequence[object], call_ids: frozenset[str]
 ) -> Mapping[str, _CallSignature]:
@@ -841,8 +863,17 @@ def _only_repeats_calls_from(message: object, earlier_signatures: Mapping[str, _
     )
 
 
+def _only_adds_back_calls_from(
+    message: object, history_call_ids: frozenset[str], client_call_ids: frozenset[str]
+) -> bool:
+    call_ids: Final = tuple(_str_field(call, "id") or "" for call in _assistant_tool_calls(message))
+    return bool(call_ids) and all(
+        call_id in history_call_ids and call_id not in client_call_ids for call_id in call_ids
+    )
+
+
 def without_calls_the_history_made(
-    request_messages: Sequence[_MessageT], history: Sequence[object]
+    request_messages: Sequence[_MessageT], history: Sequence[object], client_call_ids: frozenset[str] | None = None
 ) -> tuple[_MessageT, ...]:
     first_user_turn: Final = next(
         (index for index, message in enumerate(request_messages) if _is_a_user_turn(message)), len(request_messages)
@@ -850,10 +881,12 @@ def without_calls_the_history_made(
     earlier_signatures: Final = _signatures_since_the_last_user_turn(
         history, _call_ids_made_in(request_messages[:first_user_turn])
     )
+    history_call_ids: Final = frozenset[str]() if client_call_ids is None else _call_ids_made_in(history)
     return tuple(
         message
         for index, message in enumerate(request_messages)
-        if index > first_user_turn or not _only_repeats_calls_from(message, earlier_signatures)
+        if (index > first_user_turn or not _only_repeats_calls_from(message, earlier_signatures))
+        and not _only_adds_back_calls_from(message, history_call_ids, client_call_ids or frozenset())
     )
 
 
@@ -865,6 +898,7 @@ def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_Me
         call_turns=call_turns,
         output_turns=_turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
         user_turns=tuple(index for index, message in indexed if _is_a_user_turn(message)),
+        text_answers=tuple(index for index, message in indexed if _is_a_text_answer(message)),
     )
     scans: Final = tuple(accumulate(indexed, turns.scan, initial=_KeptTurnScan(-1, None, kept=True)))[1:]
     return tuple(message for message, scan in zip(messages, scans, strict=True) if scan.kept)
@@ -1567,7 +1601,11 @@ class LiteLLMCompletionResponsesConfig:
         combined_messages = [
             *leading_system_messages,
             *session_messages,
-            *without_calls_the_history_made(_messages[instructions_end:], replayed_messages),
+            *without_calls_the_history_made(
+                _messages[instructions_end:],
+                replayed_messages,
+                None if request_input is None else call_ids_the_client_sent(request_input),
+            ),
         ]
 
         combined_messages = list(
