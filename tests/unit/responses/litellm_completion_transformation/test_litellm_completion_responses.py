@@ -1,13 +1,14 @@
 import asyncio
 import json
-import time
 import tracemalloc
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
+from unittest.mock import Mock
 
 import pytest
 import respx
@@ -39,6 +40,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
     _tool_call_status,
+    without_calls_the_history_made,
     without_repeated_tool_call_turns,
 )
 from litellm.types.llms.base import HiddenParams
@@ -10232,25 +10234,58 @@ def test_a_large_parallel_tool_batch_pairs_its_outputs_in_memory_that_grows_with
     assert peak < 64 * 1024 * 1024
 
 
-def test_a_resent_large_parallel_batch_is_dropped_in_time_that_grows_with_the_batch_not_its_square() -> None:
-    call_ids: Final = [f"call_{index}" for index in range(3000)]
-    call_turn: Final = _call_turn(*call_ids)
-    outputs: Final = [_stored_tool_output(call_id, "done") for call_id in call_ids]
+@dataclass(frozen=True, slots=True)
+class _CityCountingItsReads:
+    read: Mock
+
+    def __str__(self) -> str:
+        return cast(str, self.read())
+
+
+def _stored_paris_call() -> tuple[dict[str, object], Mock]:
+    read: Final = Mock(return_value="Paris")
+    arguments: Final = {"city": _CityCountingItsReads(read)}
+    return {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": arguments}}, read
+
+
+def _request_replaying_a_stored_call(replays: int) -> tuple[tuple[object, ...], int]:
+    stored_call, read = _stored_paris_call()
     history: Final = (
-        {"role": "user", "content": "run them all"},
-        call_turn,
-        *outputs,
-        call_turn,
-        *outputs,
-        {"role": "assistant", "content": "All done."},
+        {"role": "user", "content": "weather in Paris?"},
+        {"role": "assistant", "content": None, "tool_calls": [stored_call]},
     )
+    replay: Final = {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call(_PARIS)]}
+    return without_calls_the_history_made((replay,) * replays, history), read.call_count
 
-    started: Final = time.perf_counter()
-    kept: Final = without_repeated_tool_call_turns(history)
-    elapsed: Final = time.perf_counter() - started
 
-    assert kept == (*history[: 2 + len(outputs)], *history[3 + len(outputs) :])
-    assert elapsed < 2
+def test_a_request_replaying_a_stored_call_many_times_reads_the_stored_arguments_as_often_as_one_replay_does() -> None:
+    kept_after_one, reads_for_one = _request_replaying_a_stored_call(1)
+    kept_after_many, reads_for_many = _request_replaying_a_stored_call(40)
+
+    assert kept_after_one == kept_after_many == ()
+    assert reads_for_many == reads_for_one
+
+
+def _stored_history_repeating_a_call(repeats: int) -> tuple[tuple[object, ...], tuple[object, ...], int]:
+    stored_call, read = _stored_paris_call()
+    history: Final = (
+        {"role": "user", "content": "weather in Paris?"},
+        {"role": "assistant", "content": None, "tool_calls": [stored_call]},
+        _stored_tool_output("call_0", "sunny, 20C"),
+        {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call(_PARIS)] * repeats},
+        _stored_tool_output("call_0", "sunny, 20C"),
+        {"role": "assistant", "content": "Paris is sunny."},
+    )
+    return history, without_repeated_tool_call_turns(history), read.call_count
+
+
+def test_a_stored_turn_repeating_a_call_many_times_reads_the_earlier_arguments_as_often_as_one_repeat_does() -> None:
+    history_with_one, kept_with_one, reads_for_one = _stored_history_repeating_a_call(1)
+    history_with_many, kept_with_many, reads_for_many = _stored_history_repeating_a_call(40)
+
+    assert kept_with_one == (*history_with_one[:3], *history_with_one[4:])
+    assert kept_with_many == (*history_with_many[:3], *history_with_many[4:])
+    assert reads_for_many == reads_for_one
 
 
 def test_a_stale_tool_output_after_a_text_answer_reaches_the_model_as_user_text_without_a_made_up_call() -> None:
