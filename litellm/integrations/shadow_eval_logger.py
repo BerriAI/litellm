@@ -106,7 +106,11 @@ def _chat_request_from_chat(
     image_only_params: Final = ModelParamHelper.get_image_only_llm_api_params()
     return MappingProxyType(
         {
-            **{k: v for k, v in model_parameters.items() if k not in image_only_params},
+            **{
+                k: v
+                for k, v in model_parameters.items()
+                if k not in image_only_params and not ModelParamHelper.is_image_config_form_field(k)
+            },
             "messages": _chat_messages(kwargs),
         }
     )

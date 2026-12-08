@@ -131,6 +131,10 @@ def test_transcription_cache_key_separates_recognition_hints(
             ("input_fidelity", "low", "high"),
             ("partial_images", 1, 2),
         )
+    ]
+    + [
+        ({"model": "gemini-image", "prompt": "a lighthouse"}, form_field, "1K", "2K")
+        for form_field in ("imageConfig[imageSize]", "image_config[image_size]")
     ],
 )
 def test_image_settings_reach_cache_key_and_logged_model_parameters(

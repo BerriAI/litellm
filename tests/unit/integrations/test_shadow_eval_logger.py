@@ -380,6 +380,7 @@ class TestSurfaceNormalization:
         hook_kwargs["standard_logging_object"]["model_parameters"] = {
             "temperature": 0.5,
             "imageConfig": {"imageSize": "2K"},
+            "imageConfig[imageSize]": "2K",
             "imageSize": "2K",
             "aspectRatio": "1:1",
             "size": "1024x1024",
@@ -390,7 +391,8 @@ class TestSurfaceNormalization:
 
         shadow_call = router.acompletion.call_args_list[0].kwargs
         assert shadow_call["temperature"] == 0.5
-        assert not {"imageConfig", "imageSize", "aspectRatio", "size", "quality"} & shadow_call.keys()
+        image_settings = {"imageConfig", "imageConfig[imageSize]", "imageSize", "aspectRatio", "size", "quality"}
+        assert not image_settings & shadow_call.keys()
 
     async def test_anthropic_messages_arm_normalizes_blocks_and_system(self):
         hook_kwargs = _success_kwargs(call_type="anthropic_messages")

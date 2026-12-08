@@ -99,8 +99,16 @@ class ModelParamHelper:
         return {
             key: _without_entry_credentials(value) if key in _PARAMS_WITH_CREDENTIAL_ENTRIES else value
             for key, value in model_parameters.items()
-            if key in supported_model_parameters
+            if key in supported_model_parameters or ModelParamHelper.is_image_config_form_field(key)
         }
+
+    @staticmethod
+    def is_image_config_form_field(param: str) -> bool:
+        """
+        Whether the param is an image config entry sent as a multipart form field, like `imageConfig[imageSize]`
+        """
+        field, bracket, _ = param.partition("[")
+        return bool(bracket) and field in IMAGE_CONFIG_FIELDS
 
     @staticmethod
     def get_exclude_params_for_model_parameters() -> set[str]:
