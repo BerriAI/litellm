@@ -5,7 +5,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_validator
 
 if TYPE_CHECKING:
     from litellm.types.llms.openai import OpenAIFileObject
@@ -202,6 +202,38 @@ def wildcard_rank(route: Iterable[Mapping[str, object]]) -> tuple[bool, int]:
         and not isinstance(order, bool)
     )
     return (not orders, min(orders, default=0))
+
+
+class _EndpointDeclaration(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    enforce_supported_endpoints: bool | None = None
+    supported_endpoints: tuple[str, ...] | None = None
+
+    @field_validator("supported_endpoints", mode="before")
+    @classmethod
+    def _one_endpoint_as_a_list(cls, value: object) -> object:
+        return (value,) if isinstance(value, str) else value
+
+
+def endpoint_path(endpoint: str) -> str:
+    rooted: Final = "/" + endpoint.strip().strip("/").casefold()
+    path: Final = rooted.removeprefix("/openai").removeprefix("/v1beta").removeprefix("/v1")
+    return "/" + path.rsplit(":", 1)[-1] if ":" in path else path
+
+
+def enforced_endpoints(model_info: object) -> tuple[str, ...] | None:
+    try:
+        declaration: Final = _EndpointDeclaration.model_validate(model_info)
+    except ValidationError:
+        return None
+    return declaration.supported_endpoints if declaration.enforce_supported_endpoints else None
+
+
+def enforced_endpoint_paths(model_info: object) -> frozenset[str] | None:
+    """The endpoints a deployment is held to, as routing compares them, or None when it serves every endpoint."""
+    enforced: Final = enforced_endpoints(model_info)
+    return None if enforced is None else frozenset(endpoint_path(endpoint) for endpoint in enforced)
 
 
 def get_request_team_id(request_kwargs: Mapping[str, object] | None) -> str | None:

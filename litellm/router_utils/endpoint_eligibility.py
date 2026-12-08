@@ -4,9 +4,10 @@ from contextvars import ContextVar
 from types import MappingProxyType
 from typing import Final, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, field_validator
+from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_router_logger
+from litellm.litellm_core_utils.routing_common_utils import endpoint_path, enforced_endpoints
 
 CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -30,30 +31,12 @@ CHAT_ENDPOINT_BY_CALL: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _endpoint_path(endpoint: str) -> str:
-    rooted: Final = "/" + endpoint.strip().strip("/").casefold()
-    path: Final = rooted.removeprefix("/openai").removeprefix("/v1beta").removeprefix("/v1")
-    return "/" + path.rsplit(":", 1)[-1] if ":" in path else path
-
-
-CHAT_ENDPOINTS: Final = frozenset(_endpoint_path(endpoint) for endpoint in CHAT_ENDPOINT_BY_CALL.values())
+CHAT_ENDPOINTS: Final = frozenset(endpoint_path(endpoint) for endpoint in CHAT_ENDPOINT_BY_CALL.values())
 _Deployment = TypeVar("_Deployment", bound=Mapping[str, object])
 _ENFORCE_FLAG: Final = TypeAdapter(bool | None)
 _REQUEST_SELECTION: Final[ContextVar[tuple[str | None, str | None]]] = ContextVar(
     "router_request_endpoint", default=(None, None)
 )
-
-
-class _EndpointDeclaration(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    enforce_supported_endpoints: bool | None = None
-    supported_endpoints: tuple[str, ...] | None = None
-
-    @field_validator("supported_endpoints", mode="before")
-    @classmethod
-    def _one_endpoint_as_a_list(cls, value: object) -> object:
-        return (value,) if isinstance(value, str) else value
 
 
 def endpoint_for_call(call_type: object, module: object = None) -> str | None:
@@ -75,26 +58,12 @@ def selected_endpoint() -> str | None:
     return _REQUEST_SELECTION.get()[0]
 
 
-def _enforced_endpoints(model_info: object) -> tuple[str, ...] | None:
-    try:
-        declaration: Final = _EndpointDeclaration.model_validate(model_info)
-    except ValidationError:
-        return None
-    return declaration.supported_endpoints if declaration.enforce_supported_endpoints else None
-
-
-def enforced_endpoint_paths(model_info: object) -> frozenset[str] | None:
-    """The endpoints a deployment is held to, as routing compares them, or None when it serves every endpoint."""
-    enforced: Final = _enforced_endpoints(model_info)
-    return None if enforced is None else frozenset(_endpoint_path(endpoint) for endpoint in enforced)
-
-
 def warn_on_unenforced_endpoint_flag(model_name: str, model_info: Mapping[str, object]) -> str | None:
     try:
         flagged: Final = _ENFORCE_FLAG.validate_python(model_info.get("enforce_supported_endpoints"))
     except ValidationError:
         return None
-    if not flagged or _enforced_endpoints(model_info) is not None:
+    if not flagged or enforced_endpoints(model_info) is not None:
         return None
     warning: Final = (
         f"Deployment '{model_name}' sets enforce_supported_endpoints without a supported_endpoints list of "

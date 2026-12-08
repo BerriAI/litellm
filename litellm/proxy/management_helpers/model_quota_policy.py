@@ -18,13 +18,13 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.litellm_core_utils.routing_common_utils import (
+    enforced_endpoint_paths,
     provider_for_generic_call,
     team_may_use_deployment,
     wildcard_rank,
 )
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.router_utils.endpoint_eligibility import enforced_endpoint_paths
 from litellm.secret_managers.main import get_secret_str
 
 if TYPE_CHECKING:
