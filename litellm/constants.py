@@ -84,6 +84,26 @@ LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
         "trace_version",
     }
 )
+LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
+    {
+        "conversation_id",
+        "dotted_order",
+        "existing_trace_id",
+        "gcs_log_id",
+        "generation_id",
+        "literalai_parent_id",
+        "literalai_root_run_id",
+        "literalai_thread_id",
+        "parent_id",
+        "parent_observation_id",
+        "parent_run_id",
+        "root_span_id",
+        "run_id",
+        "span_id",
+        "step_id",
+        "thread_id",
+    }
+)
 AZURE_DEFAULT_RESPONSES_API_VERSION: Final = str(os.getenv("AZURE_DEFAULT_RESPONSES_API_VERSION", "preview"))
 AZURE_OPENAI_AUDIO_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 ROUTER_MAX_FALLBACKS: Final = get_env_int("ROUTER_MAX_FALLBACKS", 5)

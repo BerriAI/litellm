@@ -420,6 +420,7 @@ def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_googl
         "team": "triage",
         "Owner": "Platform Team",
         "trace": "t" * 80,
+        "price": "€" * 60,
         "1st": "dropped",
         "cost": 3,
         "session_id": "generated-per-request",
@@ -437,13 +438,65 @@ def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_googl
     assert isinstance(labels, dict)
     assert len(labels) == 32
     assert labels.keys().isdisjoint({"1st", "session_id", "trace_id", "trace_user_id", "agent_id", "billing_agent_id"})
-    assert {key: labels[key] for key in (*identity, "team", "owner", "trace", "部署" * 21, "ab" + "営" * 42)} == {
+    assert {
+        key: labels[key] for key in (*identity, "team", "owner", "trace", "price", "部署" * 21, "ab" + "営" * 42)
+    } == {
         **identity,
         "team": "triage",
         "owner": "platform_team",
         "trace": "t" * 63,
+        "price": "_" * 60,
         "部署" * 21: "営業" * 21,
         "ab" + "営" * 42: "ab" + "営" * 42,
+    }
+
+
+@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
+def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_in_any_case(
+    setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    logging_ids: Final = dict.fromkeys(
+        (
+            "Session_ID",
+            "Trace_Id",
+            "Agent_ID",
+            "existing_trace_id",
+            "generation_id",
+            "parent_observation_id",
+            "run_id",
+            "parent_run_id",
+            "dotted_order",
+            "thread_id",
+            "span_id",
+            "root_span_id",
+        ),
+        "6f1c2a90-per-call",
+    )
+
+    assert claude_labels(metadata(requester_metadata={"team": "triage", **logging_ids}), {}) == {"team": "triage"}
+
+
+def test_claude_requester_metadata_cannot_replace_or_crowd_out_operator_labels(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
+    requester_metadata: Final = {
+        "env": "dev",
+        "user_api_key_alias": "forged",
+        **{f"x{index:02d}": "v" for index in range(40)},
+    }
+    params: Final = metadata(
+        requester_metadata=requester_metadata, spend_logs_metadata={"env": "prod", "cost_center": "cc-1"}, **IDENTITY
+    )
+
+    labels: Final = claude_labels(params, {})
+
+    assert isinstance(labels, dict)
+    assert len(labels) == 32
+    assert {key: labels[key] for key in (*IDENTITY, "env", "cost_center", "x00")} == {
+        **IDENTITY,
+        "env": "prod",
+        "cost_center": "cc-1",
+        "x00": "v",
     }
 
 
