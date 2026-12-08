@@ -1921,6 +1921,23 @@ class HostRegistry(HostModelInfo):
             return self.__getattr__("_core_prompt_caching_pin_cache")  # pyright: ignore[reportReturnType]  # raises RustCoreUnsupported
         return self.checks.prompt_caching_pin_cache
 
+    async def _core_filter_deployment_candidates(
+        self, model: str, deployments: Sequence[DeploymentTypedDict], request: Mapping[str, object]
+    ) -> frozenset[str]:
+        from litellm.router_rust.steps.callbacks import filtered_ids
+
+        candidates: Final = tuple(
+            identifier
+            for deployment in deployments
+            if isinstance(identifier := (as_str_mapping(deployment.get("model_info")) or {}).get("id"), str)
+        )
+        checks: Final = self.checks
+        if checks is None or not checks.has_filters(request):
+            return frozenset(candidates)
+        records: Final = [copy.deepcopy(dict(deployment)) for deployment in deployments]
+        remaining, _ = await checks.filter_deployments(model, records, None, request)
+        return frozenset(filtered_ids(remaining, candidates))
+
     def _core_decryptable_reasoning(
         self, model_group: str, request_input: Sequence[object], targets: Sequence[Deployment]
     ) -> tuple[object, ...]:

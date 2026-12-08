@@ -4677,7 +4677,7 @@ def _soniox_deployment_matches_upstream(
         return False
 
 
-def _soniox_has_enabled_deployment(
+async def _soniox_has_enabled_deployment(
     llm_router: Router,
     auth: UserAPIKeyAuth,
     target: str,
@@ -4698,14 +4698,11 @@ def _soniox_has_enabled_deployment(
         or any(_soniox_deployment_model_info(row).get("enable_tag_filtering") is True for row in deployments)
     ):
         return False
-    routable: Final = registry.deployments(
-        SONIOX_REALTIME_REGISTRY_KEY,
-        source="routable",
-        request={
-            "model": SONIOX_REALTIME_REGISTRY_KEY,
-            "metadata": {"user_api_key_auth": auth, "user_api_key_team_id": auth.team_id},
-        },
-    )
+    request: Final[Mapping[str, object]] = {
+        "model": SONIOX_REALTIME_REGISTRY_KEY,
+        "metadata": {"user_api_key_auth": auth, "user_api_key_team_id": auth.team_id},
+    }
+    routable: Final = registry.deployments(SONIOX_REALTIME_REGISTRY_KEY, source="routable", request=request)
     allowed_ids: Final = frozenset(
         deployment_id
         for row in routable
@@ -4719,10 +4716,14 @@ def _soniox_has_enabled_deployment(
         and _soniox_deployment_model_info(deployment).get("id") in allowed_ids
     )
     allowed_region: Final = auth.allowed_model_region
-    return bool(eligible) and all(
-        (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
-        and _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
-        for deployment in eligible
+    return (
+        bool(eligible)
+        and all(
+            (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
+            and _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
+            for deployment in eligible
+        )
+        and bool(await registry.filter_deployment_candidates(SONIOX_REALTIME_REGISTRY_KEY, eligible, request))
     )
 
 
@@ -4834,7 +4835,7 @@ async def soniox_websocket_route(
         caller_router_settings: Final = await proxy_config.get_hierarchical_router_settings(
             user_api_key_dict, prisma_client, proxy_logging_obj
         )
-        if llm_router is None or not _soniox_has_enabled_deployment(
+        if llm_router is None or not await _soniox_has_enabled_deployment(
             llm_router, user_api_key_dict, target, api_key, caller_router_settings or {}
         ):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")

@@ -441,10 +441,33 @@ async def test_soniox_applies_deployment_and_frame_policy(tmp_path: Path) -> Non
         await upstream.send(FINISHED)
 
     proxy_config: Final = tmp_path / "proxy.yaml"
+    (tmp_path / "soniox_deployment_filter.py").write_text(
+        """
+from litellm.integrations.custom_logger import CustomLogger
+
+
+class SonioxDeploymentFilter(CustomLogger):
+    async def async_filter_deployments(
+        self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
+    ):
+        auth = (request_kwargs or {}).get("metadata", {}).get("user_api_key_auth")
+        if getattr(auth, "key_alias", None) == "soniox-deployment-filtered":
+            return []
+        return healthy_deployments
+
+
+deployment_filter = SonioxDeploymentFilter()
+"""
+    )
     proxy_config.write_text(
-        PROXY_CONFIG.read_text().replace(
+        PROXY_CONFIG.read_text()
+        .replace(
             "general_settings:\n",
             "general_settings:\n  max_request_size_mb: 1\n",
+        )
+        .replace(
+            "litellm_settings:\n",
+            "litellm_settings:\n  callbacks: [soniox_deployment_filter.deployment_filter]\n",
         )
     )
     async with serve(soniox, "127.0.0.1", 0, max_size=2 * 1024 * 1024) as peer:
@@ -719,8 +742,21 @@ async def test_soniox_applies_deployment_and_frame_policy(tmp_path: Path) -> Non
 
             scenario.delete_model(team_model_id)
             scenario.delete_model(window_model_id)
+            team_auth: Final = {"Authorization": f"Bearer {team_key}"}
+            traceparent: Final = {"traceparent": f"00-{uuid4().hex}-{uuid4().hex[:16]}-01"}
+            with pytest.raises(InvalidStatus) as unsupported_trace:
+                async with connect(endpoint, additional_headers={**team_auth, **traceparent}):
+                    pytest.fail("The team requires a trace header that Soniox uses as its session ID")
+            assert unsupported_trace.value.response.status_code == 403
+
+            denied_key: Final = scenario.key(models=[MODEL], key_alias="soniox-deployment-filtered")
+            with pytest.raises(InvalidStatus) as filtered:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {denied_key}"}):
+                    pytest.fail("The Soniox deployment filter rejected this key")
+            assert filtered.value.response.status_code == 403
+
             async with connect(
-                endpoint, additional_headers={"Authorization": f"Bearer {team_key}", "x-litellm-trace-id": "wire"}
+                endpoint, additional_headers={**team_auth, **traceparent, "x-litellm-trace-id": "wire"}
             ) as traced:
                 await traced.send('{"model":"stt-rt-v5"}')
                 assert await traced.recv() == FINISHED

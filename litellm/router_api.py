@@ -586,6 +586,10 @@ class _RegistryHost(Protocol):
 
     def _core_get_router_deployment_budget_limiter(self) -> "RouterBudgetLimiting | None": ...
 
+    async def _core_filter_deployment_candidates(
+        self, model: str, deployments: Sequence["DeploymentTypedDict"], request: Mapping[str, object]
+    ) -> frozenset[str]: ...
+
     def _core_decryptable_reasoning(
         self, model_group: str, request_input: Sequence[object], targets: "Sequence[Deployment]"
     ) -> tuple[object, ...]: ...
@@ -1406,6 +1410,12 @@ class RouterRegistry:
         if kind == "prompt_caching_pins":
             return r._core_prompt_caching_pin_cache
         raise ValueError(f"unknown plugin kind {kind!r}")
+
+    async def filter_deployment_candidates(
+        self, model: str, deployments: Sequence["DeploymentTypedDict"], request: Mapping[str, object]
+    ) -> frozenset[str]:
+        """Apply the router's deployment filters to native requests that connect without a router pick."""
+        return await self._router._core_filter_deployment_candidates(model, deployments, request)
 
     def decryptable_reasoning(
         self, model_group: str, request_input: Sequence[object], targets: "Sequence[Deployment]"
