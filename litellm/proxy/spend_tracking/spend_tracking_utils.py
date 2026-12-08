@@ -208,6 +208,11 @@ class _UpstreamProviderMetadata(TypedDict, total=False):
     upstream_provider: ReadOnly[str]
 
 
+class _RetentionSpendMetadata(TypedDict, total=False):
+    zdr: ReadOnly[bool]
+    zdr_controls: ReadOnly[str | None]
+
+
 class _RouteCallTypeMetadata(TypedDict, total=False):
     route_call_type: ReadOnly[str]
 
@@ -360,19 +365,24 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     billed_retry_attempt: Final = retry_key in metadata and metadata[retry_key] is True
     # Filter the metadata dictionary to include only the specified keys
     customer_metadata: Final = _CUSTOMER_METADATA_ADAPTER.validate_python(metadata)
+    controls: Final[object] = metadata.get("zdr_controls")
     clean_metadata: Final = SpendLogsMetadata(
         **MappingProxyType(
             {
                 key: metadata.get(key)
                 for key in SpendLogsMetadata.__annotations__
-                if key not in _STAMPED_METADATA_KEYS
-                and (key not in {"zdr", "zdr_controls"} or metadata.get("zdr") is True)
+                if key not in _STAMPED_METADATA_KEYS and key not in {"zdr", "zdr_controls"}
             }
         ),
         agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
         **route_call_type_metadata,
+        **(
+            _RetentionSpendMetadata(zdr=True, zdr_controls=controls if isinstance(controls, str) else None)
+            if metadata.get("zdr") is True
+            else _RetentionSpendMetadata()
+        ),
         autorouter_savings=autorouter_savings,
         autorouter_savings_estimate=autorouter_savings_estimate,
         autorouter_baseline_observation=autorouter_baseline_observation,

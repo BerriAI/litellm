@@ -1200,7 +1200,7 @@ def retention_callback_details(
     safe_params.pop("proxy_server_request", None)
     stamp: Final = {"zdr": True, "zdr_controls": controls or None}
     for field in ("metadata", "litellm_metadata"):
-        metadata: Final = _as_mapping(safe_params.get(field))
+        metadata = _as_mapping(safe_params.get(field))
         if metadata is not None or field == "metadata":
             safe_params[field] = {
                 **{
