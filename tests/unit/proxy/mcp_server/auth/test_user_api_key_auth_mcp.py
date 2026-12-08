@@ -100,6 +100,139 @@ async def test_catalog_reads_one_named_user_permission_and_preserves_denials(
     assert permission.await_args.kwargs["check_db_only"] is True
 
 
+@pytest.mark.asyncio
+async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={"server-a": ["allowed"]}
+    )
+    team: Final = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    read: Final = AsyncMock(side_effect=[RuntimeError("transient db error"), team])
+    monkeypatch.setattr(auth_checks, "get_team_object", read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+        recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+
+    assert failed is None
+    assert recovered == ["allowed"]
+    assert read.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_catalog_entitlement_waiter_cancellation_preserves_shared_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={"server-a": ["allowed"]}
+    )
+    team: Final = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    calls: int = 0
+
+    async def slow_team_read(**_: object) -> LiteLLM_TeamTable:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return team
+
+    monkeypatch.setattr(auth_checks, "get_team_object", slow_team_read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        waiter1: Final = asyncio.create_task(MCPRequestHandler.get_allowed_tools_for_server("server-a", auth))
+        waiter2: Final = asyncio.create_task(MCPRequestHandler.get_allowed_tools_for_server("server-a", auth))
+        await started.wait()
+        await asyncio.sleep(0)
+        waiter1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter1
+        release.set()
+        second: Final = await waiter2
+        third: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+
+    assert second == ["allowed"]
+    assert third == ["allowed"]
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
+async def test_personal_key_two_team_transient_user_read_retains_second_team(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    owner: Final = LiteLLM_UserTable(user_id="alice", teams=["team-a", "team-b"])
+    read_user: Final = AsyncMock(side_effect=[owner, RuntimeError("transient user read"), owner])
+    monkeypatch.setattr(auth_checks, "get_user_object", read_user)
+    monkeypatch.setattr(auth_checks, "get_org_object", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    auth: Final = personal_key_owner_teams.model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
+
+    server_sets: Final = [set(access.server_ids) for _, access in grants]
+    assert server_sets == [set(), {"srv-b"}]
+    assert read_user.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b", "team-c")], indirect=True)
+async def test_personal_key_multi_team_persistent_user_outage_bounds_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    async def _get_team_object(team_id: str, **_: object) -> LiteLLM_TeamTable:
+        return LiteLLM_TeamTable(
+            team_id=team_id,
+            organization_id=f"org-{team_id}",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id=f"perm-{team_id}",
+                mcp_servers=[f"srv-{team_id[-1]}"],
+            ),
+        )
+
+    owner: Final = LiteLLM_UserTable(user_id="alice", teams=["team-a", "team-b", "team-c"])
+    read_user: Final = AsyncMock(
+        side_effect=[
+            owner,
+            RuntimeError("outage 1"),
+            RuntimeError("outage 2"),
+            RuntimeError("unexpected extra retry"),
+        ]
+    )
+    monkeypatch.setattr(auth_checks, "get_team_object", _get_team_object)
+    monkeypatch.setattr(auth_checks, "get_user_object", read_user)
+    monkeypatch.setattr(auth_checks, "get_org_object", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    auth: Final = personal_key_owner_teams.model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
+
+    assert [set(access.server_ids) for _, access in grants] == [set(), set(), set()]
+    assert read_user.await_count == 3
+
+
 @pytest.mark.parametrize(
     "headers,expected",
     [

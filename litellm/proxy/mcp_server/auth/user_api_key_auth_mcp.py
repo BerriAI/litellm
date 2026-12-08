@@ -663,12 +663,31 @@ class _EntitlementReads(Generic[_Entitlement]):
     async def get(
         self, key: tuple[str, bool], load: Callable[[], Coroutine[object, object, _Entitlement]]
     ) -> _Entitlement:
-        read: Final = self._tasks.get(key)
-        if read is not None:
-            return await read
+        joined: Final = self._tasks.get(key)
+        if joined is not None:
+            try:
+                return await asyncio.shield(joined)
+            except Exception:
+                if self._tasks.get(key) is joined:
+                    del self._tasks[key]
+                retry: Final = self._tasks.get(key)
+                if retry is not None:
+                    return await asyncio.shield(retry)
+                return await self._start(key, load)
+        return await self._start(key, load)
+
+    async def _start(
+        self, key: tuple[str, bool], load: Callable[[], Coroutine[object, object, _Entitlement]]
+    ) -> _Entitlement:
         task: Final = asyncio.create_task(load())
         self._tasks[key] = task
-        return await task
+
+        def _evict_on_failure(done: asyncio.Task[_Entitlement]) -> None:
+            if (done.cancelled() or done.exception() is not None) and self._tasks.get(key) is done:
+                del self._tasks[key]
+
+        task.add_done_callback(_evict_on_failure)
+        return await asyncio.shield(task)
 
 
 class CatalogEntitlements:
