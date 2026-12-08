@@ -31,11 +31,12 @@ def resolve_resource_owner_id(
     A key with neither a user_id nor a team_id would otherwise stamp
     ``created_by=None`` and be locked out of its own resources, so it owns
     them under its hashed token instead, using the ``key:`` scope prefix
-    already used by ``litellm_core_utils/resource_ownership.py``. ``None``
+    already used by ``litellm_core_utils/resource_ownership.py``. An empty
+    user_id is no identity, so it is treated like a missing one. ``None``
     means the caller has no usable identity of its own and must fall back
     to team scoping, or be denied.
     """
-    if user_api_key_dict.user_id is not None:
+    if user_api_key_dict.user_id:
         return user_api_key_dict.user_id
 
     if user_api_key_dict.team_id is not None:
@@ -86,7 +87,7 @@ def build_owner_filter(
     if _user_has_admin_view(user_api_key_dict):
         return {}
 
-    user_id: Final = user_api_key_dict.user_id
+    user_id: Final = user_api_key_dict.user_id or None
     team_id: Final = user_api_key_dict.team_id
 
     if user_id is not None and team_id is not None:
