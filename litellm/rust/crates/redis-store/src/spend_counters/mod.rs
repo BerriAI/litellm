@@ -423,9 +423,9 @@ impl SpendCounters {
     }
 
     /// [`Self::seed`], keeping `period`, the `budget_reset_at` of the row the seed was read for,
-    /// with the copy written to memory when memory keeps none for it. A period is only ever written
-    /// here together with a spend, so a copy seeded with Redis keeps its period for a later read
-    /// that Redis cannot answer.
+    /// with the copy written to memory, in place of any period memory kept for it. A period is only
+    /// ever written here together with a spend, so a copy seeded with Redis keeps its period for a
+    /// later read that Redis cannot answer.
     pub async fn seed_in_period(
         &self,
         counter: &SpendCounter,
@@ -686,7 +686,8 @@ impl SpendCounters {
         self.write_local_in(key, ttl, None, spend)
     }
 
-    /// [`Self::write_local`], keeping `period` with the copy when memory keeps none for it.
+    /// [`Self::write_local`], keeping `period`, when there is one, with the copy in place of the
+    /// period memory kept.
     fn write_local_in(
         &self,
         key: &str,
@@ -700,7 +701,7 @@ impl SpendCounters {
         let written = spend(held.spend);
         let local = Local {
             spend: Some(written),
-            period: held.period.or(period),
+            period: period.or(held.period),
         };
         match held.spend {
             Some(_) => memory.set(key, local, ttl)?,

@@ -181,6 +181,24 @@ impl RowSpend for Rows {
         Box::pin(self.find_spend(counter))
     }
 
+    /// A key's spend and budget period from one read of its row, any other counter's spend alone.
+    fn find_spend_and_period<'a>(
+        &'a self,
+        counter: &'a SpendCounter,
+    ) -> BoxFuture<'a, Option<RowPeriod>> {
+        Box::pin(async move {
+            match counter {
+                SpendCounter::Key { window: None, .. } => {
+                    RowSpend::find_period(self, counter).await
+                }
+                _ => self.find_spend(counter).await.map(|spend| RowPeriod {
+                    spend,
+                    budget_reset_at: None,
+                }),
+            }
+        })
+    }
+
     /// Only a key's own counter follows its row's budget period.
     fn find_period<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<RowPeriod>> {
         Box::pin(async move {

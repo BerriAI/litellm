@@ -53,6 +53,21 @@ pub trait RowSpend: Send + Sync {
     /// The spend and `budget_reset_at` of `counter`'s row, `None` for a counter whose budget
     /// period is not read, without a row or when the read failed.
     fn find_period<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<RowPeriod>>;
+
+    /// The spend a cold counter is seeded from, with the `budget_reset_at` the same read of its row
+    /// found, none for a counter whose budget period is not read. `None` without a row or when the
+    /// read failed.
+    fn find_spend_and_period<'a>(
+        &'a self,
+        counter: &'a SpendCounter,
+    ) -> BoxFuture<'a, Option<RowPeriod>> {
+        Box::pin(async move {
+            self.find_spend(counter).await.map(|spend| RowPeriod {
+                spend,
+                budget_reset_at: None,
+            })
+        })
+    }
 }
 
 /// A counter's row as a budget period check reads it straight from the database.
@@ -243,17 +258,25 @@ impl SpendReader {
         self.seed_from_row(counter, period).await
     }
 
+    /// Seeds `counter` from its row, keeping with the copy the `budget_reset_at` the same row read
+    /// found in place of `period`, which may come from a cached row read before a reset, so a
+    /// copy of the new period's spend is never kept under the old period.
     async fn seed_from_row(&self, counter: &SpendCounter, period: Option<IsoDateTime>) -> Seed {
         let stored = match counter {
             SpendCounter::EndUser(_) => None,
-            _ => self.rows.find_spend(counter).await,
+            _ => self.rows.find_spend_and_period(counter).await,
         };
         match stored {
-            Some(spend) => Seed::FromRow {
-                spend,
+            Some(row) => Seed::FromRow {
+                spend: row.spend,
                 seeded: self
                     .store
-                    .seed_in_period(counter, Number::Float(spend), LostSeed::ReturnSeed, period)
+                    .seed_in_period(
+                        counter,
+                        Number::Float(row.spend),
+                        LostSeed::ReturnSeed,
+                        row.budget_reset_at.or(period),
+                    )
                     .await,
             },
             None => Seed::NoRow,
@@ -405,6 +428,20 @@ mod tests {
                     seconds.fetch_add(1, Ordering::SeqCst);
                 }
                 self.spend.lock().unwrap().get(&counter.key()).copied()
+            })
+        }
+
+        /// A spend read, as a seed makes it, that also finds the row's period.
+        fn find_spend_and_period<'a>(
+            &'a self,
+            counter: &'a SpendCounter,
+        ) -> BoxFuture<'a, Option<RowPeriod>> {
+            Box::pin(async move {
+                let spend = self.find_spend(counter).await?;
+                Some(RowPeriod {
+                    spend,
+                    budget_reset_at: self.periods.lock().unwrap().get(&counter.key()).copied(),
+                })
             })
         }
 
@@ -995,6 +1032,30 @@ mod tests {
             .await;
 
         assert_eq!(read, expected);
+    }
+
+    /// The first read after a reset can seed a cold key while its caller's cached row still names
+    /// the period before it. The copy keeps the period the seed's own row read found, so charges
+    /// made in the new period are not dropped as old ones when a refusal rereads the row.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_a_cold_seed_after_a_reset_keeps_the_rows_period_over_the_callers() {
+        let (clock, seconds) = clock();
+        seconds.store(310, Ordering::SeqCst);
+        let store = Arc::new(SpendCounters::with_clock(None, clock));
+        let rows = Rows::holding(&key(), None);
+        rows.roll(&key(), 0.0, at(600));
+        let reader = SpendReader::new(store.clone(), rows);
+        let seeded = reader
+            .current(&key(), 12.5, Some(10.0), Some(at(300)))
+            .await;
+        store.increment_local(&key(), Number::Float(11.0)).unwrap();
+
+        let read = reader
+            .current(&key(), 12.5, Some(10.0), Some(at(300)))
+            .await;
+
+        assert_eq!((seeded, read), (0.0, 11.0));
     }
 
     /// A key refused under a long period whose `budget_duration` is shortened, so `/key/update`
