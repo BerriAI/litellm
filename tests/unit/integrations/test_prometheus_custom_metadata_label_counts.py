@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.responses.streaming_iterator import drain_logging_tasks
 
 
@@ -765,7 +766,7 @@ def test_deployment_cooled_down_emits_every_declared_label(
 
 
 _PROJECT_LABEL_VALUES: Final = ("proj-id", "proj-alias")
-_PROJECT_METADATA: Final = {"user_api_key_project_id": "proj-id", "user_api_key_project_alias": "proj-alias"}
+_PROJECT_METADATA: Final = {"user_api_key_project_id": "other-id", "user_api_key_project_alias": "other-alias"}
 _DEPLOYMENT_FAILURE_METRICS: Final = (
     "litellm_deployment_failure_responses_total",
     "litellm_deployment_total_requests_total",
@@ -786,6 +787,16 @@ def _project_labels_of(metric_name: str) -> list[tuple[str, str]]:
 
 def _project_key() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(token="test-token", project_id="proj-id", project_alias="proj-alias")
+
+
+@pytest.fixture(params=(True, False), ids=("authenticated", "no authenticated identity"))
+def request_project_labels(request: pytest.FixtureRequest) -> Iterator[tuple[str, str]]:
+    authenticated: Final = request.param is True
+    token: Final = REQUEST_AUTH.set(_project_key() if authenticated else None)
+    try:
+        yield _PROJECT_LABEL_VALUES if authenticated else ("None", "None")
+    finally:
+        REQUEST_AUTH.reset(token)
 
 
 @pytest.mark.parametrize(
@@ -825,11 +836,12 @@ async def test_proxy_failure_metrics_label_a_bare_project_alias_from_the_key(
     [
         pytest.param(_PROJECT_METADATA, {}, id="logged payload"),
         pytest.param({}, _PROJECT_METADATA, id="litellm_params metadata"),
-        pytest.param({}, {"user_api_key_auth": _project_key()}, id="key auth object"),
+        pytest.param({}, {"user_api_key_auth": UserAPIKeyAuth(project_id="other-id")}, id="key auth object"),
     ],
 )
 def test_deployment_failure_metrics_label_a_bare_project_alias(
     project_labeled_logger: PrometheusLogger,
+    request_project_labels: tuple[str, str],
     logged_metadata: Mapping[str, object],
     params_metadata: Mapping[str, object],
 ):
@@ -843,12 +855,14 @@ def test_deployment_failure_metrics_label_a_bare_project_alias(
     )
 
     assert {name: _project_labels_of(name) for name in _DEPLOYMENT_FAILURE_METRICS} == {
-        name: [_PROJECT_LABEL_VALUES] for name in _DEPLOYMENT_FAILURE_METRICS
+        name: [request_project_labels] for name in _DEPLOYMENT_FAILURE_METRICS
     }
 
 
 @pytest.mark.asyncio
-async def test_llm_api_failure_metric_labels_a_bare_project_alias(project_labeled_logger: PrometheusLogger):
+async def test_llm_api_failure_metric_labels_a_bare_project_alias(
+    project_labeled_logger: PrometheusLogger, request_project_labels: tuple[str, str]
+):
     logged: Final = _standard_logging_payload_with_requester_metadata()
 
     await project_labeled_logger.async_log_failure_event(
@@ -862,14 +876,17 @@ async def test_llm_api_failure_metric_labels_a_bare_project_alias(project_labele
         end_time=None,
     )
 
-    assert _project_labels_of("litellm_llm_api_failed_requests_metric_total") == [_PROJECT_LABEL_VALUES]
+    assert _project_labels_of("litellm_llm_api_failed_requests_metric_total") == [request_project_labels]
 
 
 @pytest.mark.parametrize(("event", "metric_name"), _FALLBACK_EVENTS)
 @pytest.mark.asyncio
 async def test_fallback_metrics_label_a_bare_project_alias(
-    project_labeled_logger: PrometheusLogger, event: _FallbackEvent, metric_name: str
+    project_labeled_logger: PrometheusLogger,
+    request_project_labels: tuple[str, str],
+    event: _FallbackEvent,
+    metric_name: str,
 ):
     await _log_fallback(project_labeled_logger, event, {"model": "model-b", "metadata": dict(_PROJECT_METADATA)})
 
-    assert _project_labels_of(metric_name) == [_PROJECT_LABEL_VALUES]
+    assert _project_labels_of(metric_name) == [request_project_labels]
