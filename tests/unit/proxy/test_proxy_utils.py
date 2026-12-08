@@ -2,9 +2,10 @@ import asyncio
 import json
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime
-from typing import Any, Dict, Final, List, Optional, Union
+from typing import Any, Dict, Final, List, Optional, Union, cast
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request
 from starlette.datastructures import State
@@ -3744,6 +3745,115 @@ async def test_stream_refused_after_its_success_was_logged_is_billed_once_and_st
 
     assert [(status, cost > 0) for status, _, _, cost in rows] == [("success", True), ("failure", False)]
     assert rows[0][1:3] == (30, 20)
+
+
+class _ResponsesUpstreamThatAnswers:
+    headers: dict[str, str] = {}
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        response: Final = {
+            "id": "resp_bridged",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-5.4-mini",
+            "status": "in_progress",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        events: Final = (
+            {"type": "response.created", "sequence_number": 0, "response": response},
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 1,
+                "item_id": "msg_bridged",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Call 212-555-0187",
+            },
+            {
+                "type": "response.completed",
+                "sequence_number": 2,
+                "response": {
+                    **response,
+                    "status": "completed",
+                    "usage": {"input_tokens": 30, "output_tokens": 20, "total_tokens": 50},
+                },
+            },
+        )
+        for event in events:
+            yield f"data: {json.dumps(event)}\n\n".encode()
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import (
+        AnthropicResponsesStreamWrapper,
+    )
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+    class RefusingAfterLastChunk(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            raise HTTPException(status_code=400, detail="refused after the last chunk")
+
+    monkeypatch.setattr(litellm, "callbacks", [RefusingAfterLastChunk()])
+    spend_rows: Final = _SpendRows()
+    logging_obj: Final = Logging(
+        model="gpt-5.4-mini",
+        messages=[{"role": "user", "content": "Repeat my phone number"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime.now(),
+        litellm_call_id="refused-bridged-stream",
+        function_id="refused-bridged-stream",
+        dynamic_async_success_callbacks=[spend_rows],
+        dynamic_async_failure_callbacks=[spend_rows],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.4-mini",
+        user="",
+        optional_params={"stream": True},
+        litellm_params={"api_base": "", "custom_llm_provider": "openai"},
+        custom_llm_provider="openai",
+    )
+    responses_stream: Final = ResponsesAPIStreamingIterator(
+        response=cast(httpx.Response, _ResponsesUpstreamThatAnswers()),
+        model="gpt-5.4-mini",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "gpt-5.4-mini", "input": "Repeat my phone number"},
+        custom_llm_provider="openai",
+    )
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    request_data: Final = {"model": "litellm-qa-bridged", "litellm_logging_obj": logging_obj}
+    guarded: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+        response=AnthropicResponsesStreamWrapper(
+            responses_stream=responses_stream, model="gpt-5.4-mini", litellm_logging_obj=logging_obj
+        ).async_anthropic_sse_wrapper(),
+        user_api_key_dict=user_api_key_dict,
+        request_data=request_data,
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        _ = [chunk async for chunk in guarded]
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+    )
+
+    assert [(status, cost > 0) for status, _, _, cost in spend_rows.rows] == [("success", True), ("failure", False)]
+    assert spend_rows.rows[0][1:3] == (30, 20)
 
 
 async def _native_pump_stream_refused_after(

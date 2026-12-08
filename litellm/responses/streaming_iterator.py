@@ -647,8 +647,10 @@ class BaseResponsesAPIStreamingIterator:
                 self.logging_obj._deferred_stream_complete_args = (
                     self._deferred_logging_dispatch(logging_coroutine, logging_response),
                 )
+            elif self.logging_obj.claim_stream_success():
+                self.logging_obj.track_stream_success_log(asyncio.create_task(logging_coroutine))
             else:
-                asyncio.create_task(logging_coroutine)
+                logging_coroutine.close()
         else:
             run_async_function(
                 async_function=self.logging_obj.async_success_handler,
