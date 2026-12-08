@@ -21,7 +21,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from starlette.types import Message
 
@@ -125,6 +125,7 @@ async def test_streaming_rejected_request_uses_request_data_logging_obj():
 
 _BLOCK_TEXT: Final = "blocked by guardrail"
 _PING: Final = ": ping"
+_ADMIN_REPLACEMENT: Final = "sanitized by the admin failure hook"
 
 
 class _BlockEveryRequestOnceReleased(CustomGuardrail):
@@ -158,6 +159,18 @@ class _BlockWithRequestDataTheChatStreamCannotBeBuiltFrom(_BlockEveryRequestOnce
             violation_message=_BLOCK_TEXT,
             request_data={key: value for key, value in data.items() if key != "litellm_logging_obj"},
         )
+
+
+class _BlockWithAnAdminHookThatReplacesTheBlockError(_BlockWithRequestDataTheChatStreamCannotBeBuiltFrom):
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> HTTPException:
+        self.failures = (*self.failures, original_exception)
+        return HTTPException(status_code=503, detail=_ADMIN_REPLACEMENT)
 
 
 class _BlockEveryRequestAskingToBeLogged(CustomGuardrail):
@@ -320,6 +333,22 @@ async def test_a_chat_stream_blocked_after_a_keepalive_ping_is_audited_once_when
 
     assert frames[0] == _PING
     assert '"error"' in frames[-2]
+    assert frames[-1] == "data: [DONE]"
+    assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
+
+
+@pytest.mark.asyncio
+async def test_a_keepalive_chat_stream_whose_block_stream_fails_ends_with_the_admin_hooks_replacement_error() -> None:
+    released: Final = asyncio.Event()
+    blocker: Final = _BlockWithAnAdminHookThatReplacesTheBlockError(released)
+
+    _, frames = await _reply(
+        "/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": True}, blocker, released, 0.05
+    )
+
+    error: Final = json.loads(frames[-2].removeprefix("data: "))["error"]
+    assert frames[0] == _PING
+    assert (error["message"], error["code"]) == (_ADMIN_REPLACEMENT, "503")
     assert frames[-1] == "data: [DONE]"
     assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
 

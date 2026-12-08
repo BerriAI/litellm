@@ -85,6 +85,7 @@ from litellm.proxy.common_request_processing import (
     _UpstreamClosingStreamingResponse,
     attach_guardrail_information,
     await_llm_call_cancelling_on_disconnect,
+    build_after_block_audit,
     create_response,
     include_guardrail_response_requested,
     is_azure_model_router_request,
@@ -16077,37 +16078,89 @@ async def test_a_late_passthrough_block_on_a_route_without_a_block_stream_still_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "block_failure",
+    ("audit_failure", "relay_hook_answer", "expected_frame"),
     [
-        pytest.param(RuntimeError("block stream unavailable"), id="runtime_error"),
         pytest.param(
-            HTTPException(status_code=403, detail={"error": "block stream unavailable", "deployment": "eu-internal-2"}),
+            RuntimeError("block audit unavailable"), None, ("Error processing stream start", "500"), id="runtime_error"
+        ),
+        pytest.param(
+            HTTPException(status_code=403, detail={"error": "block audit unavailable", "deployment": "eu-internal-2"}),
+            None,
+            ("Error processing stream start", "500"),
             id="http_exception_with_structured_detail",
+        ),
+        pytest.param(
+            RuntimeError("block audit unavailable"),
+            HTTPException(status_code=503, detail="sanitized by the admin failure hook"),
+            ("sanitized by the admin failure hook", "503"),
+            id="relay_hook_replaces_the_block_error",
         ),
     ],
 )
-async def test_a_late_passthrough_block_whose_block_stream_fails_ends_the_stream_without_a_second_audit(
-    block_failure: Exception,
+async def test_a_late_block_whose_own_audit_raises_is_audited_once_by_the_relay_without_leaking_the_failure(
+    audit_failure: Exception, relay_hook_answer: HTTPException | None, expected_frame: tuple[str, str]
 ):
     release: Final = asyncio.Event()
-    broken_block_stream: Final = AsyncMock(side_effect=block_failure)
-    record_failure: Final = AsyncMock(return_value=None)
+    failing_audit: Final = AsyncMock(side_effect=audit_failure)
+    build_reply: Final = AsyncMock()
+    record_failure: Final = AsyncMock(return_value=relay_hook_answer)
 
     response: Final = await open_sse_before_first_byte(
         _block_once_released(release),
         ping_interval_seconds=0.05,
         on_late_failure=record_failure,
-        on_passthrough_block=broken_block_stream,
+        on_passthrough_block=lambda block: build_after_block_audit(failing_audit(block), build_reply),
     )
     collected: Final = await _drain_releasing(response, release)
 
     assert collected[0] == TTFT_PING
     error_frame: Final = collected[-2].decode()
     error: Final = json.loads(error_frame.removeprefix("data: ").strip())["error"]
-    assert (error["message"], error["code"]) == ("Error processing stream start", "500")
-    assert "block stream unavailable" not in error_frame
+    assert (error["message"], error["code"]) == expected_frame
+    assert "block audit unavailable" not in error_frame
     assert "eu-internal-2" not in error_frame
     assert collected[-1] == b"data: [DONE]\n\n"
+    assert [call.args[0].message for call in record_failure.await_args_list] == ["blocked by policy"]
+    build_reply.assert_not_awaited()
+
+
+async def _raise_block_stream_unavailable() -> Response:
+    raise RuntimeError("block stream unavailable on eu-internal-2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_answer", "expected_frame"),
+    [
+        pytest.param(
+            HTTPException(status_code=503, detail="sanitized by the admin failure hook"),
+            ("sanitized by the admin failure hook", "503"),
+            id="hook_replaces_the_block_error",
+        ),
+        pytest.param(None, ("Error processing stream start", "500"), id="hook_keeps_the_block_error"),
+    ],
+)
+async def test_a_late_block_whose_reply_fails_after_its_audit_ends_with_that_audits_answer(
+    hook_answer: HTTPException | None, expected_frame: tuple[str, str]
+):
+    release: Final = asyncio.Event()
+    audit_block: Final = AsyncMock(return_value=hook_answer)
+    record_failure: Final = AsyncMock(return_value=None)
+
+    response: Final = await open_sse_before_first_byte(
+        _block_once_released(release),
+        ping_interval_seconds=0.05,
+        on_late_failure=record_failure,
+        on_passthrough_block=lambda block: build_after_block_audit(audit_block(block), _raise_block_stream_unavailable),
+    )
+    collected: Final = await _drain_releasing(response, release)
+
+    error_frame: Final = collected[-2].decode()
+    error: Final = json.loads(error_frame.removeprefix("data: ").strip())["error"]
+    assert (error["message"], error["code"]) == expected_frame
+    assert "eu-internal-2" not in error_frame
+    assert collected[-1] == b"data: [DONE]\n\n"
+    assert [call.args[0].message for call in audit_block.await_args_list] == ["blocked by policy"]
     record_failure.assert_not_awaited()
 
 

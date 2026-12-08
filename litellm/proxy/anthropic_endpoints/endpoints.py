@@ -28,6 +28,7 @@ from litellm.proxy.anthropic_endpoints.answered_status import with_answered_stat
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
+    build_after_block_audit,
     create_response,
     log_llm_api_exception,
     proxy_exception_from_http_exception,
@@ -133,8 +134,8 @@ def _strip_total_tokens_from_anthropic_response(response: object) -> None:
 
 async def _record_passthrough_block(
     e: ModifyResponseException, proxy_logging_obj: ProxyLogging, user_api_key_dict: UserAPIKeyAuth
-) -> None:
-    await proxy_logging_obj.post_call_failure_hook(
+) -> HTTPException | None:
+    return await proxy_logging_obj.post_call_failure_hook(
         user_api_key_dict=user_api_key_dict,
         original_exception=e,
         request_data=e.request_data,
@@ -147,14 +148,18 @@ async def _stream_passthrough_block(
     user_api_key_dict: UserAPIKeyAuth,
     headers: Mapping[str, str],
 ) -> StreamingResponse | JSONResponse:
-    await _record_passthrough_block(e, proxy_logging_obj, user_api_key_dict)
-    block_chunks: Final = AnthropicMessagesHandler().build_block_sse_chunks(e)
+    async def build_reply() -> StreamingResponse | JSONResponse:
+        block_chunks: Final = AnthropicMessagesHandler().build_block_sse_chunks(e)
 
-    async def _blocked_stream() -> AsyncGenerator[str, None]:
-        for chunk in block_chunks:
-            yield chunk.decode()
+        async def _blocked_stream() -> AsyncGenerator[str, None]:
+            for chunk in block_chunks:
+                yield chunk.decode()
 
-    return await create_response(generator=_blocked_stream(), media_type="text/event-stream", headers=headers)
+        return await create_response(generator=_blocked_stream(), media_type="text/event-stream", headers=headers)
+
+    return await build_after_block_audit(
+        _record_passthrough_block(e, proxy_logging_obj, user_api_key_dict), build_reply
+    )
 
 
 @router.post(
@@ -226,7 +231,7 @@ async def anthropic_response(
         block_headers: Final = litellm_call_id_headers(base_llm_response_processor.litellm_call_id) or _NO_HEADERS
         if data.get("stream") is True:
             return await _stream_passthrough_block(e, proxy_logging_obj, user_api_key_dict, block_headers)
-        await _record_passthrough_block(e, proxy_logging_obj, user_api_key_dict)
+        _ = await _record_passthrough_block(e, proxy_logging_obj, user_api_key_dict)
         fastapi_response.headers.update(block_headers)
         return AnthropicMessagesHandler().build_block_response(e)
     except AnthropicContextManagementError as e:

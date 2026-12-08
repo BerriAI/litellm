@@ -562,6 +562,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     _should_return_raw_model_name,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     arm_disconnect_drain,
     bill_detached_stream_drains_on_shutdown,
+    build_after_block_audit,
     close_guarded_stream,
     create_response,
     is_azure_model_router_request,
@@ -13413,8 +13414,8 @@ def _passthrough_block_response(e: ModifyResponseException) -> ModelResponse:
 
 async def _record_passthrough_block(
     e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, *, reply_logs_success: bool = False
-) -> None:
-    await proxy_logging_obj.post_call_failure_hook(
+) -> HTTPException | None:
+    return await proxy_logging_obj.post_call_failure_hook(
         user_api_key_dict=user_api_key_dict,
         original_exception=e,
         request_data=e.request_data,
@@ -13427,48 +13428,55 @@ async def _stream_chat_passthrough_block(
 ) -> StreamingResponse:
     # Read before post_call_failure_hook, which pops it from the request data.
     logging_obj: Final = e.request_data.get("litellm_logging_obj")
-    # The stream wrapper below logs this reply as a success event once it has been sent.
-    await _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True)
-    streaming_response: Final = litellm.CustomStreamWrapper(
-        completion_stream=litellm.utils.ModelResponseIterator(
-            model_response=_passthrough_block_response(e), convert_to_delta=True
-        ),
-        model=e.model,
-        custom_llm_provider="cached_response",
-        logging_obj=logging_obj,
-    )
-    return StreamingResponse(
-        select_data_generator(
-            response=streaming_response,
-            user_api_key_dict=user_api_key_dict,
-            request_data=e.request_data,
-            request=request,
-        ),
-        media_type="text/event-stream",
-        status_code=200,
+
+    async def build_reply() -> StreamingResponse:
+        streaming_response: Final = litellm.CustomStreamWrapper(
+            completion_stream=litellm.utils.ModelResponseIterator(
+                model_response=_passthrough_block_response(e), convert_to_delta=True
+            ),
+            model=e.model,
+            custom_llm_provider="cached_response",
+            logging_obj=logging_obj,
+        )
+        return StreamingResponse(
+            select_data_generator(
+                response=streaming_response,
+                user_api_key_dict=user_api_key_dict,
+                request_data=e.request_data,
+                request=request,
+            ),
+            media_type="text/event-stream",
+            status_code=200,
+        )
+
+    # The stream wrapper logs this reply as a success event once it has been sent.
+    return await build_after_block_audit(
+        _record_passthrough_block(e, user_api_key_dict, reply_logs_success=True), build_reply
     )
 
 
 async def _stream_text_completion_passthrough_block(
     e: ModifyResponseException, user_api_key_dict: UserAPIKeyAuth, request: Request
 ) -> StreamingResponse:
-    await _record_passthrough_block(e, user_api_key_dict)
-    streaming_response: Final = litellm.TextCompletionStreamWrapper(
-        completion_stream=litellm.utils.ModelResponseIterator(
-            model_response=_passthrough_block_response(e), convert_to_delta=True
-        ),
-        model=e.model,
-    )
-    return StreamingResponse(
-        select_data_generator(
-            response=streaming_response,
-            user_api_key_dict=user_api_key_dict,
-            request_data=e.request_data,
-            request=request,
-        ),
-        media_type="text/event-stream",
-        status_code=200,
-    )
+    async def build_reply() -> StreamingResponse:
+        streaming_response: Final = litellm.TextCompletionStreamWrapper(
+            completion_stream=litellm.utils.ModelResponseIterator(
+                model_response=_passthrough_block_response(e), convert_to_delta=True
+            ),
+            model=e.model,
+        )
+        return StreamingResponse(
+            select_data_generator(
+                response=streaming_response,
+                user_api_key_dict=user_api_key_dict,
+                request_data=e.request_data,
+                request=request,
+            ),
+            media_type="text/event-stream",
+            status_code=200,
+        )
+
+    return await build_after_block_audit(_record_passthrough_block(e, user_api_key_dict), build_reply)
 
 
 @router.post(
@@ -13569,7 +13577,7 @@ async def chat_completion(
     except ModifyResponseException as e:
         if data.get("stream") is True:
             return await _stream_chat_passthrough_block(e, user_api_key_dict, request)
-        await _record_passthrough_block(e, user_api_key_dict)
+        _ = await _record_passthrough_block(e, user_api_key_dict)
         return _passthrough_block_response(e)
     except RejectedRequestError as e:
         _data = e.request_data
@@ -13691,7 +13699,7 @@ async def completion(
     except ModifyResponseException as e:
         if e.request_data.get("stream") is True:
             return await _stream_text_completion_passthrough_block(e, user_api_key_dict, request)
-        await _record_passthrough_block(e, user_api_key_dict)
+        _ = await _record_passthrough_block(e, user_api_key_dict)
         text_completion_response: Final = litellm.TextCompletionResponse()
         text_completion_response.choices[0].text = e.message
         text_completion_response.choices[0].finish_reason = "content_filter"
