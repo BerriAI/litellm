@@ -6,10 +6,14 @@
   "statusCommentsEnabled": false,
   "fixWithAI": false,
   "confidenceScoreSection": {
-    "included": true
+    "included": true,
+    "collapsible": false,
+    "defaultOpen": false
   },
   "issuesTableSection": {
-    "included": true
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
   },
   "summarySection": {
     "included": true,
