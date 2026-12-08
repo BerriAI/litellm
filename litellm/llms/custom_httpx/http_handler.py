@@ -823,6 +823,13 @@ class HTTPResponseLimitError(ValueError):
     pass
 
 
+def _encode_as_declared(text: str, response: httpx.Response) -> bytes:
+    try:
+        return text.encode(response.charset_encoding or "utf-8", errors="replace")
+    except (LookupError, TypeError):
+        return text.encode("utf-8")
+
+
 class MaskedHTTPStatusError(httpx.HTTPStatusError):
     def __init__(
         self, original_error: httpx.HTTPStatusError, message: str | None = None, text: str | None = None
@@ -867,7 +874,7 @@ class MaskedHTTPStatusError(httpx.HTTPStatusError):
             # exception_mapping_utils) hits `RuntimeError: .request not set`.
             response=httpx.Response(
                 status_code=original_error.response.status_code,
-                content=response_content,
+                content=response_content if text is None else _encode_as_declared(text, original_error.response),
                 headers=response_headers,
                 request=masked_request,
             ),

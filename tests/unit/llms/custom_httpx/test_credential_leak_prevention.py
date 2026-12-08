@@ -337,6 +337,20 @@ class TestStreamErrorBodyIsText:
         assert isinstance(err.message, str)
         assert err.message == self.body
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("is_async", [True, False])
+    async def test_attached_response_body_key_is_masked(self, stream: bool, is_async: bool):
+        orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            if is_async:
+                await _raise_masked_async_error(orig, stream=stream)
+            else:
+                _raise_masked_sync_error(orig, stream=stream)
+
+        assert "LEAKED_KEY" not in exc_info.value.response.text
+        assert exc_info.value.response.text == exc_info.value.text
+
     def test_sync_stream_body_key_is_masked(self):
         orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
         with pytest.raises(MaskedHTTPStatusError) as exc_info:
