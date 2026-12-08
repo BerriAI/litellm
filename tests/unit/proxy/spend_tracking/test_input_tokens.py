@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import struct
 import wave
 from collections.abc import Callable, Mapping
@@ -16,7 +17,7 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.constants import PDF_DATA_URL_PREFIX
+from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK, OPENAI_PDF_PAGE_RENDER_DPI, PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.token_counter import calculate_img_tokens, estimate_image_tokens
 from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
@@ -302,6 +303,30 @@ async def test_history_before_a_compaction_item_beside_a_prompt_template_is_not_
     )
 
 
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_an_image_in_responses_input_beside_a_prompt_template_is_held_like_the_same_input_alone(
+    model: str,
+) -> None:
+    image: Final = {"type": "input_image", "image_url": "https://example.com/cat.png", "detail": "high"}
+
+    def responses_input(*parts: Mapping[str, object]) -> dict[str, object]:
+        return {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Describe it."}, *parts]}]}
+
+    template: Final = {"prompt": {"id": "pmpt_template"}}
+    beside: Final = await count_unread_input_tokens(template | responses_input(image), (model,))
+    beside_without: Final = await count_unread_input_tokens(template | responses_input(), (model,))
+    alone: Final = await count_input_tokens(request_body=responses_input(image), raw_body=None, models=(model,))
+    alone_without: Final = await count_input_tokens(request_body=responses_input(), raw_body=None, models=(model,))
+    bound_beside: Final = await count_input_token_bounds(template | responses_input(image), (model,))
+    bound_beside_without: Final = await count_input_token_bounds(template | responses_input(), (model,))
+    bound_alone: Final = await count_input_token_bounds(responses_input(image), (model,))
+    bound_alone_without: Final = await count_input_token_bounds(responses_input(), (model,))
+
+    assert beside[model] - beside_without[model] == alone[model] - alone_without[model]
+    assert bound_beside[model] - bound_beside_without[model] == bound_alone[model] - bound_alone_without[model]
+
+
 def _image_in_a_message(image: str) -> list[object]:
     parts: Final = [{"type": "input_text", "text": "Describe it."}, {"type": "input_image", "image_url": image}]
     return [{"role": "user", "content": parts}]
@@ -388,6 +413,49 @@ async def test_a_responses_image_is_held_at_the_url_and_detail_the_bridge_forwar
         return (await count_input_tokens(request_body=body, raw_body=None, models=(model,)))[model]
 
     assert await held(nested) == await held(flat)
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_an_image_url_part_in_responses_input_is_held_like_the_same_input_image(model: str) -> None:
+    image_url: Final = "https://example.com/cat.png"
+    as_image_url: Final = {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}
+    as_input_image: Final = {"type": "input_image", "image_url": image_url, "detail": "high"}
+
+    async def held(image: Mapping[str, object]) -> tuple[int, int]:
+        body: Final = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Describe it."}, image]}]}
+        counted: Final = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+        bound: Final = await count_input_token_bounds(body, (model,))
+        return counted[model], bound[model]
+
+    assert await held(as_image_url) == await held(as_input_image)
+
+
+_RASTER_IMAGE: Final = (
+    b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+    b"/Length 1 >>\nstream\n\x00\nendstream"
+)
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-5.5"])
+@pytest.mark.asyncio
+async def test_a_responses_pdf_page_drawing_an_image_is_held_at_least_like_that_page_rendered_as_an_image(
+    model: str,
+) -> None:
+    width, height = 612, 792
+    pdf: Final = pdf_base64(
+        ("Chart below.",), width, height, xobjects=(_RASTER_IMAGE,), drawing=b" q 500 0 0 500 56 146 cm /X0 Do Q"
+    )
+    rendered_page: Final = _png_header_data_url(
+        math.ceil(width * OPENAI_PDF_PAGE_RENDER_DPI / 72), math.ceil(height * OPENAI_PDF_PAGE_RENDER_DPI / 72)
+    )
+    with_pdf: Final = _responses_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}")
+    without_pdf: Final = {"input": [{"role": "user", "content": []}]}
+
+    counted: Final = await count_input_tokens(request_body=with_pdf, raw_body=None, models=(model,))
+    counted_without: Final = await count_input_tokens(request_body=without_pdf, raw_body=None, models=(model,))
+
+    assert counted[model] - counted_without[model] >= estimate_image_tokens(model, rendered_page, "auto")
 
 
 @pytest.mark.parametrize("model", ["gpt-4o-mini", "claude-sonnet-5-5"])
@@ -689,6 +757,37 @@ def test_a_bigger_font_needs_more_pdf_work_each_time_its_text_is_read(
 
     assert on_the_page > 0
     assert extra_work(form_depth, draws) == draws * on_the_page
+
+
+def _font_mapping_a_to(text: str, map_id: int) -> tuple[bytes, ...]:
+    unicode_map: Final = (
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+        b"1 begincodespacerange <00> <FF> endcodespacerange\n"
+        + f"1 beginbfchar <41> <{text.encode('utf-16-be').hex()}> endbfchar\n".encode()
+        + b"endcmap CMapName currentdict /CMap defineresource pop end end"
+    )
+    return (
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {map_id} 0 R >>".encode(),
+        _stream("", unicode_map),
+    )
+
+
+@pytest.mark.parametrize(("a_reads_as", "counted"), [("A " * 2_000, False), ("A", True)], ids=["long", "one_letter"])
+def test_a_pdf_whose_font_turns_each_code_into_a_long_string_is_not_read_past_the_pdf_work_limit(
+    a_reads_as: str, counted: bool
+) -> None:
+    shown: Final = BUDGET_HOLD_MAX_PDF_WORK // 500
+    pdf: Final = pdf_base64(
+        ("A" * shown,),
+        xobjects=_font_mapping_a_to(a_reads_as, _FIRST_OBJECT_AFTER_ONE_PAGE + 1),
+        page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
+    )
+
+    tokens: Final = count_input_tokens_for_model(
+        request_body=_chat_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}"), model=CL100K_MODEL
+    )
+
+    assert (tokens is not None) is counted
 
 
 @pytest.mark.parametrize(

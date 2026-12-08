@@ -43,6 +43,7 @@ from litellm.constants import (
     MAX_TILE_WIDTH,
     OPENAI_CHAT_MODES,
     OPENAI_MODEL_NAME_MAX_DASHES,
+    OPENAI_PDF_PAGE_RENDER_DPI,
     OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS,
     PDF_DATA_URL_PREFIX,
     PDF_MAX_FORM_XOBJECT_DEPTH,
@@ -610,6 +611,15 @@ def estimate_image_tokens(
     model: str | Sequence[str], data: str, detail: str = "auto", *, fallback_model: str | None = None
 ) -> int:
     """Estimate image policies from at most 48 KiB of inline headers, without fetching media."""
+    return _estimate_image_tokens(model, partial(_inline_image_dimensions, data), detail, fallback_model)
+
+
+def _estimate_image_tokens(
+    model: str | Sequence[str],
+    dimensions: Callable[[], tuple[int, int] | None],
+    detail: str,
+    fallback_model: str | None = None,
+) -> int:
     if detail not in ("low", "high", "auto", "original"):
         return DEFAULT_IMAGE_TOKEN_COUNT
     models: Final = (model,) if isinstance(model, str) else model
@@ -619,8 +629,8 @@ def estimate_image_tokens(
     )
     if all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
-    dimensions: Final = _inline_image_dimensions(data)
-    return max(_image_policy_tokens(family, dimensions, detail) for family in families)
+    size: Final = dimensions()
+    return max(_image_policy_tokens(family, size, detail) for family in families)
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
@@ -1866,11 +1876,28 @@ def _pdf_page_draws_raster_image(page: _PdfPage) -> bool:
     return bool(walk.frontier)
 
 
-def _openai_pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction) -> int:
+def _openai_pdf_page_tokens(
+    page: _PdfPage, count_function: TokenCounterFunction, media_models: Sequence[str] = ()
+) -> int:
     if _pdf_page_draws_raster_image(page):
-        return _claude_pdf_page_tokens(page, count_function)
+        return count_function(_page_text(page)) + _openai_rendered_page_image_tokens(
+            float(page.mediabox.width), float(page.mediabox.height), media_models
+        )
     text: Final = _page_text(page)
     return count_function(text) + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if text.strip() else 0
+
+
+def _openai_rendered_page_image_tokens(width: float, height: float, media_models: Sequence[str]) -> int:
+    """A page OpenAI reads as an image, billed by each of `media_models`' own image policy for the page rendered at
+    its DPI, and never below what Anthropic bills for it."""
+    rendered: Final = (
+        math.ceil(width * OPENAI_PDF_PAGE_RENDER_DPI / 72),
+        math.ceil(height * OPENAI_PDF_PAGE_RENDER_DPI / 72),
+    )
+    model_tokens: Final = (
+        _estimate_image_tokens(media_models, lambda: rendered, "auto") if media_models and min(rendered) > 0 else 0
+    )
+    return max(_anthropic_rendered_page_image_tokens(width, height), model_tokens)
 
 
 def _claude_pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction) -> int:
@@ -1879,10 +1906,15 @@ def _claude_pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction
     )
 
 
-def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_pricing: PdfPagePricing) -> int:
+def _pdf_page_tokens(
+    page: _PdfPage,
+    count_function: TokenCounterFunction,
+    pdf_pricing: PdfPagePricing,
+    media_models: Sequence[str] = (),
+) -> int:
     match pdf_pricing:
         case "openai":
-            return _openai_pdf_page_tokens(page, count_function)
+            return _openai_pdf_page_tokens(page, count_function, media_models)
         case "claude":
             return _claude_pdf_page_tokens(page, count_function)
 
@@ -1909,6 +1941,8 @@ _PDF_FONT_WORK: Final = 64
 _PDF_FORM_DRAW_WORK: Final = 128
 _PDF_CMAP_RANGE_ENTRY_WORK: Final = 3
 _PDF_CMAP_MAX_CODE_HEX_DIGITS: Final = 16
+_PDF_CMAP_HEX_TOKEN: Final = re.compile(rb"[0-9A-Fa-f]+")
+_PDF_PLAIN_GLYPH_CHARS: Final = 4
 _PDF_CID_WIDTHS_PER_WORK: Final = 8
 _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 
@@ -2097,13 +2131,30 @@ def _pdf_font_work(font_resource: object) -> Iterator[int]:
 
 
 def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], bytes]) -> Iterator[int]:
-    """The work pypdf does to read text with `resources`: every font's encoding and widths, then the content."""
+    """The work pypdf does to read text with `resources`: every font's encoding and widths, then the content, once
+    more for each four characters past the first four that the longest string a font maps one code to adds."""
     if not resources:
         return
     fonts: Final = _pdf_dictionary(_pdf_value(resources, "/Font"))
-    if fonts is not None:
-        yield from chain.from_iterable(_pdf_font_work(_pdf_value(fonts, name)) for name in fonts)
-    yield len(content())
+    font_resources: Final = tuple(_pdf_value(fonts, name) for name in fonts) if fonts is not None else ()
+    yield from chain.from_iterable(map(_pdf_font_work, font_resources))
+    yield len(content()) * _pdf_glyph_expansion(font_resources)
+
+
+def _pdf_glyph_expansion(font_resources: Sequence[object]) -> int:
+    longest: Final = max(map(_pdf_longest_glyph_chars, font_resources), default=0)
+    return max(1, math.ceil(longest / _PDF_PLAIN_GLYPH_CHARS))
+
+
+def _pdf_longest_glyph_chars(font_resource: object) -> int:
+    """The most UTF-16 characters a hex string in the font's ToUnicode CMap decodes to, the longest text pypdf can
+    write for one code it reads."""
+    font: Final = _pdf_dictionary(_pdf_object(font_resource))
+    if font is None:
+        return 0
+    lines: Final = _pdf_cmap_lines(_pdf_stream_bytes(_pdf_value(font, "/ToUnicode")))
+    tokens: Final = chain.from_iterable(line.split() for line in lines)
+    return max((len(token) // 4 for token in tokens if _PDF_CMAP_HEX_TOKEN.fullmatch(token)), default=0)
 
 
 _PDF_NAME: Final = re.compile(rb"/([^" + _PDF_TOKEN_END + rb"]*)")
@@ -2230,12 +2281,15 @@ def _count_inline_pdf_tokens(
     data_url: str,
     count_function: TokenCounterFunction,
     pdf_pricing: PdfPagePricing = "claude",
+    media_models: Sequence[str] = (),
 ) -> int | None:
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
     return _pdf_or_none(
-        lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in _pdf_pages_charged(reader))
+        lambda: sum(
+            _pdf_page_tokens(page, count_function, pdf_pricing, media_models) for page in _pdf_pages_charged(reader)
+        )
     )
 
 
@@ -2303,9 +2357,13 @@ def _count_opaque_document_tokens(
     count_function: TokenCounterFunction,
     use_default_image_token_count: bool,
     pdf_pricing: PdfDocumentPricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     pdf_tokens: Final = (
-        None if pdf_pricing == "single_image" else _count_inline_pdf_tokens(data_url, count_function, pdf_pricing)
+        None
+        if pdf_pricing == "single_image"
+        else _count_inline_pdf_tokens(data_url, count_function, pdf_pricing, media_models)
     )
     if pdf_tokens is not None:
         return pdf_tokens
@@ -2509,6 +2567,8 @@ def _count_file_tokens(
     count_function: TokenCounterFunction,
     use_default_image_token_count: bool,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     """An OpenAI `file` block is the chat-completions spelling of a document, so it prices like one."""
     if not isinstance(file_value, Mapping):
@@ -2519,7 +2579,7 @@ def _count_file_tokens(
     if not isinstance(file_data, str) or not file_data:
         return name_tokens
     return name_tokens + _count_opaque_document_tokens(
-        file_data, count_function, use_default_image_token_count, pdf_pricing
+        file_data, count_function, use_default_image_token_count, pdf_pricing, media_models=media_models
     )
 
 
@@ -2528,13 +2588,17 @@ def count_file_tokens(
     file_value: Mapping[str, object],
     custom_tokenizer: SelectTokenizerResponse | None = None,
     use_default_image_token_count: bool = False,
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
-    """`token_counter`'s count for a chat `file` block whose `file` is `file_value`, without the message around it."""
+    """`token_counter`'s count for a chat `file` block whose `file` is `file_value`, without the message around it,
+    with a page OpenAI reads as an image priced at the worst of `media_models`' image policies."""
     return _count_file_tokens(
         file_value,
         _get_count_function(model, custom_tokenizer),
         use_default_image_token_count,
         pdf_page_pricing(model),
+        media_models=media_models,
     )
 
 

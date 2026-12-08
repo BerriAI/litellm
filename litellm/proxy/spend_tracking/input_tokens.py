@@ -278,37 +278,79 @@ def _count_input_token_bounds(
     bounds: Final = _count_input_tokens_for_models(
         request_body=dict(request_body), models=models, served_models=served_models, counting=_UTF8_BYTE_BOUND
     )
-    unread: Final = _count_input_tokens_for_models(
-        request_body={"prompt": _unread_input(request_body)}, models=models[:1], counting=_UTF8_BYTE_BOUND
+    unread: Final = _count_unread_input_tokens(
+        request_body=request_body, models=models[:1], served_models=served_models, counting=_UTF8_BYTE_BOUND
     )
     return MappingProxyType({model: tokens + sum(unread.values()) for model, tokens in bounds.items()})
 
 
-async def count_unread_input_tokens(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
+async def count_unread_input_tokens(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
+) -> Mapping[str, int]:
     """Input tokens per model in the billed fields `count_input_tokens_for_model` skips: an Anthropic Messages `system`,
     a response schema, a Responses `instructions` and `tools`, and every prompt field after the first it reads, such as
-    a Responses `input` beside a `prompt` template."""
-    unread: Final = _unread_input(request_body)
-    if not unread:
-        return MappingProxyType({})
-    count: Final = partial(_count_input_tokens_for_models, request_body={"prompt": unread}, models=models)
+    a Responses `input` beside a `prompt` template, which counts its images and PDFs as Responses input does."""
+    count: Final = partial(
+        _count_unread_input_tokens,
+        request_body=request_body,
+        models=models,
+        served_models=served_models,
+        counting=_ESTIMATE,
+    )
     if _counts_on_event_loop(request_body):
         return count()
     return await asyncio.to_thread(count)
 
 
+def _count_unread_input_tokens(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str], counting: _Counting
+) -> Mapping[str, int]:
+    unread: Final = _unread_fields(request_body)
+    if not unread:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            model: tokens
+            for model in models
+            if (tokens := _unread_tokens_for_model(unread, model, served_models, counting)) is not None
+        }
+    )
+
+
+def _unread_tokens_for_model(
+    unread: Mapping[str, object], model: str, served_models: Sequence[str], counting: _Counting
+) -> int | None:
+    text: Final = tuple(value for field, value in unread.items() if field != "input")
+    text_tokens: Final = (
+        count_input_tokens_for_model(request_body={"prompt": text}, model=model, counting=counting) if text else 0
+    )
+    input_tokens: Final = (
+        _unread_responses_input_tokens(unread["input"], model, served_models, counting) if "input" in unread else 0
+    )
+    return None if text_tokens is None or input_tokens is None else text_tokens + input_tokens
+
+
+def _unread_responses_input_tokens(
+    value: object, model: str, served_models: Sequence[str], counting: _Counting
+) -> int | None:
+    responses_tokens: Final = count_input_tokens_for_model(
+        request_body={"input": value}, model=model, served_models=served_models, counting=counting
+    )
+    if responses_tokens is not None:
+        return responses_tokens
+    return count_input_tokens_for_model(
+        request_body={"prompt": (billable_input_since_newest_compaction(value),)}, model=model, counting=counting
+    )
+
+
 _PROMPT_FIELDS: Final = (("messages",), ("prompt",), ("input",), ("query", "documents"), ("contents",))
 
 
-def _unread_input(request_body: Mapping[str, object]) -> tuple[object, ...]:
+def _unread_fields(request_body: Mapping[str, object]) -> Mapping[str, object]:
     present: Final = tuple(fields for fields in _PROMPT_FIELDS if not request_body.keys().isdisjoint(fields))
     beside: Final = chain.from_iterable(_UNREAD_INPUT_FIELDS.get(fields[0], ()) for fields in present)
     unread: Final = (*beside, *chain.from_iterable(present[1:]))
-    return tuple(_billed_value(field, request_body[field]) for field in unread if field in request_body)
-
-
-def _billed_value(field: str, value: object) -> object:
-    return billable_input_since_newest_compaction(value) if field == "input" else value
+    return MappingProxyType({field: request_body[field] for field in unread if field in request_body})
 
 
 def models_counted_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
@@ -539,6 +581,7 @@ def _count_responses_input_tokens(model: str, value: object, served_models: Sequ
             file_value=pdf,
             custom_tokenizer=counting.custom_tokenizer,
             use_default_image_token_count=counting.use_default_image_token_count,
+            media_models=(model, *served_models),
         )
         for pdf in map(_inline_pdf, parts)
         if pdf
@@ -560,7 +603,7 @@ def _input_image_tokens(part: Mapping[str, object], models: Sequence[str], count
 
 _RESPONSES_PART_FIELDS: Final = ("content", "output")
 
-_RESPONSES_IMAGE_TYPES: Final = frozenset({"input_image", "computer_screenshot"})
+_RESPONSES_IMAGE_TYPES: Final = frozenset({"input_image", "image_url", "computer_screenshot"})
 
 
 def _responses_parts(items: object) -> Iterator[Mapping[str, object]]:

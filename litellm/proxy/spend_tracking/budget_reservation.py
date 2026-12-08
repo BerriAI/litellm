@@ -1740,13 +1740,16 @@ async def hold_request_input_tokens(
         {model: models_counted_for(model, llm_router, team_id) for model in models}
     )
     held_models: Final = MappingProxyType({model: models_held_for(model, llm_router, team_id) for model in models})
+    served_models: Final = _served_models(request_body, models, llm_router, team_id)
     unread: Final = await count_unread_input_tokens(
-        request_body=request_body, models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values())))
+        request_body=request_body,
+        models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
+        served_models=served_models,
     )
     bounds: Final = await count_input_token_bounds(
         request_body=request_body,
         models=tuple(dict.fromkeys(chain.from_iterable(held_models.values()))),
-        served_models=_served_models(request_body, models, llm_router, team_id),
+        served_models=served_models,
     )
     return MappingProxyType(
         {
