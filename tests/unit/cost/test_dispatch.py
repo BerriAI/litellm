@@ -15,7 +15,7 @@ import httpx
 import pytest
 import respx
 from openai.types.completion_usage import CompletionUsage
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
@@ -15355,7 +15355,7 @@ def test_cache_hit_and_header_stated_cost_come_before_the_search_route(_local_mo
 def test_agent_or_tool_call_with_unreadable_usage_is_not_priced(
     call_type: str, model: str, model_call_details: dict[str, object], unreadable_usage: object
 ) -> None:
-    with pytest.raises(Exception):  # noqa: B017  # each unreadable shape fails in its own way, and only the missing price matters
+    with pytest.raises((TypeError, AttributeError, ValidationError)):
         completion_cost(
             completion_response={"usage": unreadable_usage},
             model=model,
