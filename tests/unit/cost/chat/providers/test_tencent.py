@@ -54,6 +54,9 @@ def _cost(model: str, api_base: str | None) -> float:
     [
         ("https://tokenhub.tencentcloudmaas.com/v1", GUANGZHOU_INPUT_RATE),
         ("https://tokenhub.tencentmaas.com/v1", GUANGZHOU_INPUT_RATE),
+        ("https://tokenhub.tencentcloudmaas.tech/v1", GUANGZHOU_INPUT_RATE),
+        ("https://tokenhub-intl.tencentcloudmaas.tech/v1", SINGAPORE_INPUT_RATE),
+        ("https://tokenhub-intl.tencentmaas.com/v1", SINGAPORE_INPUT_RATE),
         ("https://tokenhub-intl.tencentcloudmaas.com/v1", SINGAPORE_INPUT_RATE),
         (None, SINGAPORE_INPUT_RATE),
         ("http://[malformed", SINGAPORE_INPUT_RATE),

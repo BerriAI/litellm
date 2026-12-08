@@ -4,7 +4,9 @@ from litellm.cost.shared.model_resolution import raw_cost_map_entry, url_hostnam
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.types.utils import Usage
 
-_GUANGZHOU_HOSTS: Final = frozenset({"tokenhub.tencentcloudmaas.com", "tokenhub.tencentmaas.com"})
+_GUANGZHOU_HOSTS: Final = frozenset(
+    {"tokenhub.tencentcloudmaas.com", "tokenhub.tencentcloudmaas.tech", "tokenhub.tencentmaas.com"}
+)
 
 
 def regional_model_key(model: str, api_base: str | None) -> str:

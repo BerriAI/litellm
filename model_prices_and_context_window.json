@@ -22062,7 +22062,7 @@
     },
     "qwen_ai_platform/deepseek-v4-flash-0731": {
         "cache_read_input_token_cost": 4.4e-08,
-        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
         "input_cost_per_token": 4.4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1000000,
@@ -22156,6 +22156,7 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-flash": {
+        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
@@ -22215,6 +22216,7 @@
     },
     "qwen_ai_platform/qwen-max": {
         "cache_read_input_token_cost": 3.2e-07,
+        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
         "input_cost_per_token": 1.6e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 30720,
@@ -22227,6 +22229,7 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus": {
+        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
@@ -22448,6 +22451,7 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3-coder-flash": {
+        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 65536,
@@ -22813,6 +22817,7 @@
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-plus": {
+        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 260096,
         "max_output_tokens": 32768,
@@ -70027,7 +70032,7 @@
     "tencent/ap-guangzhou/deepseek-v3.2": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 5.6e-08,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 2.8e-07,
         "input_cost_per_token_cache_hit": 5.6e-08,
         "litellm_provider": "tencent",
@@ -70372,7 +70377,7 @@
     "tencent/ap-guangzhou/glm-5.3-flashx": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 7.9e-08,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 2.8e-07,
         "input_cost_per_token_cache_hit": 7.9e-08,
         "litellm_provider": "tencent",
@@ -70421,7 +70426,7 @@
     "tencent/ap-guangzhou/glm-5.3-flash": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 3.196e-08,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 1.1116e-07,
         "input_cost_per_token_cache_hit": 3.196e-08,
         "litellm_provider": "tencent",
@@ -70470,7 +70475,7 @@
     "tencent/ap-guangzhou/glm-5.4": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2.779e-07,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 1.1116e-06,
         "input_cost_per_token_cache_hit": 2.779e-07,
         "litellm_provider": "tencent",
@@ -70518,7 +70523,7 @@
     "tencent/ap-guangzhou/glm-5.3": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2.779e-07,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 1.1116e-06,
         "input_cost_per_token_cache_hit": 2.779e-07,
         "litellm_provider": "tencent",
@@ -70565,7 +70570,7 @@
     "tencent/ap-guangzhou/glm-5.2": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2.8e-07,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 1.12e-06,
         "input_cost_per_token_cache_hit": 2.8e-07,
         "litellm_provider": "tencent",
@@ -70614,7 +70619,7 @@
         "cache_creation_input_token_cost": 2.731e-06,
         "cache_creation_input_token_cost_above_1hr": 5.461e-06,
         "cache_read_input_token_cost": 2.731e-07,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 2.731e-06,
         "input_cost_per_token_cache_hit": 2.731e-07,
         "litellm_provider": "tencent",
@@ -70664,7 +70669,7 @@
         "cache_creation_input_token_cost": 1.775e-06,
         "cache_creation_input_token_cost_above_1hr": 3.55e-06,
         "cache_read_input_token_cost": 1.77e-07,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 1.775e-06,
         "input_cost_per_token_cache_hit": 1.77e-07,
         "litellm_provider": "tencent",
@@ -70715,7 +70720,7 @@
         "cache_creation_input_token_cost": 3.55e-06,
         "cache_creation_input_token_cost_above_1hr": 7.099e-06,
         "cache_read_input_token_cost": 1.77e-07,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 3.55e-06,
         "input_cost_per_token_cache_hit": 1.77e-07,
         "litellm_provider": "tencent",
@@ -70855,7 +70860,7 @@
     "tencent/ap-guangzhou/kimi-k2.5": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 9.8e-08,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 5.6e-07,
         "input_cost_per_token_cache_hit": 9.8e-08,
         "litellm_provider": "tencent",
@@ -70988,7 +70993,7 @@
     "tencent/ap-guangzhou/minimax-m4": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 4.2e-08,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 6.95e-07,
         "input_cost_per_token_cache_hit": 4.2e-08,
         "litellm_provider": "tencent",
@@ -71031,7 +71036,7 @@
     "tencent/ap-guangzhou/minimax-m3.1-flash": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 1.4e-08,
-        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "comment": "Guangzhou region prices, USD from the Guangzhou tab of the intl pricing page. Applies to the Guangzhou hosts tokenhub.tencentcloudmaas.com and its backup tokenhub.tencentcloudmaas.tech (https://www.tencentcloud.com/document/product/1300/78941) and the China-site host tokenhub.tencentmaas.com (https://cloud.tencent.com/document/product/1823/130079).",
         "input_cost_per_token": 1.39e-07,
         "input_cost_per_token_cache_hit": 1.4e-08,
         "litellm_provider": "tencent",
