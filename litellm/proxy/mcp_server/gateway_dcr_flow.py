@@ -2014,11 +2014,11 @@ async def _authorization_code_grant(
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
     hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
-    if hosted and await _connected_app_for((parsed.redirect_uri,), lookup_hosted_redirect_origin) is None:
-        return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
+    if hosted and await _connected_app_for((parsed.redirect_uri,), lookup_hosted_redirect_origin) is None:
+        return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
     return await issue(

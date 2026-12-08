@@ -2122,6 +2122,30 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
+async def test_a_token_request_without_its_dpop_proof_never_looks_up_the_moyai_connection(grant_type):
+    """Holding a code or a refresh token is not enough to make the gateway read the connection: the
+    request must first prove the key, on redemption as on renewal."""
+    cache, minter, looked_up = DualCache(), _Minter(), []
+
+    async def lookup():
+        looked_up.append(1)
+        return "https://moyai.example"
+
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    if grant_type == "refresh_token":
+        payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+        grant = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+        code = None
+    unproven = await _redeem(
+        code, client_id, request=_token_request(key=None), **{**grant, "lookup_hosted_redirect_origin": lookup}
+    )
+    assert (unproven.status_code, json.loads(unproven.body)["error"]) == (400, "invalid_dpop_proof")
+    assert looked_up == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
 async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(connected_now):
     """A code an admin's disconnect overtakes buys no credential. The refusal spends nothing, so the
