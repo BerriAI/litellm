@@ -1611,10 +1611,35 @@ def _generic_silent_snapshot(
     }
 
 
+async def _shadow_admitted(core: EndpointCore, plan: Plan, target: str, kwargs: Mapping[str, object]) -> bool:
+    ctx: Final = RoutingContext(core.router)  # pyright: ignore[reportArgumentType]  # the checks read registry() and settings()
+    request: Final = {**kwargs, "original_generic_function": core.host.invoke(plan.host_op)}
+    return (
+        await ctx.fallback_access_allowed(model=target, request_kwargs=request)
+        and await ctx.fallback_budget_allowed(model=target, request_kwargs=request)
+        and await ctx.fallback_rate_limit_allowed(model=target, request_kwargs=request)
+    )
+
+
+def _guardrail_names(configured: object) -> tuple[object, ...]:
+    try:
+        return TypeAdapter(tuple[object, ...]).validate_python(configured or ())
+    except ValidationError:
+        return ()
+
+
+def _adds_guardrails(shadow: Mapping[str, object], primary: Mapping[str, object]) -> bool:
+    ran: Final = _guardrail_names(primary.get("guardrails"))
+    return any(guardrail not in ran for guardrail in _guardrail_names(shadow.get("guardrails")))
+
+
 async def _run_generic_silent(core: EndpointCore, plan: Plan, target: str, kwargs: Mapping[str, object]) -> None:
     from litellm._internal_context import mirrored_call
 
     try:
+        if not await _shadow_admitted(core, plan, target, kwargs):
+            verbose_router_logger.debug("Silent experiment skipped for model %s: not admitted for this caller", target)
+            return
         with mirrored_call():
             await core.drive(plan, {**kwargs, "model": target})
     except Exception as error:  # noqa: BLE001  # a background mirror must not fail the primary request
@@ -1643,15 +1668,18 @@ def _start_generic_silent_experiments(
         "is_silent_experiment"
     ):
         return
+    shadow_params: Final = {
+        target: tuple(
+            as_dict(deployment.get("litellm_params"))
+            for deployment in core.group_deployments(target, get_request_team_id(kwargs)) or ()
+        )
+        for target in _silent_targets(deployment_params.get("silent_model"))
+    }
     targets: Final = tuple(
         target
-        for target in _silent_targets(deployment_params.get("silent_model"))
-        if not _configures_mcp(
-            *(
-                as_dict(deployment.get("litellm_params"))
-                for deployment in core.group_deployments(target, get_request_team_id(kwargs)) or ()
-            )
-        )
+        for target, configured in shadow_params.items()
+        if not _configures_mcp(*configured)
+        and not any(_adds_guardrails(params, deployment_params) for params in configured)
     )
     if not targets:
         return

@@ -3,7 +3,7 @@ import datetime
 import json
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1207,6 +1207,80 @@ async def test_generic_silent_model_failure_falls_back_only_when_the_caller_allo
         "shadow": 1,
         "shadow-fallback": fallback_calls,
     }
+
+
+def _refusing(refused: str) -> Callable[..., Awaitable[bool]]:
+    async def check(*, model: str, request_kwargs: Mapping[str, object], ctx: object) -> bool:
+        return model != refused
+
+    return check
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_options", "primary_guardrails", "shadow_guardrails", "shadow_calls"),
+    [
+        ({}, [], [], 1),
+        ({"fallback_access_check": _refusing("shadow")}, [], [], 0),
+        ({"fallback_budget_check": _refusing("shadow")}, [], [], 0),
+        ({"fallback_rate_limit_check": _refusing("shadow")}, [], [], 0),
+        ({"fallback_access_check": _refusing("primary")}, [], [], 1),
+        ({}, ["pii"], ["pii"], 1),
+        ({}, ["pii"], ["pii", "secrets"], 0),
+        ({}, [], ["secrets"], 0),
+    ],
+    ids=[
+        "admitted",
+        "access_refused",
+        "over_budget",
+        "rate_limited",
+        "another_model_refused",
+        "guardrails_already_ran",
+        "one_guardrail_did_not_run",
+        "no_guardrail_ran",
+    ],
+)
+async def test_generic_silent_model_runs_only_when_the_caller_is_admitted_to_it_and_its_guardrails_ran(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    router_options: dict[str, object],
+    primary_guardrails: list[str],
+    shadow_guardrails: list[str],
+    shadow_calls: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow")
+    }
+    guardrails: Final = {"primary": primary_guardrails, "shadow": shadow_guardrails}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"guardrails": guardrails[name]} if guardrails[name] else {}),
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in routes
+        ],
+        num_retries=0,
+        **router_options,
+    )
+
+    _ = await router.aresponses(model="primary", input="hello")
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert {name: route.call_count for name, route in routes.items()} == {"primary": 1, "shadow": shadow_calls}
 
 
 @pytest.mark.asyncio
