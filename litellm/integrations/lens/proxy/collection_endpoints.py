@@ -19,6 +19,7 @@ from litellm.integrations.lens.collection import (
     collection_decisions,
     find_entities,
     preserve_legacy_batch,
+    read_collection_settings,
     update_collection,
     write_rule,
 )
@@ -141,7 +142,10 @@ async def set_message_content(change: ContentChange) -> GatewayCollection:
     state: Final = _enforced()
     if _status(CollectionSettings()).content_locked:
         raise HTTPException(409, "Message capture is managed by the deployment configuration.")
-    return _saved(await update_collection(_db().writer_db, CollectionSettings(message_content=change.enabled)), state)
+    writer: Final = _db().writer_db
+    if (await read_collection_settings(writer)).mode is None:
+        raise HTTPException(409, "Choose a gateway default before changing message capture.")
+    return _saved(await update_collection(writer, CollectionSettings(message_content=change.enabled)), state)
 
 
 @router.get("/rules")

@@ -78,6 +78,12 @@ function RecentRequest({ mode }: { mode: Settings["mode"] }) {
   );
 }
 
+function contentHelpKey(settings: Settings) {
+  if (settings.content_locked) return "lensCollection.contentLocked" as const;
+  if (settings.mode == null) return "lensCollection.contentNeedsDefault" as const;
+  return "lensCollection.contentHelp" as const;
+}
+
 function Privacy({ settings, userId, accessToken }: { settings: Settings; userId: string; accessToken: string }) {
   const { t } = useTranslation();
   const cache = useQueryClient();
@@ -96,14 +102,12 @@ function Privacy({ settings, userId, accessToken }: { settings: Settings; userId
           <div className="flex items-center justify-between gap-5 py-4">
             <div>
               <Label htmlFor="lens-message-content">{t("lensCollection.messageContent")}</Label>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {settings.content_locked ? t("lensCollection.contentLocked") : t("lensCollection.contentHelp")}
-              </p>
+              <p className="mt-1 text-sm text-muted-foreground">{t(contentHelpKey(settings))}</p>
             </div>
             <Switch
               id="lens-message-content"
               checked={settings.message_content}
-              disabled={settings.content_locked || content.isPending}
+              disabled={settings.content_locked || settings.mode == null || content.isPending}
               onCheckedChange={(enabled) => content.mutate({ body: { enabled } })}
             />
           </div>

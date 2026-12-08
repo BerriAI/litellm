@@ -34,6 +34,7 @@
     "metadata": "每个请求包含模型、耗时、Token 数和可用的费用。客户端提供会话 ID 时，Lens 会将各轮请求归入同一会话。",
     "contentLocked": "此选项由部署配置管理。",
     "contentHelp": "启用后，有权查看跟踪记录的人员可以阅读消息。",
+    "contentNeedsDefault": "请先在“跟踪收集”中选择网关默认设置，然后再更改此选项。",
     "yourCollection": "你的收集设置",
     "personalLink": "Lens 偏好设置",
     "keyInherits": "Lens 收集遵循网关策略。",

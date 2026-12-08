@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.integrations.lens.collection import CollectionMode
 from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
 from litellm.integrations.lens.proxy import collection_endpoints, pages, privacy_endpoints
 from litellm.proxy import proxy_server
@@ -20,6 +21,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+from tests.unit.integrations.lens.collection_database import CollectionDatabase
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
 
@@ -94,6 +96,28 @@ def test_collection_cannot_be_changed_on_a_gateway_that_does_not_enforce_it(path
         409,
         "Connect this gateway to Lens to manage collection.",
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "answer", "saved"),
+    (
+        (None, 409, {"detail": "Choose a gateway default before changing message capture."}, None),
+        ("everyone", 200, {"mode": "everyone", "message_content": False, "content_locked": False}, False),
+    ),
+    ids=("no-default-saved", "default-saved"),
+)
+def test_message_capture_can_only_be_turned_off_where_it_is_enforced(
+    mode: CollectionMode | None,
+    status: int,
+    answer: dict[str, object],
+    saved: bool | None,
+    collection_database: Callable[..., CollectionDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database: Final = collection_database(mode)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=database))
+    response: Final = _client(LitellmUserRoles.PROXY_ADMIN).put("/lens/collection/content", json={"enabled": False})
+    assert (response.status_code, response.json(), database.message_content) == (status, answer, saved)
 
 
 @pytest.mark.parametrize("path", ("/lens/collection/me", "/lens/collection/rules?kind=key"))

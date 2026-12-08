@@ -2,7 +2,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
-from litellm.integrations.lens.collection import CollectionMode, CollectionSettings
+from litellm.integrations.lens.collection import CONFIG_NAME, CollectionMode, CollectionSettings
 
 
 class CollectionDatabase:
@@ -39,7 +39,10 @@ class CollectionDatabase:
                 }
                 for subject in json.loads(str(args[0]))
             ]
-        if query.lstrip().startswith("INSERT"):
+        if query.lstrip().startswith("INSERT") and args[0] == CONFIG_NAME:
+            saved: Final = self.settings().model_copy(update=json.loads(str(args[1])))
+            self.mode, self.message_content = saved.mode, saved.message_content
+        elif query.lstrip().startswith("INSERT"):
             self.receipts.append(json.loads(str(args[1])))
             return []
         return [{"param_value": self.settings().model_dump(exclude_none=True)}]

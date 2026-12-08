@@ -34,6 +34,7 @@
     "metadata": "Each request includes the model, timing, token counts, and available cost. Clients that send a conversation ID keep their turns together in Lens.",
     "contentLocked": "Your deployment manages this setting.",
     "contentHelp": "When enabled, people with trace access can read the messages.",
+    "contentNeedsDefault": "Choose a gateway default under Trace collection before changing this.",
     "yourCollection": "Your collection settings",
     "personalLink": "Lens preferences",
     "keyInherits": "Lens collection follows the gateway policy.",
