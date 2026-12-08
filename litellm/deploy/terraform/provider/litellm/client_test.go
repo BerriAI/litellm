@@ -145,6 +145,7 @@ func TestRedirectsMayNotLeaveTheHostOrDropTLS(t *testing.T) {
 		"https to http downgrade": {"https://litellm.example.com/team/info", "http://litellm.example.com/team/info"},
 		"another port":            {"https://litellm.example.com/team/info", "https://litellm.example.com:8443/team/info"},
 		"lookalike unicode host":  {"https://litellm.example.com/team/info", "https://lİtellm.example.com/team/info"},
+		"malformed punycode host": {"https://litellm.example.com/team/info", "https://xn--litellm-.example.com/team/info"},
 	}
 	for name, urls := range refused {
 		if err := redirect(urls[0], urls[1]); err == nil {

@@ -59,7 +59,10 @@ func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if first := via[0].URL; comparableHost(req.URL) != comparableHost(first) {
+	first := via[0].URL
+	firstHost, firstErr := comparableHost(first)
+	nextHost, nextErr := comparableHost(req.URL)
+	if firstErr != nil || nextErr != nil || nextHost != firstHost {
 		return fmt.Errorf("refusing to follow a redirect from %s to another host, %s", first.Host, req.URL.Host)
 	}
 	if previous := via[len(via)-1].URL; previous.Scheme == "https" && req.URL.Scheme != "https" {
@@ -68,16 +71,16 @@ func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-func comparableHost(u *url.URL) string {
+func comparableHost(u *url.URL) (string, error) {
 	host, err := idna.Lookup.ToASCII(u.Hostname())
 	if err != nil {
-		host = u.Hostname()
+		return "", err
 	}
 	port := u.Port()
 	if port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
-		return host
+		return host, nil
 	}
-	return net.JoinHostPort(host, port)
+	return net.JoinHostPort(host, port), nil
 }
 
 func (c *Client) do(req *http.Request) (*http.Response, error) {
