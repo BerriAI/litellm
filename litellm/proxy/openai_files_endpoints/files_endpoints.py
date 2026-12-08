@@ -380,6 +380,7 @@ async def _scan_batch_upload(
 
 MAX_FILE_UPLOAD_TARGET_MODELS: Final = 32
 _OBJECT_SEQUENCE_ADAPTER: Final = TypeAdapter(Sequence[object])
+_STR_MAPPING_ADAPTER: Final = TypeAdapter(Mapping[str, str])
 
 
 def _enforce_target_model_limit(targets: Sequence[str]) -> None:
@@ -403,14 +404,61 @@ def _resolve_upload_selector_model_name(
     if llm_router is None:
         return selector
     registry: Final = llm_router.registry()
-    team_mapped: Final = registry.resolve(selector, kind="team_model", team_id=team_id) if team_id else None
-    candidate: Final = team_mapped or selector
-    if candidate in registry.index("model_name"):
-        return registry.resolve(candidate, kind="group")
-    from_id: Final = registry.resolve(candidate, kind="from_id")
-    if from_id is not None:
-        return registry.resolve(from_id, kind="group")
-    return registry.resolve(candidate, kind="group")
+    by_id: Final = registry.deployment(selector)
+    if by_id is not None:
+        return registry.resolve(by_id.model_name, kind="group")
+    matched: Final = registry.credentials(selector, form="deployment", team_id=team_id)
+    if matched is not None and "*" not in matched.model_name:
+        return registry.resolve(matched.model_name, kind="group")
+    return registry.resolve(selector, kind="group")
+
+
+def _sanitize_multipart_guardrails(raw_guardrails: object) -> Sequence[str] | None:
+    if isinstance(raw_guardrails, str):
+        names: Final = tuple(part.strip() for part in raw_guardrails.split(","))
+        cleaned: Final = tuple(dict.fromkeys(name for name in names if name))
+        return list(cleaned) if cleaned else None
+    mapping_guardrails: Final = as_str_mapping(raw_guardrails)
+    if mapping_guardrails is not None:
+        if not mapping_guardrails:
+            return None
+        try:
+            indexed: Final = _STR_MAPPING_ADAPTER.validate_python(mapping_guardrails, strict=True)
+        except ValidationError as exc:
+            raise ProxyException(
+                message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+                type="invalid_request_error",
+                param="litellm_metadata",
+                code=400,
+            ) from exc
+        if not all(key.isdigit() for key in indexed):
+            raise ProxyException(
+                message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+                type="invalid_request_error",
+                param="litellm_metadata",
+                code=400,
+            )
+        ordered: Final = tuple(indexed[key].strip() for key in sorted(indexed, key=int))
+        deduped: Final = tuple(dict.fromkeys(name for name in ordered if name))
+        return list(deduped) if deduped else None
+    raise ProxyException(
+        message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+        type="invalid_request_error",
+        param="litellm_metadata",
+        code=400,
+    )
+
+
+def _sanitize_multipart_litellm_metadata(
+    raw_metadata: Mapping[str, object] | None,
+) -> Mapping[str, object] | None:
+    if not raw_metadata or "guardrails" not in raw_metadata:
+        return raw_metadata
+    without_guardrails: Final = {key: value for key, value in raw_metadata.items() if key != "guardrails"}
+    guardrail_names: Final = _sanitize_multipart_guardrails(raw_metadata.get("guardrails"))
+    if guardrail_names is not None:
+        return {**without_guardrails, "guardrails": list(guardrail_names)}
+    return without_guardrails
 
 
 def _normalized_guardrail_entry(entry: object) -> object | None:
@@ -430,10 +478,10 @@ def _normalized_guardrail_entry(entry: object) -> object | None:
 def _validated_guardrail_entries(raw_entries: object) -> tuple[object, ...]:
     if raw_entries is None or isinstance(raw_entries, (bytes, bytearray)):
         return ()
-    single_entry: Final = _normalized_guardrail_entry(raw_entries)
-    if single_entry is not None:
-        return (single_entry,)
-    if isinstance(raw_entries, str) or as_str_mapping(raw_entries) is not None:
+    if isinstance(raw_entries, str):
+        stripped: Final = raw_entries.strip()
+        return (stripped,) if stripped else ()
+    if as_str_mapping(raw_entries) is not None:
         return ()
     try:
         candidates: Final = _OBJECT_SEQUENCE_ADAPTER.validate_python(raw_entries, strict=True)
@@ -494,19 +542,19 @@ def _verify_hook_selectors_unchanged(
     raw_data: object,
     *,
     expected_model: str | None,
-    expected_resolved_model: str | None,
+    expected_requested_model: str | None,
     expected_targets: tuple[str, ...],
-    expected_resolved_targets: tuple[str, ...],
+    expected_requested_targets: tuple[str, ...],
 ) -> Mapping[str, object]:
     request_view: Final = as_str_mapping(raw_data)
     if request_view is None:
         return EMPTY_MAPPING
     if _selector_field_changed(request_view, field_name="model", expected_value=expected_model) or (
-        _selector_field_changed(request_view, field_name="resolved_model", expected_value=expected_resolved_model)
+        _selector_field_changed(request_view, field_name="requested_model", expected_value=expected_requested_model)
     ):
         raise ProxyException(
             message=(
-                "Pre-call hooks on /v1/files cannot rewrite `model` or `resolved_model`; "
+                "Pre-call hooks on /v1/files cannot rewrite `model` or `requested_model`; "
                 "return an error or raise an exception to reject the upload instead."
             ),
             type="invalid_request_error",
@@ -517,11 +565,11 @@ def _verify_hook_selectors_unchanged(
     if _target_list_field_changed(
         request_view, field_name="target_model_names", expected_values=expected_targets
     ) or _target_list_field_changed(
-        request_view, field_name="resolved_target_model_names", expected_values=expected_resolved_targets
+        request_view, field_name="requested_target_model_names", expected_values=expected_requested_targets
     ):
         raise ProxyException(
             message=(
-                "Pre-call hooks on /v1/files cannot rewrite `target_model_names` or `resolved_target_model_names`; "
+                "Pre-call hooks on /v1/files cannot rewrite `target_model_names` or `requested_target_model_names`; "
                 "return an error or raise an exception to reject the upload instead."
             ),
             type="invalid_request_error",
@@ -861,11 +909,11 @@ async def create_file(
 
     Supports Identical Params as: https://platform.openai.com/docs/api-reference/files/create
 
-    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, any normalized
-    `model` or `target_model_names` selector, and their router-resolved model group names in
-    `resolved_model` or `resolved_target_model_names`. Selectors are read-only in upload hooks:
-    hooks may inspect them and return an error or raise an exception to reject the upload, while
-    mutating selector fields is rejected with HTTP 400.
+    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, router-resolved
+    `model` and `target_model_names`, and the raw caller selectors in `requested_model` and
+    `requested_target_model_names`. Selectors are read-only in upload hooks: hooks may inspect
+    them and return an error or raise an exception to reject the upload, while mutating selector
+    fields is rejected with HTTP 400.
 
     Example Curl
     ```
@@ -993,8 +1041,8 @@ async def create_file(
         expires_after: FileExpiresAfter | None = None
         form_data_raw: Final = await request.form()
         form_data_dict: Final[Mapping[str, object]] = dict(form_data_raw)
-        extracted_litellm_metadata: Final[Mapping[str, object] | None] = extract_nested_form_metadata(
-            form_data=form_data_dict, prefix="litellm_metadata["
+        extracted_litellm_metadata: Final[Mapping[str, object] | None] = _sanitize_multipart_litellm_metadata(
+            extract_nested_form_metadata(form_data=form_data_dict, prefix="litellm_metadata[")
         )
         expires_after_anchor: Final = form_data_raw.get("expires_after[anchor]")
         expires_after_seconds_str: Final = form_data_raw.get("expires_after[seconds]")
@@ -1100,11 +1148,11 @@ async def create_file(
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
         if expected_hook_targets:
-            data["target_model_names"] = list(expected_hook_targets)
-            data["resolved_target_model_names"] = list(expected_resolved_targets)
+            data["target_model_names"] = list(expected_resolved_targets)
+            data["requested_target_model_names"] = list(expected_hook_targets)
         if model_param is not None:
-            data["model"] = model_param
-            data["resolved_model"] = expected_resolved_model
+            data["model"] = expected_resolved_model
+            data["requested_model"] = model_param
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
@@ -1113,21 +1161,21 @@ async def create_file(
         data = hooked_data if hooked_data is not None else data
         request_metadata: Final = _verify_hook_selectors_unchanged(
             data,
-            expected_model=model_param,
-            expected_resolved_model=expected_resolved_model,
-            expected_targets=expected_hook_targets,
-            expected_resolved_targets=expected_resolved_targets,
+            expected_model=expected_resolved_model,
+            expected_requested_model=model_param,
+            expected_targets=expected_resolved_targets,
+            expected_requested_targets=expected_hook_targets,
         )
         for hook_key in (
-            ("purpose", "file", "target_model_names", "resolved_target_model_names", "model", "resolved_model")
+            ("purpose", "file", "target_model_names", "requested_target_model_names", "model", "requested_model")
             if passthrough
             else (
                 "purpose",
                 "file",
                 "target_model_names",
-                "resolved_target_model_names",
+                "requested_target_model_names",
                 "model",
-                "resolved_model",
+                "requested_model",
                 "passthrough",
             )
         ):

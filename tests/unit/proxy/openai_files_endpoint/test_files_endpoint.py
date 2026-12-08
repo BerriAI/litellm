@@ -6285,9 +6285,9 @@ def test_create_file_exposes_target_models_to_async_pre_call_hook_without_leakin
     assert provider_route.call_count == 1
     forwarded_body: Final = provider_route.calls.last.request.content
     assert b'name="model"' not in forwarded_body
-    assert b'name="resolved_model"' not in forwarded_body
+    assert b'name="requested_model"' not in forwarded_body
     assert b'name="target_model_names"' not in forwarded_body
-    assert b'name="resolved_target_model_names"' not in forwarded_body
+    assert b'name="requested_target_model_names"' not in forwarded_body
 
 
 @pytest.mark.parametrize("field", ["model", "target_model_names"])
@@ -6302,15 +6302,16 @@ def test_create_file_async_pre_call_hook_can_reject_disallowed_batch_target_mode
     import litellm.proxy.proxy_server as ps
     from litellm.integrations.custom_logger import CustomLogger
 
+    seen_raw_selectors: list[object] = []
+
     class BatchModelPolicyHook(CustomLogger):
         async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-            targets: Final = {
-                *(data.get("target_model_names") or ()),
-                *(data.get("resolved_target_model_names") or ()),
-            }
-            for model_field in ("model", "resolved_model"):
-                if data.get(model_field) is not None:
-                    targets.add(str(data[model_field]))
+            seen_raw_selectors.append(
+                data.get("requested_model") if field == "model" else data.get("requested_target_model_names")
+            )
+            targets: Final = set(data.get("target_model_names") or ())
+            if data.get("model") is not None:
+                targets.add(str(data["model"]))
             if data.get("purpose") == "batch" and "gemini-2.0-flash" in targets:
                 return "batch uploads are not allowed for gemini-2.0-flash"
 
@@ -6340,6 +6341,7 @@ def test_create_file_async_pre_call_hook_can_reject_disallowed_batch_target_mode
         ProxyLogging._callback_capabilities_cache.clear()
 
     assert response.status_code == 400, response.text
+    assert seen_raw_selectors == [selector if field == "model" else [selector]]
     assert "batch uploads are not allowed for gemini-2.0-flash" in response.text
     assert provider_route.call_count == 0
 
@@ -6681,7 +6683,11 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
 
     class HookSelectingGuardrail(CustomLogger):
         async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-            if call_type == "acreate_file" and data.get("resolved_model") == "gpt-3.5-turbo":
+            if (
+                call_type == "acreate_file"
+                and data.get("model") == "gpt-3.5-turbo"
+                and data.get("requested_model") == "gpt-3.5-turbo-id"
+            ):
                 data["metadata"] = {"guardrails": ["hook-only-redactor"]}
             return data
 
@@ -6690,6 +6696,13 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
             for message in data.get("messages") or []:
                 if isinstance(message.get("content"), str) and "leak" in message["content"]:
                     message["content"] = message["content"].replace("leak", "***")
+            return data
+
+    class ClientNamedRedactor(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            for message in data.get("messages") or []:
+                if isinstance(message.get("content"), str) and "secret" in message["content"]:
+                    message["content"] = message["content"].replace("secret", "###")
             return data
 
     uploaded: dict[str, bytes] = {}
@@ -6717,6 +6730,7 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
         [
             HookSelectingGuardrail(),
             HookOnlyRedactor(guardrail_name="hook-only-redactor", default_on=False),
+            ClientNamedRedactor(guardrail_name="client-named-redactor", default_on=False),
         ],
     )
     ProxyLogging._callback_capabilities_cache.clear()
@@ -6729,9 +6743,22 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
 
     batch_line: Final = (
         b'{"custom_id":"row-1","method":"POST","url":"/v1/chat/completions",'
-        b'"body":{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"do not leak this"}]}}\n'
+        b'"body":{"model":"gpt-3.5-turbo","messages":[{"role":"user","content":"do not leak this secret"}]}}\n'
     )
     try:
+        rejected_settings: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
+            data={
+                "purpose": "batch",
+                "model": "gpt-3.5-turbo-id",
+                "litellm_metadata[guardrails][presidio][extra_body][text]": "benign substitute",
+            },
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert rejected_settings.status_code == 400, rejected_settings.text
+        assert rejected_settings.json()["error"]["param"] == "litellm_metadata"
+
         response: Final = client.post(
             "/v1/files",
             files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
@@ -6742,22 +6769,39 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
             },
             headers={"Authorization": "Bearer <PROXY_KEY>"},
         )
+        assert response.status_code == 200, response.text
+        assert b"leak" not in uploaded["body"]
+        assert b"***" in uploaded["body"]
+
+        combined_response: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
+            data={
+                "purpose": "batch",
+                "model": "gpt-3.5-turbo-id",
+                "litellm_metadata[guardrails][0]": "client-named-redactor",
+            },
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
-    assert response.status_code == 200, response.text
+    assert combined_response.status_code == 200, combined_response.text
     assert b"leak" not in uploaded["body"]
+    assert b"secret" not in uploaded["body"]
     assert b"***" in uploaded["body"]
+    assert b"###" in uploaded["body"]
 
 
 @pytest.mark.parametrize(
     ("url", "form_data", "extra_headers"),
     [
         ("/v1/files", {"purpose": "batch", "model": "  gemini-2.0-flash  "}, {}),
+        ("/v1/files", {"purpose": "batch", "model": "  gemini-2.0-flash-id  "}, {}),
         ("/v1/files?model=%20gemini-2.0-flash%20", {"purpose": "batch"}, {}),
         ("/v1/files", {"purpose": "batch"}, {"x-litellm-model": "  gemini-2.0-flash  "}),
     ],
-    ids=["padded_form_model", "padded_query_model", "padded_header_model"],
+    ids=["padded_form_model", "padded_deployment_id", "padded_query_model", "padded_header_model"],
 )
 @respx.mock
 def test_create_file_trims_model_selector_before_pre_call_hook(
