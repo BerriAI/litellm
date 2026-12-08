@@ -24,6 +24,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { MultiSelect, type MultiSelectOption } from "@/components/shared/MultiSelect";
+import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
 import { PaginatedSearchSelect } from "@/components/shared/PaginatedSearchSelect";
 import { SearchSelect, type SearchSelectOption } from "@/components/shared/SearchSelect";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
@@ -117,6 +118,7 @@ import { simplifyKeyGenerateError } from "./utils";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 const GENERATE_KEY_EXCLUDED_FIELDS = [
+  "allowed_ai_tools",
   "key_alias",
   "team_id",
   "organization_id",
@@ -1057,6 +1059,19 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                     {(control) => <Input {...control} value={(control.value as string | undefined) ?? ""} />}
                   </MountedFormField>
 
+                  {isProxyAdminRole(userRole ?? "") && (
+                    <MountedFormField name="allowed_ai_tools" label={t("shared.allowedAiTools")}>
+                      {({ id, value, onChange }) => (
+                        <MultiSelect
+                          id={id}
+                          value={value as string[] | undefined}
+                          options={AI_TOOL_OPTIONS}
+                          onValueChange={onChange}
+                          placeholder={t("shared.allAiTools")}
+                        />
+                      )}
+                    </MountedFormField>
+                  )}
                   <MountedFormField
                     label={
                       <span>

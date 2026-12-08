@@ -17,7 +17,7 @@ const TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 const REWRITTEN: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 const TEAM_ENTRY: &str = concat!(
-    r#"{"key_id": null, "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","#,
+    r#"{"allowed_ai_tools": [], "key_id": null, "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","#,
     r#" "key_name": "sk-...wxyz", "key_alias": "team key", "spend": 0.30000000000000004,"#,
     r#" "total_spend": 0.0, "max_budget": 9.5, "expires": "2030-01-02T03:04:05.678+00:00","#,
     r#" "models": ["m1", "gpt-4o"], "aliases": {}, "config": {}, "user_id": "kv-user","#,

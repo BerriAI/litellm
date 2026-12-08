@@ -78,6 +78,7 @@ class TeamBase(LiteLLMPydanticObjectBase):
     router_settings: dict | None = None
     access_group_ids: list[str] | None = None
     default_team_member_models: list[str] | None = None
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
 
 
 class LiteLLM_TeamTable(TeamBase):

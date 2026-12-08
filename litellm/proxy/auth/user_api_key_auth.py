@@ -53,6 +53,7 @@ from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_he
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
+from litellm.proxy.auth.ai_tool_allowlist import enforce_allowed_ai_tools
 from litellm.proxy.auth.app_auth import resolve_app_hierarchy
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     TeamNotFoundError,
@@ -3045,6 +3046,19 @@ async def run_centralized_common_checks(
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
+    if RouteChecks.runs_inference_checks(route):
+        if user_api_key_auth_obj.team_id not in (None, UI_TEAM_ID) and (
+            team_object is None or isinstance(team_object, LiteLLM_TeamRebuiltFromToken)
+        ):
+            raise HTTPException(status_code=503, detail="Unable to verify the team's AI tool allowlist.")
+        await _check_ai_tool_allowlists(
+            user_api_key_auth_obj,
+            request,
+            user_object,
+            team_object if isinstance(team_object, LiteLLM_TeamTable) else None,
+            prisma_client,
+            user_api_key_cache,
+        )
     if user_object is not None:
         user_api_key_auth_obj.apply_user_semantic_cache_params(
             semantic_cache_params(attribute_or_none(user_object, "metadata"))
@@ -3289,6 +3303,28 @@ async def run_centralized_common_checks(
 
 
 _run_centralized_common_checks: Final = run_centralized_common_checks
+
+
+async def _check_ai_tool_allowlists(
+    identity: UserAPIKeyAuth,
+    request: Request,
+    user: LiteLLM_UserTable | None,
+    team: LiteLLM_TeamTable | None,
+    prisma_client: PrismaClient | None,
+    cache: UserApiKeyCache,
+) -> None:
+    membership: Final = (
+        await get_team_membership(identity.user_id, identity.team_id, prisma_client, cache)
+        if prisma_client is not None and identity.user_id is not None and identity.team_id not in (None, UI_TEAM_ID)
+        else None
+    )
+    enforce_allowed_ai_tools(
+        ai_tool_id(request.headers.get("user-agent") if "headers" in request.scope else None),
+        key=identity.allowed_ai_tools,
+        user=user.allowed_ai_tools if user is not None else None,
+        team=team.allowed_ai_tools if team is not None else None,
+        team_member=membership.allowed_ai_tools if membership is not None else None,
+    )
 
 
 async def _check_budget_scopes(

@@ -599,6 +599,7 @@ async def add_new_member(
     allowed_models: list[str] | None = None,
     budget_duration: str | None = None,
     tx: MemberWriteTx | None = None,
+    allowed_ai_tools: Sequence[str] | None = None,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_TeamMembership | None]:
     """
     Add a new member to a team
@@ -668,7 +669,10 @@ async def add_new_member(
         )
         _returned_team_membership: Final = await membership_table.upsert(
             where={"user_id_team_id": membership_key},
-            data={"create": {**membership_key, **budget_link}, "update": {}},
+            data={
+                "create": {**membership_key, **budget_link, "allowed_ai_tools": list(allowed_ai_tools or ())},
+                "update": {},
+            },
             include={"litellm_budget_table": True},
         )
 

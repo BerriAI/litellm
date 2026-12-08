@@ -13,6 +13,7 @@ import MCPToolPermissions from "@/components/mcp_server_management/MCPToolPermis
 import type { ObjectPermission } from "@/components/object_permission_types";
 import SkillSelector from "@/components/skills/SkillSelector";
 import { MultiSelect } from "@/components/shared/MultiSelect";
+import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
 import { FieldGroup } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { SemanticCacheJsonControls } from "@/components/shared/SemanticCacheControls";
@@ -66,6 +67,7 @@ const userEditShape = (t: TFunction) => ({
   user_alias: z.string().nullish(),
   user_role: z.string().nullish(),
   models: z.array(z.string()),
+  allowed_ai_tools: z.array(z.string()).optional(),
   budget_duration: z.string().nullish(),
   rollover_max_budget: z.union([z.string(), z.number()]).nullish(),
   metadata: z.string().nullish(),
@@ -88,7 +90,11 @@ const userEditSchema = (unlimitedBudget: boolean, t: TFunction) =>
 type UserEditFormInput = z.input<ReturnType<typeof userEditSchema>>;
 type UserEditFormValues = z.output<ReturnType<typeof userEditSchema>>;
 
-const buildPermissionFieldValues = (objectPermission: ObjectPermission | null | undefined) => ({
+const buildPermissionFieldValues = (
+  objectPermission: ObjectPermission | null | undefined,
+  allowedAiTools: string[] | null | undefined,
+) => ({
+  allowed_ai_tools: allowedAiTools ?? [],
   mcp_servers_and_groups: {
     servers: objectPermission?.mcp_servers ?? [],
     accessGroups: objectPermission?.mcp_access_groups ?? [],
@@ -125,7 +131,7 @@ const toFormValues = (
     budget_duration: userData.user_info?.budget_duration,
     rollover_max_budget: userData.user_info?.rollover_max_budget,
     metadata: userData.user_info?.metadata ? JSON.stringify(userData.user_info.metadata, null, 2) : undefined,
-    ...(canEditPermissions ? buildPermissionFieldValues(objectPermission) : {}),
+    ...(canEditPermissions ? buildPermissionFieldValues(objectPermission, userData.user_info?.allowed_ai_tools) : {}),
   };
 };
 
@@ -201,13 +207,22 @@ export function UserEditView({
       return;
     }
 
-    const { tpm_limit: tpmLimitInput, rpm_limit: rpmLimitInput, rollover_max_budget, ...formValues } = values;
+    const {
+      tpm_limit: tpmLimitInput,
+      rpm_limit: rpmLimitInput,
+      rollover_max_budget,
+      allowed_ai_tools,
+      ...formValues
+    } = values;
     const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
     const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
     const payload = {
       ...formValues,
+      ...(canEditPermissions && form.getFieldState("allowed_ai_tools").isDirty
+        ? { allowed_ai_tools: allowed_ai_tools ?? [] }
+        : {}),
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
       ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
@@ -440,6 +455,17 @@ export function UserEditView({
 
           {canEditPermissions && (
             <>
+              <FormField control={form.control} name="allowed_ai_tools" label={t("shared.allowedAiTools")}>
+                {({ id, value, onChange }) => (
+                  <MultiSelect
+                    id={id}
+                    options={AI_TOOL_OPTIONS}
+                    value={value}
+                    onValueChange={onChange}
+                    placeholder={t("shared.allAiTools")}
+                  />
+                )}
+              </FormField>
               <FormField control={form.control} name="skills" label={t("objectPermissionsView.skills.title")}>
                 {({ value, onChange }) => (
                   <SkillSelector value={value} onChange={onChange} accessToken={accessToken || ""} />

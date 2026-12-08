@@ -382,6 +382,7 @@ model LiteLLM_ModelTable {
 
 // Assign prod keys to groups, not individuals 
 model LiteLLM_TeamTable {
+    allowed_ai_tools String[] @default([])
 		team_id    String @id @default(uuid())
     team_alias  String? 
     organization_id String?
@@ -500,6 +501,7 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    allowed_ai_tools String[] @default([])
     lens_self_opted_out Boolean @default(false) @ignore
     lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
@@ -716,6 +718,7 @@ model LiteLLM_SSOIdentityAssertion {
 
 // Generate Tokens for Proxy
 model LiteLLM_VerificationToken {
+    allowed_ai_tools String[] @default([])
     key_id String? @unique @default(uuid())
     token      String   @id
     key_name   String?
@@ -1036,6 +1039,7 @@ model LiteLLM_UserNotifications {
 }
 
 model LiteLLM_TeamMembership {
+  allowed_ai_tools String[] @default([])
   rollover_credit Float?
   // Use this table to track the Internal User's Spend within a Team + Set Budgets, rpm limits for the user within the team
   user_id    String

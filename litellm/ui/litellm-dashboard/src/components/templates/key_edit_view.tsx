@@ -15,6 +15,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { hasCapability } from "../../utils/capabilities";
 import { isProxyAdminRole, rolesWithWriteAccess } from "../../utils/roles";
+import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown from "../common_components/budget_duration_dropdown";
 import { mapInternalToDisplayNames } from "../callback_info_helpers";
@@ -340,6 +341,9 @@ function KeyEditSession({
       await onSubmit(
         withNormalizedEstimates({
           ...values,
+          ...(canEditEstimates && form.getFieldState("allowed_ai_tools").isDirty
+            ? { allowed_ai_tools: form.getValues("allowed_ai_tools") ?? [] }
+            : {}),
           ...(detachProject && canDetachProject ? { project_id: null } : {}),
         }),
         [
@@ -412,6 +416,19 @@ function KeyEditSession({
             {(field) => <Input {...field} value={(field.value as string | undefined) ?? ""} />}
           </FormField>
 
+          {canEditEstimates && (
+            <FormField control={form.control} name="allowed_ai_tools" label={t("shared.allowedAiTools")}>
+              {({ id, value, onChange }) => (
+                <MultiSelect
+                  id={id}
+                  value={value}
+                  options={AI_TOOL_OPTIONS}
+                  onValueChange={onChange}
+                  placeholder={t("shared.allAiTools")}
+                />
+              )}
+            </FormField>
+          )}
           <FormField
             control={form.control}
             name="models"

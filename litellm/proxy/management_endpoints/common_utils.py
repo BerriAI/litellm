@@ -233,6 +233,11 @@ def _passthrough_routes_permission_error(field: str, entity: str) -> HTTPExcepti
     )
 
 
+def check_allowed_ai_tools_write(data: BaseModel, actor: UserAPIKeyAuth) -> None:
+    if "allowed_ai_tools" in data.model_fields_set and actor.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can change allowed AI tools.")
+
+
 def check_passthrough_routes_caller_permission(
     data: BaseModel | None,
     user_api_key_dict: UserAPIKeyAuth,

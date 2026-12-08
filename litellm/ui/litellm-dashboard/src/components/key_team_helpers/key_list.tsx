@@ -34,6 +34,7 @@ export interface Team {
 }
 
 export interface KeyResponse {
+  allowed_ai_tools?: string[] | null;
   token: string;
   token_id: string;
   key_name: string;

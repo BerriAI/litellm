@@ -7,6 +7,8 @@ import AvailableTeamsPanel from "@/components/team/AvailableTeamsPanel";
 import TeamInfoView from "@/components/team/TeamInfo";
 import TeamSSOSettings from "@/components/TeamSSOSettings";
 import { isProxyAdminRole } from "@/utils/roles";
+import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input as UIInput } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -104,6 +106,7 @@ const buildTeamCreateFieldsSchema = (t: TFunction) =>
     access_group_ids: z.array(z.string()).optional(),
     allowed_vector_store_ids: z.array(z.string()).optional(),
     allowed_passthrough_routes: z.array(z.string()).optional(),
+    allowed_ai_tools: z.array(z.string()).optional(),
     allowed_mcp_servers_and_groups: z
       .object({
         servers: z.array(z.string()),
@@ -764,6 +767,19 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                       <UIInput {...field} ref={ref} value={value ?? ""} data-testid="team-name-input" />
                     )}
                   </FormField>
+                  {canEditAsProxyAdmin && (
+                    <FormField control={form.control} name="allowed_ai_tools" label={t("shared.allowedAiTools")}>
+                      {({ id, value, onChange }) => (
+                        <MultiSelect
+                          id={id}
+                          options={AI_TOOL_OPTIONS}
+                          value={value}
+                          onValueChange={onChange}
+                          placeholder={t("shared.allAiTools")}
+                        />
+                      )}
+                    </FormField>
+                  )}
                   {(() => {
                     const isSingleOrg = adminOrgs.length === 1;
                     const hasNoOrgs = adminOrgs.length === 0;

@@ -45,7 +45,7 @@ const BARE_ROW: &str = concat!(
     r#""last_refreshed_at":1763546400.5}"#,
 );
 const BARE_ENTRY: &str = concat!(
-    r#"{"key_id": null, "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
+    r#"{"allowed_ai_tools": [], "key_id": null, "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","#,
     r#" "key_name": "sk-...abcd", "key_alias": null, "spend": 0.0, "total_spend": 0.0,"#,
     r#" "max_budget": null, "expires": null, "models": [], "aliases": {}, "config": {},"#,
     r#" "user_id": null, "team_id": null, "agent_id": null, "project_id": null,"#,
@@ -103,7 +103,7 @@ const TEAM_ROW: &str = concat!(
     r#""organization_metadata":null,"project_alias":null,"last_refreshed_at":1763546400.5}"#,
 );
 const TEAM_ENTRY: &str = concat!(
-    r#"{"key_id": null, "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","#,
+    r#"{"allowed_ai_tools": [], "key_id": null, "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","#,
     r#" "key_name": "sk-...wxyz", "key_alias": "team key", "spend": 0.30000000000000004,"#,
     r#" "total_spend": 0.0, "max_budget": 9.5, "expires": "2030-01-02T03:04:05.678+00:00","#,
     r#" "models": ["m1", "gpt-4o"], "aliases": {}, "config": {}, "user_id": "kv-user","#,
@@ -202,7 +202,7 @@ const FULL_ROW: &str = concat!(
     r#""project_alias":"Full Project","last_refreshed_at":1763546400.5}"#,
 );
 const FULL_ENTRY: &str = concat!(
-    r#"{"key_id": null, "token": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","#,
+    r#"{"allowed_ai_tools": [], "key_id": null, "token": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","#,
     r#" "key_name": "sk-...full", "key_alias": "full key", "spend": 1.25, "total_spend": 2.5,"#,
     r#" "max_budget": 104.5, "expires": "2031-02-03T04:05:06+00:00", "models": ["k-model"],"#,
     r#" "aliases": {"alias": "k-model"}, "config": {"cfg": 1}, "user_id": "full-user","#,

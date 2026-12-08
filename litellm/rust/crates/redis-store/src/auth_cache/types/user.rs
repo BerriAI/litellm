@@ -15,6 +15,7 @@ record! {
     pub struct UserEntry {
         user_id: String = required!("user_id"),
         user_alias: Option<String>,
+        allowed_ai_tools: Option<Vec<String>>,
         team_id: Option<String>,
         sso_user_id: Option<String>,
         organization_id: Option<String>,

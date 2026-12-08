@@ -31547,6 +31547,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -36939,6 +36941,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -37109,6 +37113,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -38734,6 +38740,8 @@ export interface components {
              * @default false
              */
             allow_team_guardrail_config: boolean | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Blocked
              * @default false
@@ -38845,6 +38853,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             };
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -40425,6 +40435,8 @@ export interface components {
         };
         /** LiteLLM_TeamMembership */
         LiteLLM_TeamMembership: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Budget Id */
             budget_id?: string | null;
             /** Litellm Budget Table */
@@ -40460,6 +40472,8 @@ export interface components {
              * @default false
              */
             allow_team_guardrail_config: boolean | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Blocked
              * @default false
@@ -40596,6 +40610,8 @@ export interface components {
         };
         /** LiteLLM_UserTable */
         LiteLLM_UserTable: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -40696,6 +40712,8 @@ export interface components {
         };
         /** LiteLLM_UserTableWithKeyCount */
         LiteLLM_UserTableWithKeyCount: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -40803,6 +40821,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             };
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -44104,6 +44124,8 @@ export interface components {
              * @default []
              */
             admins: string[];
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /** Allowed Vector Store Indexes */
@@ -44250,6 +44272,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -44392,6 +44416,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -45733,6 +45759,8 @@ export interface components {
         PatchTeamRequest: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /** Allowed Vector Store Indexes */
@@ -47435,6 +47463,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -52733,6 +52763,8 @@ export interface components {
              * @default false
              */
             allow_team_guardrail_config: boolean | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Blocked
              * @default false
@@ -52895,6 +52927,8 @@ export interface components {
              * @default false
              */
             allow_team_guardrail_config: boolean | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Blocked
              * @default false
@@ -53038,6 +53072,8 @@ export interface components {
          *     ```
          */
         TeamMemberAddRequest: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Models
              * @description List of models this team member can access. If not set, inherits the team's default_team_member_models or all team models.
@@ -53165,6 +53201,8 @@ export interface components {
          * @description Response for GET /team/{team_id}/members/me — caller's own membership row.
          */
         TeamMemberInfoResponse: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Budget Id */
             budget_id?: string | null;
             /** Effective Max Budget */
@@ -53258,6 +53296,8 @@ export interface components {
         };
         /** TeamMemberUpdateRequest */
         TeamMemberUpdateRequest: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Models
              * @description List of models this team member can access. Pass an empty list to remove per-member model restrictions.
@@ -53308,6 +53348,8 @@ export interface components {
         };
         /** TeamMemberUpdateResponse */
         TeamMemberUpdateResponse: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Allowed Models */
             allowed_models?: string[] | null;
             /** Budget Duration */
@@ -54901,6 +54943,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -55475,6 +55519,8 @@ export interface components {
         UpdateTeamRequest: {
             /** Access Group Ids */
             access_group_ids?: string[] | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Allowed Passthrough Routes */
             allowed_passthrough_routes?: unknown[] | null;
             /** Allowed Vector Store Indexes */
@@ -55614,6 +55660,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -55722,6 +55770,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             } | null;
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -56077,6 +56127,8 @@ export interface components {
             aliases: {
                 [key: string]: unknown;
             };
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /**
              * Allowed Cache Controls
              * @default []
@@ -56569,6 +56621,8 @@ export interface components {
          *     This is a lightweight alternative to UserInfoResponse.
          */
         UserInfoV2Response: {
+            /** Allowed Ai Tools */
+            allowed_ai_tools?: string[] | null;
             /** Budget Duration */
             budget_duration?: string | null;
             /** Budget Limits */

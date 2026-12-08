@@ -4300,6 +4300,7 @@ async def test_user_info_v2_response_shape(mocker):
         "user_id": "shape-test-user",
         "user_email": "shape@example.com",
         "user_alias": "Shape Test",
+        "allowed_ai_tools": ["claude-code"],
         "user_role": "internal_user",
         "spend": 5.0,
         "max_budget": 50.0,
@@ -4339,6 +4340,7 @@ async def test_user_info_v2_response_shape(mocker):
         "user_id",
         "user_email",
         "user_alias",
+        "allowed_ai_tools",
         "user_role",
         "spend",
         "max_budget",
@@ -4359,6 +4361,7 @@ async def test_user_info_v2_response_shape(mocker):
         "budget_limits_usage",
     }
     assert set(response_dict.keys()) == expected_fields
+    assert response.allowed_ai_tools == ["claude-code"]
 
     # The dashboard's user edit form hydrates its per-model budget rows from
     # these two, so dropping them makes a save replace the user's budgets.

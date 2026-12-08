@@ -24,7 +24,7 @@ export const AI_TOOLS = [
     id: "copilot",
     label: "GitHub Copilot",
     logo: copilot.src,
-    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b/i,
+    match: /^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b|^litellm-vscode\//i,
   },
   { id: "codex", label: "Codex", logo: codex.src, match: /^codex(?:[ _/-]|$)/i },
   { id: "opencode", label: "OpenCode", logo: opencode.src, match: /^opencode\b/i },
@@ -33,6 +33,7 @@ export const AI_TOOLS = [
 ] as const;
 
 export type AIToolId = (typeof AI_TOOLS)[number]["id"];
+export const AI_TOOL_OPTIONS = AI_TOOLS.map(({ id, label }) => ({ value: id, label }));
 export const aiToolById = (id: string) => AI_TOOLS.find((tool) => tool.id === id);
 
 export const aiToolForUserAgent = (userAgent: string) => AI_TOOLS.find((tool) => tool.match.test(userAgent.trim()));

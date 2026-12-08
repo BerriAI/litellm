@@ -9407,6 +9407,8 @@
     }
   },
   "shared": {
+    "allowedAiTools": "Allowed AI tools",
+    "allAiTools": "All AI tools",
     "semanticCaching": {
       "title": "Response cache",
       "mode": "Cache mode",

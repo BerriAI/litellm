@@ -43,7 +43,7 @@ BARE_ROW: Final = (
     r'"project_alias":null,"last_refreshed_at":1763546400.5}'
 )
 BARE_ENTRY: Final = (
-    r'{"key_id": null, "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+    r'{"allowed_ai_tools": null, "key_id": null, "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
     r' "key_name": "sk-...abcd", "key_alias": null, "spend": 0.0, "total_spend": 0.0, "max_budget": null,'
     r' "expires": null, "models": [], "aliases": {}, "config": {}, "user_id": null, "team_id": null,'
     r' "agent_id": null, "project_id": null, "max_parallel_requests": null, "metadata": {},'
@@ -98,7 +98,7 @@ TEAM_ROW: Final = (
     r'"organization_metadata":null,"project_alias":null,"last_refreshed_at":1763546400.5}'
 )
 TEAM_ENTRY: Final = (
-    r'{"key_id": null, "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+    r'{"allowed_ai_tools": null, "key_id": null, "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
     r' "key_name": "sk-...wxyz", "key_alias": "team key", "spend": 0.30000000000000004,'
     r' "total_spend": 0.0, "max_budget": 9.5, "expires": "2030-01-02T03:04:05.678+00:00", "models": ["m1",'
     r' "gpt-4o"], "aliases": {}, "config": {}, "user_id": "kv-user", "team_id": "kv-team",'
@@ -219,7 +219,7 @@ FULL_ROW: Final = (
     r'"last_refreshed_at":1763546400.5}'
 )
 FULL_ENTRY: Final = (
-    r'{"key_id": null, "token": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",'
+    r'{"allowed_ai_tools": null, "key_id": null, "token": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",'
     r' "key_name": "sk-...full", "key_alias": "full key", "spend": 1.25, "total_spend": 2.5,'
     r' "max_budget": 104.5, "expires": "2031-02-03T04:05:06+00:00", "models": ["k-model"],'
     r' "aliases": {"alias": "k-model"}, "config": {"cfg": 1}, "user_id": "full-user",'

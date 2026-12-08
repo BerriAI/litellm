@@ -24,7 +24,7 @@ const CREATED_ROW: &str = concat!(
     r#""litellm_budget_table":null}"#,
 );
 const CREATED_ENTRY: &str = concat!(
-    r#"{"user_id": "member", "team_id": "created", "budget_id": null, "spend": 0.0,"#,
+    r#"{"allowed_ai_tools": [], "user_id": "member", "team_id": "created", "budget_id": null, "spend": 0.0,"#,
     r#" "total_spend": 0.0, "litellm_budget_table": null}"#,
 );
 const BARE_BUDGET_ROW: &str = concat!(
@@ -39,7 +39,7 @@ const BARE_BUDGET_ROW: &str = concat!(
     r#""updated_at":"2026-11-01T00:00:00+00:00","updated_by":"test"}}"#,
 );
 const BARE_BUDGET_ENTRY: &str = concat!(
-    r#"{"user_id": "member", "team_id": "bare_budget", "budget_id": "bare", "spend": 0.0,"#,
+    r#"{"allowed_ai_tools": [], "user_id": "member", "team_id": "bare_budget", "budget_id": "bare", "spend": 0.0,"#,
     r#" "total_spend": 0.0, "litellm_budget_table": {"budget_id": "bare", "soft_budget": null,"#,
     r#" "max_budget": null, "max_parallel_requests": null, "tpm_limit": null,"#,
     r#" "rpm_limit": null, "tpd_limit": null, "model_max_budget": null,"#,
@@ -61,7 +61,7 @@ const FULL_ROW: &str = concat!(
     r#""updated_at":"2026-11-02T00:00:00+00:00","updated_by":"test"}}"#,
 );
 const FULL_ENTRY: &str = concat!(
-    r#"{"user_id": "member", "team_id": "full", "budget_id": "budget", "spend": 1.5,"#,
+    r#"{"allowed_ai_tools": [], "user_id": "member", "team_id": "full", "budget_id": "budget", "spend": 1.5,"#,
     r#" "total_spend": 3.0, "rollover_credit": 2.5,"#,
     r#" "litellm_budget_table": {"budget_id": "budget", "soft_budget": 8.0, "max_budget": 10.5,"#,
     r#" "rollover_max_budget": 20.0, "max_parallel_requests": 3, "tpm_limit": 1000,"#,

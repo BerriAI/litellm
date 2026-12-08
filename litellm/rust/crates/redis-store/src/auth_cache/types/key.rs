@@ -18,6 +18,7 @@ record! {
     /// stays the text it was written as, since the model types it `str | datetime` and Python
     /// before 3.11 cannot read a `Z` suffix back.
     pub struct KeyEntry {
+        allowed_ai_tools: Option<Vec<String>>,
         key_id: Option<String>,
         token: Option<String>,
         key_name: Option<String>,
@@ -212,7 +213,7 @@ mod tests {
         assert_eq!(
             (
                 unread,
-                written.starts_with(r#"{"key_id": null, "token": "hashed", "#),
+                written.starts_with(r#"{"allowed_ai_tools": null, "key_id": null, "token": "hashed", "#),
                 written.ends_with(
                     r#""jwt_claims": null, "future_limit": {"rpm": 7}, "also_new": null}"#
                 ),

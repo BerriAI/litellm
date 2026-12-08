@@ -73,6 +73,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_allowed_ai_tools_write,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
@@ -699,6 +700,7 @@ async def new_user(
             user_api_key_dict=user_api_key_dict,
         )
 
+        check_allowed_ai_tools_write(data, user_api_key_dict)
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
@@ -1355,6 +1357,7 @@ async def user_info_v2(
                 "user_id": row_user_id,
                 "user_email": user_data.get("user_email"),
                 "user_alias": user_data.get("user_alias"),
+                "allowed_ai_tools": user_data.get("allowed_ai_tools"),
                 "user_role": user_data.get("user_role"),
                 "spend": user_data.get("spend", 0.0),
                 "max_budget": user_data.get("max_budget"),
@@ -1540,6 +1543,9 @@ def _update_internal_user_params(
         if k in ("max_budget", "budget_duration", "tpm_limit", "rpm_limit", "budget_limits", "rollover_max_budget"):
             if k in fields_set:
                 non_default_values[k] = v
+        elif k == "allowed_ai_tools":
+            if k in data.model_fields_set:
+                non_default_values[k] = [] if v is None else v
         elif k == "model_max_budget":
             if k in fields_set:
                 try:
@@ -1782,6 +1788,7 @@ async def _update_single_user_helper(
         user_api_key_dict=user_api_key_dict,
     )
 
+    check_allowed_ai_tools_write(user_request, user_api_key_dict)
     data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
     requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(

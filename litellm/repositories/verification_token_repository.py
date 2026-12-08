@@ -409,7 +409,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         ``organization_id`` column so the foreign key is preserved.
         """
         data: Final[dict[str, object]] = token.model_dump(exclude_none=True)
-        for field in ("object_permission", "litellm_budget_table", "budget_limits"):
+        for field in ("object_permission", "litellm_budget_table", "budget_limits", "allowed_ai_tools"):
             data.pop(field, None)
 
         org_id: Final = data.pop("org_id", None)

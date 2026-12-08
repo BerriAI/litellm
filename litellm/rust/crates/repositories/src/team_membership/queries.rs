@@ -23,6 +23,8 @@ pub struct TeamMembership {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollover_credit: Option<f64>,
     pub total_spend: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ai_tools: Vec<String>,
     pub litellm_budget_table: Option<Json<Budget>>,
 }
 

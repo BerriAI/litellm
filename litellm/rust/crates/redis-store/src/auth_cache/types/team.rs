@@ -68,6 +68,7 @@ record! {
         router_settings: Option<Bag>,
         access_group_ids: Option<Vec<String>>,
         default_team_member_models: Option<Vec<String>>,
+        allowed_ai_tools: Option<Vec<String>>,
         spend: Option<f64>,
         max_parallel_requests: Option<i64>,
         budget_reset_at: Option<IsoDateTime>,

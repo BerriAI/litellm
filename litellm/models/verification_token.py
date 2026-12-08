@@ -14,6 +14,7 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
 
 class LiteLLM_VerificationToken(LiteLLMPydanticObjectBase):
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     key_id: str | None = None
     token: str | None = None
     key_name: str | None = None

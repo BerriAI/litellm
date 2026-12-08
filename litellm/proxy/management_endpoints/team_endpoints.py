@@ -180,6 +180,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _update_metadata_fields,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_allowed_ai_tools_write,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
@@ -2096,6 +2097,7 @@ async def new_team(
             if not creating_user_in_list:
                 data.members_with_roles.append(Member(role="admin", user_id=user_api_key_dict.user_id))
 
+        check_allowed_ai_tools_write(data, user_api_key_dict)
         check_passthrough_routes_caller_permission(data, user_api_key_dict, entity="team")
         check_disable_global_guardrails_caller_permission(
             data.disable_global_guardrails,
@@ -2193,10 +2195,7 @@ async def new_team(
                 )
 
             ## ADD TO TEAM TABLE
-            complete_team_data: Final = LiteLLM_TeamTable(
-                **data_json,
-                model_id=_model_id,
-            )
+            complete_team_data: Final = LiteLLM_TeamTable.model_validate({**data_json, "model_id": _model_id})
 
             # Set Management Endpoint Metadata Fields
             for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
@@ -3017,7 +3016,10 @@ async def update_team(
             existing_model_max_budget=existing_team_row.model_max_budget,
         )
 
+        check_allowed_ai_tools_write(data, user_api_key_dict)
         updated_kv = data.json(exclude_unset=True)
+        if "allowed_ai_tools" in updated_kv and updated_kv["allowed_ai_tools"] is None:
+            updated_kv["allowed_ai_tools"] = []
         if updated_kv.get("require_trace_id") is None:
             updated_kv.pop("require_trace_id", None)
         if "model_max_budget" in updated_kv and updated_kv["model_max_budget"] is None:
@@ -3573,6 +3575,7 @@ async def _process_team_members(
                 team_id=data.team_id,
                 default_team_budget_id=default_team_budget_id,
                 allowed_models=member_allowed_models,
+                allowed_ai_tools=data.allowed_ai_tools,
                 budget_duration=data.budget_duration,
                 tx=tx,
             )
@@ -4086,6 +4089,7 @@ async def team_member_add(
     except HTTPException as e:
         raise e
 
+    check_allowed_ai_tools_write(data, user_api_key_dict)
     validate_budget_duration(data.budget_duration)
 
     prisma_client = cast(PrismaClient, prisma_client)
@@ -4517,6 +4521,7 @@ async def team_member_update(
             detail={"error": "Either user_id or user_email needs to be passed in"},
         )
 
+    check_allowed_ai_tools_write(data, user_api_key_dict)
     validate_budget_duration(data.budget_duration)
     validate_team_model_max_budget(data.model_max_budget, premium_user=premium_user)
 
@@ -4567,6 +4572,7 @@ async def team_member_update(
 
     ### upsert new budget
     budget_patch: Final = member_budget_patch(data)
+    update_tools: Final = "allowed_ai_tools" in data.model_fields_set
     async with prisma_client.tx() as tx:
         role_change: Final = (
             await _update_team_member_role(
@@ -4589,7 +4595,19 @@ async def team_member_update(
             budget_patch=budget_patch,
             team_default_budget_id=team_default_budget_id,
         )
-    if budget_patch:
+        if update_tools:
+            await TeamMembershipRepository(TransactionDatabase(tx)).table.upsert(
+                where={"user_id_team_id": {"user_id": received_user_id, "team_id": data.team_id}},
+                data={
+                    "create": {
+                        "user_id": received_user_id,
+                        "team_id": data.team_id,
+                        "allowed_ai_tools": data.allowed_ai_tools or [],
+                    },
+                    "update": {"allowed_ai_tools": data.allowed_ai_tools or []},
+                },
+            )
+    if budget_patch or update_tools:
         await invalidate_team_member_spend_state(
             user_id=received_user_id,
             team_id=data.team_id,
@@ -4616,6 +4634,7 @@ async def team_member_update(
         rpm_limit=data.rpm_limit,
         budget_duration=data.budget_duration,
         allowed_models=data.allowed_models,
+        allowed_ai_tools=(data.allowed_ai_tools or []) if update_tools else None,
         temp_budget_increase=data.temp_budget_increase,
         temp_budget_expiry=data.temp_budget_expiry,
         model_max_budget=data.model_max_budget,
@@ -5555,6 +5574,7 @@ def _transform_teams_to_deleted_records(
             "id",
             "budget_limits",  # not in LiteLLM_DeletedTeamTable schema
             "default_team_member_models",  # not in LiteLLM_DeletedTeamTable schema
+            "allowed_ai_tools",
         ):
             record.pop(rel_key, None)
 
@@ -6033,6 +6053,7 @@ async def team_member_me(
         user_email=user_email,
         spend=floored.spend,
         total_spend=floored.total_spend,
+        allowed_ai_tools=floored.allowed_ai_tools,
         budget_id=floored.budget_id,
         litellm_budget_table=floored.litellm_budget_table,
         rollover_credit=credit,
@@ -7033,10 +7054,8 @@ async def list_team(
 
         try:
             returned_responses.append(
-                TeamListResponseObject(
-                    **team.model_dump(),
-                    team_memberships=_team_memberships,
-                    keys=keys,
+                TeamListResponseObject.model_validate(
+                    {**team.model_dump(), "team_memberships": _team_memberships, "keys": keys}
                 )
             )
         except Exception as e:

@@ -1859,6 +1859,7 @@ async def test_process_team_members_single_member():
     request_data = TeamMemberAddRequest(
         team_id="test-team-123",
         member=single_member,
+        allowed_ai_tools=["claude-code"],
     )
 
     with patch(
@@ -1892,6 +1893,7 @@ async def test_process_team_members_single_member():
             allowed_models=None,
             budget_duration=None,
             tx=None,
+            allowed_ai_tools=["claude-code"],
         )
 
 

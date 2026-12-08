@@ -33,6 +33,7 @@ class NewUserRequest(GenerateRequestBase):
     rollover_max_budget: BudgetRolloverCap | None = None
     user_email: str | None = None
     user_alias: str | None = None
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     user_role: (
         Literal[
             LitellmUserRoles.PROXY_ADMIN,
@@ -68,6 +69,7 @@ class UpdateUserRequestNoUserIDorEmail(GenerateRequestBase):  # shared with Bulk
     spend: float | None = None
     metadata: dict[object, object] | None = None
     user_alias: str | None = None
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     user_role: (
         Literal[
             LitellmUserRoles.PROXY_ADMIN,

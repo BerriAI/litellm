@@ -17,7 +17,7 @@ const KNOWN: [(&str, &str); 8] = [
     ("cursor", r"^cursor\b"),
     (
         "copilot",
-        r"^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b",
+        r"^(github[-_ ]?copilot(?:[-_ ]?chat)?|copilot)\b|^litellm-vscode/",
     ),
     ("opencode", r"^opencode\b"),
     ("antigravity", r"^(?:google[-_ ])?antigravity\b"),
@@ -74,6 +74,7 @@ mod tests {
     #[case::codex_is_a_whole_word("codexium/1.0", Some("user-agent:codexium"))]
     #[case::cursor("Cursor/1.0", Some("cursor"))]
     #[case::copilot("GitHubCopilotChat/0.30", Some("copilot"))]
+    #[case::litellm_vscode("litellm-vscode/0.1.0", Some("copilot"))]
     #[case::opencode("opencode/0.3", Some("opencode"))]
     #[case::antigravity("google-antigravity/1", Some("antigravity"))]
     #[case::gemini_cli("GeminiCLI/0.1", Some("gemini-cli"))]

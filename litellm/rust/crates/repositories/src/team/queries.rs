@@ -45,6 +45,8 @@ pub struct Team {
     pub access_group_ids: Vec<String>,
     pub policies: Vec<String>,
     pub default_team_member_models: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ai_tools: Vec<String>,
     pub budget_limits: Option<RawJson>,
     pub model_id: Option<i32>,
     pub allow_team_guardrail_config: bool,

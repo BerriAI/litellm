@@ -2136,6 +2136,7 @@ class UpdateTeamRequest(LiteLLMPydanticObjectBase):
 
     team_id: str  # required
     team_alias: str | None = None
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     organization_id: str | None = None
     metadata: dict | None = None
     tpm_limit: int | None = Field(default=None, ge=0)
@@ -3529,6 +3530,7 @@ class UserInfoV2Response(LiteLLMPydanticObjectBase):
     user_id: str
     user_email: str | None = None
     user_alias: str | None = None
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     user_role: str | None = None
     spend: float = 0.0
     max_budget: float | None = None
@@ -4637,6 +4639,7 @@ class TeamMemberAddRequest(MemberAddRequest):
     """
 
     team_id: str = Field(description="The ID of the team to add the member to")
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     max_budget_in_team: float | None = Field(
         default=None,
         description="Maximum budget allocated to this user within the team. If not set, user has unlimited budget within team limits",
@@ -4656,6 +4659,7 @@ class TeamMemberDeleteRequest(MemberDeleteRequest):
 
 
 class TeamMemberUpdateRequest(TeamMemberDeleteRequest):
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     max_budget_in_team: float | None = None
     role: Literal["admin", "user"] | None = None
     tpm_limit: int | None = Field(default=None, description="Tokens per minute limit for this team member")
@@ -4695,6 +4699,7 @@ class TeamMemberUpdateRequest(TeamMemberDeleteRequest):
 
 
 class TeamMemberUpdateResponse(MemberUpdateResponse):
+    allowed_ai_tools: list[str] | None = None  # mutable-ok: public Pydantic schema requires list values
     team_id: str
     max_budget_in_team: float | None = None
     tpm_limit: int | None = None

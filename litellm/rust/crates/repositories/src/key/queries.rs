@@ -43,6 +43,8 @@ pub struct KeyView {
     #[serde(with = "utc_timestamp::option")]
     pub budget_reset_at: Option<NaiveDateTime>,
     pub allowed_cache_controls: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ai_tools: Vec<String>,
     pub allowed_routes: Option<Vec<String>>,
     pub key_type: Option<String>,
     pub access_group_ids: Option<Vec<String>>,

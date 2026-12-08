@@ -47,6 +47,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { FormField } from "@/components/shared/form/FormField";
 import { labelWithDocsHint, labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { MultiSelect } from "@/components/shared/MultiSelect";
+import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
@@ -297,6 +298,7 @@ export const mcpUnresolvableSaveError = (t: TFunction, reason: string): string =
 export type TeamMemberBudgetSource = components["schemas"]["TeamMemberResetBudgetResponse"]["budget_source"];
 
 export interface TeamMembership {
+  allowed_ai_tools?: string[] | null;
   user_id: string;
   team_id: string;
   budget_id: string | null;
@@ -324,6 +326,7 @@ export interface TeamMembership {
 export interface TeamData {
   team_id: string;
   team_info: {
+    allowed_ai_tools?: string[] | null;
     team_alias: string;
     team_id: string;
     organization_id: string | null;
@@ -483,6 +486,7 @@ const buildTeamUpdateFieldsSchema = (t: TFunction) => {
     access_group_ids: z.array(z.string()).optional(),
     vector_stores: z.array(z.string()).optional(),
     allowed_passthrough_routes: z.array(z.string()).optional(),
+    allowed_ai_tools: z.array(z.string()).optional(),
     mcp_servers_and_groups: z
       .object({
         servers: z.array(z.string()),
@@ -611,6 +615,7 @@ const toTeamFormValues = (
   access_group_ids: info.access_group_ids || [],
   vector_stores: info.object_permission?.vector_stores || [],
   allowed_passthrough_routes: info.metadata?.allowed_passthrough_routes || [],
+  allowed_ai_tools: info.allowed_ai_tools ?? [],
   mcp_servers_and_groups: {
     servers: info.object_permission?.mcp_servers || [],
     accessGroups: info.object_permission?.mcp_access_groups || [],
@@ -970,6 +975,9 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         rpm_limit: values.rpm_limit,
         budget_duration: values.budget_duration,
         allowed_models: values.allowed_models,
+        ...(canEditAsProxyAdmin && values.allowed_ai_tools !== undefined
+          ? { allowed_ai_tools: values.allowed_ai_tools }
+          : {}),
         temp_budget_increase: values.temp_budget_increase,
         temp_budget_expiry: values.temp_budget_expiry,
         model_max_budget: modelMaxBudgetUpdate(values.model_max_budget ?? {}, selectedEditMember?.model_max_budget),
@@ -1225,6 +1233,9 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         team_id: teamId,
         team_alias: values.team_alias,
         ...(form.getFieldState("models").isDirty ? { models: normalizeTeamModelSelection(values.models) } : {}),
+        ...(canEditAsProxyAdmin && form.getFieldState("allowed_ai_tools").isDirty
+          ? { allowed_ai_tools: form.getValues("allowed_ai_tools") ?? [] }
+          : {}),
         tpm_limit: numberOrNull(values.tpm_limit),
         rpm_limit: numberOrNull(values.rpm_limit),
         tpd_limit: numberOrNull(values.tpd_limit),
@@ -2094,6 +2105,19 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   <FormField control={form.control} name="team_alias" label={t("teams.teamInfo.editForm.teamName")}>
                     {({ ref, value, ...field }) => <UIInput {...field} ref={ref} value={value ?? ""} />}
                   </FormField>
+                  {canEditAsProxyAdmin && (
+                    <FormField control={form.control} name="allowed_ai_tools" label={t("shared.allowedAiTools")}>
+                      {({ id, value, onChange }) => (
+                        <MultiSelect
+                          id={id}
+                          options={AI_TOOL_OPTIONS}
+                          value={value}
+                          onValueChange={onChange}
+                          placeholder={t("shared.allAiTools")}
+                        />
+                      )}
+                    </FormField>
+                  )}
 
                   <FormField
                     control={form.control}
@@ -3141,6 +3165,17 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               min: 0,
               placeholder: t("teams.teamInfo.editMember.rpmLimitPlaceholder"),
             },
+            ...(canEditAsProxyAdmin
+              ? [
+                  {
+                    name: "allowed_ai_tools",
+                    label: t("shared.allowedAiTools"),
+                    type: "multi-select" as const,
+                    options: AI_TOOL_OPTIONS,
+                    placeholder: t("shared.allAiTools"),
+                  },
+                ]
+              : []),
             {
               name: "allowed_models",
               label: (

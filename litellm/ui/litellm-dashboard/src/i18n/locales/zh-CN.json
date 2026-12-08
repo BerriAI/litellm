@@ -9375,6 +9375,8 @@
     }
   },
   "shared": {
+    "allowedAiTools": "允许使用的 AI 工具",
+    "allAiTools": "所有 AI 工具",
     "fieldInformation": "{{label}}信息",
     "resourceActivity": {
       "title": "活动",
