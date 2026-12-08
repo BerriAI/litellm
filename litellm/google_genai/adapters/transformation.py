@@ -489,13 +489,15 @@ class _PendingToolCalls:
         fallback_id: Final = (
             client_id if self._default_id_by_call.get(client_id, default_id) == default_id else default_id
         )
+        portable_id: Final = portable_tool_call_id(fallback_id)
         return self._pop(default_id, None) or (
-            fallback_id if portable_tool_call_id(fallback_id) == fallback_id else None
+            portable_id if portable_id == fallback_id or portable_id not in self._default_id_by_call else None
         )
 
 
 def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageValues]:
     used_ids: Final = set[str]()
+    orphan_ids: Final = set[str]()
     suffix_counters: Final = defaultdict[str, Iterator[int]](lambda: count(2))
     pending: Final = _PendingToolCalls()
 
@@ -509,6 +511,18 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
         )
         used_ids.add(unique_id)
         return f"{unique_id}{separator}{thought_signature}"
+
+    def orphan_result_id(base_id: str) -> str:
+        call_id, separator, thought_signature = base_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+        bounded_id: Final = cap_tool_call_id_length(call_id)
+        orphan_id: Final = next(
+            portable_id
+            for n in count(2)
+            if (portable_id := portable_tool_call_id(suffixed_tool_call_id(bounded_id, str(n)))) not in used_ids
+            and portable_id not in orphan_ids
+        )
+        orphan_ids.add(orphan_id)
+        return f"{orphan_id}{separator}{thought_signature}"
 
     def register_call(call: ChatCompletionAssistantToolCall) -> ChatCompletionAssistantToolCall:
         name: Final = call["function"].get("name")
@@ -538,7 +552,7 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
             role="tool",
             tool_call_id=id_match
             or pending.match_name(response)
-            or next_unique_id(_client_id(response.get("id")) or _default_tool_call_id(response.get("name"))),
+            or orphan_result_id(_client_id(response.get("id")) or _default_tool_call_id(response.get("name"))),
             content=message["content"],
         )
 
