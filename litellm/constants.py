@@ -223,6 +223,10 @@ DEFAULT_IMAGE_HEIGHT: Final = get_env_int("DEFAULT_IMAGE_HEIGHT", 300)
 # Maps to OpenAI's 50 MB payload limit - requests with images exceeding this size will be rejected
 # Set MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0 to disable image URL handling entirely
 MAX_IMAGE_URL_DOWNLOAD_SIZE_MB: Final = get_env_float("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 50.0)
+# The longest `data:...;base64` header (before the comma) and the most media type parameters a provider data URI
+# may carry: the token counter, the rate limiter and log trimming only read data URIs within these bounds.
+MAX_DATA_URI_HEADER_CHARS: Final = 128
+MAX_DATA_URI_PARAMETERS: Final = 16
 MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB: Final = get_env_float("MAX_DECOMPRESSED_REQUEST_BODY_SIZE_MB", 50.0)
 MAX_REQUEST_BODY_DECOMPRESSION_RATIO: Final = get_env_int("MAX_REQUEST_BODY_DECOMPRESSION_RATIO", 200)
 BODY_READ_AHEAD_NS: Final = "litellm_body_read_ahead_ns"

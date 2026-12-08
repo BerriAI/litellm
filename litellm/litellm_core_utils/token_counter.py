@@ -34,6 +34,7 @@ from litellm.constants import (
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
     DEFAULT_MAX_RECURSE_DEPTH,
+    MAX_DATA_URI_HEADER_CHARS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
     MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES,
@@ -355,7 +356,12 @@ def _auto_image_dimensions(data: str) -> tuple[int, int] | None:
     if max_bytes <= 0 or len(data) > max_encoded_length + 128:
         return None
     header, separator, encoded = data.partition(",")
-    if not separator or len(header) > 128 or not header.endswith(";base64") or len(encoded) > max_encoded_length:
+    if (
+        not separator
+        or len(header) > MAX_DATA_URI_HEADER_CHARS
+        or not header.endswith(";base64")
+        or len(encoded) > max_encoded_length
+    ):
         return None
     try:
         image_data: Final = base64.b64decode(encoded, validate=True)

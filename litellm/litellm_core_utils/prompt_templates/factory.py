@@ -89,7 +89,7 @@ from .common_utils import (
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
 )
-from .image_handling import convert_url_to_base64, is_pdf_media_type, parse_data_uri
+from .image_handling import convert_url_to_base64, is_pdf_media_type, parse_data_uri, parse_data_uri_leniently
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
 
 
@@ -1939,7 +1939,7 @@ def convert_to_gemini_tool_call_result(
             # Detect data-URL images (e.g. from Anthropic tool_result with a single image block
             # that was serialised as a plain string by translate_anthropic_messages_to_openai)
             # and promote them to inline_data so Gemini receives actual image bytes.
-            data_uri: Final = parse_data_uri(content_str)
+            data_uri: Final = parse_data_uri_leniently(content_str)
             if data_uri is not None and data_uri.is_base64 and data_uri.media_type.startswith("image/"):
                 media_parts.append({"inline_data": BlobType(data=data_uri.data, mime_type=data_uri.media_type)})
                 content_str = ""

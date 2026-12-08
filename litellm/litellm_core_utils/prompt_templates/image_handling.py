@@ -4,6 +4,7 @@ Helper functions to handle images passed in messages
 
 import asyncio
 import base64
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,12 @@ from httpx import USE_CLIENT_DEFAULT, Response
 import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, NON_LLM_CONNECTION_TIMEOUT
+from litellm.constants import (
+    MAX_DATA_URI_HEADER_CHARS,
+    MAX_DATA_URI_PARAMETERS,
+    MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
+    NON_LLM_CONNECTION_TIMEOUT,
+)
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     infer_content_type_from_url_and_content,
 )
@@ -283,42 +289,43 @@ def parse_data_uri(url: str) -> DataUri | None:
     """Split a `data:` URI into its bare media type, its other parameters (e.g. `charset=utf-8`) and payload.
 
     Surrounding C0 controls and spaces are ignored, as the WHATWG URL parser does, and so are spaces around a
-    parameter, as in a fetched `application/pdf; qs=0.001` Content-Type. The `data:` scheme and the `;base64`
-    marker must be lowercase, the marker must close the header and the media type must hold no whitespace, the
-    only spelling the rate limiter, the token counter and log trimming also recognize."""
+    parameter, as in a fetched `application/pdf; qs=0.001` Content-Type. Everything else must be the spelling the
+    rate limiter, the token counter and log trimming also read: a lowercase `data:` scheme, a lowercase `;base64`
+    marker closing the header, a media type with no whitespace, no empty parameter, and a header within
+    MAX_DATA_URI_HEADER_CHARS characters and MAX_DATA_URI_PARAMETERS parameters."""
     trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
-    if not trimmed.startswith("data:"):
+    comma: Final = trimmed.find(",", 0, MAX_DATA_URI_HEADER_CHARS + 1) if trimmed.startswith("data:") else -1
+    if comma < 0:
         return None
-    header, comma, data = trimmed[5:].partition(",")
-    if not comma or any(character.isspace() for character in header.partition(";")[0]):
-        return None
+    header: Final = trimmed[5:comma].replace("\\/", "/")
     is_base64: Final = header.endswith(";base64")
-    media_type, *parameters = _header_segments(header.removesuffix(";base64") if is_base64 else header)
-    return _data_uri(media_type, parameters, data, is_base64=is_base64)
+    media_type, *parameters = header.removesuffix(";base64" if is_base64 else "").split(";")
+    stripped_parameters: Final = tuple(parameter.strip() for parameter in parameters)
+    if any(character.isspace() for character in media_type) or not all(stripped_parameters):
+        return None
+    if len(stripped_parameters) > MAX_DATA_URI_PARAMETERS:
+        return None
+    return DataUri(media_type.lower(), trimmed[comma + 1 :], is_base64, stripped_parameters)
+
+
+_LENIENT_BASE64_MARKER: Final = re.compile(r"(?:^|;)\s*base64\s*(?:;|$)", re.IGNORECASE)
 
 
 def parse_data_uri_leniently(url: str) -> DataUri | None:
-    """Read a `data:` URI in any spelling a client or an upstream API might accept: any case, spaces around parts.
+    """Read the media type and payload of a `data:` URI in any spelling a client or an upstream API might accept.
 
-    Guardrails scan attachments with this, so no spelling that reaches a provider slips past them."""
+    Any case, any spacing, any number of parameters and a `base64` marker anywhere in the header. Guardrails scan
+    attachments with this, so no spelling that reaches a provider slips past them. Parameters are not read."""
     trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
     if not has_data_scheme(trimmed):
         return None
     header, comma, data = trimmed[5:].partition(",")
     if not comma:
         return None
-    media_type, *segments = _header_segments(header)
-    is_base64: Final = [segment.lower() for segment in segments[-1:]] == ["base64"]
-    return _data_uri(media_type, segments[:-1] if is_base64 else segments, data, is_base64=is_base64)
-
-
-def _header_segments(header: str) -> tuple[str, ...]:
-    return tuple(segment.strip() for segment in header.replace("\\/", "/").split(";"))
-
-
-def _data_uri(media_type: str, parameters: Sequence[str], data: str, *, is_base64: bool) -> DataUri:
     return DataUri(
-        media_type=media_type.lower(), data=data, is_base64=is_base64, parameters=tuple(filter(None, parameters))
+        header.partition(";")[0].replace("\\/", "/").strip().lower(),
+        data,
+        _LENIENT_BASE64_MARKER.search(header) is not None,
     )
 
 

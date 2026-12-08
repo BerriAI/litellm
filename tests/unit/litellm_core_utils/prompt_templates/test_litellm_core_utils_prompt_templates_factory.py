@@ -11408,3 +11408,19 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     )
 
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+@pytest.mark.parametrize(
+    "prefix", ["DATA:image/png;base64,", "Data:Image/PNG;base64,", " data:image/png;charset=utf-8;base64,"]
+)
+def test_gemini_tool_result_promotes_a_data_uri_image_in_any_spelling(prefix: str) -> None:
+    def converted(content: str) -> object:
+        message: Final = cast(  # cast-ok: a tool message whose content is one data URI string
+            ChatCompletionToolMessage, {"role": "tool", "name": "screenshot", "content": content}
+        )
+        return convert_to_gemini_tool_call_result(message, None, custom_llm_provider="vertex_ai")
+
+    plain: Final = converted("data:image/png;base64,iVBORw0KGgo=")
+
+    assert "'inline_data': {'data': 'iVBORw0KGgo=', 'mime_type': 'image/png'}" in str(plain)
+    assert converted(prefix + "iVBORw0KGgo=") == plain

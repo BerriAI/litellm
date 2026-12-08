@@ -3,7 +3,9 @@ import base64
 import copy
 import threading
 import time
+import tracemalloc
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Final
@@ -254,6 +256,10 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
         ("DATA:image/png;base64,iVBORw0KGgo=", None),
         ("data:image/png; base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", False, ("base64",))),
         ("data: image/png;base64,iVBORw0KGgo=", None),
+        ("data:image /png;base64,iVBORw0KGgo=", None),
+        ("data:image/png;;base64,iVBORw0KGgo=", None),
+        ("data:image/png;" + "p=q;" * 17 + "base64,iVBORw0KGgo=", None),
+        ("data:image/png;name=" + "a" * 120 + ";base64,iVBORw0KGgo=", None),
         ("data:image/png ;base64,iVBORw0KGgo=", None),
         (
             "data:application/pdf; qs=0.001;base64,JVBERi0=",
@@ -274,7 +280,9 @@ def test_parse_data_uri(url: str, expected: DataUri | None):
     "url, expected",
     [
         ("DATA:Image/PNG;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
-        ("\x01 data: image/png ; charset=utf-8 ; base64 ,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True, ("charset=utf-8",))),
+        ("\x01 data: image/png ; charset=utf-8 ; base64 ,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:image/jpeg;base64;x=y,/9j/", DataUri("image/jpeg", "/9j/", True)),
+        ("data:image/png" + ";" * 10_000 + ";base64,AAAA", DataUri("image/png", "AAAA", True)),
         ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
         ("https://example.com/a.png", None),
     ],
@@ -1047,3 +1055,16 @@ async def test_format_pdf_links_leaves_messages_without_pdf_links_alone(probe_se
 
     assert await _format_pdf_links(mode, messages) == tuple(messages)
     assert probe_server.seen == []
+
+
+@pytest.mark.parametrize("read", [parse_data_uri, parse_data_uri_leniently])
+def test_a_huge_data_uri_header_is_read_without_copying_it_many_times(read: Callable[[str], DataUri | None]):
+    url: Final = "data:image/png" + ";" * 1_000_000 + ";base64,AAAA"
+    tracemalloc.start()
+    try:
+        read(url)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 4 * len(url)

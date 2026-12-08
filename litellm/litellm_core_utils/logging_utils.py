@@ -13,6 +13,7 @@ from litellm.constants import (
     BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS,
     BASE64_TRUNCATION_OFFLOAD_THRESHOLD_STRINGS,
     MAX_BASE64_LENGTH_FOR_LOGGING,
+    MAX_DATA_URI_PARAMETERS,
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, get_litellm_metadata_from_kwargs
@@ -47,7 +48,9 @@ Helper utils used for logging callbacks
 
 # Regex matching data-URI base64 content: "data:<mime>;base64,<payload>"
 # Captures: group(1)=mime_type, group(2)=base64_payload
-_DATA_URI_RE: Final = re.compile(r"data:([^;,\s]{1,255}(?:;[^;,]{1,255}){0,16}?);base64,([A-Za-z0-9+/=]+)")
+_DATA_URI_RE: Final = re.compile(
+    rf"data:([^;,\s]{{1,255}}(?:;[^;,]{{1,255}}){{0,{MAX_DATA_URI_PARAMETERS}}}?);base64,([A-Za-z0-9+/=]+)"
+)
 _DATA_URI_PREFIX: Final = "data:"
 _DATA_URI_BASE64_MARKER: Final = ";base64,"
 
