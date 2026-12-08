@@ -2,6 +2,7 @@
 Unit Tests for the max parallel request limiter v1 for the proxy
 """
 
+import asyncio
 import contextlib
 import itertools
 from collections.abc import Callable, Iterator, Mapping
@@ -83,6 +84,55 @@ async def test_native_websocket_keeps_global_slot_after_cache_expiry() -> None:
     finally:
         legacy_websocket_slot_id.reset(token_after_close)
         await handler.async_release_admitted_max_parallel_requests(identity)
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_keeps_its_key_slot_across_minute_rollover() -> None:
+    clock: Final = {"now": LAST_MICROSECOND_OF_JANUARY}
+    cache: Final = DualCache()
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=lambda: clock["now"])
+    identity: Final = UserAPIKeyAuth(api_key="test-soniox-key", max_parallel_requests=2)
+    token: Final = legacy_websocket_slot_id.set("first-socket")
+    try:
+        await handler.async_pre_call_hook(identity, cache, {}, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token)
+
+    clock["now"] = FIRST_MICROSECOND_OF_FEBRUARY
+    await asyncio.create_task(handler.async_pre_call_hook(identity, cache, {}, "completion"))
+    with pytest.raises(ProxyRateLimitError):
+        await handler.async_pre_call_hook(identity, cache, {}, "completion")
+
+    await handler.async_release_admitted_max_parallel_requests(identity)
+    old_bucket: Final = await cache.async_get_cache(f"{identity.api_key}::{LAST_MINUTE_OF_JANUARY}::request_count")
+    current_bucket: Final = await cache.async_get_cache(f"{identity.api_key}::{FIRST_MINUTE_OF_FEBRUARY}::request_count")
+    assert old_bucket == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
+    assert current_bucket == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_rejected_at_team_limit_acquires_no_key_slot() -> None:
+    cache: Final = DualCache()
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=_frozen_clock)
+    identity: Final = UserAPIKeyAuth(
+        api_key="test-soniox-key", max_parallel_requests=1, team_id="test-team", team_rpm_limit=0
+    )
+    data: Final = {"metadata": {"global_max_parallel_requests": 1}}
+    token: Final = legacy_websocket_slot_id.set("refused-socket")
+    try:
+        with pytest.raises(ProxyRateLimitError, match="Hit limit for team"):
+            await handler.async_pre_call_hook(identity, cache, data, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token)
+
+    assert await cache.async_get_cache(f"{identity.api_key}::{LAST_MINUTE_OF_JANUARY}::request_count") is None
+    allowed: Final = identity.model_copy(update={"team_rpm_limit": 1})
+    token_after_refusal: Final = legacy_websocket_slot_id.set("next-socket")
+    try:
+        await handler.async_pre_call_hook(allowed, cache, data, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token_after_refusal)
+        await handler.async_release_admitted_max_parallel_requests(allowed)
 
 
 @pytest.mark.parametrize(

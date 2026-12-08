@@ -359,11 +359,12 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 name=MODEL,
                 model=MODEL,
                 api_base=provider_env["SONIOX_REALTIME_API_BASE"],
-                api_key="os.environ/SONIOX_API_KEY",
+                api_key="oidc/env/SONIOX_API_KEY",
             )
             for overrides in (
                 {"api_base": f"ws://127.0.0.1:{port}/regional-transcription"},
                 {"api_key": "<deployment credential>"},
+                {"api_key": "oidc/env/MISSING_SONIOX_CREDENTIAL"},
             ):
                 conflicting_id = uuid4().hex
                 proxy.post(

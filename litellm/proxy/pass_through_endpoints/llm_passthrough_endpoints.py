@@ -224,7 +224,12 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
     normalize_litellm_params,
 )
-from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
+from litellm.secret_managers.main import (
+    get_secret_str,
+    normalize_nonempty_secret_str,
+    resolve_local_oidc_reference,
+    str_to_bool,
+)
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
@@ -4617,8 +4622,12 @@ def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target:
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:
-        key: Final = get_secret_str(configured_key) if configured_key.startswith("os.environ/") else configured_key
-        if key is None or not hmac.compare_digest(key.encode(), api_key.encode()):
+        key: Final = (
+            get_secret_str(configured_key)
+            if configured_key.startswith("os.environ/")
+            else resolve_local_oidc_reference(configured_key)
+        )
+        if not isinstance(key, str) or not hmac.compare_digest(key.encode(), api_key.encode()):
             return False
     configured_base: Final = params.get("api_base")
     if configured_base is None:

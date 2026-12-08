@@ -113,7 +113,7 @@ def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
 
 
 def _request_count_for_an_uncounted_minute(kwargs: Mapping[str, object]) -> int:
-    return 0 if _released_by_its_request(kwargs) else 1
+    return 0 if _released_by_its_request(kwargs) or _is_websocket_passthrough_row(kwargs) else 1
 
 
 _RateLimitScopeType: TypeAlias = Literal["key", "model_per_key", "user", "customer", "team"]
@@ -144,9 +144,13 @@ def _limit_reached(current: Mapping[str, int] | None, counter: _Counter, limit: 
     return limit == 0 if current is None else int(current[counter]) >= limit
 
 
-def _reached_limit(scope: _RateLimitScope) -> RateLimitType | None:
+def _reached_limit(scope: _RateLimitScope, carried_websockets: int) -> RateLimitType | None:
     dimensions: Final[tuple[tuple[RateLimitType, _Counter, int], ...]] = (
-        (RateLimitType.CONCURRENT_REQUESTS, "current_requests", scope.max_parallel_requests),
+        (
+            RateLimitType.CONCURRENT_REQUESTS,
+            "current_requests",
+            max(0, scope.max_parallel_requests - carried_websockets),
+        ),
         (RateLimitType.TOKENS, "current_tpm", scope.tpm_limit),
         (RateLimitType.REQUESTS, "current_rpm", scope.rpm_limit),
     )
@@ -201,6 +205,7 @@ class _LegacyParallelAdmission:
     write: asyncio.Task[None]
     has_global_slot: bool
     websocket_slot: str | None
+    websocket_key_counter: str | None
 
 
 _admission_write: Final[ContextVar[_LegacyParallelAdmission | None]] = ContextVar(
@@ -216,6 +221,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         self._clock: Final = clock
         # Native sockets can outlive the legacy cache's TTL.
         self._global_websocket_slots: Final[set[str]] = set()  # mutable-ok: tracks sockets until they close
+        self._key_websocket_slots: Final[
+            dict[str, dict[str, str]]
+        ] = {}  # mutable-ok: tracks each socket's opening bucket
 
     def print_verbose(self, print_statement: object) -> None:
         try:
@@ -239,6 +247,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         request_count_api_key: str,
         rate_limit_type: _RateLimitScopeType,
         values_to_update_in_cache: list[tuple[str, object]],
+        *,
+        native_websocket: bool = False,
     ) -> dict:
         verbose_proxy_logger.info("Current Usage of %s in this minute: %s", rate_limit_type, current)
         scope: Final = _RateLimitScope(
@@ -249,26 +259,34 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             tpm_limit=tpm_limit,
             rpm_limit=rpm_limit,
         )
-        reached: Final = _reached_limit(scope)
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        carried_websockets: Final = (
+            sum(counter != request_count_api_key for counter in self._key_websocket_slots.get(api_key, {}).values())
+            if rate_limit_type == "key" and api_key is not None
+            else 0
+        )
+        reached: Final = _reached_limit(scope, carried_websockets)
         if reached is not None:
             self._raise_limit_reached(scope, reached, data.get("model") if data else None)
+        request_slots: Final = int(not native_websocket or rate_limit_type == "key")
         new_val: Final = (
-            {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+            {"current_requests": request_slots, "current_tpm": 0, "current_rpm": 1}
             if current is None
             else {
-                "current_requests": current["current_requests"] + 1,
+                "current_requests": current["current_requests"] + request_slots,
                 "current_tpm": current["current_tpm"],
                 "current_rpm": current["current_rpm"] + 1,
             }
         )
         values_to_update_in_cache.append((request_count_api_key, new_val))
-        await self.internal_usage_cache.async_batch_set_cache(
-            cache_list=values_to_update_in_cache,
-            ttl=60,
-            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-            local_only=True,
-        )
+        if not native_websocket:
+            await self._publish_local_admission(values_to_update_in_cache, user_api_key_dict)
         return new_val
+
+    async def _publish_local_admission(self, values: list[tuple[str, object]], auth: UserAPIKeyAuth) -> None:
+        await self.internal_usage_cache.async_batch_set_cache(
+            cache_list=values, ttl=60, litellm_parent_otel_span=auth.parent_otel_span, local_only=True
+        )
 
     def _raise_limit_reached(
         self, scope: _RateLimitScope, reached: RateLimitType, requested_model: str | None
@@ -490,7 +508,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         if data is None:
             data = {}
         global_max_parallel_requests: Final = data.get("metadata", {}).get("global_max_parallel_requests", None)
-        websocket_slot: Final = legacy_websocket_slot_id.get() if global_max_parallel_requests is not None else None
+        websocket_slot: Final = legacy_websocket_slot_id.get()
 
         values_to_update_in_cache: list[
             tuple[str, object]
@@ -521,12 +539,24 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             else:
                 self._global_websocket_slots.add(websocket_slot)
         try:
-            _model: Final = data.get("model", None)
+            model_value: Final = (as_str_mapping(data) or {}).get("model")  # pyright: ignore[reportUnknownArgumentType]  # legacy hook data is untyped
+            _model: Final = model_value if isinstance(model_value, str) else None
             model_limits: Final = _key_model_limits(user_api_key_dict, _model)
-            for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
+            scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
+            for scope in scopes:
                 await self._admit_scope(
-                    user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
+                    user_api_key_dict,
+                    cache,
+                    data,
+                    call_type,
+                    scope,
+                    model_limits,
+                    values_to_update_in_cache,
+                    native_websocket=websocket_slot is not None,
                 )
+            websocket_key_counter: Final = await self._admit_native_websocket_key(
+                user_api_key_dict, websocket_slot, scopes, values_to_update_in_cache
+            )
             _admission_write.set(
                 _LegacyParallelAdmission(
                     write=asyncio.create_task(
@@ -538,6 +568,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     ),
                     has_global_slot=global_max_parallel_requests is not None and websocket_slot is None,
                     websocket_slot=websocket_slot,
+                    websocket_key_counter=websocket_key_counter,
                 )
             )
         except BaseException:  # noqa: BLE001 - return the global slot on any incomplete admission, including cancellation
@@ -546,6 +577,22 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             elif global_max_parallel_requests is not None:
                 await self._change_global_slots(-1, user_api_key_dict.parent_otel_span)
             raise
+
+    async def _admit_native_websocket_key(
+        self,
+        auth: UserAPIKeyAuth,
+        slot: str | None,
+        scopes: tuple[_RateLimitScope, ...],
+        values: list[tuple[str, object]],
+    ) -> str | None:
+        if slot is None:
+            return None
+        await self._publish_local_admission(values, auth)
+        key_counter: Final = next((scope.counter_key for scope in scopes if scope.rate_limit_type == "key"), None)
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(auth)
+        if key_counter is not None and api_key is not None:
+            self._key_websocket_slots.setdefault(api_key, {})[slot] = key_counter
+        return key_counter
 
     async def _change_global_slots(self, difference: int, span: "Span | None") -> None:
         await self.internal_usage_cache.async_increment_cache(
@@ -564,6 +611,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         scope: _RateLimitScope,
         model_limits: _KeyModelLimits | None,
         values_to_update_in_cache: list[tuple[str, object]],
+        *,
+        native_websocket: bool,
     ) -> None:
         counted: Final = await self.check_key_in_limits(
             user_api_key_dict=user_api_key_dict,
@@ -577,6 +626,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             rpm_limit=scope.rpm_limit,
             rate_limit_type=scope.rate_limit_type,
             values_to_update_in_cache=values_to_update_in_cache,
+            native_websocket=native_websocket,
         )
         if scope.rate_limit_type != "model_per_key" or model_limits is None:
             return
@@ -633,9 +683,35 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         try:
             await admission.write
         finally:
-            if admission.websocket_slot is not None:
+            if admission.websocket_slot is None:
+                await self._release_websocket_parallel_slot(user_api_key_dict, admission.has_global_slot)
+            else:
                 self._global_websocket_slots.discard(admission.websocket_slot)
-            await self._release_websocket_parallel_slot(user_api_key_dict, admission.has_global_slot)
+                await self._release_native_websocket_key(user_api_key_dict, admission)
+
+    @with_service_target(RATE_LIMITS_TARGET)
+    async def _release_native_websocket_key(self, auth: UserAPIKeyAuth, admission: _LegacyParallelAdmission) -> None:
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(auth)
+        counter: Final = admission.websocket_key_counter
+        slot: Final = admission.websocket_slot
+        if api_key is None or counter is None or slot is None:
+            return
+        slots: Final = self._key_websocket_slots[api_key]
+        del slots[slot]
+        if not slots:
+            del self._key_websocket_slots[api_key]
+        cached: Final[object] = await self.internal_usage_cache.async_get_cache(
+            key=counter, litellm_parent_otel_span=auth.parent_otel_span
+        )
+        current: Final = as_str_mapping(cached)
+        requests: Final = None if current is None else current.get("current_requests")
+        if current is not None and isinstance(requests, int) and requests > 0:
+            await self.internal_usage_cache.async_set_cache(
+                counter,
+                {**current, "current_requests": requests - 1},
+                ttl=60,
+                litellm_parent_otel_span=auth.parent_otel_span,
+            )
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
