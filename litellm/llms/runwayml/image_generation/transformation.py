@@ -17,7 +17,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
@@ -227,10 +226,10 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
     @staticmethod
     def _raise_for_poll_status(response: httpx.Response) -> None:
         if not response.is_success:
-            raise BaseLLMException(
-                status_code=response.status_code,
-                message=response.text,
-                headers=response.headers,
+            raise httpx.HTTPStatusError(
+                f"RunwayML task status request failed with status code {response.status_code}",
+                request=response.request,
+                response=response,
             )
 
     def _poll_task_sync(
@@ -255,9 +254,9 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         Returns:
             Final response with completed task
         """
-        from litellm.llms.custom_httpx.http_handler import get_httpx_client
+        from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_httpx_client
 
-        client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
+        client: Final = get_httpx_client(params={"ssl_verify": ssl_verify, "timeout": default_cached_client_timeout()})
         start_time: Final = time.time()
 
         verbose_logger.debug("Polling RunwayML task: %s", task_url)
@@ -300,10 +299,11 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             Final response with completed task
         """
         import litellm
-        from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+        from litellm.llms.custom_httpx.http_handler import default_cached_client_timeout, get_async_httpx_client
 
         client: Final = get_async_httpx_client(
-            llm_provider=litellm.LlmProviders.RUNWAYML, params={"ssl_verify": ssl_verify}
+            llm_provider=litellm.LlmProviders.RUNWAYML,
+            params={"ssl_verify": ssl_verify, "timeout": default_cached_client_timeout()},
         )
         start_time: Final = time.time()
 
