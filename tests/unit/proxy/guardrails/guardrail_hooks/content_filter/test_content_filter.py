@@ -368,7 +368,7 @@ class TestContentFilterGuardrail:
             guardrail_name="test-block-before-later-patterns",
             patterns=[
                 ContentFilterPattern(pattern_type="prebuilt", pattern_name="us_ssn", action=ContentFilterAction.BLOCK),
-                ContentFilterPattern(pattern_type="regex", pattern=r"(a+)+$", action=ContentFilterAction.BLOCK),
+                ContentFilterPattern(pattern_type="regex", pattern=r"(a+)+$", action=ContentFilterAction.MASK),
             ],
         )
         started: Final = time.perf_counter()
