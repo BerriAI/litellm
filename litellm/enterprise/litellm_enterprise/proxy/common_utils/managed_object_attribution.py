@@ -147,12 +147,16 @@ _CONTEXT_TIME: Final = TypeAdapter(datetime)
 
 
 def creator_billing_context(auth: UserAPIKeyAuth) -> Mapping[str, object] | None:
-    credential_context: Final = {"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}
+    request_started_at: Final = auth.customer_hierarchy_started_at
+    creator_context: Final[Mapping[str, object]] = {
+        **({"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}),
+        **({"team_auth_started_at": request_started_at.isoformat()} if auth.team_id and request_started_at else {}),
+    }
     if auth.customer_hierarchy is None:
-        return credential_context or None
-    started_at: Final = auth.customer_hierarchy_started_at or datetime.now(timezone.utc)
+        return creator_context or None
+    started_at: Final = request_started_at or datetime.now(timezone.utc)
     return {
-        **credential_context,
+        **creator_context,
         "hierarchy": auth.customer_hierarchy.model_dump(mode="json"),
         "started_at": started_at.isoformat(),
     }
@@ -165,6 +169,11 @@ def _billing_context(job: ManagedObjectRow) -> Mapping[str, object]:
 
 def creator_used_oauth2_introspection(job: ManagedObjectRow) -> bool:
     return _billing_context(job).get("via_oauth2_introspection") is True
+
+
+def creator_team_auth_started_at(job: ManagedObjectRow) -> datetime | None:
+    value: Final = _billing_context(job).get("team_auth_started_at")
+    return _CONTEXT_TIME.validate_python(value) if value is not None else None
 
 
 def creator_billing_started_at(job: ManagedObjectRow) -> datetime | None:
