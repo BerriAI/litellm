@@ -7440,6 +7440,7 @@ def build_custom_logger_compatible_class(
                 return callback
         meteroid_logger: Final = MeteroidLogger()
         _in_memory_loggers.append(meteroid_logger)
+        meteroid_logger.install_access_check()
         return meteroid_logger
     elif logging_integration == "deepeval":
         for callback in _in_memory_loggers:

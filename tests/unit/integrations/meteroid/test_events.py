@@ -5,7 +5,6 @@ import pytest
 from litellm.integrations.meteroid.events import (
     CustomerIdentities,
     LoggedCall,
-    LoggedMetadata,
     customer_of,
     decimal_text,
     events_for,
@@ -208,23 +207,21 @@ def test_an_sdk_call_names_its_customer_by_the_request_s_user():
 
 
 @pytest.mark.parametrize(
-    ("logged", "auth", "body_user", "expected"),
+    ("auth", "body_user", "expected"),
     [
-        ({"user_api_key_customer_org_alias": "from-metadata"}, UserAPIKeyAuth(), "bob", "from-metadata"),
-        ({}, UserAPIKeyAuth(end_user_id="eu-1"), "bob", "eu-1"),
-        ({}, UserAPIKeyAuth(), "bob", "bob"),
-        ({"user_api_key_team_alias": "team-a"}, UserAPIKeyAuth(), None, "team-a"),
+        (UserAPIKeyAuth(end_user_id="eu-1"), "bob", "eu-1"),
+        (UserAPIKeyAuth(), "bob", "bob"),
+        (UserAPIKeyAuth(team_alias="team-a"), None, "team-a"),
         (
-            {},
             UserAPIKeyAuth(customer_hierarchy=CustomerHierarchyAuth(customer_org_alias="from-key", scopes=())),
             "bob",
             "from-key",
         ),
-        ({}, UserAPIKeyAuth(), None, None),
+        (UserAPIKeyAuth(), None, None),
     ],
 )
 def test_the_gate_names_the_customer_the_call_s_events_will(
-    logged: dict, auth: UserAPIKeyAuth, body_user: str | None, expected: str | None
+    auth: UserAPIKeyAuth, body_user: str | None, expected: str | None
 ):
     sources = ("customer_org_alias", "end_user", "team_alias")
     hierarchy = auth.customer_hierarchy
@@ -233,11 +230,18 @@ def test_the_gate_names_the_customer_the_call_s_events_will(
             "end_user": auth.end_user_id or body_user,
             "metadata": {
                 "user_api_key_customer_org_alias": hierarchy.customer_org_alias if hierarchy else None,
-                **logged,
+                "user_api_key_team_alias": auth.team_alias,
             },
         }
     )
 
-    before = customer_of(identities_before_call(auth, LoggedMetadata.model_validate(logged), body_user), sources)
+    before = customer_of(identities_before_call(auth, body_user), sources)
 
     assert before == customer_of(identities_of_call(logged_after), sources) == expected
+
+
+def test_a_malformed_requester_metadata_still_bills_the_call():
+    events = events_for(_call(requester_metadata="not a mapping"), "call-1", SETTINGS)
+
+    assert [event["properties"]["token_class"] for event in events] == ["input", "output", "cache_read", "reasoning"]
+    assert all("payer" not in event["properties"] for event in events)

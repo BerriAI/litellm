@@ -358,6 +358,56 @@ def test_a_synchronous_sdk_call_is_billed_to_the_user_it_names_when_end_user_is_
     assert {event["customer"] for batch in meteroid.batches for event in batch["events"]} == {"acme"}
 
 
+def test_a_no_log_call_is_still_billed():
+    meteroid = Meteroid()
+    logger = _logger(meteroid, batch_size=2, flush_interval=3600, customer_from=("end_user",))
+
+    litellm.completion(
+        model="openai/test-model",
+        messages=[{"role": "user", "content": "Hello"}],
+        mock_response="Hi",
+        user="acme",
+        callbacks=[logger],
+        **{"no-log": True},
+    )
+    for _ in range(100):
+        if meteroid.batches:
+            break
+        time.sleep(0.05)
+    logger.sync_flusher.drain()
+
+    assert {event["customer"] for batch in meteroid.batches for event in batch["events"]} == {"acme"}
+
+
+def test_with_a_check_set_a_logging_only_registration_also_checks_calls(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    logger = _gated(Wallet())
+
+    logger.install_access_check()
+    logger.install_access_check()
+
+    assert litellm.callbacks == [logger]
+
+
+@pytest.mark.parametrize("listed", [["meteroid"], "the logger"])
+def test_a_callback_already_listed_is_not_listed_twice(monkeypatch: pytest.MonkeyPatch, listed: object):
+    logger = _gated(Wallet())
+    callbacks = [logger] if listed == "the logger" else list(listed)
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+
+    logger.install_access_check()
+
+    assert litellm.callbacks == callbacks
+
+
+def test_without_a_check_nothing_is_listed(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    _logger(Meteroid()).install_access_check()
+
+    assert litellm.callbacks == []
+
+
 def test_a_full_synchronous_batch_goes_out_without_waiting_for_the_flush_interval():
     meteroid = Meteroid()
     sent = threading.Event()
@@ -463,6 +513,21 @@ async def test_a_callers_user_does_not_choose_the_customer_by_default():
     wallet = Wallet()
     logger = _gated(wallet)
     data = {"model": "test-model", "user": "someone-else", "messages": []}
+
+    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_alias="acme"), DualCache(), data, "acompletion")
+
+    assert [request.url.path for request in wallet.requests] == ["/api/v2/customers/acme/wallets/check"]
+
+
+async def test_customer_metadata_in_the_request_body_does_not_choose_the_customer():
+    wallet = Wallet()
+    logger = _gated(wallet)
+    data = {
+        "model": "test-model",
+        "messages": [],
+        "litellm_metadata": {"user_api_key_customer_org_alias": "funded-customer"},
+        "metadata": {"user_api_key_team_alias": "funded-customer"},
+    }
 
     assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_alias="acme"), DualCache(), data, "acompletion")
 

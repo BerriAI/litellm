@@ -5,7 +5,7 @@ import atexit
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import ValidationError
 
@@ -14,7 +14,6 @@ from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.integrations.meteroid.client import MeteroidClient, MeteroidIngestError
 from litellm.integrations.meteroid.events import (
     LoggedCall,
-    LoggedMetadata,
     customer_of,
     events_for,
     identities_before_call,
@@ -115,16 +114,10 @@ def _no_customer(sources: Sequence[CustomerSource]) -> Exception:
     )
 
 
-def _request_metadata(data: Mapping[str, object]) -> LoggedMetadata:
-    try:
-        return LoggedMetadata.model_validate(data.get("litellm_metadata") or data.get("metadata") or {})
-    except ValidationError:
-        verbose_logger.warning("Meteroid: request metadata not understood, the customer comes from the key")
-        return LoggedMetadata()
-
-
 class MeteroidLogger(CustomBatchLogger):
     preserve_events_added_during_flush = True
+    # Usage is billed, not merely logged: a `no-log` request is billed like any other.
+    runs_on_no_log_requests: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -157,6 +150,17 @@ class MeteroidLogger(CustomBatchLogger):
             self._start_periodic_flush_task() if start_periodic_flush else None
         )
         atexit.register(self.flush_at_exit)
+
+    def install_access_check(self) -> None:
+        """The proxy asks only `litellm.callbacks` before a call. Added from the Admin UI, the callback is
+        registered for logging alone, so with a check set it registers itself there too."""
+        import litellm
+
+        if self.settings.access_check is None or any(
+            callback == "meteroid" or isinstance(callback, MeteroidLogger) for callback in litellm.callbacks
+        ):
+            return
+        litellm.logging_callback_manager.add_litellm_callback(self)
 
     @property
     def settings(self) -> MeteroidSettings:
@@ -300,9 +304,7 @@ class MeteroidLogger(CustomBatchLogger):
 
     def _customer_before_call(self, auth: "UserAPIKeyAuth", data: Mapping[str, object]) -> str | None:
         body_user: Final = data.get("user")
-        identities: Final = identities_before_call(
-            auth, _request_metadata(data), body_user if isinstance(body_user, str) else None
-        )
+        identities: Final = identities_before_call(auth, body_user if isinstance(body_user, str) else None)
         return customer_of(identities, self.settings.customer_sources)
 
     async def _access_verdict(

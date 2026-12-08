@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from pydantic import ConfigDict
 
@@ -40,17 +40,14 @@ class _Usage(_Logged):
     cache_creation_input_tokens: int | None = None
 
 
-class _RequesterMetadata(_Logged):
-    payer: object = None
-
-
 class _ModelParameters(_Logged):
     user: object = None
 
 
 class LoggedMetadata(_Logged):
     usage_object: _Usage | None = None
-    requester_metadata: _RequesterMetadata | None = None
+    # The caller writes it: read as it comes, so a malformed one never stops the call being billed.
+    requester_metadata: object = None
     user_api_key_customer_org_alias: str | None = None
     user_api_key_customer_member_id: str | None = None
     user_api_key_end_user_id: str | None = None
@@ -73,7 +70,7 @@ class LoggedCall(_Logged):
     response_cost: float | None = None
     startTime: float | None = None
     endTime: float | None = None
-    end_user: str | None = None
+    end_user: object = None
     model_parameters: _ModelParameters | None = None
     metadata: LoggedMetadata = LoggedMetadata()
 
@@ -89,6 +86,10 @@ class CustomerIdentities:
     key_alias: str | None
 
 
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _request_user(call: LoggedCall) -> str | None:
     """The request's ``user`` field: LiteLLM logs it as ``end_user`` for proxied calls only, not SDK ones."""
     user: Final = call.model_parameters.user if call.model_parameters else None
@@ -100,7 +101,7 @@ def identities_of_call(call: LoggedCall) -> CustomerIdentities:
     return CustomerIdentities(
         customer_org_alias=metadata.user_api_key_customer_org_alias,
         customer_member_id=metadata.user_api_key_customer_member_id,
-        end_user=call.end_user or metadata.user_api_key_end_user_id or _request_user(call),
+        end_user=_text(call.end_user) or metadata.user_api_key_end_user_id or _request_user(call),
         team_id=metadata.user_api_key_team_id,
         team_alias=metadata.user_api_key_team_alias,
         user_id=metadata.user_api_key_user_id,
@@ -108,22 +109,17 @@ def identities_of_call(call: LoggedCall) -> CustomerIdentities:
     )
 
 
-def identities_before_call(
-    auth: "UserAPIKeyAuth", metadata: LoggedMetadata, body_user: str | None
-) -> CustomerIdentities:
-    """What the call's log will carry, from the request metadata the proxy has set, else from the key."""
+def identities_before_call(auth: "UserAPIKeyAuth", body_user: str | None) -> CustomerIdentities:
+    """What the call's log will carry, from the authenticated key alone: a request body can name anyone."""
     hierarchy: Final = auth.customer_hierarchy
-    end_user: Final = metadata.user_api_key_end_user_id or auth.end_user_id
     return CustomerIdentities(
-        customer_org_alias=metadata.user_api_key_customer_org_alias
-        or (hierarchy.customer_org_alias if hierarchy else None),
-        customer_member_id=metadata.user_api_key_customer_member_id
-        or (hierarchy.customer_member_id if hierarchy else None),
-        end_user=end_user or body_user,
-        team_id=metadata.user_api_key_team_id or auth.team_id,
-        team_alias=metadata.user_api_key_team_alias or auth.team_alias,
-        user_id=metadata.user_api_key_user_id or auth.user_id,
-        key_alias=metadata.user_api_key_alias or auth.key_alias,
+        customer_org_alias=hierarchy.customer_org_alias if hierarchy else None,
+        customer_member_id=hierarchy.customer_member_id if hierarchy else None,
+        end_user=auth.end_user_id or body_user,
+        team_id=auth.team_id,
+        team_alias=auth.team_alias,
+        user_id=auth.user_id,
+        key_alias=auth.key_alias,
     )
 
 
@@ -208,7 +204,12 @@ def _properties(
     call: LoggedCall, request_id: str, token_class: TokenClass, tokens: int, first: bool
 ) -> Mapping[str, str]:
     cost: Final = decimal_text(call.response_cost) if first else None
-    payer: Final = call.metadata.requester_metadata.payer if call.metadata.requester_metadata else None
+    requester: Final = call.metadata.requester_metadata
+    payer: Final[object] = (
+        cast("Mapping[str, object]", requester).get("payer")  # cast-ok: a caller's JSON object, read with .get
+        if isinstance(requester, Mapping)
+        else None
+    )
     return MappingProxyType(
         {
             "model": call.model_group or call.model or "",
