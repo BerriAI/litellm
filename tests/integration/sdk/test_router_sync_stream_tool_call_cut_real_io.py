@@ -1,7 +1,7 @@
 import json
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import unquote
@@ -14,7 +14,8 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
 import litellm
-from litellm.types.utils import ModelResponseStream
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.types.utils import ModelResponseStream, StreamingChoices
 
 _PREAMBLE: Final = "Let me check"
 _PARTIAL_ARGUMENTS: Final = '{"city": "Par'
@@ -166,16 +167,43 @@ def _deployment(name: str, provider: _Provider, wire: Wire) -> dict[str, JsonVal
     }
 
 
+def _choices(chunks: Iterable[ModelResponseStream]) -> Iterator[StreamingChoices]:
+    for chunk in chunks:
+        yield from chunk.choices
+
+
 def _has_tool_call(chunks: Iterable[ModelResponseStream]) -> bool:
-    return any(choice.delta.tool_calls for chunk in chunks for choice in chunk.choices)
+    return any(choice.delta.tool_calls for choice in _choices(chunks))
 
 
 def _text(chunks: Iterable[ModelResponseStream]) -> str:
-    return "".join(choice.delta.content or "" for chunk in chunks for choice in chunk.choices)
+    return "".join(choice.delta.content or "" for choice in _choices(chunks))
 
 
 def _posted(wire: Wire) -> tuple[Request, ...]:
     return tuple(request for request in wire.drain() if request.method == "POST")
+
+
+def _caller_events(
+    router: litellm.Router, marker: str, saw_tool_call: threading.Event
+) -> Iterator[ModelResponseStream | litellm.APIConnectionError]:
+    try:
+        response: Final = router.completion(
+            model="primary",
+            messages=[{"role": "user", "content": f"What is the weather in Paris? {marker}"}],
+            tools=[_WEATHER_TOOL],
+            stream=True,
+            max_tokens=64,
+        )
+        assert isinstance(response, CustomStreamWrapper), type(response)
+        for chunk in response:
+            if _has_tool_call((chunk,)):
+                saw_tool_call.set()
+            yield chunk
+    except litellm.APIConnectionError as raised:
+        yield raised
+    finally:
+        saw_tool_call.set()
 
 
 @pytest.mark.parametrize("provider_name", sorted(_PROVIDERS))
@@ -196,36 +224,22 @@ def test_sync_router_stream_cut_after_a_tool_call_keeps_the_error_and_sends_no_f
     def backup(request: Request) -> Reply:
         return Reply(content_type=provider.content_type, chunks=provider.complete(marker))
 
-    seen: Final[list[ModelResponseStream]] = []
-    error: litellm.APIConnectionError | None = None
     with wire_server(primary) as primary_wire, wire_server(backup) as backup_wire:
         router: Final = litellm.Router(
             model_list=[_deployment("primary", provider, primary_wire), _deployment("backup", provider, backup_wire)],
             fallbacks=[{"primary": ["backup"]}],
             num_retries=0,
         )
-        try:
-            for chunk in router.completion(
-                model="primary",
-                messages=[{"role": "user", "content": f"What is the weather in Paris? {marker}"}],
-                tools=[_WEATHER_TOOL],
-                stream=True,
-                max_tokens=64,
-            ):
-                seen.append(chunk)
-                if _has_tool_call(seen):
-                    caller_saw_tool_call.set()
-        except litellm.APIConnectionError as raised:
-            error = raised
-        finally:
-            caller_saw_tool_call.set()
+        events: Final = tuple(_caller_events(router, marker, caller_saw_tool_call))
         primary_requests: Final = _posted(primary_wire)
         backup_requests: Final = _posted(backup_wire)
 
+    seen: Final = tuple(event for event in events if isinstance(event, ModelResponseStream))
+    errors: Final = tuple(event for event in events if isinstance(event, litellm.APIConnectionError))
     assert _text(seen).startswith(_PREAMBLE) and _has_tool_call(seen), seen
     assert backup_requests == (), (
         "a stream cut after a tool call went on to the fallback, which loses the tool call: "
         f"{[json.loads(request.body)['messages'] for request in backup_requests]}"
     )
     assert len(primary_requests) == 1, primary_requests
-    assert error is not None, _text(seen)
+    assert len(errors) == 1, _text(seen)
