@@ -443,6 +443,44 @@ async def test_oss_classifier_include_drops_claude_code_billing_header_from_top_
 
 
 @pytest.mark.asyncio
+async def test_oss_classifier_include_skips_a_top_level_system_block_whose_text_is_not_a_string() -> None:
+    upstream: Final = respx.Router(assert_all_called=True)
+    route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
+        200, json={"answers": {"tier": _answer().model_dump()}}
+    )
+    handler: Final = AsyncHTTPHandler()
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream.async_handler))
+    router: Final = ComplexityRouter(
+        "oss-malformed-system",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"provider": "jev"},
+            "classifier_caller_system_prompt": "include",
+            "tiers": {"SIMPLE": "cheap"},
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://typesafe.test", handler),
+        derive_savings_baseline=False,
+    )
+
+    result: Final = await router.async_pre_routing_hook(
+        model="oss-malformed-system",
+        messages=[{"role": "user", "content": "ok, go ahead"}],
+        request_kwargs={
+            "system": [{"type": "text", "text": 5}, {"type": "text", "text": "MESSAGES_API_SYSTEM_PROMPT"}],
+        },
+        call_type="anthropic_messages",
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    await handler.client.aclose()
+
+    assert result is not None and result.routing_decision is not None
+    assert "MESSAGES_API_SYSTEM_PROMPT" in str(json.loads(route.calls.last.request.content)["state"])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("include_assistant", [False, True])
 async def test_jev_uses_bounded_history_and_separates_operator_instructions(include_assistant: bool) -> None:
     captured: list[Mapping[str, object]] = []

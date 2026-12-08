@@ -551,7 +551,11 @@ def _message_text(content: object) -> str:
     they never read.
     """
     if isinstance(content, list):
-        parts = tuple(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+        parts: Final = tuple(
+            text
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(text := part.get("text", ""), str)
+        )
         return " ".join(parts).strip()
     return content if isinstance(content, str) else ""
 
