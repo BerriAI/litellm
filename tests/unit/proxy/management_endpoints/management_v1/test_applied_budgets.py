@@ -173,3 +173,10 @@ def test_responses_are_not_stored_by_caches(query_raw, as_role, path):
 @pytest.mark.parametrize("path", [APPLIED_PATH, f"{APPLIED_PATH}/counts"])
 def test_a_grant_on_the_template_route_does_not_reach_applied_budgets(path):
     assert not RouteChecks._route_matches_allowed_route(route=path, allowed_route=f"{MANAGEMENT_V1_PREFIX}/budgets")
+
+
+@pytest.mark.parametrize("path", [APPLIED_PATH, f"{APPLIED_PATH}/counts"])
+def test_dashboard_login_keys_are_left_out_but_keys_without_a_team_stay(query_raw, as_role, path):
+    _get(path, "filter[entity_type][in]=key")
+
+    assert "e.team_id IS DISTINCT FROM 'litellm-dashboard'" in query_raw.await_args.args[0]

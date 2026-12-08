@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.proxy._types import (
     CommonProxyErrors,
     UserAPIKeyAuth,
@@ -104,7 +105,8 @@ _BRANCHES: Final[Mapping[AppliedBudgetEntityType, str]] = MappingProxyType(
                 COALESCE(e.budget_duration, b.budget_duration) AS budget_duration,
                 COALESCE(e.budget_reset_at, b.budget_reset_at) AS budget_reset_at
             FROM "LiteLLM_VerificationToken" e LEFT {_BUDGET_JOIN}
-            WHERE e.budget_id IS NOT NULL OR e.max_budget IS NOT NULL""",
+            WHERE (e.budget_id IS NOT NULL OR e.max_budget IS NOT NULL)
+                AND e.team_id IS DISTINCT FROM '{UI_SESSION_TOKEN_TEAM_ID}'""",
         "user": """
             SELECT 'user' AS entity_type, e.user_id AS entity_id, COALESCE(e.user_email, e.user_alias) AS entity_name,
                 NULL AS parent_id, NULL AS budget_id, e.spend,
