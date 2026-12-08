@@ -589,6 +589,45 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 assert await traced.recv() == FINISHED
 
 
+async def test_legacy_deepgram_socket_shares_the_key_parallel_limit_with_http(tmp_path: Path) -> None:
+    metadata: Final = '{"type":"Metadata","duration":0}'
+
+    async def deepgram(upstream: ServerConnection) -> None:
+        await upstream.send(metadata)
+        await upstream.wait_closed()
+
+    def chat(request: Request) -> Reply:
+        assert request.target == "/v1/chat/completions"
+        return chat_reply("chatcmpl-legacy-cap", "gpt-4o-mini", "hello", stream=False)
+
+    async with serve(deepgram, "127.0.0.1", 0) as peer:
+        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
+        with gateway_from_environment() as base, wire_server(chat) as chat_peer:
+            overrides: Final = {
+                "DEEPGRAM_API_KEY": "local-wire-fixture",
+                "DEEPGRAM_API_BASE": f"http://127.0.0.1:{port}/v1",
+                "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
+                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            }
+            with owned_proxy(base, tmp_path, overrides) as proxy, proxy.scenario() as scenario:
+                model: Final = scenario.model(api_base=f"{chat_peer.url}/v1")
+                headers: Final = {"Authorization": f"Bearer {scenario.key(max_parallel_requests=1)}"}
+                endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/deepgram/v1/listen"
+                request: Final = {"model": model, "messages": [{"role": "user", "content": "hello"}]}
+                async with httpx.AsyncClient(base_url=str(proxy.client.base_url), headers=headers) as client:
+                    async with connect(endpoint, additional_headers=headers) as socket:
+                        assert await socket.recv() == metadata
+                        refused: Final = await client.post("/v1/chat/completions", json=request)
+                        assert refused.status_code == 429, refused.text
+                    async with asyncio.timeout(10):
+                        while True:
+                            recovered = await client.post("/v1/chat/completions", json=request)
+                            if recovered.status_code != 429:
+                                break
+                            await asyncio.sleep(0.05)
+                    assert recovered.status_code == 200, recovered.text
+
+
 async def test_soniox_legacy_key_slot_counts_on_another_worker_after_minute_rollover(tmp_path: Path) -> None:
     async def soniox(upstream: ServerConnection) -> None:
         await upstream.recv()

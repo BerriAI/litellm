@@ -36,7 +36,7 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.proxy.hooks.parallel_request_limiter_v3 import native_rate_limit_store
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit, socket_session_usage
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-from litellm.proxy.middleware.redis_request_batch_middleware import legacy_http_parallel_slots
+from litellm.proxy.middleware.redis_request_batch_middleware import legacy_parallel_slots
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, GaugeOverLimit, RateLimitScope, RateLimitStore
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -526,10 +526,10 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             data = {}
         global_max_parallel_requests: Final = data.get("metadata", {}).get("global_max_parallel_requests", None)
         websocket_slot: Final = legacy_websocket_slot_id.get()
-        http_slots: Final = legacy_http_parallel_slots.get()
+        request_slots: Final = legacy_parallel_slots.get()
         uses_shared_key: Final = websocket_slot is not None or (
-            http_slots is not None
-            and http_slots.accepting_slots
+            request_slots is not None
+            and request_slots.accepting_slots
             and user_api_key_dict.max_parallel_requests is not None
         )
         shared_key: Final = self._shared_parallel_key(user_api_key_dict) if uses_shared_key else None
@@ -603,9 +603,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     shared_slot=shared_slot if websocket_slot is not None else None,
                 )
             )
-            if shared_slot is not None and websocket_slot is None and http_slots is not None:
-                if http_slots.accepting_slots:
-                    http_slots.push_async_callback(self._release_shared_key, shared_slot)
+            if shared_slot is not None and websocket_slot is None and request_slots is not None:
+                if request_slots.accepting_slots:
+                    request_slots.push_async_callback(self._release_shared_key, shared_slot)
                 else:
                     await self._release_shared_key(shared_slot)
         except BaseException:  # noqa: BLE001 - return the global slot on any incomplete admission, including cancellation

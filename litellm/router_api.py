@@ -44,6 +44,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, overload
 
 from litellm.router_config import detached
+from litellm.router_utils.endpoint_eligibility import deployment_allows_native_endpoint
 
 if TYPE_CHECKING:
     from functools import _lru_cache_wrapper
@@ -2007,5 +2008,6 @@ __all__ = [
     "RouterSettings",
     "RoutingContext",
     "RoutingObservers",
+    "deployment_allows_native_endpoint",
     "deployment_id",
 ]

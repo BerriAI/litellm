@@ -30,7 +30,7 @@ from litellm.proxy.hooks.parallel_request_limiter import (
 )
 from litellm.proxy.middleware.redis_request_batch_middleware import (
     RedisRequestBatchMiddleware,
-    legacy_http_parallel_slots,
+    legacy_parallel_slots,
 )
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -111,7 +111,9 @@ async def test_native_websocket_keeps_its_key_slot_across_minute_rollover() -> N
 
     await handler.async_release_admitted_max_parallel_requests(identity)
     old_bucket: Final = await cache.async_get_cache(f"{identity.api_key}::{LAST_MINUTE_OF_JANUARY}::request_count")
-    current_bucket: Final = await cache.async_get_cache(f"{identity.api_key}::{FIRST_MINUTE_OF_FEBRUARY}::request_count")
+    current_bucket: Final = await cache.async_get_cache(
+        f"{identity.api_key}::{FIRST_MINUTE_OF_FEBRUARY}::request_count"
+    )
     assert old_bucket == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
     assert current_bucket == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
 
@@ -156,7 +158,7 @@ async def test_http_request_releases_each_admitted_slot_on_response_or_disconnec
         released.append(slot)
 
     async def admit(slot: str) -> None:
-        slots: Final = legacy_http_parallel_slots.get()
+        slots: Final = legacy_parallel_slots.get()
         assert slots is not None
         slots.push_async_callback(release, slot)
 
@@ -178,7 +180,7 @@ async def test_http_request_releases_each_admitted_slot_on_response_or_disconnec
 
     assert released == ["child", "outer"]
     assert sent_after_release == ([()] if disconnected else [(), ("child", "outer")])
-    assert legacy_http_parallel_slots.get() is None
+    assert legacy_parallel_slots.get() is None
 
 
 class _PausedSocketCallbackCache(DualCache):

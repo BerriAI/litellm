@@ -223,7 +223,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
     normalize_litellm_params,
 )
-from litellm.router_utils.endpoint_eligibility import deployment_allows_native_endpoint
+from litellm.router_api import deployment_allows_native_endpoint
 from litellm.secret_managers.main import (
     get_secret_str,
     normalize_nonempty_secret_str,

@@ -10,15 +10,13 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 _REQUEST_SCOPES: Final = frozenset({"http", "websocket"})
 
 
-class LegacyHttpParallelSlots(AsyncExitStack):
-    """Release callbacks for legacy admissions made during one HTTP request."""
+class LegacyParallelSlots(AsyncExitStack):
+    """Release callbacks for legacy admissions made during one ASGI request."""
 
     accepting_slots = True
 
 
-legacy_http_parallel_slots: Final[ContextVar[LegacyHttpParallelSlots | None]] = ContextVar(
-    "legacy_http_parallel_slots", default=None
-)
+legacy_parallel_slots: Final[ContextVar[LegacyParallelSlots | None]] = ContextVar("legacy_parallel_slots", default=None)
 
 
 class RedisRequestBatchMiddleware:
@@ -34,18 +32,15 @@ class RedisRequestBatchMiddleware:
             return
         with request_redis_batch_scope() as batches:
             try:
-                if scope["type"] == "http":
-                    await self._run_http(scope, receive, send)
-                else:
-                    await self.app(scope, receive, send)
+                await self._run_request(scope, receive, send)
             finally:
                 await batches.flush_pre_call()
 
-    async def _run_http(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def _run_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Each admission registers its own release, even when a nested call or a
         # child task takes another slot. Release before the client can reuse its key.
-        slots: Final = LegacyHttpParallelSlots()
-        token: Final = legacy_http_parallel_slots.set(slots)
+        slots: Final = LegacyParallelSlots()
+        token: Final = legacy_parallel_slots.set(slots)
 
         async def send_and_release(message: Message) -> None:
             if message["type"] == "http.response.body" and not message.get("more_body", False):
@@ -61,4 +56,4 @@ class RedisRequestBatchMiddleware:
                 with CancelScope(shield=True):
                     await slots.aclose()
             finally:
-                legacy_http_parallel_slots.reset(token)
+                legacy_parallel_slots.reset(token)
