@@ -347,7 +347,7 @@ def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:
 
 def _auto_image_dimensions(data: str) -> tuple[int, int] | None:
     """Read bounded inline image data without fetching caller-supplied URLs."""
-    if not data.startswith("data:image/"):
+    if not (data.startswith("data:") and data[5:11].lower() == "image/"):
         return None
     max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
     max_encoded_length: Final = 4 * ((max_bytes + 2) // 3)

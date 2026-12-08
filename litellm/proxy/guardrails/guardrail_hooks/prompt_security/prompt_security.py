@@ -17,7 +17,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items, joined, length_of, require_get
-from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently
 from litellm.llms.base_llm.guardrail_translation.utils import (
     message_slot_texts,
     message_with_slot_texts,
@@ -434,7 +434,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
     async def _process_standalone_images(self, images: list[str], user_api_key_alias: str | None) -> None:
         """Process standalone images from inputs (data URLs)."""
         for image_url in images:
-            if (data_uri := parse_data_uri(image_url)) is not None:
+            if (data_uri := parse_data_uri_leniently(image_url)) is not None:
                 try:
                     file_data = base64.b64decode(data_uri.data)
                     extension = data_uri.media_type.split("/")[-1]
@@ -613,7 +613,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
         image_url_data: Final = item.get("image_url", {})
         url: Final = image_url_data.get("url", "") if isinstance(image_url_data, dict) else image_url_data
 
-        data_uri: Final = parse_data_uri(url)
+        data_uri: Final = parse_data_uri_leniently(url)
         if data_uri is None:
             return item
 
@@ -632,7 +632,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
                 sanitized_content: Final = sanitization_result.get("content", "")
                 if sanitized_content:
                     sanitized_encoded: Final = base64.b64encode(sanitized_content.encode()).decode()
-                    sanitized_url: Final = f"data:{data_uri.media_type};base64,{sanitized_encoded}"
+                    sanitized_url: Final = f"{url.partition(',')[0]},{sanitized_encoded}"
                     if isinstance(image_url_data, dict):
                         image_url_data["url"] = sanitized_url
                     else:
@@ -658,7 +658,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
             url = doc_data if isinstance(doc_data, str) else ""
             doc_content = ""
 
-        data_uri: Final = parse_data_uri(url)
+        data_uri: Final = parse_data_uri_leniently(url)
         if data_uri is None and not doc_content:
             return item
 
@@ -698,7 +698,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
                     ).decode()
 
                     if data_uri is not None:
-                        sanitized_url: Final = f"data:{data_uri.media_type};base64,{sanitized_encoded}"
+                        sanitized_url: Final = f"{url.partition(',')[0]},{sanitized_encoded}"
                         if isinstance(doc_data, dict):
                             doc_data[url_key] = sanitized_url
                     elif isinstance(doc_data, dict):

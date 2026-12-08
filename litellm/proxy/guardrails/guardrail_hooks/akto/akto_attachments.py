@@ -20,7 +20,7 @@ from urllib.parse import unquote, unquote_to_bytes, urlparse
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently
 
 AttachmentType: TypeAlias = Literal["image", "audio", "file"]
 
@@ -330,7 +330,7 @@ def _standard_base64(data: str) -> str | None:
 
 def _parse_data_uri(uri: str) -> tuple[str | None, str]:
     """(media type, base64 data); a plain data URI's text is encoded, anything else is taken as raw base64."""
-    parsed: Final = parse_data_uri(uri)
+    parsed: Final = parse_data_uri_leniently(uri)
     if parsed is None:
         return None, uri
     return parsed.media_type, parsed.data if parsed.is_base64 else base64.b64encode(

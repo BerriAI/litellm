@@ -4654,15 +4654,15 @@ class BedrockImageProcessor:
     @staticmethod
     def _is_inline_base64(image_url: str) -> bool:
         data_uri: Final = parse_data_uri(image_url)
-        if data_uri is not None:
-            return data_uri.is_base64
+        if data_uri is not None and data_uri.is_base64:
+            return True
         return "base64" in image_url and image_url.count(",") == 1 and not image_url.startswith(("http://", "https://"))
 
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
         parsed: Final = parse_data_uri(image_url)
-        if parsed is None or not parsed.media_type:
+        if parsed is None or not parsed.is_base64 or not parsed.media_type:
             return image_url.rpartition(",")[2], "image/jpeg", "jpeg"
         return parsed.data, parsed.media_type, parsed.media_type.rpartition("/")[2]
 

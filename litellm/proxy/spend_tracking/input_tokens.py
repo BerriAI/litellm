@@ -360,7 +360,7 @@ def _count_adapted_gemini_tokens(request_body: Mapping[str, object], model: str)
 def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
     if part.get("type") == "image_url":
         url: Final = str_keyed(part.get("image_url")).get("url")
-        return isinstance(url, str) and url.startswith("data:image/")
+        return isinstance(url, str) and url.startswith("data:") and url[5:11].lower() == "image/"
     return part.get("type") == "text" or _is_inline_pdf_file(part)
 
 

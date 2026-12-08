@@ -275,23 +275,50 @@ class DataUri:
 _URL_SURROUNDING_CHARS: Final = "".join(map(chr, range(0x21)))
 
 
+def has_data_scheme(url: str) -> bool:
+    return url.strip(_URL_SURROUNDING_CHARS)[:5].lower() == "data:"
+
+
 def parse_data_uri(url: str) -> DataUri | None:
     """Split a `data:` URI into its bare media type, its other parameters (e.g. `charset=utf-8`) and payload.
 
-    Surrounding C0 controls and spaces are ignored, as the WHATWG URL parser does."""
+    Surrounding C0 controls and spaces are ignored, as the WHATWG URL parser does, and so are spaces around a
+    parameter, as in a fetched `application/pdf; qs=0.001` Content-Type. The `data:` scheme and the `;base64`
+    marker must be lowercase, the marker must close the header and the media type must hold no whitespace, the
+    only spelling the rate limiter, the token counter and log trimming also recognize."""
     trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
-    if trimmed[:5].lower() != "data:":
+    if not trimmed.startswith("data:"):
+        return None
+    header, comma, data = trimmed[5:].partition(",")
+    if not comma or any(character.isspace() for character in header.partition(";")[0]):
+        return None
+    is_base64: Final = header.endswith(";base64")
+    media_type, *parameters = _header_segments(header.removesuffix(";base64") if is_base64 else header)
+    return _data_uri(media_type, parameters, data, is_base64=is_base64)
+
+
+def parse_data_uri_leniently(url: str) -> DataUri | None:
+    """Read a `data:` URI in any spelling a client or an upstream API might accept: any case, spaces around parts.
+
+    Guardrails scan attachments with this, so no spelling that reaches a provider slips past them."""
+    trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
+    if not has_data_scheme(trimmed):
         return None
     header, comma, data = trimmed[5:].partition(",")
     if not comma:
         return None
-    media_type, *parameters = (segment.strip() for segment in header.replace("\\/", "/").split(";"))
-    is_base64: Final = bool(parameters) and parameters[-1].lower() == "base64"
+    media_type, *segments = _header_segments(header)
+    is_base64: Final = [segment.lower() for segment in segments[-1:]] == ["base64"]
+    return _data_uri(media_type, segments[:-1] if is_base64 else segments, data, is_base64=is_base64)
+
+
+def _header_segments(header: str) -> tuple[str, ...]:
+    return tuple(segment.strip() for segment in header.replace("\\/", "/").split(";"))
+
+
+def _data_uri(media_type: str, parameters: Sequence[str], data: str, *, is_base64: bool) -> DataUri:
     return DataUri(
-        media_type=media_type.lower(),
-        data=data,
-        is_base64=is_base64,
-        parameters=tuple(filter(None, parameters[:-1] if is_base64 else parameters)),
+        media_type=media_type.lower(), data=data, is_base64=is_base64, parameters=tuple(filter(None, parameters))
     )
 
 

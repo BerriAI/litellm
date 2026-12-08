@@ -30,6 +30,7 @@ from litellm import(
     TextCompletionResponse,
 )
 from litellm.constants import BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS, LOGGING_WORKER_MAX_TIME_PER_COROUTINE
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.llms.anthropic import (
     AnthropicContentParamSource,
@@ -101,15 +102,13 @@ class TestTruncateBase64InString:
         assert payload not in result
 
     @pytest.mark.parametrize(
-        "uri, kept_header",
-        [
-            ("data:image/png;charset=utf-8;base64,", "data:image/png;charset=utf-8;base64,"),
-            ("DATA:image/PNG;BASE64,", "data:image/PNG;base64,"),
-        ],
-        ids=["media_type_parameters", "upper_case"],
+        "header",
+        ["data:image/png;charset=utf-8;base64,", "data:application/pdf; qs=0.001;base64,", "data:Image/PNG;base64,"],
+        ids=["parameters", "spaced_parameters", "media_type_case"],
     )
-    def test_every_data_uri_spelling_a_provider_accepts_is_truncated(self, uri: str, kept_header: str):
-        assert _truncate_base64_in_string(uri + "A" * 200) == f"{kept_header}[base64_data truncated: 150B]"
+    def test_every_data_uri_spelling_a_provider_accepts_is_truncated(self, header: str):
+        assert parse_data_uri(header + "A" * 200) is not None
+        assert _truncate_base64_in_string(header + "A" * 200) == f"{header}[base64_data truncated: 150B]"
 
     def test_multiple_data_uris(self):
         payload = "B" * 200
@@ -123,8 +122,9 @@ class TestTruncateBase64InString:
         [
             'data: {"choices": [{"delta": {"content": "hi"}}]}\n\n' * 50_000 + ";base64,",
             "data:" * 200_000 + ";base64,",
+            "data:image/x;" * 40_000 + ";base64,",
         ],
-        ids=["sse_lines", "whitespace_free_prefixes"],
+        ids=["sse_lines", "whitespace_free_prefixes", "parameter_like_segments"],
     )
     def test_repeated_data_prefixes_without_data_uris_are_scanned_in_linear_time(self, text: str):
         assert _truncate_base64_in_string(text) == text

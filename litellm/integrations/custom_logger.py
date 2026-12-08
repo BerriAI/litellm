@@ -62,8 +62,8 @@ else:
 
 
 _BASE64_INLINE_PATTERN: Final = re.compile(
-    r"data:(?:application|image|audio|video)/[a-zA-Z0-9.+-]+(?:;[^;,\s]+)*?;base64,[A-Za-z0-9+/=\s]+",
-    re.MULTILINE | re.IGNORECASE,
+    r"data:(?:application|image|audio|video)/[a-zA-Z0-9.+-]+(?:;[^;,]{1,255}){0,16}?;base64,[A-Za-z0-9+/=\s]+",
+    re.MULTILINE,
 )
 
 

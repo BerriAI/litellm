@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import re
 import traceback
 from typing import ClassVar, Final
 
@@ -37,10 +36,6 @@ from litellm.types.utils import StandardLoggingPayload
 from .custom_batch_logger import CustomBatchLogger
 
 _DECODED_JSON: Final = TypeAdapter(object)
-_BASE64_INLINE_PATTERN: Final = re.compile(
-    r"data:(?:application|image|audio|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
-    re.MULTILINE,
-)
 
 
 class _SQSLoggingKwargs(TypedDict, total=False, extra_items=object):

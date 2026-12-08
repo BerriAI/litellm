@@ -6,7 +6,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple, TypeAlias, TypeGuard  # noqa: TID251  # narrows request JSON to str keys
 
-from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently
 from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentItem,
     BedrockImageContent,
@@ -328,7 +328,7 @@ def _converse_document_parts(source: Mapping[str, object]) -> tuple[str, ...] | 
 
 
 def _classify_data_uri(url: object, label: str) -> _Classified:
-    parsed: Final = parse_data_uri(url) if isinstance(url, str) else None
+    parsed: Final = parse_data_uri_leniently(url) if isinstance(url, str) else None
     if parsed is None:
         return _Unscannable(f"{label} (remote URL or file id)")
     if not parsed.is_base64:

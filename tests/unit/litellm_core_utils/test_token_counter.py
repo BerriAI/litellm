@@ -34,6 +34,7 @@ from litellm.constants import (
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
     TokenCountMemo,
@@ -4713,3 +4714,21 @@ def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
 
     assert trimmed == history[1:]
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["data:image/PNG;base64,", "data:Image/png;charset=utf-8;base64,", "data:image/png; qs=0.5;base64,"],
+)
+def test_an_image_the_provider_reader_accepts_is_sized_like_its_plain_spelling(header: str):
+    buffer: Final = io.BytesIO()
+    Image.new("RGB", (3000, 40)).save(buffer, format="PNG")
+    encoded: Final = base64.b64encode(buffer.getvalue()).decode()
+
+    def count(url: str) -> int:
+        return token_counter_new(
+            model="claude-sonnet-4-5", messages=[{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+        )
+
+    assert parse_data_uri(header + encoded) is not None
+    assert count(header + encoded) == count("data:image/png;base64," + encoded)

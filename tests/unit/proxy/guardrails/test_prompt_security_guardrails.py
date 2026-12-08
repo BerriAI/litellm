@@ -1395,3 +1395,30 @@ async def test_every_data_uri_spelling_a_provider_accepts_is_sanitized(
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == f"{detail_prefix} blocked by Prompt Security. Violations: Sensitive Data"
+
+
+@pytest.mark.asyncio
+async def test_rewritten_data_uri_keeps_every_media_type_parameter(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(
+        guardrail_name="test-guard", event_hook="pre_call", default_on=True, block_on_file_modify=False
+    )
+    guardrail.poll_interval = 0
+    item = {"type": "file", "file": {"file_data": "data:audio/pcm;rate=24000;base64," + base64.b64encode(b"pcm").decode()}}
+    upload_response = Response(
+        json={"jobId": "modify-job"},
+        status_code=200,
+        request=Request(method="POST", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+    poll_response = Response(
+        json={"status": "done", "content": "clean", "metadata": {"action": "modify", "violations": ["Sensitive Data"]}},
+        status_code=200,
+        request=Request(method="GET", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=upload_response)):
+        with patch.object(guardrail.async_handler, "get", AsyncMock(return_value=poll_response)):
+            result = await guardrail._process_document_item(item, None)
+
+    assert result["file"]["file_data"] == "data:audio/pcm;rate=24000;base64," + base64.b64encode(b"clean").decode()

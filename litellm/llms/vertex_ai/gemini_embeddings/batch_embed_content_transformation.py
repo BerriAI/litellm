@@ -146,7 +146,8 @@ def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tup
 
 
 def _is_data_url(s: str) -> bool:
-    return s.startswith("data:") and ";base64," in s
+    parsed: Final = parse_data_uri(s)
+    return parsed is not None and parsed.is_base64
 
 
 _DEFAULT_VIDEO_FPS: Final = 1.0

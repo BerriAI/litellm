@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     inline_remote_media,
     is_unformatted_pdf_link_image,
     parse_data_uri,
+    parse_data_uri_leniently,
     serves_pdf,
 )
 from litellm.litellm_core_utils.url_utils import SSRFError
@@ -248,7 +249,16 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
         ),
         ("data:audio/pcm;rate=24000;base64,AAAA", DataUri("audio/pcm", "AAAA", True, ("rate=24000",))),
         (" \t\ndata:image/png;base64,iVBORw0KGgo=\r\n", DataUri("image/png", "iVBORw0KGgo=", True)),
-        ("DATA:Image/PNG;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:Image/PNG;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:image/png;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", False, ("BASE64",))),
+        ("DATA:image/png;base64,iVBORw0KGgo=", None),
+        ("data:image/png; base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", False, ("base64",))),
+        ("data: image/png;base64,iVBORw0KGgo=", None),
+        ("data:image/png ;base64,iVBORw0KGgo=", None),
+        (
+            "data:application/pdf; qs=0.001;base64,JVBERi0=",
+            DataUri("application/pdf", "JVBERi0=", True, ("qs=0.001",)),
+        ),
         (r"data:image\/jpeg;base64,/9j/", DataUri("image/jpeg", "/9j/", True)),
         ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
         ("data:;base64,AAAA", DataUri("", "AAAA", True)),
@@ -256,8 +266,21 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
         ("https://example.com/a.png", None),
     ],
 )
-def test_parse_data_uri(url, expected):
+def test_parse_data_uri(url: str, expected: DataUri | None):
     assert parse_data_uri(url) == expected
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("DATA:Image/PNG;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("\x01 data: image/png ; charset=utf-8 ; base64 ,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True, ("charset=utf-8",))),
+        ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
+        ("https://example.com/a.png", None),
+    ],
+)
+def test_parse_data_uri_leniently_reads_every_spelling_a_provider_might_accept(url: str, expected: DataUri | None):
+    assert parse_data_uri_leniently(url) == expected
 
 
 def test_data_url_is_returned_unchanged_without_fetch(monkeypatch):

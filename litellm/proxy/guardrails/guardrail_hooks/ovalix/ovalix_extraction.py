@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlparse
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
+from litellm.litellm_core_utils.prompt_templates.image_handling import has_data_scheme, parse_data_uri_leniently
 from litellm.llms.base_llm.guardrail_translation.utils import message_speech_styles
 
 _TOOL_NAME_MAX_LENGTH: Final = 100
@@ -45,14 +45,10 @@ class FilePart(NamedTuple):
     undecodable: bool = False
 
 
-def _has_data_scheme(value: str) -> bool:
-    return value.lstrip()[:5].lower() == "data:"
-
-
 def _split_data_url(value: str) -> tuple[str | None, str | None]:
-    parsed: Final = parse_data_uri(value)
+    parsed: Final = parse_data_uri_leniently(value)
     if parsed is None:
-        return (None, None) if _has_data_scheme(value) else (None, value)
+        return (None, None) if has_data_scheme(value) else (None, value)
     return parsed.media_type or None, parsed.data if parsed.is_base64 else None
 
 
@@ -112,7 +108,7 @@ def _part_from_image_url_block(
     url: Final = image_url_fields.get("url") if image_url_fields is not None else image_url
     if not isinstance(url, str) or not url:
         return None
-    if _has_data_scheme(url):
+    if has_data_scheme(url):
         return _inline_part(None, url, size_limit, message_index)
     return FilePart(_name_from_url(url), None, None, False, False, message_index)
 

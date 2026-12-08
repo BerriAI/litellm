@@ -4540,7 +4540,7 @@ def test_calls_whose_ids_embed_thought_signatures_dedup_by_their_call_id(
 @pytest.mark.parametrize(
     "data_uri, expected_mime_type",
     [
-        ("data:image/png;BASE64,iVBORw0KGgo=", "image/png"),
+        ("data:image/PNG;base64,iVBORw0KGgo=", "image/png"),
         (" data:image/png;base64,iVBORw0KGgo=", "image/png"),
         ("data:image/PNG;charset=utf-8;base64,iVBORw0KGgo=", "image/png"),
         ("data:audio/pcm;rate=24000;base64,iVBORw0KGgo=", "audio/pcm;rate=24000"),

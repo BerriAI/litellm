@@ -8355,7 +8355,7 @@ def test_bedrock_tool_calling_pt():
         ("data:image/PNG;base64,1234", "image/png"),
     ],
 )
-def test_base64_image_input(url, expected_media_type):
+def test_base64_image_input(url: str, expected_media_type: str):
     response = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
 
     assert response["media_type"] == expected_media_type
@@ -8367,16 +8367,28 @@ def test_base64_image_input(url, expected_media_type):
         "data:image/png;base64,iVBORw0KGgo=",
         "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
         "data:Image/WEBP;base64,UklGRg==",
-        "data:image/png;BASE64,iVBORw0KGgo=",
         " data:image/png;base64,iVBORw0KGgo=",
     ],
 )
-def test_anthropic_and_bedrock_converse_agree_on_data_uri_media_type(url):
+def test_anthropic_and_bedrock_converse_agree_on_data_uri_media_type(url: str):
     anthropic_image = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
     bedrock_image = BedrockImageProcessor.process_image_sync(url)["image"]
 
     assert anthropic_image["media_type"] == f"image/{bedrock_image['format']}"
     assert anthropic_image["data"] == bedrock_image["source"]["bytes"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "DATA:image/png;base64,iVBORw0KGgo=",
+        "data:image/png;BASE64,iVBORw0KGgo=",
+        "data:image/png; base64,iVBORw0KGgo=",
+    ],
+)
+def test_anthropic_rejects_data_uris_the_rate_limiter_cannot_read(url: str):
+    with pytest.raises(Exception, match="Image url not in expected format"):
+        convert_to_anthropic_image_obj(openai_image_url=url, format=None)
 
 
 def test_bedrock_converse_fetches_an_http_image_url_that_mentions_base64(monkeypatch: pytest.MonkeyPatch):

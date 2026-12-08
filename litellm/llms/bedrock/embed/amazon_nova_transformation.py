@@ -259,7 +259,7 @@ class AmazonNovaEmbeddingConfig:
             and "audio" not in embedding_params
         ):
             # Check if input is a data URL (e.g., data:image/jpeg;base64,...)
-            if input.startswith("data:"):
+            if parse_data_uri(input) is not None:
                 # Parse the data URL to extract media type and base64 data
                 media_type, base64_data = self._parse_data_url(input)
 
