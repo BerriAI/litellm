@@ -337,10 +337,12 @@ class TestContentFilterGuardrail:
             (("ipv4", "url"), "Open http://10.0.0.12/login now", {"ipv4": 1, "url": 1}),
             (("url", "email"), "Open https://ops@example.com/inbox now", {"url": 1}),
             (("url", "ipv4"), "Open http://10.0.0.12/login now", {"url": 1}),
+            (("url", "credit_card"), "Open https://pay.example.com/?card=4111 1111 1111 1111 now", {"url": 1}),
+            (("us_phone", "email", "url"), "Open https://5551234567@example.com/inbox now", {"us_phone": 1, "url": 1}),
         ],
     )
-    async def test_apply_guardrail_counts_a_mask_match_nested_in_a_later_patterns_match(
-        self, pattern_names: tuple[str, str], text: str, expected_count: dict[str, int]
+    async def test_apply_guardrail_counts_mask_matches_on_the_text_left_by_earlier_patterns(
+        self, pattern_names: tuple[str, ...], text: str, expected_count: dict[str, int]
     ):
         guardrail: Final = ContentFilterGuardrail(
             guardrail_name="test-nested-mask-count",
