@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from secrets import token_urlsafe
 from typing import Final, Literal
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_LZMA, ZipFile
 
 import httpx
 import pytest
@@ -479,3 +479,75 @@ async def test_downloads_beyond_the_concurrency_cap_are_refused_until_one_finish
             release.set()
         assert await gather(*held) == [b"model bytes"] * cap
         assert await aget_3d_generation_content(_job(), api_key="<API_KEY>", client=client) == b"model bytes"
+
+
+@pytest.mark.asyncio
+async def test_archive_with_unbounded_compression_is_rejected() -> None:
+    with BytesIO() as buffer:
+        with ZipFile(buffer, "w", compression=ZIP_LZMA) as archive:
+            archive.writestr("model.glb", b"model bytes")
+        payload: Final = buffer.getvalue()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "assets.volces.com":
+            return httpx.Response(200, content=payload)
+        return httpx.Response(
+            200,
+            json={
+                "id": "task-1",
+                "status": "succeeded",
+                "created_at": 100,
+                "content": {"file_url": "https://assets.volces.com/model.zip"},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        with pytest.raises(APIError, match="Could not read Ark's 3D output archive"):
+            await aget_3d_generation_content(_job(), api_key="<API_KEY>", client=client)
+        assert generation_3d._downloads.acquire(blocking=False), "the failed download kept its slot"
+        generation_3d._downloads.release()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_one_key_cannot_run_two_downloads_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    with BytesIO() as buffer:
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr("model.glb", b"model bytes")
+        archive_bytes: Final = buffer.getvalue()
+    started: Final = Event()
+    release: Final = Event()
+
+    async def asset(_: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(200, content=archive_bytes)
+
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "content": {"file_url": "https://assets.volces.com/model.zip"},
+        }
+    )
+    respx.get("https://assets.volces.com/model.zip").mock(side_effect=asset)
+    router: Final = _deployment_router(output_cost_per_token=0.003)
+    busy_key: Final = UserAPIKeyAuth(token="busy-key")
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, busy_key)
+    assert isinstance(created, Generation3D)
+    download: Final = {"generation_id": created.id}
+    first: Final = create_task(dispatch_3d("aget_3d_generation_content", download, router, busy_key))
+    try:
+        await started.wait()
+        with pytest.raises(HTTPException) as refused:
+            await dispatch_3d("aget_3d_generation_content", download, router, busy_key)
+        assert refused.value.status_code == 429
+    finally:
+        release.set()
+    assert (await first).body == b"model bytes"
+    assert (await dispatch_3d("aget_3d_generation_content", download, router, busy_key)).body == b"model bytes"

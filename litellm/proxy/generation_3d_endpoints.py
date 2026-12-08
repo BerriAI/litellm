@@ -1,3 +1,4 @@
+import hmac
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -20,7 +21,11 @@ from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
-from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_if_encrypted_with,
+    encrypt_value_helper,
+    get_salt_key,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
@@ -71,6 +76,7 @@ _MEDIA_TYPES: Final = MappingProxyType(
         "usdz": "model/vnd.usdz+zip",
     }
 )
+_downloading_owners: Final[set[str]] = set()  # mutable-ok: keys with a download in flight, shared by requests
 router: Final = APIRouter(prefix="/v1/3d/generations", tags=["3D generation"])
 
 
@@ -88,7 +94,7 @@ class Create3DRequest(BaseModel):
 class _JobToken(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    aud: Literal["litellm.3d.generation"] = _AUDIENCE
+    aud: Literal["litellm.3d.generation"]
     id: str
     owner: str
     deployment: str
@@ -110,14 +116,14 @@ def _spend_attribution(auth: UserAPIKeyAuth) -> Mapping[str, object]:
 
 
 def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
-    from litellm.proxy.proxy_server import master_key
-
-    if not isinstance(master_key, str) or not master_key:
+    encryption_secret: Final = get_salt_key()
+    if not isinstance(encryption_secret, str) or not encryption_secret:
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
+    job_id_key: Final = hmac.new(encryption_secret.encode(), _AUDIENCE.encode(), sha256).hexdigest()
     owner: Final = auth.token if auth else None
     if not owner:
         raise HTTPException(status_code=403, detail="3D generation requires an authenticated proxy key")
-    return master_key, sha256(owner.encode()).hexdigest()
+    return job_id_key, sha256(owner.encode()).hexdigest()
 
 
 def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
@@ -203,6 +209,7 @@ async def _run_3d(
                 **(params.extra_body or {}),
             )
         job_token: Final = _JobToken(
+            aud=_AUDIENCE,
             id=response.id,
             owner=owner,
             deployment=deployment_id,
@@ -233,12 +240,18 @@ async def _run_3d(
     api_base: Final = _secret(active.litellm_params.api_base)
     match route:
         case "aget_3d_generation_content":
-            content: Final = await download_3d_generation(
-                job.id,
-                api_key=api_key,
-                api_base=api_base,
-                on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
-            )
+            if owner in _downloading_owners:
+                raise HTTPException(status_code=429, detail="This key already has a 3D download in progress")
+            _downloading_owners.add(owner)
+            try:
+                content: Final = await download_3d_generation(
+                    job.id,
+                    api_key=api_key,
+                    api_base=api_base,
+                    on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
+                )
+            finally:
+                _downloading_owners.discard(owner)
             return Response(
                 content=content,
                 media_type=_MEDIA_TYPES[upstream.output_format],

@@ -1,11 +1,11 @@
 from asyncio import to_thread
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from tempfile import TemporaryFile
 from threading import BoundedSemaphore
 from time import time
-from typing import BinaryIO, Final, Literal
-from zipfile import BadZipFile, ZipFile
+from typing import IO, BinaryIO, Final, Literal
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -230,6 +230,7 @@ class Ark3DConfig:
             raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
         if not _downloads.acquire(blocking=False):
             raise self.upstream_error(job.model, "Too many 3D downloads are in progress, retry shortly", 429)
+        handed_to_worker = False
         try:
             async with client.stream("GET", download_url, follow_redirects=False) as response:
                 response.raise_for_status()
@@ -238,11 +239,21 @@ class Ark3DConfig:
                         if archive.tell() + len(chunk) > _MAX_ASSET_BYTES:
                             raise self.upstream_error(job.model, "Ark's 3D archive is too large")
                         _ = archive.write(chunk)
-                    return await to_thread(_model_from_archive, archive, job.output_format)
+                    extraction: Final = to_thread(_extract_then_release, archive, job.output_format)
+                    handed_to_worker = True
+                    return await extraction
         except (httpx.HTTPError, OSError, BadZipFile, ValueError, RuntimeError) as exc:
             raise self.upstream_error(job.model, "Could not read Ark's 3D output archive") from exc
         finally:
-            _downloads.release()
+            if not handed_to_worker:
+                _downloads.release()
+
+
+def _extract_then_release(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
+    try:
+        return _model_from_archive(archive, output_format)
+    finally:
+        _downloads.release()
 
 
 def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
@@ -250,11 +261,20 @@ def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> byt
         assets: Final = tuple(info for info in files.infolist() if info.filename.lower().endswith(f".{output_format}"))
         if len(assets) != 1 or assets[0].file_size > _MAX_ASSET_BYTES:
             raise ValueError("Expected one 3D model of the requested format")
+        if assets[0].compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+            raise ValueError("The 3D archive uses an unsupported compression method")
         with files.open(assets[0]) as model:
-            data: Final = model.read(_MAX_ASSET_BYTES + 1)
-        if len(data) > _MAX_ASSET_BYTES:
+            chunks: Final = tuple(_bounded_chunks(model))
+        return b"".join(chunks)
+
+
+def _bounded_chunks(model: IO[bytes]) -> Iterator[bytes]:
+    remaining = _MAX_ASSET_BYTES
+    for chunk in iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""):
+        remaining -= len(chunk)
+        if remaining < 0:
             raise ValueError("The 3D model is too large")
-        return data
+        yield chunk
 
 
 VOLCENGINE_3D: Final = Ark3DConfig(
