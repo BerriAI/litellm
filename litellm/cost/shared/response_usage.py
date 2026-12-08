@@ -318,7 +318,7 @@ def response_token_counts(completion_response: object) -> ResponseTokenCounts:
             usage_from_model(usage_obj),
         )
     usage: Final = _chat_shaped_usage(_usage_as_mapping(usage_obj))
-    prompt_tokens_details: Final = usage["prompt_tokens_details"] if "prompt_tokens_details" in usage else None
+    prompt_tokens_details: Final = "prompt_tokens_details" in usage and usage["prompt_tokens_details"]
     return ResponseTokenCounts(
         prompt_tokens=usage.get("prompt_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
         completion_tokens=usage.get("completion_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
