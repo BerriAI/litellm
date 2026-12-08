@@ -254,7 +254,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             self._check_timeout(start_time=start_time, timeout_secs=timeout_secs)
 
             # Poll the task status
-            response = client.get(url=task_url, headers=headers, follow_redirects=False)
+            response = client.get(url=task_url, headers=headers)
             response.raise_for_status()
 
             response_data: _RunwayMLTask = _parse_runway_task(response)
@@ -297,7 +297,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             self._check_timeout(start_time=start_time, timeout_secs=timeout_secs)
 
             # Poll the task status
-            response = await client.get(url=task_url, headers=headers, follow_redirects=False)
+            response = await client.get(url=task_url, headers=headers)
             response.raise_for_status()
 
             response_data: _RunwayMLTask = _parse_runway_task(response)

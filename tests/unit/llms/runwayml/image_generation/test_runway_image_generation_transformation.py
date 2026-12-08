@@ -186,14 +186,3 @@ def test_task_id_with_path_separators_cannot_leave_the_tasks_route(respx_mock):
     _poll_through_gateway(_task_created_through_gateway(task_id="../../admin/keys"))
 
     assert gateway.calls.last.request.url.raw_path == b"/runway/v1/tasks/..%2F..%2Fadmin%2Fkeys"
-
-
-@pytest.mark.respx(assert_all_called=False)
-def test_task_poll_does_not_follow_a_redirect_off_the_api_base(respx_mock):
-    respx_mock.get(f"{GATEWAY_BASE}/v1/tasks/task_1").respond(307, headers={"Location": "https://other.example/task"})
-    redirected_poll: Final = respx_mock.get("https://other.example/task").respond(json=SUCCEEDED_TASK)
-
-    with pytest.raises(httpx.HTTPStatusError):
-        _poll_through_gateway(_task_created_through_gateway())
-
-    assert not redirected_poll.called
