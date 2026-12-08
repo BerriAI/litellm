@@ -17081,7 +17081,7 @@ export interface paths {
          *     git_host is github, receive it as a Bearer token. GitLab.com and any other host receive it as a GitLab
          *     PRIVATE-TOKEN, including a corporate GitLab. The token is used for this download only. LiteLLM stores the
          *     skill snapshot and does not store, log, or return the token. Give the token read access to that repository
-         *     and nothing else. When the host is on a private network, add it to user_url_allowed_hosts in litellm_settings
+         *     and nothing else. When the host is on a private network, add it to user_url_allowed_hosts in general_settings
          *     or the proxy refuses the connection. SSH keys are not accepted on this route. Register an ssh URL only when
          *     each client already has its own key, or import over HTTPS so clients download the stored copy.
          */

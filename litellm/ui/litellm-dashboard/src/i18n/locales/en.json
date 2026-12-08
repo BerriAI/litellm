@@ -2062,7 +2062,7 @@
       "hints": {
         "archive": "Choose a ZIP from your computer, up to 10 MiB. Include SKILL.md at the root or inside one skill folder, along with any supporting files. The skill will use the same visibility settings as skills added by URL.",
         "sourceUrl": "Link to a Git repository, a skill folder, or a ZIP archive containing SKILL.md and any supporting files. For a private repository, store a copy with a read-only access token. An SSH clone URL is only a reference for clients that already have their own key.",
-        "repositoryToken": "Paste a read-only personal access token. GitHub tokens need repository contents access. GitLab tokens, including a corporate GitLab, need read_repository. LiteLLM uses the token for this copy and does not store or show it again. Create a new token for a later update. If the host is on a private network, add it to user_url_allowed_hosts in litellm_settings before importing.",
+        "repositoryToken": "Paste a read-only personal access token. GitHub tokens need repository contents access. GitLab tokens, including a corporate GitLab, need read_repository. LiteLLM uses the token for this copy and does not store or show it again. Create a new token for a later update. If the host is on a private network, add it to user_url_allowed_hosts in general_settings before importing.",
         "gitHost": "Choose GitHub Enterprise when the host is GitHub. Other hosts, including a corporate GitLab, use the GitLab archive API.",
         "subPath": "Optional directory within the repository, such as skills/my-skill.",
         "skill": "Match the name inside SKILL.md. If you also select a path, both must match. Clear this field to select by path only.",

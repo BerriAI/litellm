@@ -44,7 +44,7 @@ _PRIVATE_HINT: Final = (
 _REDIRECT_MESSAGE: Final = "The skill source returned an unexpected redirect"
 _HOST_BLOCKED: Final = (
     "This host cannot be reached from the proxy. For an internal Git server, add its hostname to "
-    "user_url_allowed_hosts in litellm_settings."
+    "user_url_allowed_hosts in general_settings."
 )
 _UNREACHABLE: Final = "The skill source could not be reached"
 SkillHostKind: TypeAlias = Literal["github", "gitlab"]
