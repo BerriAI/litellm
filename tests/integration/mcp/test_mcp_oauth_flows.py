@@ -1943,6 +1943,7 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "refresh_token",
         "user_id",
         "team_id",
+        "user_role",
         "issued_token_type",
     }, id_token_exchange.text
     assert id_token_exchange_body["token_type"] == "Bearer", id_token_exchange.text
@@ -1951,6 +1952,7 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
     )
     assert id_token_exchange_body["user_id"] == subject, id_token_exchange.text
     assert id_token_exchange_body["team_id"] is None, id_token_exchange.text
+    assert id_token_exchange_body["user_role"] == "internal_user", id_token_exchange.text
     assert isinstance(id_token_exchange_body["expires_in"], int) and id_token_exchange_body["expires_in"] > 0, (
         id_token_exchange.text
     )
@@ -1979,12 +1981,14 @@ def test_idp_subject_token_exchange_mints_a_credential_for_the_mapped_user_and_r
         "refresh_token",
         "user_id",
         "team_id",
+        "user_role",
         "issued_token_type",
     }, exchanged.text
     assert exchanged_body["token_type"] == "Bearer", exchanged.text
     assert exchanged_body["issued_token_type"] == "urn:ietf:params:oauth:token-type:access_token", exchanged.text
     assert exchanged_body["user_id"] == subject, exchanged.text
     assert exchanged_body["team_id"] is None, exchanged.text
+    assert exchanged_body["user_role"] == "internal_user", exchanged.text
     assert isinstance(exchanged_body["expires_in"], int) and exchanged_body["expires_in"] > 0, exchanged.text
     assert str(exchanged_body["refresh_token"]).startswith("llm_srefresh_"), exchanged.text
     access_token: Final = str(exchanged_body["access_token"])

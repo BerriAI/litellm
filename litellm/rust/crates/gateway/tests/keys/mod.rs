@@ -209,6 +209,7 @@ fn connected(url: &str, events: Arc<KeyReads>) -> Database {
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(2.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },

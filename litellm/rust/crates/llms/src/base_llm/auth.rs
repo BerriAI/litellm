@@ -10,7 +10,9 @@ use litellm_auth_azure::AzureAuthInputs;
 use litellm_secret_value::SecretValue;
 
 use litellm_auth::VertexParams;
-use litellm_auth_aws::{AwsCredentialSource, CallerSigningHeaders, SigV4Signer};
+use litellm_auth_aws::{
+    AwsCredentialSource, CallerSigningHeaders, SigV4Signer, bedrock_host_region,
+};
 use litellm_auth_gcp::vertex::{vertex_credentials, vertex_project};
 use litellm_http::request::with_header;
 
@@ -61,6 +63,28 @@ pub enum AuthScheme {
         credentials: Box<AwsCredentialSource>,
         caller_headers: CallerSigningHeaders,
     },
+}
+
+impl AuthScheme {
+    pub fn signed_for_aws_host(self, url: &str) -> Self {
+        match (self, bedrock_host_region(url)) {
+            (
+                AuthScheme::AwsSigV4 {
+                    service,
+                    credentials,
+                    caller_headers,
+                    ..
+                },
+                Some(region),
+            ) => AuthScheme::AwsSigV4 {
+                region,
+                service,
+                credentials,
+                caller_headers,
+            },
+            (auth, _) => auth,
+        }
+    }
 }
 
 /// The outcome of a config's `validate_environment`: the headers it shaped and how the

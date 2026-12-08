@@ -1,13 +1,18 @@
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+if TYPE_CHECKING:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.repositories.user_repository import UserRepository
 
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
 LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
@@ -80,21 +85,85 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
     return policy if isinstance(policy, LensLoggingPolicy) else LensLoggingPolicy(enabled=True)
 
 
-async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
+_T = TypeVar("_T")
+
+
+async def _read_privacy(read: Awaitable[_T]) -> _T | None:
+    try:
+        return await asyncio.wait_for(read, timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
+    except Exception:  # noqa: BLE001  # Unavailable privacy reads suppress only owners without a decision.
+        return None
+
+
+async def _load_restrictions(
+    missing: Mapping[str, "AuthObject"], cache: "UserApiKeyCache", users: "UserRepository", *, fill_cache: bool
+) -> Mapping[str, bool]:
+    from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
+
+    leases: Final = await asyncio.gather(*(cache.lease(key) for key in missing.values())) if fill_cache else ()
+    restricted: Final = await users.blocked_lens_owners(frozenset(missing))
+    if not leases:
+        return {owner: owner in restricted for owner in missing}
+    ttl: Final = get_management_object_ttl(cache)
+    written: Final = await asyncio.gather(
+        *(cache.async_set_leased(lease, owner in restricted, ttl) for owner, lease in zip(missing, leases, strict=True))
+    )
+    return {owner: owner in restricted or not stored for owner, stored in zip(missing, written, strict=True)}
+
+
+async def lens_owner_restrictions(owners: frozenset[str]) -> Mapping[str, bool]:
     if not owners:
-        return owners
-    from litellm.proxy.proxy_server import database_url_configured, general_settings_view, prisma_client
+        return {}
+    from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
+    from litellm.proxy.proxy_server import (
+        database_url_configured,
+        general_settings_view,
+        prisma_client,
+        user_api_key_cache,
+    )
+    from litellm.redis.stores.auth_cache import AuthObject
     from litellm.repositories.user_repository import UserRepository
 
     if prisma_client is None:
-        return None if database_url_configured or general_settings_view().get("database_url") else frozenset()
-    try:
-        return await asyncio.wait_for(
-            UserRepository(prisma_client, use_writer=True).blocked_lens_owners(owners),
-            timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS,
+        if database_url_configured or general_settings_view().get("database_url"):
+            return {}
+        return dict.fromkeys(owners, False)
+    keys: Final = {owner: AuthObject.lens_user_privacy(owner) for owner in owners}
+    local: Final = {
+        owner: value for owner, key in keys.items() if isinstance(value := user_api_key_cache.get_local(key), bool)
+    }
+    pending: Final = {owner: keys[owner] for owner in owners - local.keys()}
+    if not pending:
+        return local
+
+    shared: Final[Mapping[AuthObject, object] | None] = (
+        await _read_privacy(
+            user_api_key_cache.store.read_missing(
+                tuple(pending.values()), bool_ttl=get_management_object_ttl(user_api_key_cache)
+            )
         )
-    except Exception:  # noqa: BLE001  # Unreadable privacy state suppresses only the affected exports.
+        if user_api_key_cache.has_redis
+        else {}
+    )
+    found: Final[Mapping[AuthObject, object]] = shared or {}
+    cached: Final = {owner: decision for owner, key in pending.items() if isinstance(decision := found.get(key), bool)}
+    known: Final = local | cached
+    missing: Final = {owner: keys[owner] for owner in owners - known.keys()}
+    if not missing:
+        return known
+    loaded: Final = await _read_privacy(
+        _load_restrictions(
+            missing, user_api_key_cache, UserRepository(prisma_client, use_writer=True), fill_cache=shared is not None
+        )
+    )
+    return {**known, **(loaded or {})}
+
+
+async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
+    decisions: Final = await lens_owner_restrictions(owners)
+    if len(decisions) != len(owners):
         return None
+    return frozenset(owner for owner, blocked in decisions.items() if blocked)
 
 
 async def lens_export_allowed(policy: LensLoggingPolicy) -> bool:

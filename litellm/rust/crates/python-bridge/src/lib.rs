@@ -1,6 +1,7 @@
 mod auth;
 mod billable_route;
 mod budget_counters;
+mod budget_scopes;
 mod budgets;
 mod cache;
 mod callable;
@@ -64,6 +65,11 @@ mod _rust {
     #[pymodule_export]
     use crate::billable_route::{billable_route_passthrough_prefixes, classify_billable_route};
     #[pymodule_export]
+    use crate::budget_scopes::{
+        budget_scope_ai_tool_id, budget_scope_counters, budget_scope_match,
+        budget_scope_valid_duration, budget_scope_window,
+    };
+    #[pymodule_export]
     use crate::budgets::PyBudgets;
     #[pymodule_export]
     use crate::budgets::budget_check_decision;
@@ -85,11 +91,11 @@ mod _rust {
     #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
-        RustBudgetRepository, RustEndUserRepository, RustJwtKeyMappingRepository,
-        RustKeyOwnersRepository, RustKeyRepository, RustModelAccessGroupRepository,
-        RustObjectPermissionRepository, RustOrganizationRepository, RustProjectRepository,
-        RustSpendLogRepository, RustTagRepository, RustTeamMembershipRepository,
-        RustTeamRepository, RustUserRepository,
+        RustBudgetRepository, RustBudgetScopeRepository, RustEndUserRepository,
+        RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
+        RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
+        RustProjectRepository, RustSpendLogRepository, RustTagRepository,
+        RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
     #[pymodule_export]
@@ -292,6 +298,7 @@ mod tests {
                 "RustJwtKeyMappingRepository",
                 "RustModelAccessGroupRepository",
                 "RustBudgetRepository",
+                "RustBudgetScopeRepository",
                 "RustEndUserRepository",
                 "RustUserRepository",
                 "RustOrganizationRepository",
@@ -345,6 +352,11 @@ mod tests {
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",
+                "budget_scope_ai_tool_id",
+                "budget_scope_counters",
+                "budget_scope_match",
+                "budget_scope_valid_duration",
+                "budget_scope_window",
                 "claude_code_listed_id",
                 "claude_code_looks_listed",
                 "claude_code_picker_accepts",
