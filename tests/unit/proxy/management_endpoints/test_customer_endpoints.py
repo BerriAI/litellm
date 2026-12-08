@@ -1040,6 +1040,8 @@ _EXPECTED_CUSTOMER = {
         "blocked_tools": [],
         "search_tools": [],
         "mcp_tool_search_enabled": None,
+        "mcp_tool_search_ranking": None,
+        "mcp_tool_search_embedding_model": None,
         "skills": None,
         "apps": None,
     },
