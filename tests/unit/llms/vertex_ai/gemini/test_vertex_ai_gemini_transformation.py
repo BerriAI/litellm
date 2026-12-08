@@ -4552,3 +4552,15 @@ def test_inline_data_uri_keeps_its_bytes_and_every_media_type_parameter_but_char
     part: Final = process_gemini_media(image_url=data_uri)
 
     assert part["inline_data"] == {"data": "iVBORw0KGgo=", "mime_type": expected_mime_type}
+
+
+def test_inline_data_uri_with_a_comma_inside_a_parameter_keeps_the_media_type_its_payload_was_read_with():
+    part: Final = process_gemini_media(image_url="data:image/png;name=a,b.png;base64,iVBORw0KGgo=")
+
+    assert part["inline_data"] == {"data": "iVBORw0KGgo=", "mime_type": "image/png;name=a,b.png"}
+
+
+@pytest.mark.parametrize("data_uri", ["data:image/png,abc", "data:image/png;charset=utf-8,abc"])
+def test_a_data_uri_that_is_not_base64_is_refused_as_an_invalid_image(data_uri: str):
+    with pytest.raises(Exception, match="Invalid image received"):
+        process_gemini_media(image_url=data_uri)
