@@ -3270,6 +3270,72 @@ def test_a_failed_request_counts_its_instructions_even_after_logging_redacted_th
     assert estimated_prompt_tokens(REDACTED_BY_LITELLM) == estimated_prompt_tokens(instructions)
 
 
+TOOL_PARAMETERS: Final = {
+    "type": "object",
+    "properties": {"record": {"type": "string", "description": "The inventory record to look up, by its full name."}},
+    "required": ["record"],
+}
+TOOL_DESCRIPTION: Final = "Looks up a record in the inventory system and returns its current state."
+
+
+@pytest.mark.parametrize(
+    ("call_type", "dispatched_input", "tools"),
+    [
+        pytest.param(
+            "acompletion",
+            ONE_USER_MESSAGE,
+            [
+                {
+                    "type": "function",
+                    "function": {"name": "lookup", "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS},
+                }
+            ],
+            id="chat_completions",
+        ),
+        pytest.param(
+            "aresponses",
+            "hi",
+            [{"type": "function", "name": "lookup", "description": TOOL_DESCRIPTION, "parameters": TOOL_PARAMETERS}],
+            id="responses_text_input",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            ONE_USER_MESSAGE,
+            [{"name": "lookup", "description": TOOL_DESCRIPTION, "input_schema": TOOL_PARAMETERS}],
+            id="anthropic_messages",
+        ),
+    ],
+)
+@pytest.mark.parametrize("tools_location", ["dispatched_params", "request_body"])
+def test_a_failed_request_counts_the_tool_definitions_it_sent(
+    call_type: str, dispatched_input: object, tools: list[dict[str, object]], tools_location: str
+):
+    from litellm.proxy.utils import _failure_usage_to_lift
+
+    def estimated_prompt_tokens(sent_tools: list[dict[str, object]]) -> int:
+        lifted: Final = _failure_usage_to_lift(
+            model_call_details={
+                "call_type": call_type,
+                "model": FAILURE_USAGE_MODEL,
+                "messages": dispatched_input,
+                "optional_params": {"tools": sent_tools} if tools_location == "dispatched_params" else {},
+            },
+            request_body={"tools": sent_tools} if tools_location == "request_body" else {},
+            dispatched=True,
+            dispatched_call_type=call_type,
+        )
+        assert lifted is not None
+        usage: Final = lifted[0]
+        assert isinstance(usage, Usage)
+        return usage.prompt_tokens
+
+    one_tool_tokens: Final = estimated_prompt_tokens(tools)
+    tool_text_tokens: Final = litellm.token_counter(model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION)
+
+    assert one_tool_tokens - estimated_prompt_tokens([]) >= tool_text_tokens
+    assert estimated_prompt_tokens(tools * 40) - one_tool_tokens >= 39 * tool_text_tokens
+
+
 def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():
     from litellm.proxy.utils import _failure_usage_to_lift
 

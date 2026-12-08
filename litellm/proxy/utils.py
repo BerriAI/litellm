@@ -417,6 +417,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
     from litellm.repositories.prisma_protocols import TableActions
+    from litellm.types.llms.openai import ChatCompletionToolParam
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 
@@ -1302,22 +1303,43 @@ def _system_prompt_text(system_input: object) -> str:
     return "".join(_prompt_block_text(block) for block in object_items(system_input))
 
 
-def count_request_input_tokens(model: str, request_input: object, system_input: object) -> int:
+def count_request_input_tokens(
+    model: str, request_input: object, system_input: object, tools: object = None, tool_choice: object = None
+) -> int:
     system_text: Final = _system_prompt_text(system_input)
     system_tokens: Final = litellm.token_counter(model=model, text=system_text) if system_text else 0
-    if isinstance(request_input, str):
-        return system_tokens + litellm.token_counter(model=model, text=request_input)
-    if not isinstance(request_input, list) or not request_input:
+    sent_tools: Final = (
+        cast("list[ChatCompletionToolParam]", tools)  # cast-ok: token_counter reads each tool as a mapping
+        if isinstance(tools, list) and tools
+        else None
+    )
+    sent_text: Final = _text_only_input(request_input)
+    if sent_text is not None and sent_tools is None:
+        return system_tokens + litellm.token_counter(model=model, text=sent_text)
+    sent_messages: Final = [{"role": "user", "content": sent_text}] if sent_text is not None else request_input
+    if not isinstance(sent_messages, list) or not sent_messages:
         return system_tokens
-    text_entries: Final = tuple(entry for entry in request_input if isinstance(entry, str))
-    if len(text_entries) == len(request_input):
-        return system_tokens + litellm.token_counter(model=model, text="".join(text_entries))
     return system_tokens + litellm.token_counter(
-        model=model, messages=request_input, use_default_image_token_count=True
+        model=model,
+        messages=sent_messages,
+        tools=sent_tools,
+        tool_choice=tool_choice if isinstance(tool_choice, (str, Mapping)) else None,
+        use_default_image_token_count=True,
     )
 
 
-def _estimate_dispatched_failure_usage(model: str, request_input: object, system_input: object) -> Usage | None:
+def _text_only_input(request_input: object) -> str | None:
+    if isinstance(request_input, str):
+        return request_input
+    if not isinstance(request_input, list) or not request_input:
+        return None
+    text_entries: Final = tuple(entry for entry in request_input if isinstance(entry, str))
+    return "".join(text_entries) if len(text_entries) == len(request_input) else None
+
+
+def _estimate_dispatched_failure_usage(
+    model: str, request_input: object, system_input: object, tools: object = None, tool_choice: object = None
+) -> Usage | None:
     """A request that failed after dispatch consumed provider-billed input
     tokens, but no provider usage ever came back. Estimate the input side with
     the same tokenizer fallback interrupted streams use, so the spend log's
@@ -1325,7 +1347,11 @@ def _estimate_dispatched_failure_usage(model: str, request_input: object, system
     try:
         with without_huggingface_tokenizer_downloads():
             input_tokens: Final = count_request_input_tokens(
-                model=model, request_input=request_input, system_input=system_input
+                model=model,
+                request_input=request_input,
+                system_input=system_input,
+                tools=tools,
+                tool_choice=tool_choice,
             )
     except Exception:
         return None
@@ -1436,11 +1462,8 @@ def _estimated_prompt_usage(
         return None
     dispatched_input: Final = model_call_details.get("messages")
     optional_params: Final = model_call_details.get("optional_params")
-    dispatched_system: Final = (
-        (optional_params.get("system") or optional_params.get("instructions"))
-        if isinstance(optional_params, dict)
-        else None
-    )
+    dispatched_params: Final[Mapping[str, object]] = optional_params if isinstance(optional_params, dict) else {}
+    dispatched_system: Final = dispatched_params.get("system") or dispatched_params.get("instructions")
     system_input: Final = next(
         (
             system
@@ -1455,6 +1478,8 @@ def _estimated_prompt_usage(
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
+        tools=dispatched_params.get("tools") or request_body.get("tools"),
+        tool_choice=dispatched_params.get("tool_choice") or request_body.get("tool_choice"),
     )
 
 
