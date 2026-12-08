@@ -332,12 +332,9 @@ def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
     may_have_legacy_credentials: Final = marker.exists() or (
         _has_legacy_state(marker.parent) and not _logout_complete_marker().is_file()
     )
-    if (
-        may_have_legacy_credentials
-        and not _state_keychain_id().exists()
-        and not isinstance(_LOCAL_KEY.read(), SecretFound)
-        and not isinstance(_PENDING_REVOCATIONS.read(), SecretFound)
-    ):
+    if not may_have_legacy_credentials or _state_keychain_id().exists():
+        return
+    if not isinstance(_LOCAL_KEY.read(), SecretFound) and not isinstance(_PENDING_REVOCATIONS.read(), SecretFound):
         raise click.ClickException(_RESTORE_KEYCHAIN)
 
 
