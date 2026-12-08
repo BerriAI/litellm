@@ -1422,3 +1422,44 @@ async def test_rewritten_data_uri_keeps_every_media_type_parameter(monkeypatch: 
             result = await guardrail._process_document_item(item, None)
 
     assert result["file"]["file_data"] == "data:audio/pcm;rate=24000;base64," + base64.b64encode(b"clean").decode()
+
+
+@pytest.mark.parametrize("header", ["data:image/png;base64,", "data:image/png;n=a,b;base64,"])
+@pytest.mark.parametrize("kind", ["image_url", "file"])
+@pytest.mark.asyncio
+async def test_a_sanitized_attachment_keeps_the_header_the_guardrail_read(
+    monkeypatch: pytest.MonkeyPatch, header: str, kind: str
+) -> None:
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(
+        guardrail_name="test-guard", event_hook="pre_call", default_on=True, block_on_file_modify=False
+    )
+    guardrail.poll_interval = 0
+    url = header + base64.b64encode(b"image-content").decode()
+    item = (
+        {"type": "image_url", "image_url": {"url": url}}
+        if kind == "image_url"
+        else {"type": "file", "file": {"file_data": url}}
+    )
+    upload_response = Response(
+        json={"jobId": "modify-job"},
+        status_code=200,
+        request=Request(method="POST", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+    poll_response = Response(
+        json={"status": "done", "content": "clean", "metadata": {"action": "modify", "violations": ["PII"]}},
+        status_code=200,
+        request=Request(method="GET", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=upload_response)):
+        with patch.object(guardrail.async_handler, "get", AsyncMock(return_value=poll_response)):
+            result = (
+                await guardrail._process_image_url_item(item, None)
+                if kind == "image_url"
+                else await guardrail._process_document_item(item, None)
+            )
+
+    rewritten = result["image_url"]["url"] if kind == "image_url" else result["file"]["file_data"]
+    assert rewritten == header + base64.b64encode(b"clean").decode()

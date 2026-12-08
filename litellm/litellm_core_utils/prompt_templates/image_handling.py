@@ -367,6 +367,12 @@ def parse_data_uri_leniently(url: str) -> DataUri | None:
     )
 
 
+def with_data_uri_payload(url: str, data_uri: DataUri, payload: str) -> str:
+    """`url` with the payload `parse_data_uri_leniently` read replaced, keeping the header it found."""
+    trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
+    return trimmed[: len(trimmed) - len(data_uri.data)] + payload
+
+
 def pdf_data_uri_payload(data: str) -> str | None:
     parsed: Final = parse_data_uri(data)
     return parsed.data if parsed is not None and parsed.is_base64 and parsed.media_type == "application/pdf" else None
