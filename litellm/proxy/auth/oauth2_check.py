@@ -211,10 +211,10 @@ class Oauth2Handler:
                 user_role=cast(LitellmUserRoles, user_role),
             )
             auth.via_oauth2_introspection = True
-            return auth
         except httpx.HTTPStatusError as e:
             # This will catch any 4xx or 5xx errors
             raise OAuth2TokenValidationError(f"Oauth 2.0 Token validation failed: {e}")
         except Exception as e:
             # This will catch any other errors (like network issues)
             raise OAuth2TokenValidationError(f"An error occurred during token validation: {e}")
+        return auth
