@@ -38,6 +38,11 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Final = 30.0
 _DRAIN_POLL_INTERVAL: Final = 0.1
 _DRAIN_LOG_INTERVAL: Final = 5.0
+_WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS: Final[set[asyncio.Future[object]]] = set()  # mutable-ok: strong refs
+
+
+def _in_flight_requests_and_their_unfinished_work() -> int:
+    return get_in_flight_requests() + sum(not work.done() for work in _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS)
 
 
 class GracefulShutdownManager:
@@ -55,6 +60,12 @@ class GracefulShutdownManager:
     def is_shutting_down(cls) -> bool:
         """Whether this worker has begun graceful shutdown."""
         return cls._is_shutting_down
+
+    @classmethod
+    def drain_like_a_request(cls, work: "asyncio.Future[object]") -> None:
+        """Make the drain wait for work a request left running after it answered, as it would for the request."""
+        _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS.add(work)
+        work.add_done_callback(_WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS.discard)
 
     @classmethod
     def get_timeout(cls) -> float:
@@ -141,7 +152,8 @@ class GracefulShutdownManager:
                 (the /health/drain endpoint), set this so the caller's own
                 request is not counted as outstanding work.
             count_fn: Source of the current in-flight count. Defaults to the
-                live ``InFlightRequestsMiddleware`` counter; injectable for tests.
+                live ``InFlightRequestsMiddleware`` counter plus the unfinished
+                work answered requests left running; injectable for tests.
             poll_interval: Seconds between counter polls.
             log_interval: Minimum seconds between ``drain_waiting`` log lines.
             clock: Monotonic clock shared with the shutdown timestamp.
@@ -160,7 +172,7 @@ class GracefulShutdownManager:
         if timeout is None:
             timeout = cls.remaining(clock=clock)
         if count_fn is None:
-            count_fn = get_in_flight_requests
+            count_fn = _in_flight_requests_and_their_unfinished_work
 
         # The /health/drain HTTP request flows through InFlightRequestsMiddleware
         # and so counts itself; treat <=1 as "drained" in that case.

@@ -1059,6 +1059,126 @@ async def test_a_continuation_counts_the_cut_partial_toward_router_budgets_once(
     assert counted == pytest.approx(served.cost)
 
 
+def _anthropic_event(event: str, data: Mapping[str, object]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+_ANTHROPIC_MESSAGE_START: Final = {
+    "type": "message_start",
+    "message": {
+        "id": "msg_cut",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-4-5",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 12, "output_tokens": 1},
+    },
+}
+
+
+class _AnthropicStreamCutAfterContent(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        text_block: Final = {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
+        deltas: Final = tuple(
+            _anthropic_event(
+                "content_block_delta",
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": word}},
+            )
+            for word in ("Once ", "upon ", "a ")
+        )
+        yield "".join(
+            (
+                _anthropic_event("message_start", _ANTHROPIC_MESSAGE_START),
+                _anthropic_event("content_block_start", text_block),
+                *deltas,
+            )
+        ).encode()
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+def _anthropic_cut_stream(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_AnthropicStreamCutAfterContent())
+
+
+async def _continued_chat_cost(
+    router: Router, served: _ServedCost, call_id: str, request_fields: Mapping[str, object]
+) -> float | None:
+    served.logged.clear()
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        messages=[{"role": "user", "content": "Tell me a story"}],
+        stream=True,
+        litellm_call_id=call_id,
+        **request_fields,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://primary.invalid/").mock(side_effect=_anthropic_cut_stream)
+        upstream.post("https://prefill.invalid/v1/chat/completions").mock(side_effect=_continued_answer)
+        response: Final = await router.acompletion(**request, litellm_logging_obj=logging_obj)
+        text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in response])
+        await asyncio.wait_for(served.logged.wait(), 10)
+    assert text == "Once upon a time."
+    return served.cost
+
+
+@pytest.mark.asyncio
+async def test_a_request_cannot_change_a_continuations_charge_by_naming_its_billing_fields(
+    disable_budget_sync, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5",
+                    "api_key": "test-key",
+                    "api_base": "https://primary.invalid",
+                },
+            },
+            {
+                "model_name": "prefill",
+                "litellm_params": {
+                    "model": "deepseek/deepseek-v4-flash",
+                    "api_key": "test-key",
+                    "api_base": "https://prefill.invalid/v1",
+                },
+            },
+        ],
+        fallbacks=[{"primary": ["prefill"]}],
+        enable_mid_stream_fallback_continuation=True,
+        provider_budget_config={
+            "anthropic": {"budget_limit": 100, "time_period": "1d"},
+            "deepseek": {"budget_limit": 100, "time_period": "1d"},
+        },
+    )
+    served: Final = _ServedCost()
+    litellm.logging_callback_manager.add_litellm_callback(served)
+    limiter: Final = router.get_router_deployment_budget_limiter()
+    assert limiter is not None
+
+    honest: Final = await _continued_chat_cost(router, served, "honest", {})
+    spoofed: Final = await _continued_chat_cost(
+        router,
+        served,
+        "spoofed",
+        {"continued_partial_cost": -1.0, "continued_partial_failure_logged_cost": 1.0},
+    )
+    counted: Final = await limiter._get_current_provider_spend("anthropic") + await limiter._get_current_provider_spend(
+        "deepseek"
+    )
+
+    assert honest is not None and honest > 0
+    assert spoofed == pytest.approx(honest)
+    assert counted == pytest.approx(2 * honest)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("billed_attempts", ([["usage", 1000.0]], "junk"))
 async def test_a_request_cannot_change_its_router_budget_charge_by_naming_a_billing_field(

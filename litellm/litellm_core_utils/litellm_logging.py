@@ -472,7 +472,15 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
+    {
+        "failed_attempts_billed_on_success",
+        "continued_partial_usage",
+        "continued_partial_cost",
+        "continued_partial_failure_logged_cost",
+        "continued_response_id",
+    }
+)
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:

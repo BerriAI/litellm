@@ -245,6 +245,24 @@ async def test_defaults_to_get_timeout_and_live_counter(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_drain_waits_for_work_an_answered_request_left_running() -> None:
+    work_may_finish: Final = asyncio.Event()
+
+    async def failure_report() -> object:
+        await work_may_finish.wait()
+        return None
+
+    GracefulShutdownManager.drain_like_a_request(asyncio.ensure_future(failure_report()))
+    drain: Final = asyncio.ensure_future(GracefulShutdownManager.wait_for_drain(timeout=5, poll_interval=0.01))
+    await asyncio.sleep(0.1)
+    drained_before_the_work_finished: Final = drain.done()
+    work_may_finish.set()
+
+    assert not drained_before_the_work_finished
+    assert await asyncio.wait_for(drain, timeout=5) == 1
+
+
+@pytest.mark.asyncio
 async def test_second_drain_is_a_noop_so_window_is_not_doubled():
     """preStop /health/drain and the lifespan SIGTERM handler both drain; the
     second call must return immediately rather than waiting another full

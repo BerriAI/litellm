@@ -5577,6 +5577,9 @@ async def test_vertex_ai_streaming_bad_request_is_not_wrapped():
         async def dispatch_attempt_failure_handlers(self, exception: Exception, traceback_exception: str) -> None:
             return None
 
+        def should_run_logging(self, event_type: str, stream: bool = False) -> bool:
+            return True
+
         def attempt_scoped_copy(self) -> "DummyLogging":
             return self
 

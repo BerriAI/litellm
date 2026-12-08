@@ -106,6 +106,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_shaped_proxy_exception,
     with_litellm_call_id,
 )
+from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
@@ -442,7 +443,6 @@ def _expires_slots(rows: Sequence[object] | None) -> Iterator[_ExpiresSlot]:
 
 
 _ROOTED_STREAM_LOGGING_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: strong refs keep tasks alive
-_DETACHED_FAILURE_REPORTS: Final[set[asyncio.Future[HTTPException | None]]] = set()  # mutable-ok: strong refs
 _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS: Final = 64
 _VIEW_SETUP_POLL_INTERVAL_SECONDS: Final = 5.0
 _VIEW_SETUP_DEADLINE_SECONDS: Final = 15 * 60.0
@@ -6242,14 +6242,17 @@ class ProxyLogging:
         billing_closes_provider_stream: bool,
     ) -> None:
         """Record what a refused stream served and bill what the provider sent that no parked response accounts for.
-        Billing that closes the provider stream can wait for the provider to finish sending, so it and a client
-        disconnect meanwhile leave the refusal's failure log to run detached once the billing ends, and the client
-        hears the refusal right away. A billing failure is logged and never replaces the refusal."""
+        Billing that closes the provider stream can wait for the provider to finish sending. Once the client holds
+        part of the stream no failure hook can change its answer, so the refusal's failure log runs detached once the
+        billing ends and the client hears the refusal right away. A client disconnect meanwhile detaches it too.
+        A billing failure is logged and never replaces the refusal."""
         billing: Final = asyncio.ensure_future(
             ProxyLogging._record_refused_stream(request_data, served_chunks, unlogged_billing)
         )
-        if billing_closes_provider_stream and ProxyLogging._report_refused_stream_after_billing(
-            request_data, billing, fail_request
+        if (
+            billing_closes_provider_stream
+            and served_chunks
+            and ProxyLogging._report_refused_stream_after_billing(request_data, billing, fail_request)
         ):
             return
         try:
@@ -6279,10 +6282,12 @@ class ProxyLogging:
         served_chunks: Sequence[object],
         unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
     ) -> None:
-        await ProxyLogging._record_served_stream_output(request_data, served_chunks)
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if unlogged_billing is not None and isinstance(logging_obj, Logging):
-            await unlogged_billing(logging_obj)
+        try:
+            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        finally:
+            if unlogged_billing is not None and isinstance(logging_obj, Logging):
+                await unlogged_billing(logging_obj)
 
     @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
@@ -6361,12 +6366,12 @@ class ProxyLogging:
 
     @staticmethod
     def _detach_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
-        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
-        _DETACHED_FAILURE_REPORTS.add(reported)
-        reported.add_done_callback(_DETACHED_FAILURE_REPORTS.discard)
-        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-            async_coroutine=ProxyLogging._finish_detached_failure_report(reported)
+        GracefulShutdownManager.drain_like_a_request(
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                ProxyLogging._finish_detached_failure_report(reported),
+                task_name="Refused stream failure report",
+            )
         )
 
     @staticmethod
