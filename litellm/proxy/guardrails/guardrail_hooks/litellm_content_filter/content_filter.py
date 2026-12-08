@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import partial, reduce
 from re import Pattern
 from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, cast
 
@@ -254,12 +254,6 @@ class _RedactionSpan:
     start: int
     end: int
     pattern_name: str
-
-
-@dataclass(frozen=True, slots=True)
-class _PatternPass:
-    spans: tuple[_RedactionSpan, ...]
-    matched_after_earlier_masks: bool
 
 
 def _merge_redaction_spans(spans: Iterable[_RedactionSpan]) -> tuple[_RedactionSpan, ...]:
@@ -1484,16 +1478,24 @@ class ContentFilterGuardrail(CustomGuardrail):
         elif action == ContentFilterAction.MASK:
             verbose_proxy_logger.info("Masked all %s matches in content", pattern_name)
 
-    def _pattern_pass(self, text: str, earlier: _PatternPass, pattern_entry: CompiledPatternEntry) -> _PatternPass:
-        redacted_matches: Final = self._redacted_text_matches(text, earlier.spans, pattern_entry)
+    def _apply_pattern(
+        self,
+        text: str,
+        detections: list[ContentFilterDetection] | None,
+        earlier_spans: tuple[_RedactionSpan, ...],
+        pattern_entry: CompiledPatternEntry,
+    ) -> tuple[_RedactionSpan, ...]:
+        redacted_matches: Final = self._redacted_text_matches(text, earlier_spans, pattern_entry)
+        if redacted_matches:
+            self._handle_pattern_match(pattern_entry["pattern_name"], pattern_entry["action"], detections)
         if pattern_entry["action"] != ContentFilterAction.MASK:
-            return _PatternPass(earlier.spans, bool(redacted_matches))
-        original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier.spans else ()
+            return earlier_spans
+        original_matches: Final = self._find_pattern_spans(text, pattern_entry) if earlier_spans else ()
         new_spans: Final = (
             _RedactionSpan(start, end, pattern_entry["pattern_name"])
             for start, end in (*original_matches, *redacted_matches)
         )
-        return _PatternPass(_merge_redaction_spans((*earlier.spans, *new_spans)), bool(redacted_matches))
+        return _merge_redaction_spans((*earlier_spans, *new_spans))
 
     def _redacted_text_matches(
         self, text: str, spans: tuple[_RedactionSpan, ...], pattern_entry: CompiledPatternEntry
@@ -1591,14 +1593,9 @@ class ContentFilterGuardrail(CustomGuardrail):
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
-        nothing_masked: Final = _PatternPass(spans=(), matched_after_earlier_masks=False)
-        pattern_passes: Final = tuple(
-            itertools.accumulate(self.compiled_patterns, partial(self._pattern_pass, text), initial=nothing_masked)
-        )
-        for pattern_entry, pattern_pass in zip(self.compiled_patterns, pattern_passes[1:]):
-            if pattern_pass.matched_after_earlier_masks:
-                self._handle_pattern_match(pattern_entry["pattern_name"], pattern_entry["action"], detections)
-        text = _redacted_text(pattern_passes[-1].spans, self.pattern_redaction_format).render(text)
+        no_spans: Final[tuple[_RedactionSpan, ...]] = ()
+        masked_spans: Final = reduce(partial(self._apply_pattern, text, detections), self.compiled_patterns, no_spans)
+        text = _redacted_text(masked_spans, self.pattern_redaction_format).render(text)
 
         # Check blocked words - iterate through ALL blocked words
         text_lower = text.lower()
@@ -1786,8 +1783,8 @@ class ContentFilterGuardrail(CustomGuardrail):
 
     def _compute_risk_score(
         self,
-        detections: list[ContentFilterDetection],
-        masked_entity_count: dict[str, int],
+        detections: Sequence[ContentFilterDetection],
+        masked_entity_count: Mapping[str, int],
         status: "GuardrailStatus",
     ) -> float:
         """

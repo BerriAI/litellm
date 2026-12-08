@@ -4,6 +4,7 @@ Tests for the Content Filter Guardrail
 
 import json
 import os
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Final
 from unittest.mock import MagicMock
@@ -360,6 +361,25 @@ class TestContentFilterGuardrail:
         entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
         assert guardrailed_inputs.get("texts") == ["Open [URL_REDACTED] now"]
         assert entry["masked_entity_count"] == expected_count
+
+    @pytest.mark.asyncio
+    async def test_apply_guardrail_rejects_on_a_block_pattern_before_later_patterns_scan(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-block-before-later-patterns",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="us_ssn", action=ContentFilterAction.BLOCK),
+                ContentFilterPattern(pattern_type="regex", pattern=r"(a+)+$", action=ContentFilterAction.BLOCK),
+            ],
+        )
+        started: Final = time.perf_counter()
+        with pytest.raises(HTTPException) as blocked:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["SSN 123-45-6789 " + "a" * 26 + "!"]},
+                request_data={},
+                input_type="request",
+            )
+        assert blocked.value.detail["pattern"] == "us_ssn"
+        assert time.perf_counter() - started < 1
 
     @pytest.mark.asyncio
     async def test_apply_guardrail_blocked_word_mask(self):
