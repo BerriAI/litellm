@@ -782,9 +782,9 @@ def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are
 
 
 @pytest.mark.parametrize("legacy_marker", [False, True])
-@pytest.mark.parametrize("same_backend", [False, True])
+@pytest.mark.parametrize(("same_backend", "pending_only"), [(False, False), (True, False), (True, True)])
 def test_local_logout_requires_the_keychain_used_for_sign_in(
-    relay: _Relay, monkeypatch: pytest.MonkeyPatch, legacy_marker: bool, same_backend: bool
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, legacy_marker: bool, same_backend: bool, pending_only: bool
 ) -> None:
     state: Final = relay.state
 
@@ -815,8 +815,19 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
         ("_PENDING_REVOCATIONS", "local-proxy-pending-revocations"),
     ):
         monkeypatch.setattr(local_proxy, name, local_proxy._system_vault(account))
-    assert local_proxy._GATEWAY_LOGIN.write(json.dumps(state.record)) == SecretStored()
-    assert local_proxy._LOCAL_KEY.write(relay.key) == SecretStored()
+    if pending_only:
+        state.marker.unlink()
+        # Earlier versions could leave only the retry entry after a failed logout.
+        (state.marker.parent / "run.lock").touch()
+        assert (
+            local_proxy._PENDING_REVOCATIONS.write(
+                json.dumps([{"base_url": _BASE, "client_id": _CLIENT_ID, "refresh_token": "initial-refresh"}])
+            )
+            == SecretStored()
+        )
+    else:
+        assert local_proxy._GATEWAY_LOGIN.write(json.dumps(state.record)) == SecretStored()
+        assert local_proxy._LOCAL_KEY.write(relay.key) == SecretStored()
     keychain_id: Final = local_proxy._state_keychain_id()
     assert keychain_id.read_text() == secret_service.entries[KEYRING_SERVICE, "local-proxy-keychain-id"]
     if legacy_marker:
@@ -829,9 +840,11 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     assert "restore the OS keychain used to sign in" in result.output
     assert state.marker.read_text() == "signed-out"
     assert state.oauth_requests == ()
-    assert (KEYRING_SERVICE, "local-proxy-login") in secret_service.entries
+    account = "local-proxy-pending-revocations" if pending_only else "local-proxy-login"
+    assert (KEYRING_SERVICE, account) in secret_service.entries
 
-    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=200)
+    revoke_base: Final = _BASE if pending_only else _OAUTH_BASE
+    state.oauth.post(f"{revoke_base}/revoke", status_code=200)
     monkeypatch.setattr(keyring, "get_keyring", lambda: secret_service)
     retried: Final = CliRunner().invoke(logout)
     assert retried.exit_code == 0, retried.output
@@ -840,8 +853,50 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     )
     assert (KEYRING_SERVICE, "local-proxy-login") not in secret_service.entries
     assert (KEYRING_SERVICE, "local-proxy-key") not in secret_service.entries
+    assert (KEYRING_SERVICE, "local-proxy-pending-revocations") not in secret_service.entries
     assert alternate.entries == {}
     assert not keychain_id.exists()
+    monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+    repeated: Final = CliRunner().invoke(logout)
+    assert repeated.output == "Logged out successfully. Authentication token cleared.\n"
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_file_only_logout_ignores_an_unused_relay_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, occupied: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+    token_file: Final = tmp_path / ".litellm" / "token.json"
+    token_file.parent.mkdir()
+    token_file.write_text(json.dumps({"base_url": _BASE, "key": "ordinary-cli-key"}))
+    state: Final = local_proxy._state_directory()
+    if occupied:
+        state.write_text("unrelated file")
+
+    result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 0, result.output
+    assert result.output == (
+        "Logged out locally, but your OS keychain could not be checked, so a credential stored there by "
+        "an earlier login may still be usable.\n"
+        "Unset LITELLM_CLI_DISABLE_KEYRING and run 'lite logout' again to clear it.\n"
+    )
+    assert not token_file.exists()
+    assert (state.read_text() if occupied else None) == ("unrelated file" if occupied else None)
+    assert not state.is_dir()
+
+
+def test_logout_revokes_readable_relay_login_when_the_state_directory_is_missing(relay: _Relay) -> None:
+    state: Final = relay.state
+    state.marker.unlink()
+    state.marker.parent.rmdir()
+    revoke: Final = state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=200)
+
+    result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 0, result.output
+    assert revoke.call_count == 1
+    assert state.vault.read() == state.local_key_vault.read() == SecretMissing()
 
 
 @pytest.mark.parametrize("marker_exists", [False, True])

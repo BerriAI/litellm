@@ -127,6 +127,10 @@ def _state_marker() -> Path:
     return _state_directory() / "local-proxy-initialized"
 
 
+def _logout_complete_marker() -> Path:
+    return _state_directory() / "logout-complete"
+
+
 def _set_signed_out(marker: Path) -> None:
     # Missing and signed-out markers both block the relay. Never publish an empty marker here.
     try:
@@ -317,20 +321,23 @@ def _route_allowed(method: str, target: str) -> bool:
 
 
 def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
-    # An older marker cannot tell an empty keychain from a different backend.
+    # Earlier relay builds could leave a pending revocation as the only keychain entry.
     if (
         isinstance(login, SecretMissing)
         and marker.exists()
         and not _state_keychain_id().exists()
         and not isinstance(_LOCAL_KEY.read(), SecretFound)
+        and not isinstance(_PENDING_REVOCATIONS.read(), SecretFound)
     ):
         raise click.ClickException(_RESTORE_KEYCHAIN)
 
 
 def _clear_current_login(marker: Path) -> bool:
     login: Final = _GATEWAY_LOGIN.read()
-    if not marker.exists() and not _state_keychain_id().exists():
-        saved: Final = (login, _LOCAL_KEY.read())
+    # A pending revocation from an older build can outlive the login marker.
+    legacy_state: Final = (marker.parent / "run.lock").exists() or (marker.parent / "keychain-backend").exists()
+    if not marker.exists() and not _state_keychain_id().exists() and not legacy_state:
+        saved: Final = (login, _LOCAL_KEY.read(), _PENDING_REVOCATIONS.read())
         if not any(isinstance(result, SecretFound) for result in saved):
             if all(isinstance(result, SecretMissing) for result in saved):
                 return True
@@ -364,16 +371,23 @@ def _clear_current_login(marker: Path) -> bool:
             raise click.ClickException("Could not remove the local proxy login from your OS keychain.")
     if not isinstance(_LOCAL_KEY.erase(), SecretErased):
         raise click.ClickException("Could not remove the local proxy key from your OS keychain. Run lite logout again.")
-    marker.unlink(missing_ok=True)
     return True
 
 
 def clear_local_proxy_login() -> bool:
     """Sign out of the relay. Return false when an unmarked keychain could not be checked."""
     try:
+        if not _state_directory().is_dir() and not any(
+            isinstance(vault.read(), SecretFound) for vault in (_GATEWAY_LOGIN, _LOCAL_KEY, _PENDING_REVOCATIONS)
+        ):
+            return True
         with _lock("state", 15):
+            complete: Final = _logout_complete_marker()
+            marker: Final = _state_marker()
+            if complete.is_file() and not marker.exists() and not _state_keychain_id().exists():
+                return True
             try:
-                cleared: Final = _clear_current_login(_state_marker())
+                cleared: Final = _clear_current_login(marker)
             except click.ClickException as current_error:
                 try:
                     _retry_pending_revocations()
@@ -384,7 +398,9 @@ def clear_local_proxy_login() -> bool:
                 raise
             if cleared:
                 _retry_pending_revocations()
+                marker.unlink(missing_ok=True)
                 _state_keychain_id().unlink(missing_ok=True)
+                write_private_bytes(str(complete), b"")
             return cleared
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
@@ -688,8 +704,9 @@ def local_proxy(
 ) -> None:
     """Serve a local endpoint for Copilot using a scoped gateway PKCE login.
 
-    Upgrade all gateway replicas and configure shared Redis with persistence and
-    no eviction before setting LITELLM_ENABLE_CLI_LOCAL_PROXY=true.
+    Before setting LITELLM_ENABLE_CLI_LOCAL_PROXY=true, upgrade all gateway
+    replicas and use shared Redis with no eviction. Redis persistence and
+    failover must preserve acknowledged writes.
     The relay is available on macOS and Linux with a supported OS keychain.
     Run with --show-key on first setup, then paste the printed URL and key
     into your client's provider settings. Add /chat/completions to the URL
@@ -724,6 +741,7 @@ def local_proxy(
     try:
         with _lock("run", 0):
             with _lock("state", 15):
+                _logout_complete_marker().unlink(missing_ok=True)
                 if recover_login:
                     _recover_login()
                 marker: Final = _state_marker()
