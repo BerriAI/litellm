@@ -1814,7 +1814,7 @@ def _held_count(counted: int | None, unread: int | None, bound: int | None) -> i
 def _served_models(
     request_body: Mapping[str, object], models: Sequence[str], llm_router: Router | None, team_id: str | None
 ) -> tuple[str, ...]:
-    if "contents" not in request_body:
+    if "contents" not in request_body and "input" not in request_body:
         return ()
     return tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
 

@@ -169,8 +169,8 @@ async def count_input_tokens(
     served_models: Sequence[str] = (),
 ) -> Mapping[str, int]:
     """Input-token count per model, sharing one native count across models that
-    select the same tokenizer. Inline Gemini audio counts at the highest audio rate of
-    `served_models`, the models routing can send it to, else of the counted model."""
+    select the same tokenizer. Inline Gemini audio and Responses images count at the highest rate of
+    `served_models`, the models routing can send them to, and the counted model."""
     tokenizers: Final[tuple[tuple[str, RustTokenizer | None], ...]] = tuple(
         (model, rust_tokenizer(model)) for model in models
     )
@@ -500,6 +500,7 @@ def count_input_tokens_for_model(
                 return _count_responses_input_tokens(
                     model=model,
                     value=billable_input_since_newest_compaction(request_body.get("input")),
+                    served_models=served_models,
                     counting=counting,
                 )
             if "query" in request_body or "documents" in request_body:
@@ -522,13 +523,15 @@ def count_input_tokens_for_model(
     return None
 
 
-def _count_responses_input_tokens(model: str, value: object, counting: _Counting) -> int:
+def _count_responses_input_tokens(model: str, value: object, served_models: Sequence[str], counting: _Counting) -> int:
     text_tokens: Final = _count_text_tokens(
         model=model, text=_without_media(value), custom_tokenizer=counting.custom_tokenizer
     )
     parts: Final = tuple(_responses_parts(value))
     image_tokens: Final = sum(
-        _input_image_tokens(part, model, counting) for part in parts if _is_input_image(part) and not _inline_pdf(part)
+        _input_image_tokens(part, (model, *served_models), counting)
+        for part in parts
+        if _is_input_image(part) and not _inline_pdf(part)
     )
     pdf_tokens: Final = sum(
         count_file_tokens(
@@ -543,7 +546,7 @@ def _count_responses_input_tokens(model: str, value: object, counting: _Counting
     return text_tokens + image_tokens + pdf_tokens
 
 
-def _input_image_tokens(part: Mapping[str, object], model: str, counting: _Counting) -> int:
+def _input_image_tokens(part: Mapping[str, object], models: Sequence[str], counting: _Counting) -> int:
     if counting.use_default_image_token_count:
         return DEFAULT_IMAGE_TOKEN_COUNT
     image: Final = _forwarded_image(part)
@@ -551,7 +554,7 @@ def _input_image_tokens(part: Mapping[str, object], model: str, counting: _Count
     data: Final = url if isinstance(url, str) else ""
     detail: Final = image.get("detail")
     generic_tokens: Final = calculate_img_tokens(data=data, mode="low" if detail == "low" else "auto")
-    model_tokens: Final = estimate_image_tokens(model, data, detail if isinstance(detail, str) else "auto")
+    model_tokens: Final = estimate_image_tokens(models, data, detail if isinstance(detail, str) else "auto")
     return max(generic_tokens or DEFAULT_IMAGE_TOKEN_COUNT, model_tokens)
 
 

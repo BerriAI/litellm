@@ -1897,12 +1897,6 @@ class _PdfReading:
 
 
 @dataclass(frozen=True, slots=True)
-class _PdfFormDraw:
-    form: Mapping[str, object]
-    ancestor_ids: frozenset[int]
-
-
-@dataclass(frozen=True, slots=True)
 class _PdfWidthScan:
     skip: int
     entries: int
@@ -2133,36 +2127,35 @@ def _pdf_form(xobjects: Mapping[str, object], name: str) -> Mapping[str, object]
     return form
 
 
-def _pdf_drawn_forms(
-    content: bytes, resources: Mapping[str, object], ancestor_ids: frozenset[int]
-) -> Iterator[_PdfFormDraw]:
-    """A draw for every name in `content` that is a form pypdf can read text from, so at least each one it reads.
+def _pdf_drawn_forms(content: bytes, resources: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    """Every form pypdf can read text from that a name in `content` names, so at least each form it reads.
 
-    Every `Do` pypdf runs names its form with a name token, so counting name tokens never misses a draw it reads.
+    Every `Do` pypdf runs names its form with a name token, so counting name tokens never misses a draw it reads. A
+    form that draws itself counts again at every depth until the work runs out, where pypdf reads it once.
     """
     xobjects: Final = _pdf_xobjects_read(resources) if b"Do" in content else None
     if xobjects is None:
         return
     names: Final = (_pdf_name(token[1]) for token in _PDF_NAME.finditer(content))
     forms: Final = (_pdf_form(xobjects, name) for name in names if name in xobjects)
-    yield from (_PdfFormDraw(form, ancestor_ids) for form in forms if form is not None and id(form) not in ancestor_ids)
+    yield from (form for form in forms if form is not None)
 
 
-def _pdf_form_work(draw: _PdfFormDraw) -> Iterator[int]:
+def _pdf_form_work(form: Mapping[str, object]) -> Iterator[int]:
     yield _PDF_FORM_DRAW_WORK
     try:
-        yield from _pdf_extraction_work(_pdf_resources(draw.form), partial(_pdf_stream_bytes, draw.form))
+        yield from _pdf_extraction_work(_pdf_resources(form), partial(_pdf_stream_bytes, form))
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
         return
 
 
-def _pdf_form_draws(draw: _PdfFormDraw) -> Iterator[_PdfFormDraw]:
+def _pdf_form_draws(form: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
     try:
-        resources: Final = _pdf_resources(draw.form)
-        content: Final = _pdf_stream_bytes(draw.form) if resources else b""
+        resources: Final = _pdf_resources(form)
+        content: Final = _pdf_stream_bytes(form) if resources else b""
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
         return
-    yield from _pdf_drawn_forms(content, resources, draw.ancestor_ids.union((id(draw.form),)))
+    yield from _pdf_drawn_forms(content, resources)
 
 
 def _pdf_draws_affordable() -> int:
@@ -2171,8 +2164,8 @@ def _pdf_draws_affordable() -> int:
     return (max(reading.work_left, 0) if reading is not None else 0) // _PDF_FORM_DRAW_WORK + 1
 
 
-def _pdf_nested_draws(draws: tuple[_PdfFormDraw, ...], _: None) -> tuple[_PdfFormDraw, ...]:
-    return tuple(islice(chain.from_iterable(map(_pdf_form_draws, draws)), _pdf_draws_affordable()))
+def _pdf_nested_draws(forms: tuple[Mapping[str, object], ...], _: None) -> tuple[Mapping[str, object], ...]:
+    return tuple(islice(chain.from_iterable(map(_pdf_form_draws, forms)), _pdf_draws_affordable()))
 
 
 def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
@@ -2182,7 +2175,7 @@ def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
         return
     content: Final = _pdf_page_content(page)
     yield from _pdf_extraction_work(resources, lambda: content)
-    drawn: Final = tuple(islice(_pdf_drawn_forms(content, resources, frozenset()), _pdf_draws_affordable()))
+    drawn: Final = tuple(islice(_pdf_drawn_forms(content, resources), _pdf_draws_affordable()))
     levels: Final = accumulate(repeat(None), _pdf_nested_draws, initial=drawn)
     yield from chain.from_iterable(map(_pdf_form_work, chain.from_iterable(takewhile(bool, levels))))
 

@@ -803,6 +803,43 @@ async def test_model_group_alias_of_an_openai_group_reserves_on_that_groups_toke
 
 
 @pytest.mark.asyncio
+async def test_a_responses_image_sent_through_an_alias_reserves_the_serving_models_image_estimate() -> None:
+    from litellm.litellm_core_utils.token_counter import estimate_image_tokens
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _png_header_data_url
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-test"},
+            }
+        ],
+        model_group_alias={"vision": "claude-sonnet-5-5"},
+    )
+    image_url: Final = _png_header_data_url(2048, 2048)
+    text: Final = {"type": "input_text", "text": "Describe it."}
+
+    async def reserved(content: list[dict[str, object]]) -> int:
+        body: Final = {"model": "vision", "input": [{"role": "user", "content": content}]}
+        counts: Final = await count_request_input_tokens(
+            request_body=body,
+            route="/v1/responses",
+            llm_router=router,
+            team_id=None,
+            raw_body=json.dumps(body).encode(),
+        )
+        tokens: Final = counts["vision"]
+        assert tokens is not None
+        return tokens
+
+    image_tokens: Final = await reserved([text, {"type": "input_image", "image_url": image_url}]) - await reserved(
+        [text]
+    )
+
+    assert image_tokens >= estimate_image_tokens("claude-sonnet-5-5", image_url)
+
+
+@pytest.mark.asyncio
 async def test_model_group_alias_of_a_group_no_openai_model_serves_reserves_on_the_alias_as_written():
     router: Final = Router(
         model_list=[

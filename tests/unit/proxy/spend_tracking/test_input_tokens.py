@@ -691,6 +691,24 @@ def test_a_bigger_font_needs_more_pdf_work_each_time_its_text_is_read(
     assert extra_work(form_depth, draws) == draws * on_the_page
 
 
+@pytest.mark.parametrize(
+    ("form_drawing", "counted"), [(b"/X0 Do", False), (b"", True)], ids=["draws_itself", "draws_nothing"]
+)
+def test_a_form_that_draws_itself_spends_the_whole_pdf_work_limit(form_drawing: bytes, counted: bool) -> None:
+    form: Final = _stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+        f"/Resources << /XObject << /X0 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
+        form_drawing,
+    )
+    pdf: Final = pdf_base64(("Cover page.",), xobjects=(form,), drawing=b" /X0 Do")
+
+    tokens: Final = count_input_tokens_for_model(
+        request_body=_chat_pdf(f"{PDF_DATA_URL_PREFIX}{pdf}"), model=CL100K_MODEL
+    )
+
+    assert (tokens is not None) is counted
+
+
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
 @pytest.mark.parametrize(
     "output",
