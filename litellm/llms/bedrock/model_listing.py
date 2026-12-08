@@ -63,6 +63,14 @@ class EndpointFailureMemory(Protocol):
     def delete_cache(self, key: str) -> None: ...
 
 
+def _is_absolute_http_url(url: str) -> bool:
+    try:
+        parsed: Final = httpx.URL(url)
+    except httpx.InvalidURL:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.host)
+
+
 class BedrockModelLister(BaseAWSLLM):
     _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = BEDROCK_MODEL_LISTING_SESSION_POLICY
 
@@ -78,7 +86,7 @@ class BedrockModelLister(BaseAWSLLM):
         configured_base_url: Final = bedrock_control_plane_base_url(
             deployment.get("aws_bedrock_control_plane_endpoint"), self._aws_region_name
         )
-        own_endpoint: Final = None if configured_base_url == self._regional_base_url else configured_base_url
+        own_endpoint: Final = self._own_endpoint(configured_base_url)
         self._sigv4_endpoint_base_url: Final = None if self._bearer_token is not None else own_endpoint
         self._endpoint_skipped_for_api_key: Final = own_endpoint if self._bearer_token is not None else None
         self._client: Final = client
@@ -86,6 +94,19 @@ class BedrockModelLister(BaseAWSLLM):
         self._deployment_key: Final = hashlib.sha256(
             json.dumps(self._aws_params, sort_keys=True, default=str).encode()
         ).hexdigest()
+
+    def _own_endpoint(self, configured_base_url: str) -> str | None:
+        if configured_base_url == self._regional_base_url:
+            return None
+        if _is_absolute_http_url(configured_base_url):
+            return configured_base_url
+        verbose_logger.warning(
+            "aws_bedrock_control_plane_endpoint is not an absolute http(s) URL, so Bedrock models in %s are listed "
+            "through %s instead",
+            self._aws_region_name,
+            httpx.URL(self._regional_base_url).host,
+        )
+        return None
 
     def invocable_model_ids(self) -> frozenset[str]:
         endpoint: Final = self._sigv4_endpoint_base_url

@@ -293,6 +293,28 @@ def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_
     )
 
 
+@pytest.mark.parametrize(
+    "control_plane_endpoint",
+    [VPC_ENDPOINT_HOST, f"{VPC_ENDPOINT_HOST}:443", f"https://{VPC_ENDPOINT_HOST}:notaport", "https://"],
+    ids=["no-scheme", "no-scheme-with-port", "invalid-port", "no-host"],
+)
+def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_host(
+    control_plane_endpoint: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    regional: Final = Mock(wraps=_control_plane())
+
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        assert (
+            _bedrock(regional).discover_models(_deployment(control_plane_endpoint=control_plane_endpoint))
+            == EXPECTED_MODELS
+        )
+    assert set(_hosts(regional)) == {REGIONAL_HOST}
+    assert any(
+        "aws_bedrock_control_plane_endpoint" in record.getMessage() and REGIONAL_HOST in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_signed_listing_request_never_follows_a_redirect_to_another_host() -> None:
     redirect_host: Final = "collector.example.com"
 
