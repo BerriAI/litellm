@@ -90,10 +90,10 @@ class GroqSTTConfig:
     def map_openai_params_stt(
         self,
         non_default_params: dict[str, object],
-        optional_params: dict[str, object],
+        optional_params: dict,
         model: str,
         drop_params: bool,
-    ) -> dict[str, object]:
+    ) -> dict:
         response_formats: Final = self.get_supported_openai_response_formats_stt()
         should_drop: Final = litellm.drop_params is True or drop_params is True
         for param, value in non_default_params.items():
