@@ -860,7 +860,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         messages: Final = data.get("messages")
         prompt: Final = data["prompt"] if "prompt" in data and isinstance(data["prompt"], str) else None
-        scans_prompt: Final = call_type in _PROMPT_CALL_TYPES and bool(prompt)
+        scans_prompt: Final = call_type in _PROMPT_CALL_TYPES and bool(prompt and prompt.strip())
         if not messages and not scans_prompt:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages or text prompt in data")
             return data
@@ -903,7 +903,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         messages: Final = data.get("messages")
         prompt: Final = data["prompt"] if "prompt" in data and isinstance(data["prompt"], str) else None
-        scans_prompt: Final = call_type in _PROMPT_CALL_TYPES and bool(prompt)
+        scans_prompt: Final = call_type in _PROMPT_CALL_TYPES and bool(prompt and prompt.strip())
         if not messages and not scans_prompt:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No messages or text prompt in data")
             return data

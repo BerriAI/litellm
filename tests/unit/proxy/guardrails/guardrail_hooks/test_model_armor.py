@@ -6885,6 +6885,20 @@ async def test_model_armor_blocks_flagged_message_sent_beside_a_prompt_that_pass
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hook", ["pre_call", "during_call"])
+@pytest.mark.parametrize("call_type", ["aimage_edit", "avideo_generation"])
+@pytest.mark.parametrize("prompt", ["", "   "])
+async def test_model_armor_does_not_send_a_blank_media_prompt_to_be_scanned(hook: str, call_type: str, prompt: str):
+    guardrail, scanned = _media_guardrail(hook)
+    request_data = {"model": "media-model", "prompt": prompt, "metadata": {"guardrails": ["model-armor-test"]}}
+
+    result = await _run_request_hook(guardrail, hook, request_data, call_type)
+
+    assert result is request_data
+    assert scanned == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call"])
 async def test_model_armor_masks_the_user_message_of_an_image_generation_request(hook: str):
     guardrail, _ = _media_guardrail(hook, _armor_redaction("a poster for [REDACTED]"), mask=True)
     request_data = {
