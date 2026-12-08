@@ -13,6 +13,7 @@ import os
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
 from unittest.mock import patch
@@ -204,7 +205,7 @@ def _as_plain_data(value: object) -> object:
 
 def _nested_values(value: object) -> list[object]:
     children: Final = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
-    return [value, *(nested for child in children for nested in _nested_values(child))]
+    return [value, *chain.from_iterable(map(_nested_values, children))]
 
 
 def _logprob_tokens() -> list[dict[str, object]]:
