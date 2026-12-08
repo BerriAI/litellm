@@ -2808,6 +2808,101 @@ class _LaggingReplicaPrismaClient:
         self.writer_db: Final = _InMemoryManagedFilesDatabase(writer)
 
 
+class _ReplicaRoutedManagedFilesDatabase(_InMemoryManagedFilesDatabase):
+    def __init__(self, replica: _InMemoryManagedFileTable, writer: _InMemoryManagedFileTable) -> None:
+        super().__init__(replica)
+        self.writer: Final = _InMemoryManagedFilesDatabase(writer)
+
+
+class _ReplicaRoutedPrismaClient:
+    def __init__(self, replica: _InMemoryManagedFileTable, writer: _InMemoryManagedFileTable) -> None:
+        self.db: Final = _ReplicaRoutedManagedFilesDatabase(replica, writer)
+        self.writer_db: Final = self.db.writer
+
+
+def _just_uploaded_batch_input_row() -> LiteLLM_ManagedFileTable:
+    raw: Final = "litellm_proxy:application/octet-stream;unified_id,just-uploaded;target_model_names,gpt-4o-batch"
+    return _marked_fallback_file_row().model_copy(
+        update={"unified_file_id": base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")}
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_create_finds_a_just_uploaded_file_the_read_replica_has_not_replayed_yet():
+    row: Final = _just_uploaded_batch_input_row()
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
+        DualCache(),
+        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row)),
+    )
+    data: Final = {"input_file_id": row.unified_file_id}
+
+    await proxy_managed_files.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
+        cache=DualCache(),
+        data=data,
+        call_type=CallTypes.acreate_batch.value,
+    )
+
+    assert data["model_file_id_mapping"] == {row.unified_file_id: {"model-123": "provider-output"}}
+
+
+@pytest.mark.asyncio
+async def test_batch_create_reads_a_replayed_file_from_the_read_replica_only():
+    row: Final = _just_uploaded_batch_input_row()
+    writer: Final = _InMemoryManagedFileTable(row)
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
+        DualCache(),
+        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(row), writer),
+    )
+
+    await proxy_managed_files.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
+        cache=DualCache(),
+        data={"input_file_id": row.unified_file_id},
+        call_type=CallTypes.acreate_batch.value,
+    )
+
+    assert writer.find_first_calls == []
+
+
+@pytest.mark.asyncio
+async def test_batch_create_still_404s_for_a_file_neither_database_has():
+    row: Final = _just_uploaded_batch_input_row()
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
+        DualCache(),
+        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable()),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await proxy_managed_files.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
+            cache=DualCache(),
+            data={"input_file_id": row.unified_file_id},
+            call_type=CallTypes.acreate_batch.value,
+        )
+
+    assert (raised.value.status_code, raised.value.detail) == (404, f"File not found: {row.unified_file_id}")
+
+
+@pytest.mark.asyncio
+async def test_batch_create_denies_another_users_file_found_only_on_the_writer():
+    row: Final = _just_uploaded_batch_input_row()
+    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
+        DualCache(),
+        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row)),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await proxy_managed_files.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(user_id="someone-else", team_id="another-team"),
+            cache=DualCache(),
+            data={"input_file_id": row.unified_file_id},
+            call_type=CallTypes.acreate_batch.value,
+        )
+
+    assert raised.value.status_code == 403
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_respx_sees_provider_calls")
 @respx.mock

@@ -885,6 +885,19 @@ def _writer_database(db: _ManagedResourceDatabase) -> _ManagedResourceDatabase:
     return db.writer if isinstance(db, _WriterRoutedDatabase) else db
 
 
+async def _find_file_row_just_created(
+    prisma_client: _ManagedResourcePrismaClient, unified_file_id: str
+) -> Optional[_ManagedFileRow]:
+    """A file used right after its upload may not have reached a lagging read replica yet"""
+    database: Final = _managed_database(prisma_client)
+    where: Final = {"unified_file_id": unified_file_id}
+    row: Final = await database.litellm_managedfiletable.find_first(where=where)
+    writer: Final = _writer_database(database)
+    if row is not None or writer is database:
+        return row
+    return await writer.litellm_managedfiletable.find_first(where=where)
+
+
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _POSTGRES_UNSTORABLE_CHARACTER: Final = "\x00"
 
@@ -1279,7 +1292,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return LiteLLM_ManagedFileTable.model_validate(result)
 
         ## CHECK DB
-        db_object = await _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
+        db_object = await _find_file_row_just_created(self.prisma_client, file_id)
 
         if db_object:
             return LiteLLM_ManagedFileTable.model_validate(db_object.model_dump())
@@ -1326,9 +1339,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         )
 
     async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_file = await _managed_file_table(self.prisma_client).find_first(
-            where={"unified_file_id": unified_file_id}
-        )
+        managed_file = await _find_file_row_just_created(self.prisma_client, unified_file_id)
 
         if managed_file:
             return can_access_resource(
