@@ -10243,6 +10243,28 @@ def test_advisor_iteration_is_billed_at_the_rates_a_deployment_sets_for_itself()
     assert cost("advisor_message", 1e-6) == pytest.approx(cost("message", 1e-6))
 
 
+def test_advisor_iteration_adds_nothing_to_a_request_billed_by_its_duration():
+    executor: Final = "claude-sonnet-5-5"
+
+    def cost(*iterations: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+            custom_cost_per_second=0.01,
+            total_time=2000.0,
+        )
+
+    message: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
+
+    assert cost(message, advisor) == cost(message) > 0
+
+
 def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_reporting_integers():
     advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
 
