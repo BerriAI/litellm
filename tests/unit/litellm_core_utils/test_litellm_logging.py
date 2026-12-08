@@ -1689,13 +1689,15 @@ class TestRetrieveBatchCostPassesModelIdentity:
     ) -> None:
         from litellm.batches.batch_utils import BatchCostUsageResult
         from litellm.litellm_core_utils import litellm_logging as logging_module
-        from litellm.litellm_core_utils.logging_worker import LoggingWorker
         from litellm.types.utils import LiteLLMBatch
 
         recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        pricing_started: Final = asyncio.Event()
+        deadline_passed: Final = asyncio.Event()
 
         async def slow_handle_completed_batch(**kwargs: object) -> BatchCostUsageResult:
-            await asyncio.sleep(0.5)
+            pricing_started.set()
+            await deadline_passed.wait()
             return BatchCostUsageResult(
                 cost=0.75,
                 usage=Usage(prompt_tokens=20000, completion_tokens=5000, total_tokens=25000),
@@ -1728,15 +1730,15 @@ class TestRetrieveBatchCostPassesModelIdentity:
             status="completed",
             output_file_id="file-out",
         )
-        deadline_worker: Final = LoggingWorker(timeout=0.1)
-
-        deadline_worker.ensure_initialized_and_enqueue(logging_obj.async_success_handler(result=batch))
-        try:
-            logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
-        finally:
-            await deadline_worker.stop()
+        success_callback: Final = asyncio.ensure_future(logging_obj.async_success_handler(result=batch))
+        await pricing_started.wait()
+        success_callback.cancel()
+        await asyncio.wait((success_callback,))
+        deadline_passed.set()
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
 
+        assert success_callback.cancelled()
         assert logged["response_cost"] == 0.75
         assert cast(StandardLoggingPayload, logged["standard_logging_object"])["total_tokens"] == 25000
         assert recorder.logged.empty()
