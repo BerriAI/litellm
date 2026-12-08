@@ -139,7 +139,8 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
             proxy.scenario() as scenario,
         ):
-            scenario.model(name=MODEL, model=MODEL, api_key=None, api_base=None)
+            deployment_id: Final = uuid4().hex
+            scenario.model(name=MODEL, model=MODEL, api_key=None, api_base=None, model_info={"id": deployment_id})
             other: Final = scenario.model()
             restricted: Final = scenario.key(models=[other])
             aliased: Final = scenario.key(models=[other], aliases={MODEL: other})
@@ -213,7 +214,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
             (row,) = eventually(
                 lambda: proxy.rows(
-                    "SELECT model, custom_llm_provider, spend, request_tags, status, session_id "
+                    "SELECT model, model_id, custom_llm_provider, spend, request_tags, status, session_id "
                     'FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
                     (key_hash,),
                 ),
@@ -221,6 +222,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
                 seconds=70,
             )
             assert (row["model"], row["custom_llm_provider"]) == (MODEL, "soniox")
+            assert row["model_id"] == deployment_id, row
             assert row["status"] == expected_status, row
             assert row["session_id"] == session_id, row
             spend: Final = row["spend"]
@@ -775,10 +777,16 @@ deployment_filter = SonioxDeploymentFilter()
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
                     pytest.fail("A key for a team that requires trace IDs upgraded without a trace")
             assert missing_trace.value.response.status_code == 403
-            valid_setup: Final = '{"model":"stt-rt-v5"}'
+            valid_setup: Final = '{"model":"stt-rt-v5","enable_reconnect":false}'
             oversized: Final = valid_setup + " " * (16 * 1024)
+            reconnect_setup: Final = '{"model":"stt-rt-v5","enable_reconnect":true}'
             async with asyncio.timeout(20):
-                for setup, close_code in (("invalid", 1008), (oversized, 1009), (valid_setup, 1000)):
+                for setup, close_code in (
+                    ("invalid", 1008),
+                    (oversized, 1009),
+                    (reconnect_setup, 1008),
+                    (valid_setup, 1000),
+                ):
                     async with connect(endpoint, additional_headers=first_headers) as waiting:
                         await waiting.send(setup)
                         if close_code == 1000:

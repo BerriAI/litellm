@@ -4348,11 +4348,20 @@ async def websocket_passthrough_request(
         if recovered_usage is not None:
             await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage, model)
 
+        failure_body: Final[dict[str, object]] = {} if model is None else {"model": model}
+        if configured_session is not None:
+            # The failure hook rebuilds litellm_params.metadata from the request metadata.
+            routed_metadata: Final = _json_object(_json_object(kwargs.get("litellm_params")).get("metadata"))
+            failure_body["metadata"] = {
+                field: routed_metadata[field]
+                for field in ("model_info", "model_group", MODEL_ACCESS_GROUP_METADATA_KEY)
+                if field in routed_metadata
+            }
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=_build_passthrough_failure_request_payload(
-                parsed_body=None if model is None else {"model": model},
+                parsed_body=failure_body,
                 kwargs=kwargs,
                 logging_obj=logging_obj,
                 custom_llm_provider=None if recovered_usage is None else recovered_usage.custom_llm_provider,

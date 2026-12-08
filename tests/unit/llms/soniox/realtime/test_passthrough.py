@@ -117,3 +117,10 @@ def test_soniox_session_accepts_disabled_agent_text_input(disabled: str) -> None
         f'{{"model":"stt-rt-v5","enable_agent_text_input":{disabled}}}', "<Soniox API key>", 0.001
     )
     assert f'"enable_agent_text_input": {disabled}' in session.initial_message.get_secret_value()
+
+
+def test_soniox_session_rejects_stream_reconnect() -> None:
+    with pytest.raises(ValueError, match="Soniox stream reconnect is unsupported"):
+        SonioxPassthroughSession(
+            '{"model":"stt-rt-v6","enable_reconnect":true}', "<Soniox API key>", 0.001, model="soniox/stt-rt-v6"
+        )

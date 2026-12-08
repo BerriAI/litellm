@@ -74,6 +74,9 @@ class SonioxPassthroughSession:
         agent_text_input: Final = fields.get("enable_agent_text_input")
         if agent_text_input is not None and agent_text_input is not False:
             raise ValueError("Soniox bills agent text separately from stream time")
+        reconnect: Final = fields.get("enable_reconnect")
+        if reconnect is not None and reconnect is not False:
+            raise ValueError("Soniox stream reconnect is unsupported by this proxy route")
         setup: Final = {
             key: value for key, value in fields.items() if key != "api_key" and (key != "context" or value != "")
         }

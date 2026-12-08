@@ -5038,7 +5038,7 @@ async def _prepare_soniox_session(
         pass
     await websocket.close(
         code=1008,
-        reason="Invalid Soniox setup: model must match the deployment and separately billed options are unsupported",
+        reason="Invalid Soniox setup: use the deployment model and disable reconnect and separately billed options",
     )
     return None
 
