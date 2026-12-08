@@ -2,9 +2,11 @@ import asyncio
 import base64
 import copy
 import gzip
+import os
 import sys
 import threading
 import time
+import tracemalloc
 import uuid
 from dataclasses import dataclass
 from functools import reduce
@@ -13,7 +15,7 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from httpx import Request, Response
+from httpx import Client, MockTransport, Request, Response
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -733,6 +735,18 @@ def test_content_bytes_counts_text_as_utf8_and_inline_media_as_its_media_type_an
     assert content_bytes([{"function": {"name": "get_weather", "strict": True}}]) == len("get_weather")
 
 
+@pytest.mark.parametrize("text", ("data:," + "=" * 1000, "data:text/plain;base64," + "=" * 1000))
+def test_content_bytes_counts_text_shaped_like_a_data_url_by_its_utf8_length(text):
+    same_length: Final = "x" * len(text)
+
+    assert content_bytes([{"role": "user", "content": text}]) == content_bytes(
+        [{"role": "user", "content": same_length}]
+    )
+    assert content_bytes([{"role": "user", "content": [{"type": "text", "text": text}]}]) == content_bytes(
+        [{"role": "user", "content": [{"type": "text", "text": same_length}]}]
+    )
+
+
 def test_content_bytes_measures_a_value_nested_past_the_recursion_limit_without_failing():
     nested: Final = reduce(lambda inner, _: [inner], range(sys.getrecursionlimit() + 1), "deep")
 
@@ -877,16 +891,63 @@ async def test_inline_remote_media_fails_when_the_copies_of_a_repeated_link_toge
         await _inline_remote_media(mode, _one_png_link_twice(probe_server), max_total_bytes=2 * _INLINED_PNG_BYTES - 1)
 
 
-@pytest.mark.parametrize("mode", ("sync", "async"))
-async def test_inline_remote_media_refuses_a_compressed_response_to_a_download_with_a_budget(probe_server, mode):
-    url: Final = probe_server.serve(
+def _gzipped_png_link(probe_server) -> str:
+    return probe_server.serve(
         f"/{uuid.uuid4()}.png",
         _Served(content_type="image/png", body=gzip.compress(PNG_BODY), content_encoding="gzip"),
     )
-    links: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+
+
+def test_inline_remote_media_refuses_a_compressed_response_to_a_sync_download_with_a_budget(probe_server):
+    links: Final = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _gzipped_png_link(probe_server)}}]}
+    ]
 
     with pytest.raises(litellm.ImageFetchError, match="uncompressed response"):
-        await _inline_remote_media(mode, links, max_total_bytes=10 * len(PNG_BODY))
+        inline_remote_media(links, max_total_bytes=10 * len(PNG_BODY))
+
+
+async def test_an_async_download_with_a_byte_limit_decodes_a_compressed_response_and_limits_its_decoded_size(
+    probe_server,
+):
+    assert await async_convert_url_to_base64(_gzipped_png_link(probe_server), max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await async_convert_url_to_base64(_gzipped_png_link(probe_server), max_bytes=len(PNG_BODY) - 1)
+
+
+def test_a_sync_download_with_a_byte_limit_outside_the_cache_reads_a_steady_body_past_its_timeout(probe_server):
+    url: Final = probe_server.serve(
+        f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY, drip_every=0.02)
+    )
+    started: Final = time.monotonic()
+
+    assert convert_url_to_base64(url, timeout=0.5, max_bytes=len(PNG_BODY)) == (
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    )
+    assert time.monotonic() - started > 0.5
+
+
+def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_in_memory(monkeypatch):
+    limit: Final = 200_000
+    chunks: Final = (os.urandom(2) for _ in range(limit))
+    transport: Final = MockTransport(
+        lambda request: Response(200, headers={"content-type": "image/png"}, content=chunks)
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(image_handling, "safe_get", url_utils.safe_get)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=transport)))
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+            convert_url_to_base64(f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 5 * limit
 
 
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(probe_server):

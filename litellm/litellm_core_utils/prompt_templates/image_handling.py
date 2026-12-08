@@ -151,7 +151,7 @@ async def async_convert_url_to_base64(
                 await async_safe_get(client, url, timeout=attempt_timeout)
                 if max_bytes is None
                 else await async_safe_get(
-                    _AsyncImageBodyReader(client.client),
+                    _AsyncBodyPrefixReader(client.client),
                     url,
                     timeout=attempt_timeout,
                     max_response_bytes=max_bytes + 1,
@@ -168,7 +168,7 @@ async def async_convert_url_to_base64(
 
 
 def convert_url_to_base64(
-    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None
+    url: str, timeout: float | httpx.Timeout | None = None, *, max_bytes: int | None = None, finish_by: float = math.inf
 ) -> str:
     if url.startswith("data:") and ";base64," in url:
         return url
@@ -187,11 +187,7 @@ def convert_url_to_base64(
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
             response = safe_get(
-                (
-                    client
-                    if max_bytes is None
-                    else _ImageBodyReader(client.client, max_bytes + 1, _deadline_after(attempt_timeout))
-                ),
+                (client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1, finish_by)),
                 url,
                 timeout=attempt_timeout,
             )
@@ -363,10 +359,12 @@ def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
 
 
 def _body_within(chunks: Iterable[bytes], max_bytes: int, deadline: float) -> bytes:
-    reading, counting = tee(_chunks_before(chunks, deadline))
-    read_so_far: Final = chain((0,), accumulate(map(len, counting)))
-    still_reading: Final = takewhile(lambda total: total < max_bytes, read_so_far)
-    return b"".join(chunk for _, chunk in zip(still_reading, reading))[:max_bytes]
+    body: Final = bytearray()
+    for chunk in _chunks_before(chunks, deadline):
+        body.extend(chunk[: max_bytes - len(body)])
+        if len(body) >= max_bytes:
+            break
+    return bytes(body)
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,30 +391,6 @@ class _ImageBodyReader:
         ) as response:
             _refuse_compressed_body(response)
             return _with_body_prefix(response, _body_within(response.iter_bytes(), self.max_bytes, self.deadline))
-
-
-@dataclass(frozen=True, slots=True)
-class _AsyncImageBodyReader:
-    client: httpx.AsyncClient
-
-    async def get(
-        self,
-        url: str,
-        *,
-        headers: Mapping[str, str] | None = None,
-        follow_redirects: bool = False,
-        timeout: float | httpx.Timeout | None = None,
-        max_response_bytes: int | None = None,
-    ) -> Response:
-        async with self.client.stream(
-            "GET",
-            url,
-            headers={**(headers or {}), "Accept-Encoding": "identity"},
-            follow_redirects=follow_redirects,
-            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
-        ) as response:
-            _refuse_compressed_body(response)
-            return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,6 +573,25 @@ def _inline_message(
     return _with_parts(message, partial(_inline_part, data_urls=data_urls, should_inline=should_inline))
 
 
+def _typed_link_part(part: object, link_type: Callable[[RemoteMedia], str | None]) -> object:
+    remote: Final = _parse_remote_part(part)
+    media_type: Final = link_type(_remote_media(remote)) if remote is not None else None
+    match remote:
+        case _RemoteImage(fields, image_url, url) if media_type is not None:
+            image_url_fields: Final = image_url if image_url is not None else _NO_FIELDS
+            return {**fields, "image_url": {**image_url_fields, "url": url, "format": media_type}}
+        case _RemoteFile(fields, file, _) if media_type is not None:
+            return {**fields, "file": {**file, "format": media_type}}
+        case _:
+            return part
+
+
+def with_link_media_types(
+    messages: Sequence[AllMessageValues], link_type: Callable[[RemoteMedia], str | None]
+) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
+    return [_with_parts(message, partial(_typed_link_part, link_type=link_type)) for message in messages]
+
+
 def _pdf_formatted_part(part: object, pdf_links: frozenset[str], should_probe: Callable[[RemoteMedia], bool]) -> object:
     remote: Final = _parse_remote_part(part)
     match remote:
@@ -727,18 +720,31 @@ def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[Re
     return any(matches(_remote_media(remote)) for remote in remotes)
 
 
+_DATA_URL_FIELDS: Final = frozenset(("url", "image_url", "video_url", "file_data"))
+
+
+def _is_base64_data_url(value: str) -> bool:
+    return value.startswith("data:") and ";base64," in value
+
+
+def _field_bytes(field: object, value: object, depth: int) -> int:
+    match value:
+        case str() if field in _DATA_URL_FIELDS and _is_base64_data_url(value):
+            return _data_url_bytes(value)
+        case _:
+            return content_bytes(value, depth)
+
+
 def content_bytes(content: object, depth: int = 0) -> int:
     if depth >= DEFAULT_MAX_RECURSE_DEPTH:
         return 0
     match content:
-        case str() if content.startswith("data:"):
-            return _data_url_bytes(content)
         case str():
             return len(content.encode())
         case {"type": "base64", "data": str(data)}:
             return _base64_bytes(data)
         case Mapping():
-            return sum(content_bytes(value, depth + 1) for value in content.values())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # values are measured one by one
+            return sum(_field_bytes(field, value, depth + 1) for field, value in content.items())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # values are measured one by one
         case list() | tuple():
             return sum(content_bytes(item, depth + 1) for item in content)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # items are measured one by one
         case _:
@@ -755,10 +761,11 @@ def _budget_left(available: int, copies: int, data_url: str) -> int:
 def _data_urls_within(
     references: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
 ) -> tuple[str, ...]:
+    finish_by: Final = _deadline_after(timeout)
     state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
     for url, copies in Counter(references).items():
         available, data_urls = state
-        data_url = convert_url_to_base64(url, timeout, max_bytes=available // copies)
+        data_url = convert_url_to_base64(url, timeout, max_bytes=available // copies, finish_by=finish_by)
         state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
     return state[1]
 
