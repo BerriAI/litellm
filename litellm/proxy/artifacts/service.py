@@ -1,0 +1,540 @@
+"""Artifacts: HTML pages an agent publishes through the gateway's MCP tools and people open in the dashboard.
+
+Three rules keep this small. A key is its user, as everywhere else on the gateway, so whoever holds a user's key
+can do what that user can. The database removes an artifact with its owner and an invite with its invited user,
+through foreign keys. A page kept in S3 or Azure Blob that could not be deleted is logged and left behind."""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from functools import lru_cache
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from litellm._logging import verbose_proxy_logger
+from litellm._uuid import uuid
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
+from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX, S3StorageBackend, S3StorageSettings
+from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.table_repositories import ArtifactRepository
+from litellm.repositories.user_repository import UserRepository
+
+if TYPE_CHECKING:
+    from prisma import models as prisma_models
+
+    from litellm.proxy.utils import PrismaClient
+
+ARTIFACT_SETTINGS_KEY: Final = "artifact_settings"
+ARTIFACT_NOT_FOUND: Final = "Artifact not found"
+NO_USER: Final = "Artifacts need a key that belongs to a gateway user"
+# The MCP transport refuses request bodies over 4 MB, so a page has to fit one with room for JSON escaping.
+MAX_ARTIFACT_BYTES: Final = 3 * 1024 * 1024
+MAX_LISTED_ARTIFACTS: Final = 100
+MAX_SHARE_RECIPIENTS: Final = 100
+# Never text/html: a bucket that became reachable from a browser must not serve a page there.
+_STORED_CONTENT_TYPE: Final = "application/octet-stream"
+_WITH_SHARES: Final = {"shares": {"include": {"user": True}}}
+_UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
+class Visibility(str, Enum):
+    PRIVATE = "private"
+    TEAM = "team"
+    EVERYONE = "everyone"
+    PUBLIC = "public"
+
+
+class ArtifactSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    storage_backend: Literal["litellm_db", "s3", "azure_storage"] = LITELLM_DB_STORAGE_BACKEND_NAME
+    s3_bucket_name: str | None = None
+    s3_region_name: str | None = None
+    s3_endpoint_url: str | None = None
+    s3_path: str = "artifacts"
+    allow_public_links: bool = False
+    max_artifacts_per_user: int = Field(default=200, ge=1)
+
+    @model_validator(mode="after")
+    def _s3_needs_bucket_and_region(self) -> "ArtifactSettings":
+        if self.storage_backend == "s3" and not (self.s3_bucket_name and self.s3_region_name):
+            raise ValueError("artifact_settings with storage_backend s3 needs s3_bucket_name and s3_region_name")
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class Refused:
+    """A publish, share or delete the caller cannot do. ``reason`` is safe to show the caller."""
+
+    reason: str
+
+    @property
+    def not_found(self) -> bool:
+        return self.reason == ARTIFACT_NOT_FOUND
+
+
+NOT_FOUND: Final = Refused(ARTIFACT_NOT_FOUND)
+
+
+class PublishRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    html: str = Field(min_length=1, max_length=MAX_ARTIFACT_BYTES)
+    title: str = Field(min_length=1, max_length=200)
+    artifact_id: str | None = None
+    visibility: Visibility | None = None
+    share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
+
+    @field_validator("html")
+    @classmethod
+    def _storable(cls, html: str) -> str:
+        if "\x00" in html:
+            raise ValueError("the page contains a NUL character")
+        if len(html.encode()) > MAX_ARTIFACT_BYTES:
+            raise ValueError(f"the page is larger than {MAX_ARTIFACT_BYTES} bytes")
+        return html
+
+
+class SharingUpdate(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    visibility: Visibility | None = None
+    share_with: tuple[_UserId, ...] | None = Field(default=None, max_length=MAX_SHARE_RECIPIENTS)
+
+
+class Recipient(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+    user_email: str | None
+
+
+class Artifact(BaseModel):
+    """``shared_with`` is filled only for someone who may change the sharing."""
+
+    model_config = ConfigDict(frozen=True)
+
+    artifact_id: str
+    title: str
+    visibility: Visibility
+    owner_user_id: str
+    team_id: str | None
+    shared_with: tuple[Recipient, ...]
+    updated_at: str | None
+    can_edit: bool
+
+
+class OpenedArtifact(Artifact):
+    html: str
+
+
+class ArtifactPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    artifacts: tuple[Artifact, ...]
+    has_more: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Viewer:
+    """Who is asking. ``key_team_id`` is the team of the key in use, which a newly published page belongs to."""
+
+    user_id: str
+    is_admin: bool = False
+    team_ids: frozenset[str] = frozenset()
+    key_team_id: str | None = None
+    has_user_row: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class Sharing:
+    """What the gateway's settings allow. ``everyone`` is off where an admin keeps organizations apart."""
+
+    public_links: bool
+    everyone: bool
+
+
+def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
+    """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
+    raw: Final = general_settings.get(ARTIFACT_SETTINGS_KEY)
+    if raw is None:
+        return None
+    try:
+        return ArtifactSettings.model_validate(raw)
+    except ValidationError as error:
+        verbose_proxy_logger.error("Ignoring invalid %s, artifacts stay disabled: %s", ARTIFACT_SETTINGS_KEY, error)
+        return None
+
+
+async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer | None:
+    if not key.user_id:
+        return None
+    user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(key.user_id)
+    return Viewer(
+        user_id=key.user_id,
+        is_admin=key.user_role == LitellmUserRoles.PROXY_ADMIN,
+        team_ids=frozenset(user.teams) if user is not None else frozenset(),
+        key_team_id=None if key.team_id in (None, UI_SESSION_TOKEN_TEAM_ID) else key.team_id,
+        has_user_row=user is not None,
+    )
+
+
+async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> Sharing:
+    """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart. It decides
+    who can open a page, so it is read from the primary and not from the ten-minute settings cache."""
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
+
+    kept_apart: Final = await ui_setting_from_primary(prisma_client, "scope_user_search_to_org") is True
+    return Sharing(public_links=settings.allow_public_links, everyone=not kept_apart)
+
+
+def _table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_ArtifactTable"]:
+    return ArtifactRepository(prisma_client, use_writer=True).table
+
+
+def can_edit(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> bool:
+    return viewer.is_admin or row.user_id == viewer.user_id
+
+
+def can_view(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None, sharing: Sharing) -> bool:
+    if sharing.public_links and row.visibility == Visibility.PUBLIC:
+        return True
+    if viewer is None:
+        return False
+    if can_edit(row, viewer) or any(share.user_id == viewer.user_id for share in row.shares or ()):
+        return True
+    if sharing.everyone and row.visibility == Visibility.EVERYONE:
+        return True
+    return row.visibility == Visibility.TEAM and row.team_id is not None and row.team_id in viewer.team_ids
+
+
+def _listed_for(viewer: Viewer, sharing: Sharing) -> Mapping[str, object] | None:
+    """Prisma ``where`` for the artifacts a signed-in viewer can open. A public page is reached by its link, so
+    it is listed only for the people the other rules already admit."""
+    if viewer.is_admin:
+        return None
+    return {
+        "OR": [
+            {"user_id": viewer.user_id},
+            {"shares": {"some": {"user_id": viewer.user_id}}},
+            *([{"visibility": Visibility.EVERYONE.value}] if sharing.everyone else []),
+            # bounded-ok: the teams on one user row
+            *(
+                [{"visibility": Visibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
+                if viewer.team_ids
+                else []
+            ),
+        ]
+    }
+
+
+def _as_artifact(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer | None) -> Artifact:
+    editable: Final = viewer is not None and can_edit(row, viewer)
+    return Artifact(
+        artifact_id=row.artifact_id,
+        title=row.title,
+        visibility=Visibility(row.visibility),
+        owner_user_id=row.user_id,
+        team_id=row.team_id,
+        shared_with=tuple(
+            Recipient(user_id=share.user_id, user_email=share.user.user_email if share.user else None)
+            for share in (row.shares or ())
+            if editable
+        ),
+        updated_at=row.updated_at.isoformat() if row.updated_at else None,
+        can_edit=editable,
+    )
+
+
+@lru_cache(maxsize=4)
+def _s3_backend(settings: S3StorageSettings) -> S3StorageBackend:
+    return S3StorageBackend(settings)
+
+
+def _object_storage(settings: ArtifactSettings) -> BaseFileStorageBackend:
+    if settings.storage_backend == "s3":
+        assert settings.s3_bucket_name is not None and settings.s3_region_name is not None
+        return _s3_backend(
+            S3StorageSettings(
+                bucket=settings.s3_bucket_name,
+                region=settings.s3_region_name,
+                endpoint_url=settings.s3_endpoint_url,
+                prefix=settings.s3_path,
+            )
+        )
+    from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
+
+    return get_storage_backend(settings.storage_backend)
+
+
+def _storage_holding(storage_url: str, settings: ArtifactSettings) -> BaseFileStorageBackend:
+    held_in: Final = "s3" if storage_url.startswith(S3_STORAGE_URL_PREFIX) else "azure_storage"
+    if held_in != settings.storage_backend:
+        raise ValueError("The page is stored in a backend this gateway is no longer configured for")
+    return _object_storage(settings)
+
+
+async def _stored(settings: ArtifactSettings, artifact_id: str, html: str) -> Mapping[str, object] | Refused:
+    """The columns that hold the page: the page itself in Postgres, or where it went in object storage."""
+    if settings.storage_backend == LITELLM_DB_STORAGE_BACKEND_NAME:
+        return {"html": html, "storage_url": None}
+    try:
+        storage_url: Final = await _object_storage(settings).upload_file(
+            html.encode(),
+            f"{artifact_id}.html",
+            _STORED_CONTENT_TYPE,
+            path_prefix=artifact_id,
+            file_naming_strategy="uuid",
+        )
+    except Exception as error:  # noqa: BLE001  # whatever the storage raised may name buckets or accounts
+        verbose_proxy_logger.exception("Could not store artifact %s: %s", artifact_id, error)
+        return Refused("The page could not be stored. Ask the gateway admin to check artifact storage.")
+    return {"html": None, "storage_url": storage_url}
+
+
+async def _discard(storage_url: str | None, settings: ArtifactSettings) -> None:
+    if storage_url is None:
+        return
+    try:
+        await _storage_holding(storage_url, settings).delete_file(storage_url)
+    except Exception as error:  # noqa: BLE001  # the row is already right, so this only leaves an object behind
+        verbose_proxy_logger.warning("Could not delete artifact object %s: %s", storage_url, error)
+
+
+async def _page(row: "prisma_models.LiteLLM_ArtifactTable", settings: ArtifactSettings) -> str:
+    if row.html is not None or row.storage_url is None:
+        return row.html or ""
+    return (await _storage_holding(row.storage_url, settings).download_file(row.storage_url)).decode()
+
+
+def _visibility_refused(visibility: Visibility, team_id: str | None, sharing: Sharing) -> Refused | None:
+    if visibility == Visibility.PUBLIC and not sharing.public_links:
+        return Refused("Public links are disabled on this gateway")
+    if visibility == Visibility.TEAM and team_id is None:
+        return Refused("Team sharing needs an artifact published with a key that belongs to a team")
+    if visibility == Visibility.EVERYONE and not sharing.everyone:
+        return Refused(
+            "This gateway keeps its organizations separate, so a page cannot be shared with every signed-in user. "
+            "Share it with your team or invite people instead."
+        )
+    return None
+
+
+_INVITABLE_SQL: Final = """
+SELECT invited.user_id
+FROM "LiteLLM_UserTable" AS invited
+WHERE invited.user_id = ANY($1::text[])
+  AND (
+    $2::text IS NULL
+    OR EXISTS (
+      SELECT 1
+      FROM "LiteLLM_OrganizationMembership" AS theirs
+      JOIN "LiteLLM_OrganizationMembership" AS mine ON mine.organization_id = theirs.organization_id
+      WHERE theirs.user_id = invited.user_id AND mine.user_id = $2
+    )
+  )
+"""
+
+
+class _Invitable(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+
+
+_INVITABLE: Final = TypeAdapter(tuple[_Invitable, ...])
+
+
+def _not_invitable(user_ids: Sequence[str]) -> Refused:
+    return Refused(
+        "share_with takes the user IDs of gateway users you can invite, and these are not: "
+        + ", ".join(user_ids)
+        + ". Pick people by name or email with Share on the dashboard's Artifacts tab."
+    )
+
+
+async def _invited(
+    prisma_client: "PrismaClient", user_ids: Sequence[str] | None, viewer: Viewer, sharing: Sharing
+) -> tuple[str, ...] | Refused | None:
+    """The users to invite, or None when the caller left the invites alone. Where organizations are kept apart an
+    invited user has to share one with the inviter, and one who does not is refused in the same words as an id
+    nobody holds, so an invite cannot be used to learn who has an account."""
+    if user_ids is None:
+        return None
+    wanted: Final = tuple(user_id for user_id in dict.fromkeys(user_ids) if user_id != viewer.user_id)
+    if not wanted:
+        return ()
+    within_own_orgs: Final = None if viewer.is_admin or sharing.everyone else viewer.user_id
+    async with prisma_client.tx() as tx:
+        found: Final = _INVITABLE.validate_python(await tx.query_raw(_INVITABLE_SQL, list(wanted), within_own_orgs))
+    invitable: Final = frozenset(user.user_id for user in found)
+    unknown: Final = [user_id for user_id in wanted if user_id not in invitable]
+    return _not_invitable(unknown) if unknown else wanted
+
+
+def _share_rows(invited: Sequence[str]) -> Sequence[Mapping[str, str]]:
+    return [{"user_id": user_id} for user_id in invited]
+
+
+async def _saved(
+    prisma_client: "PrismaClient",
+    existing: "prisma_models.LiteLLM_ArtifactTable | None",
+    fields: Mapping[str, object],
+    invited: Sequence[str] | None,
+) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
+    """One write for the row and its invites. A foreign key refuses it when the owner, the team or an invited user
+    was deleted meanwhile, which is what keeps a deleted user's id from keeping any access."""
+    from prisma.errors import ForeignKeyViolationError
+
+    try:
+        if existing is None:
+            invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
+            return await _table(prisma_client).create(data={**fields, **invites}, include=_WITH_SHARES)
+        replaced: Final = {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
+        updated: Final = await _table(prisma_client).update(
+            where={"artifact_id": existing.artifact_id}, data={**fields, **replaced}, include=_WITH_SHARES
+        )
+    except ForeignKeyViolationError:
+        return Refused("The owner, the team or an invited user no longer exists. Check them and try again.")
+    return updated if updated is not None else NOT_FOUND
+
+
+async def publish(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, request: PublishRequest
+) -> Artifact | Refused:
+    """Create an artifact, or replace the page of one the viewer can edit when ``artifact_id`` is given. The owner
+    and the team come from the viewer, never from the request."""
+    if not viewer.has_user_row:
+        return Refused(NO_USER)
+    table: Final = _table(prisma_client)
+    existing: Final = (
+        None
+        if request.artifact_id is None
+        else await table.find_unique(where={"artifact_id": request.artifact_id}, include=_WITH_SHARES)
+    )
+    if request.artifact_id is not None and (existing is None or not can_edit(existing, viewer)):
+        return NOT_FOUND
+    sharing: Final = await sharing_for(prisma_client, settings)
+    change: Final = _visibility_change(request.visibility, existing)
+    team_id: Final = existing.team_id if existing is not None else viewer.key_team_id
+    refused: Final = None if change is None else _visibility_refused(change, team_id, sharing)
+    if refused is not None:
+        return refused
+    invited: Final = await _invited(prisma_client, request.share_with, viewer, sharing)
+    if isinstance(invited, Refused):
+        return invited
+    if existing is None and await table.count(where={"user_id": viewer.user_id}) >= settings.max_artifacts_per_user:
+        return Refused(
+            f"You already have {settings.max_artifacts_per_user} artifacts, the most this gateway allows. "
+            "Delete one, or update an existing artifact by passing its artifact_id."
+        )
+    artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())
+    stored: Final = await _stored(settings, artifact_id, request.html)
+    if isinstance(stored, Refused):
+        return stored
+    created: Final = (
+        {} if existing is not None else {"artifact_id": artifact_id, "user_id": viewer.user_id, "team_id": team_id}
+    )
+    saved: Final = await _saved(
+        prisma_client,
+        existing,
+        {**created, "title": request.title, **stored, **({"visibility": change.value} if change is not None else {})},
+        invited,
+    )
+    if isinstance(saved, Refused):
+        await _discard(_url(stored), settings)
+        return saved
+    if existing is not None and existing.storage_url != _url(stored):
+        await _discard(existing.storage_url, settings)
+    return _as_artifact(saved, viewer)
+
+
+def _url(stored: Mapping[str, object]) -> str | None:
+    storage_url: Final = stored.get("storage_url")
+    return storage_url if isinstance(storage_url, str) else None
+
+
+def _visibility_change(
+    requested: Visibility | None, existing: "prisma_models.LiteLLM_ArtifactTable | None"
+) -> Visibility | None:
+    """The visibility this request sets, or None when it leaves it alone. The Share dialog and many agents send
+    the current value back with every save, which must not be refused after the gateway's settings changed."""
+    if requested is None:
+        return None if existing is not None else Visibility.PRIVATE
+    return None if existing is not None and existing.visibility == requested.value else requested
+
+
+async def list_visible(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, *, offset: int = 0, mine: bool = False
+) -> ArtifactPage:
+    """One page of the artifacts the viewer can open, newest first, or only the viewer's own with ``mine``."""
+    where: Final = (
+        {"user_id": viewer.user_id} if mine else _listed_for(viewer, await sharing_for(prisma_client, settings))
+    )
+    rows: Final = await _table(prisma_client).find_many(
+        where=where,
+        include=_WITH_SHARES,
+        order=[{"updated_at": "desc"}, {"artifact_id": "asc"}],
+        skip=max(offset, 0),
+        take=MAX_LISTED_ARTIFACTS + 1,
+    )
+    return ArtifactPage(
+        artifacts=tuple(_as_artifact(row, viewer) for row in rows[:MAX_LISTED_ARTIFACTS]),
+        has_more=len(rows) > MAX_LISTED_ARTIFACTS,
+    )
+
+
+async def opened(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer | None, artifact_id: str
+) -> OpenedArtifact | None:
+    """The artifact with its page, or None when it does not exist or the viewer may not open it. ``viewer`` is
+    None for a visitor who is not signed in, who can open only a public page."""
+    row: Final = await _table(prisma_client).find_unique(where={"artifact_id": artifact_id}, include=_WITH_SHARES)
+    if row is None or not can_view(row, viewer, await sharing_for(prisma_client, settings)):
+        return None
+    return OpenedArtifact(**_as_artifact(row, viewer).model_dump(), html=await _page(row, settings))
+
+
+async def update_sharing(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str, request: SharingUpdate
+) -> Artifact | Refused:
+    existing: Final = await _table(prisma_client).find_unique(where={"artifact_id": artifact_id}, include=_WITH_SHARES)
+    if existing is None or not can_edit(existing, viewer):
+        return NOT_FOUND
+    sharing: Final = await sharing_for(prisma_client, settings)
+    change: Final = _visibility_change(request.visibility, existing)
+    refused: Final = None if change is None else _visibility_refused(change, existing.team_id, sharing)
+    if refused is not None:
+        return refused
+    invited: Final = await _invited(prisma_client, request.share_with, viewer, sharing)
+    if isinstance(invited, Refused):
+        return invited
+    saved: Final = await _saved(
+        prisma_client, existing, {"visibility": change.value} if change is not None else {}, invited
+    )
+    return saved if isinstance(saved, Refused) else _as_artifact(saved, viewer)
+
+
+async def delete(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str
+) -> Refused | None:
+    table: Final = _table(prisma_client)
+    existing: Final = await table.find_unique(where={"artifact_id": artifact_id})
+    if existing is None or not can_edit(existing, viewer):
+        return NOT_FOUND
+    deleted: Final = await table.delete(where={"artifact_id": artifact_id})
+    await _discard((deleted or existing).storage_url, settings)
+    return None

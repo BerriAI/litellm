@@ -834,6 +834,7 @@ class LiteLLMRoutes(enum.Enum):
             "/public/agent_hub",
             "/public/mcp_hub",
             "/public/skill_hub",
+            "/public/artifact",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
         )
@@ -937,6 +938,10 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/customer_teams/daily/activity",
         "/management/v1/customer_members/daily/activity",
         *own_spend_log_routes,
+        # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
+        # sharing or deleting needs the owner or a proxy admin.
+        "/artifact/list",
+        "/artifact/{artifact_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",

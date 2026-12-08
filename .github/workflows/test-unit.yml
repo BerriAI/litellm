@@ -632,6 +632,7 @@ jobs:
               tests/unit/proxy/alerting_endpoints
               tests/unit/proxy/decisions_endpoints
               tests/unit/proxy/memory
+              tests/unit/proxy/artifacts
               tests/unit/proxy/agent_endpoints
               tests/unit/proxy/openai_files_endpoint
               tests/unit/proxy/health_endpoints
