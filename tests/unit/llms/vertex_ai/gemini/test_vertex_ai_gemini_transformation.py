@@ -27,6 +27,7 @@ from litellm.responses.litellm_completion_transformation.transformation import L
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionFileObject,
+    ChatCompletionImageObject,
     ChatCompletionToolMessage,
     ChatCompletionVideoObject,
 )
@@ -386,6 +387,26 @@ def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str
         "inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"},
         "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
     } in image_parts
+
+
+_UNTYPED_FILES_API_IMAGE: Final = "https://generativelanguage.googleapis.com/v1beta/files/screenshot"
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        {"type": "image_url", "image_url": {"url": _UNTYPED_FILES_API_IMAGE, "detail": "original"}},
+        {"type": "file", "file": {"file_id": _UNTYPED_FILES_API_IMAGE, "detail": "original"}},
+    ],
+)
+def test_original_detail_on_a_files_api_reference_without_a_type_requests_ultra_high_resolution(
+    image: ChatCompletionImageObject | ChatCompletionFileObject,
+) -> None:
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [image]}]
+
+    result: Final = gemini_convert_messages_with_history(messages, model="gemini-4-argon", custom_llm_provider="gemini")
+
+    assert result[-1]["parts"][0]["media_resolution"] == {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])

@@ -167,10 +167,12 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def _is_image_part(part: PartType) -> bool:
+def _may_be_image_part(part: PartType) -> bool:
     media: Final = part.get("inline_data") or part.get("file_data")
-    mime_type: Final = media.get("mime_type") if media is not None else None
-    return isinstance(mime_type, str) and mime_type.startswith("image/")
+    if media is None:
+        return False
+    mime_type: Final = media.get("mime_type")
+    return not mime_type or mime_type.startswith("image/")
 
 
 _HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
@@ -738,7 +740,7 @@ def encode_gemini_media_source(
     )
     sized_part: Final = (
         _apply_gemini_metadata(part, model, {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}, None, custom_llm_provider)
-        if source.detail == "original" and _is_image_part(part)
+        if source.detail == "original" and _may_be_image_part(part)
         else part
     )
     return {
