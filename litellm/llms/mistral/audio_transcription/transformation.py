@@ -40,6 +40,7 @@ def _serialize_form_value(value: object) -> str | tuple[str, ...]:
         return tuple(_serialize_scalar(item) for item in _OBJECT_TUPLE.validate_python(value))
     return _serialize_scalar(value)
 
+
 class MistralAudioTranscriptionException(BaseLLMException):
     pass
 
