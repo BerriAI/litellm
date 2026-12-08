@@ -298,14 +298,17 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             assert denied_v6.value.response.status_code == 403
             assert setup_models.empty()
 
-            async with connect(endpoint, additional_headers={key_header: f"Bearer {alias_key}"}) as native:
+            async with connect(
+                endpoint, additional_headers={key_header: f"Bearer {alias_key}", "x-litellm-api-key": "invalid-key"}
+            ) as native:
                 await native.send('{"model":"stt-rt-v5"}')
                 await native.send("")
                 assert await native.recv() == FINISHED
                 assert await setup_models.get() == "stt-rt-v5"
 
             async with connect(
-                f"{endpoint}?model={alias}", additional_headers={"Authorization": f"Bearer {alias_key}"}
+                f"{endpoint}?model={alias}",
+                additional_headers={"x-litellm-api-key": alias_key, "Authorization": "Bearer invalid-key"},
             ) as native:
                 await native.send('{"model":"stt-rt-v5"}')
                 await native.send("")

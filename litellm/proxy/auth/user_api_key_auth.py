@@ -1642,6 +1642,9 @@ def _websocket_authorization(websocket: WebSocket, request: Request, custom_key_
     if custom_key_header is not None and custom_key_header in request.headers:
         # Match the HTTP auth builder's precedence and bearer parsing.
         return f"Bearer {get_api_key_from_custom_header(request, custom_key_header)}"
+    litellm_key: Final = request.headers.get(SpecialHeaders.custom_litellm_api_key.value)
+    if litellm_key is not None and is_fixed_model_websocket(request) and get_request_route(request) == "/soniox":
+        return f"Bearer {_get_bearer_token_or_received_api_key(litellm_key)}"
     return websocket.headers.get("authorization")
 
 
