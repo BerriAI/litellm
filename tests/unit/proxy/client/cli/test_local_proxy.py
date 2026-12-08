@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -862,7 +863,7 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     assert repeated.output == "Logged out successfully. Authentication token cleared.\n"
 
 
-@pytest.mark.parametrize("relay_path", ["missing", "file", "directory"])
+@pytest.mark.parametrize("relay_path", ["missing", "file", "directory", "read-only directory"])
 def test_file_only_logout_ignores_an_unused_relay_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relay_path: str
 ) -> None:
@@ -873,8 +874,14 @@ def test_file_only_logout_ignores_an_unused_relay_path(
     state: Final = local_proxy._state_directory()
     if relay_path == "file":
         state.write_text("unrelated file")
-    elif relay_path == "directory":
+    elif relay_path in ("directory", "read-only directory"):
         state.mkdir()
+    if relay_path == "read-only directory":
+
+        def refuse_lock(_lock: FileLock) -> None:
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        monkeypatch.setattr(FileLock, "_acquire", refuse_lock)
 
     result: Final = CliRunner().invoke(logout)
 
@@ -887,7 +894,7 @@ def test_file_only_logout_ignores_an_unused_relay_path(
     assert not token_file.exists()
     if relay_path == "file":
         assert state.read_text() == "unrelated file"
-    elif relay_path == "directory":
+    elif relay_path in ("directory", "read-only directory"):
         assert not local_proxy._state_marker().exists()
     else:
         assert not state.exists()

@@ -10,8 +10,9 @@
      as if explaining the change to a teammate. When updating an existing PR, keep whatever the author wrote. Keep this heading
      No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
      When the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
-     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
-     after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
+     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, then on the next line one sentence starting "Compatibility plan:"
+     naming the opt-out setting that keeps the old behavior, a link to migration docs, or the maintainer who reviewed the break (an @ mention), and put `!`
+     after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add any of these to a PR that does not meet that bar. The advisory "Breaking change advisory" check warns when a `!` title lacks either line -->
 
 [insert 1-3 sentence description here]
 
@@ -25,7 +26,7 @@
        such as downtime, destructive data changes or a supported workflow requiring migration.
        A changed value or auth implementation alone is not such a hazard. For compatibility breaks,
        name the previously valid request/config, before/after behavior and required migration, and
-       still add the `!` title and "Breaking change:" sentence, which this caveat does not replace.
+       still add the `!` title and the "Breaking change:" and "Compatibility plan:" sentences, which this caveat does not replace.
        Provider price refreshes and fixes restoring intended behavior are not breaking by themselves.
        Keep billing and security risks assessed separately (2026-11-03, price correction false positive)
      - High: an unintended hole: a correctness, security, data-loss, or backward-compatibility bug,
@@ -46,7 +47,7 @@
 
 <!-- Fill in the bullets below and keep each one short and concrete: one line per bullet, roughly 10 words max
      If the PR intentionally changes what existing users see or how a screen behaves, add a line under the bullets that starts "Intentional product change:" describing what changes, why, and what users lose. Reviewers must never have to infer a deliberate UX change from the diff
-     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" sentence specified in the Description section -->
+     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" and "Compatibility plan:" sentences specified in the Description section -->
 
 Problem this solves:
 

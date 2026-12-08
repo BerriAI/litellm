@@ -2023,10 +2023,10 @@ def _token_request(key=MOYAI_KEY, **claims):
     return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
 
 
-async def _moyai_code(cache):
+async def _moyai_code(cache, also_registered=()):
     """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
     callback = "https://moyai.example/auth/litellm/callback"
-    client_id = (await _register([callback]))["client_id"]
+    client_id = (await _register([callback, *also_registered]))["client_id"]
     consent = await _native_authorize(
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
@@ -2035,7 +2035,15 @@ async def _moyai_code(cache):
     approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
+    return (
+        client_id,
+        _code_from(approved),
+        {
+            "redirect_uri": callback,
+            "resource": PROXY_API_RESOURCE,
+            "lookup_hosted_redirect_origin": _connected("https://moyai.example/"),
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -2150,6 +2158,53 @@ async def test_local_proxy_grant_keeps_inference_scope_during_refresh(monkeypatc
     )
     assert json.loads(refused.body)["error"] == "invalid_grant"
     assert len(minter.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
+    """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
+    holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
+    spends nothing: reconnecting the same deployment lets the same sign-in continue."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+
+    disconnected = {**renewal, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(None, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == [("u1", "team-b")]
+
+    reconnected = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", ["https://moyai.example", "https://next-moyai.example"])
+async def test_a_sign_in_whose_client_lists_another_deployment_is_never_renewed(connected_now):
+    """A sign-in does not record which callback it used. A client that registers the next deployment's
+    address next to the current one must not carry its sign-in across the switch, so it is not renewed
+    under either."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache, ["https://next-moyai.example/auth/litellm/callback"])
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {
+        **grant,
+        "grant_type": "refresh_token",
+        "refresh_token": payload["refresh_token"],
+        "lookup_hosted_redirect_origin": _connected(connected_now),
+    }
+    refused = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_grant")
+    assert minter.calls == [("u1", "team-b")]
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import os
@@ -381,10 +382,10 @@ def _clear_current_login(marker: Path) -> bool | None:
 
 def clear_local_proxy_login() -> bool:
     """Sign out of the relay. Return false when an unmarked keychain could not be checked."""
+    directory: Final = _state_directory()
+    vaults: Final = (_GATEWAY_LOGIN, _LOCAL_KEY, _PENDING_REVOCATIONS)
     try:
-        if not _state_directory().is_dir() and not any(
-            isinstance(vault.read(), SecretFound) for vault in (_GATEWAY_LOGIN, _LOCAL_KEY, _PENDING_REVOCATIONS)
-        ):
+        if not directory.is_dir() and not any(isinstance(vault.read(), SecretFound) for vault in vaults):
             return True
         with _lock("state", 15):
             complete: Final = _logout_complete_marker()
@@ -409,7 +410,12 @@ def clear_local_proxy_login() -> bool:
                 _state_keychain_id().unlink(missing_ok=True)
                 write_private_bytes(str(complete), b"")
             return cleared
-    except (OSError, Timeout):
+    except (OSError, Timeout) as error:
+        if isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            # An unused read-only directory cannot hold a relay lock or any saved state.
+            with suppress(OSError):
+                if not any(directory.iterdir()) and not any(isinstance(vault.read(), SecretFound) for vault in vaults):
+                    return True
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
 
 
