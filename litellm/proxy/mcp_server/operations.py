@@ -3539,7 +3539,7 @@ async def mcp_read_resource(
         oauth2_headers=oauth2_headers,
         raw_headers=raw_headers,
         user_api_key_auth=user_api_key_auth,
-        scope_servers=candidates,
+        scope_servers=listable_authorized,
     )
 
     return await global_mcp_server_manager.read_resource_from_server(
@@ -3547,7 +3547,7 @@ async def mcp_read_resource(
         user_api_key_auth=user_api_key_auth,
         url=url,
         mcp_auth_header=server_auth_header,
-        extra_headers=_withhold_fanned_out_caller_authorization(server, extra_headers, candidates),
+        extra_headers=_withhold_fanned_out_caller_authorization(server, extra_headers, listable_authorized),
         raw_headers=raw_headers,
         client_ip=client_ip,
         input_responses=input_responses,
