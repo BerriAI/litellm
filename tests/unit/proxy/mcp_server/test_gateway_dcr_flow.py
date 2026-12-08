@@ -1995,12 +1995,22 @@ def _connected(moyai_url):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connected_moyai_url", [None, "https://moyai.example", "https://evil.example.attacker.test"])
-async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(connected_moyai_url):
+@pytest.mark.parametrize(
+    ("hosted", "connected_moyai_url"),
+    [
+        ("https://evil.example/cb", None),
+        ("https://evil.example/cb", "https://moyai.example"),
+        ("https://evil.example/cb", "https://evil.example.attacker.test"),
+        ("https://moyai.example/auth/litellm/callback", "https://moyai.example/next"),
+        ("https://moyai.example/cb", "https://moyai.example"),
+        ("https://moyai.example/ui?tab=1/auth/litellm/callback", "https://moyai.example/ui?tab=1"),
+    ],
+)
+async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(hosted, connected_moyai_url):
     """Registration accepts any https redirect because MCP clients can be hosted, but a
     proxy-API grant hands out the user's personal key, so it only goes back to loopback or to
-    the one Moyai deployment an admin connected."""
-    hosted = "https://evil.example/cb"
+    the sign-in callback of the one Moyai deployment an admin connected. Another deployment on the
+    same host is not that deployment, and neither is any other address on it."""
     client_id = (await _register([hosted]))["client_id"]
     lookup = _ConsentTeams()
     response = await _native_authorize(
@@ -2015,6 +2025,19 @@ async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(conn
     }
     assert "set-cookie" not in response.headers
     assert lookup.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_moyai_deployment_served_under_a_path_signs_in_at_its_own_callback():
+    """Moyai builds its callback from its public URL, so a deployment an admin connected under a path
+    signs in at the callback under that path."""
+    callback = "https://moyai.example/next/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    page = await _native_authorize(
+        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/next/")
+    )
+    assert page.status_code == 200
+    assert "https://moyai.example" in page.body.decode()
 
 
 MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())

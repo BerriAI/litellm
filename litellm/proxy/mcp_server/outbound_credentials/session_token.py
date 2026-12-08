@@ -117,9 +117,7 @@ class SessionPrincipal(LiteLLMBaseModel):
     against the live grant resolution, never a grant by itself; the refresh grant re-mints
     from this principal so the restriction survives rotation. ``dpop_jkt`` is the thumbprint
     of the key a proxy-API grant delivered to a hosted callback is bound to (RFC 9449), which the
-    refresh grant demands a proof from and binds the renewed credential to. ``connected_app`` is
-    the hosted app's URL an admin had connected when that grant was issued, which the refresh
-    grant requires to still be the one connected.
+    refresh grant demands a proof from and binds the renewed credential to.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -129,7 +127,6 @@ class SessionPrincipal(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
-    connected_app: str | None = None
 
     @field_validator("resource_server_ids")
     @classmethod
@@ -325,7 +322,6 @@ class _SessionClaims(LiteLLMBaseModel):
     audience: SessionAudience | None = None
     team_id: str | None = None
     dpop_jkt: str | None = None
-    connected_app: str | None = None
     family: str | None = Field(default=None, min_length=1)
 
 
@@ -444,7 +440,6 @@ def _mint(
         audience=principal.audience,
         team_id=principal.team_id,
         dpop_jkt=principal.dpop_jkt,
-        connected_app=principal.connected_app,
         family=family,
     )
     token: Final = prefix + _sign_claims(claims, keys)
@@ -511,7 +506,6 @@ def _open(
             audience=claims.audience,
             team_id=claims.team_id,
             dpop_jkt=claims.dpop_jkt,
-            connected_app=claims.connected_app,
         ),
         jti=claims.jti,
         family=claims.family or claims.jti,
