@@ -38,27 +38,28 @@ pub enum Service {
 
 /// How one call to a service ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ServiceOutcome<'a> {
+pub enum ServiceOutcome {
     /// It succeeded.
     Succeeded,
-    /// It failed, with the exception class Python names the failure by and the call type.
+    /// It failed, with the exception class Python names the failure by and the call type. Both are
+    /// fixed in the caller's code, so no request can add a series.
     Failed {
         /// The `error_class` label.
-        error_class: &'a str,
+        error_class: &'static str,
         /// The `function_name` label.
-        function_name: &'a str,
+        function_name: &'static str,
     },
 }
 
 /// One call to a service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ServiceCall<'a> {
+pub struct ServiceCall {
     /// The service called.
     pub service: Service,
     /// How long the call took.
     pub duration: Duration,
     /// How it ended.
-    pub outcome: ServiceOutcome<'a>,
+    pub outcome: ServiceOutcome,
 }
 
 struct Families {
@@ -100,7 +101,7 @@ impl Services {
     }
 
     /// Records `call` in its service's families.
-    pub fn record(&self, call: &ServiceCall<'_>) -> Result<(), StoreError> {
+    pub fn record(&self, call: &ServiceCall) -> Result<(), StoreError> {
         let service: &'static str = call.service.into();
         let families = &self.families[call.service as usize];
         let labels = [service.to_owned()];
@@ -212,8 +213,8 @@ mod tests {
         services: Services,
         #[case] service: Service,
         #[case] name: &str,
-        #[case] error_class: &str,
-        #[case] function_name: &str,
+        #[case] error_class: &'static str,
+        #[case] function_name: &'static str,
     ) {
         services
             .record(&ServiceCall {
