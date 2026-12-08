@@ -52,7 +52,7 @@ impl GatewayRequestRepository {
         let (failed, totals) = (failed_columns(counts), total_columns(counts));
         self.database
             .run(COMMIT_GATEWAY_REQUESTS, || async {
-                let mut session = self.database.session(Side::Writer).await?;
+                let mut session = self.database.open_session(Side::Writer).await?;
                 queries::increment_gateway_requests(session.executor(), &failed, &totals).await
             })
             .await

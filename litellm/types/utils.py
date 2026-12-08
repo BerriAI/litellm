@@ -47,11 +47,13 @@ from pydantic import (
     GetCoreSchemaHandler,
     JsonValue,
     PrivateAttr,
+    SerializerFunctionWrapHandler,
     SkipValidation,
     TypeAdapter,
     ValidationError,
     field_serializer,
     field_validator,
+    model_serializer,
 )
 from pydantic.main import IncEx
 from pydantic_core import core_schema
@@ -74,7 +76,7 @@ from litellm.types.workload_identity import (
     WIF_SECRET_BEARING_KEYS,
 )
 
-from ..litellm_core_utils.core_helpers import map_finish_reason, process_response_headers
+from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason, process_response_headers
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
 from .agents import LiteLLMSendMessageResponse
@@ -219,6 +221,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_pdf_input: bool | None
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
+    supports_speech_metadata: ReadOnly[bool | None]
     supports_native_streaming: bool | None
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
@@ -230,9 +233,11 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_adaptive_thinking: bool | None
     supports_legacy_thinking: ReadOnly[bool | None]
     thinking_always_on: ReadOnly[bool | None]
+    supports_between_tools_thinking: ReadOnly[bool | None]
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_per_turn_effort: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
     supports_mid_conversation_system: bool | None
     supports_url_context: bool | None
@@ -1201,6 +1206,7 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     "/a2a/{agent_id}": [CallTypes.asend_message, CallTypes.send_message],
     "/a2a/{agent_id}/message/send": [CallTypes.asend_message, CallTypes.send_message],
     "/a2a/{agent_id}/message/stream": [CallTypes.asend_message, CallTypes.send_message],
+    "/v1/a2a/{agent_id}/message/send": [CallTypes.asend_message, CallTypes.send_message],
     "/v1/a2a/{agent_id}/message/stream": [CallTypes.asend_message, CallTypes.send_message],
     # Passthrough endpoints
     "/llm_passthrough": [
@@ -1488,6 +1494,10 @@ class ChatCompletionMessageToolCall(OpenAIObject):
 
 def is_custom_tool_call_dict(tool_call: Mapping[str, Any]) -> bool:
     return tool_call.get("type") == "custom" or tool_call.get("custom") is not None
+
+
+def is_custom_tool_fields(tool_type: object, function: object, custom: object) -> bool:
+    return tool_type != "function" and not function and is_custom_tool_call_dict({"type": tool_type, "custom": custom})
 
 
 def chat_completion_tool_call_from_dict(
@@ -2918,6 +2928,8 @@ class ImageUsage(BaseLiteLLMOpenAIResponseObject):
 
 from openai.types.images_response import ImagesResponse as OpenAIImageResponse
 
+_IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "background"))
+
 
 class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     _hidden_params: dict = {}
@@ -2938,6 +2950,18 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     """
 
     model_config = ConfigDict(extra="allow", protected_namespaces=())
+
+    @model_serializer(mode="wrap")
+    def _serialize_render_settings(  # noqa: ANN202  # annotating it replaces the model's serialization schema
+        self, handler: SerializerFunctionWrapHandler
+    ):
+        raw: Final[object] = handler(self)
+        serialized: Final = as_str_mapping(raw)
+        if serialized is None:
+            return raw
+        return {
+            key: value for key, value in serialized.items() if value is not None or key not in _IMAGE_RENDER_SETTINGS
+        }
 
     @field_serializer("data")
     def _serialize_image_data(
@@ -3653,6 +3677,7 @@ class StandardLoggingHiddenParams(TypedDict):
     batch_successful_requests: ReadOnly[int | None]
     batch_failed_requests: ReadOnly[int | None]
     upstream_provider: ReadOnly[NotRequired[str | None]]
+    provider_response_id: ReadOnly[NotRequired[str | None]]
     litellm_model_name: str | None  # the model name sent to the provider by litellm
     usage_object: dict | None
 
@@ -3679,7 +3704,7 @@ class StandardLoggingModelCostFailureDebugInformation(TypedDict, total=False):
     custom_pricing: bool | None
 
 
-ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error"]
+ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error", "unpriced_bedrock_arn"]
 
 
 class StandardLoggingZeroCostDiagnostic(TypedDict):
@@ -4077,16 +4102,16 @@ class StandardLoggingPayload(ClassifierAudit):
     cache_hit: bool | None
     cache_key: str | None
     saved_cache_cost: float
-    request_tags: list
+    request_tags: ReadOnly[list[str]]
     request_model_access_groups: NotRequired[ReadOnly[Sequence[str]]]
     end_user: str | None
     requester_ip_address: str | None
     user_agent: str | None
-    messages: str | list | dict | None
-    response: str | list | dict | None
+    messages: str | list[object] | dict[str, object] | None  # writable-ok: redaction replaces it in place
+    response: str | list[object] | dict[str, object] | None  # writable-ok: redaction replaces it in place
     error_str: str | None
     error_information: StandardLoggingPayloadErrorInformation | None
-    model_parameters: dict
+    model_parameters: dict[str, object]  # writable-ok: redaction replaces it in place
     hidden_params: StandardLoggingHiddenParams
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
     standard_built_in_tools_params: StandardBuiltInToolsParams | None
@@ -4434,6 +4459,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",
+        "supports_per_turn_effort",
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
@@ -4726,7 +4752,11 @@ all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-
 
 
 def is_litellm_owned_kwarg(name: str) -> bool:
-    return name in all_litellm_params or name.startswith(INTERNAL_KWARG_PREFIX)
+    return (
+        name in all_litellm_params
+        or name.startswith(INTERNAL_KWARG_PREFIX)
+        or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(name) is not None
+    )
 
 
 class KeyGenerationConfig(TypedDict, total=False):
@@ -4835,6 +4865,7 @@ class LlmProviders(str, Enum):
     NVIDIA_RIVA = "nvidia_riva"
     GNANI = "gnani"
     SONIOX = "soniox"
+    ZOOM_AI = "zoom_ai"
     CEREBRAS = "cerebras"
     NADIR = "nadir"
     AI21_CHAT = "ai21_chat"
@@ -4959,6 +4990,7 @@ class LlmProviders(str, Enum):
     STREAMLAKE = "streamlake"
     WALLY = "wally"
     HUAWEI_MAAS = "huawei_maas"
+    LYCEUM = "lyceum"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"
@@ -5008,6 +5040,7 @@ class SearchProviders(str, Enum):
     DUCKDUCKGO = "duckduckgo"
     SEARCHAPI = "searchapi"
     SERPER = "serper"
+    SELTZ = "seltz"
     YOU_COM = "you_com"
     APISERPENT = "apiserpent"
     TINYFISH = "tinyfish"
@@ -5017,6 +5050,7 @@ class SearchProviders(str, Enum):
     WEBIQ = "webiq"
     DEEPSEEK = "deepseek"
     XAI = "xai"
+    LITELLM_PROXY = "litellm_proxy"
 
 
 # Create a set of all search provider values for quick lookup

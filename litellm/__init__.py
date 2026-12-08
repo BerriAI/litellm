@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+import gc as _gc
+import threading as _threading
+from typing import Final as _Final
+
+_gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
+_gc_thresholds: _Final = _gc.get_threshold()
+if _gc_paused:
+    _gc.set_threshold(1_000_000, *_gc_thresholds[1:])
+
 from litellm._process_defaults import apply_process_defaults as _apply_process_defaults
 
 _apply_process_defaults()
@@ -42,6 +51,7 @@ from litellm._logging import (
     log_level,
 )
 from litellm._logging import suppress_startup_output as suppress_startup_output
+from litellm.integrations.agent_tracing import trace_agent as trace_agent
 import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
@@ -111,6 +121,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "langsmith",
     "prometheus",
     "otel",
+    "lens",
     "datadog",
     "datadog_metrics",
     "datadog_llm_observability",
@@ -467,6 +478,7 @@ max_end_user_budget_id: Optional[str] = None
 # pass through unchanged.
 validate_end_user_id_in_db: bool = False
 block_requests_for_models_without_pricing: bool = False
+price_subscriptions_at_api_rates: bool = False
 personal_key_model_access_from_teams: bool = False
 disable_end_user_cost_tracking: Optional[bool] = None
 disable_end_user_cost_tracking_prometheus_only: Optional[bool] = None
@@ -695,6 +707,7 @@ nvidia_nim_models: Set[str] = set()
 nvidia_riva_models: Set[str] = set()
 gnani_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 soniox_models: Set[str] = set()
+zoom_ai_models: Final[set[str]] = set()  # mutable-ok: price reloads add keys to this registry in place
 sambanova_models: Set[str] = set()
 scaledown_models: Final[Set[str]] = set()  # Price reloads update this registry through existing references.
 sambanova_embedding_models: Set[str] = set()
@@ -722,6 +735,7 @@ streamlake_models: Final[Set[str]] = set()
 resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
+lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -876,6 +890,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "nvidia_riva": nvidia_riva_models,
             "gnani": gnani_models,
             "soniox": soniox_models,
+            "zoom_ai": zoom_ai_models,
             "sambanova": sambanova_models,
             "scaledown": scaledown_models,
             "sambanova-embedding-models": sambanova_embedding_models,
@@ -905,6 +920,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "resetdata": resetdata_models,
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
+            "lyceum": lyceum_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -1188,6 +1204,7 @@ def _known_models() -> frozenset[str]:
         | nvidia_riva_models
         | gnani_models
         | soniox_models
+        | zoom_ai_models
         | sambanova_models
         | scaledown_models
         | azure_text_models
@@ -1214,6 +1231,7 @@ def _known_models() -> frozenset[str]:
         | resetdata_models
         | wally_models
         | huawei_maas_models
+        | lyceum_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1326,6 +1344,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "nvidia_riva": nvidia_riva_models,
         "gnani": gnani_models,
         "soniox": soniox_models,
+        "zoom_ai": zoom_ai_models,
         "sambanova": sambanova_models | sambanova_embedding_models,
         "scaledown": scaledown_models,
         "novita": novita_models,
@@ -1355,6 +1374,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "resetdata": resetdata_models,
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
+        "lyceum": lyceum_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,
@@ -1555,14 +1575,12 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .router import Router
 from .assistants.main import *
 from .batches.main import *
 from .images.main import *
 from .videos.main import *
 from .batch_completion.main import *
 from .rerank_api.main import *
-from .messages.dispatch import *
 from .responses.dispatch import *
 from .responses.main import (
     acancel_responses,
@@ -1618,8 +1636,6 @@ from .tool_loop import ToolLoopMaxRoundsExceeded, arun_tool_loop, run_tool_loop
 from .search.main import *
 from .responses.main import _aresponses_websocket
 
-from .fine_tuning.main import *
-from .files.main import *
 from .vector_store_files.main import (
     acreate as avector_store_file_create,
     adelete as avector_store_file_delete,
@@ -1638,7 +1654,6 @@ from .scheduler import *
 
 ### ADAPTERS ###
 from .types.adapter import AdapterItem
-import litellm.anthropic_interface as anthropic
 
 adapters: List[AdapterItem] = []
 
@@ -1698,7 +1713,65 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 
 if TYPE_CHECKING:
+    from . import fine_tuning as fine_tuning
+    from .router import Router as Router
+    from . import anthropic_interface as anthropic
+    from . import anthropic_interface as anthropic_interface
     from . import guardrails as guardrails
+    from . import messages as messages
+    from .messages.dispatch import (
+        anthropic_messages as anthropic_messages,
+        anthropic_messages_handler as anthropic_messages_handler,
+    )
+    from .files.main import (
+        AzureOpenAIFilesAPI as AzureOpenAIFilesAPI,
+        BedrockFilesHandler as BedrockFilesHandler,
+        FILE_CONTENT_STREAMING_PROVIDERS as FILE_CONTENT_STREAMING_PROVIDERS,
+        FileContentProvider as FileContentProvider,
+        FileContentStreamingResponse as FileContentStreamingResponse,
+        FileContentStreamingResult as FileContentStreamingResult,
+        FileCreateProvider as FileCreateProvider,
+        FileDeleteProvider as FileDeleteProvider,
+        FileDeleted as FileDeleted,
+        FileListProvider as FileListProvider,
+        FileRetrieveProvider as FileRetrieveProvider,
+        OpenAIFilesAPI as OpenAIFilesAPI,
+        acreate_file as acreate_file,
+        afile_content as afile_content,
+        afile_delete as afile_delete,
+        afile_list as afile_list,
+        afile_retrieve as afile_retrieve,
+        azure_files_instance as azure_files_instance,
+        bedrock_files_instance as bedrock_files_instance,
+        create_file as create_file,
+        file_content as file_content,
+        file_content_streaming as file_content_streaming,
+        file_delete as file_delete,
+        file_list as file_list,
+        file_retrieve as file_retrieve,
+        get_azure_credentials as get_azure_credentials,
+        is_xai_batch_results_id as is_xai_batch_results_id,
+        openai_files_instance as openai_files_instance,
+        uuid_module as uuid_module,
+        xai_batch_results_instance as xai_batch_results_instance,
+    )
+    from .fine_tuning.main import (
+        acancel_fine_tuning_job as acancel_fine_tuning_job,
+        acreate_fine_tuning_job as acreate_fine_tuning_job,
+        alist_fine_tuning_jobs as alist_fine_tuning_jobs,
+        aretrieve_fine_tuning_job as aretrieve_fine_tuning_job,
+        cancel_fine_tuning_job as cancel_fine_tuning_job,
+        create_fine_tuning_job as create_fine_tuning_job,
+        list_fine_tuning_jobs as list_fine_tuning_jobs,
+        retrieve_fine_tuning_job as retrieve_fine_tuning_job,
+        azure_fine_tuning_apis_instance as azure_fine_tuning_apis_instance,
+        openai_fine_tuning_apis_instance as openai_fine_tuning_apis_instance,
+        vertex_fine_tuning_apis_instance as vertex_fine_tuning_apis_instance,
+        AzureOpenAIFineTuningAPI as AzureOpenAIFineTuningAPI,
+        OpenAIFineTuningAPI as OpenAIFineTuningAPI,
+        VertexFineTuningAPI as VertexFineTuningAPI,
+        LiteLLMFineTuningJob as LiteLLMFineTuningJob,
+    )
     from .realtime_api.main import (
         _arealtime as _arealtime,
         acreate_realtime_client_secret as acreate_realtime_client_secret,
@@ -2431,6 +2504,9 @@ if TYPE_CHECKING:
     from litellm.types.utils import ModelResponse as _ModelResponseType
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper as _CustomStreamWrapperType
     from litellm.proxy_auth import ProxyAuthHandler as _ProxyAuthHandlerType
+    from litellm.litellm_core_utils.tokenizer import Encoding as _Tokenizer
+
+    encoding: _Tokenizer
 
     # Cost calculator functions
     cost_per_token: Callable[..., Tuple[float, float]]
@@ -2543,3 +2619,6 @@ if os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes",
 
 
 mark_litellm_import_complete()
+
+if _gc_paused:
+    _gc.set_threshold(*_gc_thresholds)

@@ -1,4 +1,4 @@
-# A router setting the native router cannot serve that reaches named groups sends only those
+# A router setting the Rust router cannot serve that reaches named groups sends only those
 # groups to Python, and each group that can fall back to one of them.
 config:
   model_list:

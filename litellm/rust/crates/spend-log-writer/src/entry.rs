@@ -1,11 +1,11 @@
 //! A queued request: its `LiteLLM_SpendLogs` row and the ledger charge it carries, sized the way
 //! Python's `json.dumps` writes the row, which is what the queue and statement budgets count.
 
-use litellm_callbacks_spend_log::{LedgerColumns, SpendLogRow};
 use litellm_python_compat::{
     json,
     safe_json::{SafeJsonOptions, safe_json_structure},
 };
+use litellm_spend_log_row::{LedgerColumns, SpendLogRow};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -141,7 +141,7 @@ impl QueuedSpendLog {
             charge,
             bytes: 0,
         }
-        .measured())
+        .with_measured_size())
     }
 
     /// A row Python queued as its `json.dumps` text. Non-finite numbers become null and NUL
@@ -196,7 +196,7 @@ impl QueuedSpendLog {
         }
     }
 
-    fn measured(mut self) -> Self {
+    fn with_measured_size(mut self) -> Self {
         self.bytes = json::dumps_len(&self.wire()).unwrap_or(0);
         self
     }
@@ -252,7 +252,7 @@ impl QueuedSpendLog {
                 charge: Some(charge),
                 bytes: 0,
             }
-            .measured(),
+            .with_measured_size(),
         )
     }
 
@@ -281,6 +281,7 @@ impl QueuedSpendLog {
             prompt_tokens: 0,
             completion_tokens: 0,
             request_tags: "[]".into(),
+            ai_tool: None,
             end_user: String::new(),
             api_base: String::new(),
             model_group: String::new(),
@@ -385,7 +386,7 @@ mod tests {
     fn a_rust_row_takes_the_ledger_spend() {
         let entry = QueuedSpendLog::new(
             full_row("r"),
-            Some(litellm_callbacks_spend_log::LedgerColumns {
+            Some(litellm_spend_log_row::LedgerColumns {
                 spend: 2.5,
                 accounting_delivery_id: Some("d".into()),
                 accounting_payload: serde_json::json!({"spend": 2.5}),

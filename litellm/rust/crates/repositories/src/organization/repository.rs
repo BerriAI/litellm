@@ -37,7 +37,7 @@ impl OrganizationRepository {
     ) -> Result<Option<Organization>, litellm_db::Error> {
         self.database
             .run(FIND_ORGANIZATION, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_organization(
                     session.executor(),
                     organization_id,
@@ -56,7 +56,7 @@ impl OrganizationRepository {
     ) -> Result<Vec<Organization>, litellm_db::Error> {
         self.database
             .run(FIND_ORGANIZATIONS_BY_ALIAS, || async {
-                let mut session = self.database.session(Side::Read).await?;
+                let mut session = self.database.open_session(Side::Read).await?;
                 queries::find_organizations_by_alias(session.executor(), alias).await
             })
             .await

@@ -13,7 +13,7 @@ from litellm.proxy.auth.auth_checks import TeamNotFoundError
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustDenial,
 )

@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
@@ -11,8 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
+from litellm.cost.shared.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.llms.base_llm.passthrough.transformation import (
     BasePassthroughConfig,
     LoggedPassthroughRequest,
@@ -29,7 +31,15 @@ from litellm.types.llms.openai import (
     ChatCompletionSystemMessage,
     ChatCompletionUserMessage,
 )
-from litellm.types.utils import Embedding, EmbeddingResponse, ModelResponseStream, PromptTokensDetailsWrapper, Usage
+from litellm.types.utils import (
+    ChatCompletionUsageBlock,
+    Embedding,
+    EmbeddingResponse,
+    GenericStreamingChunk,
+    ModelResponseStream,
+    PromptTokensDetailsWrapper,
+    Usage,
+)
 
 from ..base_aws_llm import BaseAWSLLM
 from ..common_utils import (
@@ -38,6 +48,8 @@ from ..common_utils import (
     BedrockEventStreamDecoderBase,
     BedrockModelInfo,
     bedrock_capability_model,
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     served_service_tier,
     strip_bedrock_routing_prefix,
 )
@@ -309,23 +321,59 @@ def _with_invoke_trace(chunk: ModelResponseStream, trace: Mapping[str, object] |
     )
 
 
-def _translate_message(decoder: "AWSEventStreamDecoder", message: str) -> ModelResponseStream | None:
+@dataclass(frozen=True, slots=True)
+class _TranslatedEvent:
+    chunk: ModelResponseStream
+    llama_usage: ChatCompletionUsageBlock | None = None
+
+
+def _with_choice_finish_reason(chunk: ModelResponseStream, finish_reason: str) -> ModelResponseStream:
+    return chunk.model_copy(update={"choices": [chunk.choices[0].model_copy(update={"finish_reason": finish_reason})]})
+
+
+def _llama_event(
+    chunk: ModelResponseStream, generic_chunk: GenericStreamingChunk, trace: Mapping[str, object] | None
+) -> _TranslatedEvent:
+    usage_free: Final = chunk.model_copy(update={"usage": None})
+    finished: Final = (
+        _with_choice_finish_reason(usage_free, generic_chunk["finish_reason"])
+        if generic_chunk["is_finished"]
+        else usage_free
+    )
+    return _TranslatedEvent(_with_invoke_trace(finished, trace), llama_usage=generic_chunk["usage"])
+
+
+def _with_llama_usage(
+    chunks: Sequence[ModelResponseStream], usage: ChatCompletionUsageBlock | None
+) -> Sequence[ModelResponseStream]:
+    if usage is None or len(chunks) == 0:
+        return chunks
+    reported: Final = Usage(
+        prompt_tokens=usage["prompt_tokens"],
+        completion_tokens=usage["completion_tokens"],
+        total_tokens=usage["total_tokens"],
+    )
+    return (*chunks[:-1], chunks[-1].model_copy(update={"usage": reported}))
+
+
+def _translate_message(decoder: "AWSEventStreamDecoder", message: str) -> _TranslatedEvent | None:
     from litellm.litellm_core_utils.streaming_handler import (
         convert_generic_chunk_to_model_response_stream,
         generic_chunk_has_all_required_fields,
     )
-    from litellm.types.utils import GenericStreamingChunk
 
     event: Final = _BEDROCK_EVENT.validate_json(message)
     trace: Final = object_mapping(event.get(BEDROCK_INVOKE_TRACE_FIELD))
     translated_chunk: Final = decoder.chunk_parser(chunk_data=event)
     if isinstance(translated_chunk, ModelResponseStream):
-        return _with_invoke_trace(translated_chunk, trace)
-    if generic_chunk_has_all_required_fields(cast(dict, translated_chunk)):
-        return _with_invoke_trace(
-            convert_generic_chunk_to_model_response_stream(cast(GenericStreamingChunk, translated_chunk)), trace
-        )
-    return None
+        return _TranslatedEvent(_with_invoke_trace(translated_chunk, trace))
+    if not generic_chunk_has_all_required_fields(cast(dict, translated_chunk)):
+        return None
+    generic_chunk: Final = cast(GenericStreamingChunk, translated_chunk)
+    converted: Final = convert_generic_chunk_to_model_response_stream(generic_chunk)
+    if "generation" in event:
+        return _llama_event(converted, generic_chunk, trace)
+    return _TranslatedEvent(_with_invoke_trace(converted, trace))
 
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
@@ -532,6 +580,7 @@ class BedrockEventStreamCollector:
         self._service_tier: Final = service_tier
         self._event_stream_buffer: Final[EventStreamBuffer] = EventStreamBuffer()
         self._chunks: Final = _CoalescedChunks()
+        self._llama_usage: ChatCompletionUsageBlock | None = None
 
     def add(self, chunk: bytes) -> None:
         if self._decoder is None:
@@ -543,11 +592,16 @@ class BedrockEventStreamCollector:
     def _add_event(self, decoder: "AWSEventStreamDecoder", event: "EventStreamMessage") -> None:
         message: Final = self._parse_event(event)
         translated: Final = _translate_message(decoder, message) if message is not None else None
-        if translated is not None:
-            self._chunks.add(translated)
+        if translated is None:
+            return
+        if translated.llama_usage is not None:
+            self._llama_usage = translated.llama_usage
+        self._chunks.add(translated.chunk)
 
     def build_logged_response(self, litellm_logging_obj: "LiteLLMLoggingObj") -> Optional["CostResponseTypes"]:
-        return _build_logged_response(self._chunks.chunks(), litellm_logging_obj, self._service_tier)
+        return _build_logged_response(
+            _with_llama_usage(self._chunks.chunks(), self._llama_usage), litellm_logging_obj, self._service_tier
+        )
 
 
 class BedrockAgentRuntimeAWS(BaseAWSLLM):
@@ -568,6 +622,16 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
 
     def logged_request(self, endpoint: str, request_data: Mapping[str, object]) -> LoggedPassthroughRequest | None:
         return _logged_request(endpoint, request_data)
+
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return bedrock_price_region(
+            "converse" if _bedrock_endpoint_action(endpoint) in _BEDROCK_CONVERSE_ACTIONS else "invoke",
+            model,
+            api_base or bedrock_runtime_endpoint(litellm_params),
+            litellm_params,
+        )
 
     def _encode_model_id_for_endpoint(self, model_id: str) -> str:
         """
@@ -616,7 +680,7 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
         aws_region_name: Final = self._get_aws_region_name(
             optional_params=optional_params,
             model=model,
-            model_id=model_id,
+            model_id=model_id if isinstance(model_id, str) and contains_bedrock_arn(model_id) else None,
         )
 
         aws_bedrock_runtime_endpoint: Final = optional_params.get("aws_bedrock_runtime_endpoint")

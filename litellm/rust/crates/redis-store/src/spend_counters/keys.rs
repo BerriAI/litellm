@@ -22,7 +22,7 @@ pub enum CustomerScope {
 
 const FLOOR_PREFIX: &str = "spend_db_floor:";
 
-/// One budget's spend counter. `parse` and `key` round-trip `main`'s `spend:*` keys exactly.
+/// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SpendCounter {
     /// The charges-only twin of a key, team, user, org or end user lifetime counter, which budget
@@ -55,6 +55,7 @@ pub enum SpendCounter {
     Tag(String),
     Project(String),
     ModelAccessGroup(String),
+    Scope(String),
     ShadowEval(String),
     CustomerOrg(String),
     CustomerTeam(String),
@@ -99,6 +100,7 @@ impl SpendCounter {
             Self::Tag(name) => format!("spend:tag:{name}"),
             Self::Project(id) => format!("spend:project:{id}"),
             Self::ModelAccessGroup(name) => format!("spend:model_access_group:{name}"),
+            Self::Scope(id) => format!("spend:scope:{id}"),
             Self::ShadowEval(job_id) => format!("spend:shadow_eval:{job_id}"),
             Self::CustomerOrg(id) => format!("spend:customer_org:{id}"),
             Self::CustomerTeam(id) => format!("spend:customer_team:{id}"),
@@ -113,7 +115,7 @@ impl SpendCounter {
 
     /// The charges-only twin of a key, team, user, org or end user lifetime counter; `None` for any
     /// other counter, which has no twin.
-    pub fn committed(self) -> Option<Self> {
+    pub fn committed_twin(self) -> Option<Self> {
         matches!(
             self,
             Self::Key { window: None, .. }
@@ -144,7 +146,7 @@ impl SpendCounter {
         if let Some(twin) = rest.strip_prefix("committed:") {
             return Self::parse(&format!("spend:{twin}"))
                 .ok()
-                .and_then(Self::committed)
+                .and_then(Self::committed_twin)
                 .ok_or_else(invalid);
         }
         let (scope, id) = rest.split_once(':').ok_or_else(invalid)?;
@@ -205,6 +207,7 @@ impl SpendCounter {
             "tag" => Self::Tag(id.to_owned()),
             "project" => Self::Project(id.to_owned()),
             "model_access_group" => Self::ModelAccessGroup(id.to_owned()),
+            "scope" if !id.is_empty() => Self::Scope(id.to_owned()),
             "shadow_eval" => Self::ShadowEval(id.to_owned()),
             _ => return Err(invalid()),
         })
@@ -216,6 +219,7 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
+    #[case::scope("spend:scope:scope-id:user%3A1:1mo@2026-12-01")]
     #[case::member("spend:customer_member:member%3A1:window:1mo@2026-11-01T05:30:00+00:00")]
     #[case::team("spend:customer_team:team:window:12mo@2026-01-01T05:30:00+00:00")]
     #[case::organization("spend:customer_org:org:window:1mo@2026-11-01T00:00:00+00:00")]
@@ -259,7 +263,7 @@ mod tests {
         #[case] key: &str,
         #[case] twin: Option<&str>,
     ) {
-        let committed = SpendCounter::parse(key).unwrap().committed();
+        let committed = SpendCounter::parse(key).unwrap().committed_twin();
         assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);

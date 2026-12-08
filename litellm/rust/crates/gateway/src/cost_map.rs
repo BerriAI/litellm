@@ -1,4 +1,4 @@
-//! The cost map the native app reads. It boots on the bundled map, as Python's import does, and
+//! The cost map the Rust app reads. It boots on the bundled map, as Python's import does, and
 //! installs the remote one once a background refresh reads it.
 
 use litellm_config::{Config, Environment};
@@ -11,7 +11,7 @@ use litellm_secret_value::SecretValue;
 
 use crate::{AppState, Error};
 
-/// Where the native app looks for a newer cost map than the bundled one.
+/// Where the Rust app looks for a newer cost map than the bundled one.
 pub struct CostMapRefresh {
     url: SecretValue,
     source: RemoteSource,
@@ -69,7 +69,7 @@ fn limits(environment: &Environment) -> Result<IntegrityLimits, Error> {
 }
 
 impl CostMapRefresh {
-    /// Fetches the remote map once and installs it, or keeps the one the native app reads.
+    /// Fetches the remote map once and installs it, or keeps the one the Rust app reads.
     pub async fn run(self, state: AppState) {
         match refresh(&self.source, self.limits)
             .await

@@ -50,7 +50,7 @@
 /app/.venv/lib/python3.13/site-packages/ijson.libs/libyajl.so.2.1.1
 /app/.venv/lib/python3.13/site-packages/ijson/backends/_yajl2.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/jiter/jiter.cpython-313-ARCH-linux-gnu.so
-/app/.venv/lib/python3.13/site-packages/litellm/rust_bridge/_native.abi3.so
+/app/.venv/lib/python3.13/site-packages/litellm/rust_bridge/_rust.abi3.so
 /app/.venv/lib/python3.13/site-packages/lxml/_elementpath.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/lxml/builder.cpython-313-ARCH-linux-gnu.so
 /app/.venv/lib/python3.13/site-packages/lxml/etree.cpython-313-ARCH-linux-gnu.so

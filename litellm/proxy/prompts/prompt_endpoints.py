@@ -1070,7 +1070,8 @@ async def test_prompt(
         template: Final = PromptTemplate(content=template_content, metadata=frontmatter, template_id="test_prompt")
 
         # Extract model from template
-        if not template.model:
+        model_name: Final[object] = template.model
+        if not model_name:
             raise HTTPException(status_code=400, detail="Model is required in dotprompt metadata")
 
         # Always render the template to extract system messages and other metadata
@@ -1101,7 +1102,7 @@ async def test_prompt(
 
         # Build request data for chat completion
         data: Final = {
-            "model": template.model,
+            "model": model_name,
             "messages": messages,
         }
         data.update(optional_params)
