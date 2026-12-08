@@ -1589,7 +1589,7 @@ class TestPanwAirsAppUserLength:
             ({"user": "alice@example.com"}, "alice@example.com"),
             ({"metadata": {"app_user": 12345}}, 12345),
             ({"user": "é" * 51}, "é" * 50),
-            ({"user": "\U0001f600" * 26}, "\U0001f600" * 25),
+            ({"user": "a" + "\U0001f600" * 25}, "a" + "\U0001f600" * 24),
             ({"user": "a" + "é" * 50}, "a" + "é" * 49),
         ],
         ids=[
@@ -1599,7 +1599,7 @@ class TestPanwAirsAppUserLength:
             "short_user",
             "non_string_app_user",
             "accented_user_over_100_bytes",
-            "four_byte_characters_are_never_split",
+            "cut_inside_a_four_byte_character",
             "cut_before_a_character_that_does_not_fit",
         ],
     )
@@ -1610,7 +1610,7 @@ class TestPanwAirsAppUserLength:
         http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
         monkeypatch.setattr(litellm, "callbacks", [make_handler(event_hook="pre_call", http_client=http_client)])
         try:
-            await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            forwarded: Final[Mapping[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
                 user_api_key_dict=UserAPIKeyAuth(),
                 data={**_simple_data(litellm_call_id="call-app-user", metadata={}), **request_fields},
                 call_type="acompletion",
@@ -1620,6 +1620,7 @@ class TestPanwAirsAppUserLength:
 
         sent: Final = [json.loads(call.args[0].content)["metadata"]["app_user"] for call in transport.call_args_list]
         assert sent == [expected_app_user]
+        assert forwarded.get("user") == request_fields.get("user")
 
 
 class TestPanwAirsDeduplicationMissingCallId:
