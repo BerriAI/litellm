@@ -12951,6 +12951,7 @@ async def test_a_responses_websocket_turns_billed_failure_counts_once_in_usage_b
     usage_based_routing: Final = LowestTPMLoggingHandler(router_cache=usage_cache)
     turn: Final = _routed_attempt(CallTypes.aresponses_websocket.value)
     turn.record_partial_usage_for_failure(_BLOCKED_ATTEMPT_USAGE, 0.02)
+    first_minute: Final = datetime.datetime.now().strftime("%H-%M")
 
     with (
         patch.object(litellm, "failure_callback", [usage_based_routing, _sync_failure_callback]),
@@ -12959,9 +12960,9 @@ async def test_a_responses_websocket_turns_billed_failure_counts_once_in_usage_b
     ):
         await turn.dispatch_failure_handlers(_BLOCKED_ATTEMPT, "", prefer_async_handlers=True)
 
-    minute: Final = datetime.datetime.now().strftime("%H-%M")
-    assert usage_cache.get_cache(key=f"pool:tpm:{minute}") == {"blocked": 1500}
-    assert usage_cache.get_cache(key=f"pool:rpm:{minute}") == {"blocked": 1}
+    minutes: Final = tuple(dict.fromkeys((first_minute, datetime.datetime.now().strftime("%H-%M"))))
+    assert sum((usage_cache.get_cache(key=f"pool:tpm:{minute}") or {}).get("blocked", 0) for minute in minutes) == 1500
+    assert sum((usage_cache.get_cache(key=f"pool:rpm:{minute}") or {}).get("blocked", 0) for minute in minutes) == 1
 
 
 @pytest.mark.asyncio
@@ -12978,8 +12979,10 @@ async def test_a_responses_websocket_turns_billed_failure_counts_once_in_latency
     ):
         await turn.dispatch_failure_handlers(_BLOCKED_ATTEMPT, "", prefer_async_handlers=True)
 
-    minute: Final = datetime.datetime.now().strftime("%Y-%m-%d-%H-%M")
-    assert latency_cache.get_cache(key="pool_map") == {"blocked": {minute: {"tpm": 1500, "rpm": 1}}}
+    usage_by_minute: Final = latency_cache.get_cache(key="pool_map")
+    assert {deployment: list(minutes.values()) for deployment, minutes in usage_by_minute.items()} == {
+        "blocked": [{"tpm": 1500, "rpm": 1}]
+    }
 
 
 @pytest.mark.asyncio
