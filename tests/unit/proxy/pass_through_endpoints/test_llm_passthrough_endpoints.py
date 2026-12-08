@@ -2,6 +2,7 @@ import base64
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,16 +10,31 @@ import responses
 import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
+from litellm.proxy.utils import hash_token
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
+
+
+def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
+    monkeypatch.setitem(proxy_server.general_settings, "enable_oauth2_auth", True)
+    token = uuid4().hex
+    request = Request(
+        {"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode()), (b"x-api-key", b"provider-key")]}
+    )
+    auth = UserAPIKeyAuth(api_key=hash_token(token))
+
+    assert caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
 
 
 @pytest.fixture
