@@ -3,7 +3,6 @@ from typing import Annotated, Final
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, StrictBool
 
-import litellm
 from litellm.integrations.lens.collection import (
     CONFIG_NAME,
     CollectionDecision,
@@ -18,7 +17,7 @@ from litellm.integrations.lens.collection import (
     update_collection,
     write_rule,
 )
-from litellm.integrations.lens.gateway_callback import default_gateway_message_content
+from litellm.integrations.lens.gateway_callback import default_gateway_message_content, gateway_content_locked
 from litellm.integrations.lens.proxy.tracing_endpoints import (
     TraceQueryAccess,
     provide_trace_query_access,
@@ -77,7 +76,7 @@ def _db() -> PrismaClient:
 
 def _status(stored: CollectionSettings) -> GatewayCollection:
     settings: Final = gateway_logger_settings()
-    locked: Final = litellm.turn_off_message_logging or settings.get("turn_off_message_logging") is True
+    locked: Final = gateway_content_locked(settings)
     content: Final = (
         stored.message_content if stored.message_content is not None else default_gateway_message_content(settings)
     )

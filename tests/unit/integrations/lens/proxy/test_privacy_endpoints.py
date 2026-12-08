@@ -66,6 +66,14 @@ def _client(role: LitellmUserRoles, *, dashboard: bool = False) -> TestClient:
     return TestClient(app)
 
 
+def test_gateway_admin_cannot_enable_capture_when_the_deployment_redacts_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT")
+    response: Final = _client(LitellmUserRoles.PROXY_ADMIN).put("/lens/collection/content", json={"enabled": True})
+    assert response.status_code == 409
+
+
 def test_view_only_admin_has_the_same_personal_rule_scope_as_a_member() -> None:
     client: Final = _client(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, dashboard=True)
     response: Final = client.get("/lens/collection/rules", params={"kind": "user", "rules_only": False})

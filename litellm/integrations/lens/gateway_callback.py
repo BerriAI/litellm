@@ -32,6 +32,12 @@ def default_gateway_message_content(settings: Mapping[str, object]) -> bool:
     )
 
 
+def gateway_content_locked(settings: Mapping[str, object]) -> bool:
+    if litellm.turn_off_message_logging or settings.get("turn_off_message_logging") is True:
+        return True
+    return explicit_capture_mode() not in (None, CAPTURE_MODE_SPAN_ONLY, CAPTURE_MODE_SPAN_AND_EVENT)
+
+
 def _timestamp_ns(value: datetime | float | None) -> int:
     if value is None:
         return time.time_ns()
@@ -49,7 +55,18 @@ def _attributes(event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject
         if call.session_id
         else 0
     )
+    identity: Final[Mapping[str, str | None]] = (
+        {}
+        if litellm.redact_user_api_key_info is True
+        else {
+            "litellm.api_key.hash": subject.key_id,
+            "litellm.team.id": subject.team_id,
+            "litellm.metadata.user_api_key_user_id": subject.user_id,
+            "litellm.metadata.user_api_key_org_id": subject.org_id,
+        }
+    )
     attributes: Final = {
+        **identity,
         "gen_ai.operation.name": call.operation.value,
         "gen_ai.request.model": call.request_model,
         "gen_ai.response.model": call.response_model,
@@ -60,10 +77,6 @@ def _attributes(event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject
         "gen_ai.input.messages": None if event.trace.mask_input else serialize_messages(call.messages_in[start:]),
         "gen_ai.output.messages": None if event.trace.mask_output else serialize_messages(output_messages(call)),
         "litellm.call_id": call.identity.call_id,
-        "litellm.api_key.hash": subject.key_id,
-        "litellm.team.id": subject.team_id,
-        "litellm.metadata.user_api_key_user_id": subject.user_id,
-        "litellm.metadata.user_api_key_org_id": subject.org_id,
         "session.id": event.session_id,
     }
     return {key: val for key, val in attributes.items() if val is not None and val != ""}
@@ -107,7 +120,7 @@ class GatewayLensLogger(CustomLogger):
         default_content: Final = default_gateway_message_content(self.settings)
         content_at_start: Final = default_content if admission.message_content is None else admission.message_content
         content_now: Final = default_content if decision.message_content is None else decision.message_content
-        locked: Final = litellm.turn_off_message_logging or self.settings.get("turn_off_message_logging") is True
+        locked: Final = gateway_content_locked(self.settings)
         call: Final = LLMCallSpanData.from_standard_logging_payload(
             event.payload,
             capture_content=content_at_start and content_now and not locked,

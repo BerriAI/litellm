@@ -31,6 +31,7 @@ class LensSubject:
     key_setting: bool | None = None
     team_setting: bool | None = None
     org_setting: bool | None = None
+    billing_team_id: str | None = None
 
 
 class CollectionDecision(BaseModel):
@@ -118,12 +119,13 @@ SELECT s.idx, c.param_value->>'mode' AS mode, (c.param_value->>'message_content'
  o.lens_collection_rule AS org_setting,
  COALESCE(u.lens_admin_excluded, false) AS excluded, COALESCE(u.lens_self_opted_out, false) AS opted_out
 FROM jsonb_to_recordset($1::jsonb) AS s(idx int, key_id text, user_id text, team_id text, org_id text,
-                                         key_setting boolean, team_setting boolean, org_setting boolean)
+                                         key_setting boolean, team_setting boolean, org_setting boolean, billing_team_id text)
 LEFT JOIN "LiteLLM_Config" c ON c.param_name='lens_gateway_collection'
 LEFT JOIN "LiteLLM_VerificationToken" k ON k.token=s.key_id
 LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(k.user_id,s.user_id)
-LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=COALESCE(k.team_id,s.team_id)
-LEFT JOIN "LiteLLM_OrganizationTable" o ON o.organization_id=COALESCE(k.organization_id,t.organization_id,s.org_id,u.organization_id)
+LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=COALESCE(s.billing_team_id,k.team_id,s.team_id)
+LEFT JOIN "LiteLLM_OrganizationTable" o ON o.organization_id=CASE WHEN s.billing_team_id IS NOT NULL
+ THEN COALESCE(t.organization_id,s.org_id) ELSE COALESCE(k.organization_id,t.organization_id,s.org_id,u.organization_id) END
 """
 
 

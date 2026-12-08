@@ -61,7 +61,6 @@ from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
-from litellm.integrations.lens.policy import managed_collection_active, record_lens_admission
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -3462,8 +3461,6 @@ async def add_litellm_data_to_request(
         _customer_usage.model_scopes if _customer_usage is not None else ()
     )
 
-    if managed_collection_active():
-        await record_lens_admission(_customer_request_auth)
     data = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
         data=data,
         user_api_key_dict=_customer_request_auth,

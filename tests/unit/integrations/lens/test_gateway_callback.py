@@ -7,6 +7,7 @@ import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.trace import NonRecordingSpan, SpanContext, use_span
 
+import litellm
 from litellm.integrations.lens.collection import CollectionDecision, LensSubject, resolve_collection
 from litellm.integrations.lens.gateway_callback import GatewayLensLogger, default_gateway_message_content
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_policy_for_auth
@@ -46,6 +47,16 @@ def test_nonvirtual_credentials_are_hashed_regardless_of_their_format() -> None:
     assert verified is not None and verified.key_id == virtual.token
 
 
+def test_dashboard_admission_uses_the_verified_billing_team() -> None:
+    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+
+    session: Final = UserAPIKeyAuth(user_id="owner", team_id=UI_SESSION_TOKEN_TEAM_ID)
+    billed: Final = session.model_copy(update={"team_id": "selected-team"})
+    billed.bind_dashboard_session(session)
+    subject: Final = lens_policy_for_auth(billed).subject
+    assert subject is not None and subject.team_id == subject.billing_team_id == "selected-team"
+
+
 @pytest.mark.parametrize(("mode", "included"), [("NO_CONTENT", False), ("true", False), ("SPAN_ONLY", True)])
 def test_gateway_content_default_respects_the_deployment_span_capture_mode(
     mode: str, included: bool, monkeypatch: pytest.MonkeyPatch
@@ -59,7 +70,7 @@ def test_gateway_content_default_respects_the_deployment_span_capture_mode(
 async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    subject: Final = LensSubject(key_id="example-key-hash", user_id="owner")
+    subject: Final = LensSubject(key_id="example-key-hash", user_id="owner", team_id="team", org_id="organization")
     allowed: Final = CollectionDecision(enabled=True, source="user", message_content=True)
     denied: Final = CollectionDecision(enabled=False, source="user")
     writer: Final = AsyncMock()
@@ -116,7 +127,21 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
         assert (
             "Second turn" in attrs[1]["gen_ai.input.messages"] and "First turn" not in attrs[1]["gen_ai.input.messages"]
         )
+        identity_keys: Final = {
+            "litellm.api_key.hash",
+            "litellm.team.id",
+            "litellm.metadata.user_api_key_user_id",
+            "litellm.metadata.user_api_key_org_id",
+        }
+        assert identity_keys.issubset(attrs[1])
+        monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT")
+        await logger.async_log_success_event(payload("redacted", allowed), None, now, now)
+        redacted: Final = ExportTraceServiceRequest.FromString(recorder.call_args.args[0].content)
+        redacted_keys: Final = {a.key for a in redacted.resource_spans[0].scope_spans[0].spans[0].attributes}
+        assert not redacted_keys.intersection(identity_keys | {"gen_ai.input.messages", "gen_ai.output.messages"})
+        assert "gen_ai.usage.input_tokens" in redacted_keys
         recorder.return_value = httpx.Response(503)
         with pytest.raises(httpx.HTTPStatusError):
             await logger.async_log_success_event(payload("unavailable", allowed), None, now, now)
-        assert writer.query_raw.await_count == 2
+        assert writer.query_raw.await_count == 3

@@ -180,8 +180,9 @@ async def test_peer_reuses_shared_allow_and_deny_locally_until_its_configured_tt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deadline", (0.0, float("inf")), ids=("caller times out", "caller waits"))
+@pytest.mark.parametrize("shared", (True, False), ids=("one tenant", "many tenants"))
 async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(
-    monkeypatch: pytest.MonkeyPatch, deadline: float
+    monkeypatch: pytest.MonkeyPatch, deadline: float, shared: bool
 ) -> None:
     entered: Final = asyncio.Event()
     release: Final = asyncio.Event()
@@ -191,7 +192,8 @@ async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(
     async def read(_sql: str, _data: str) -> tuple[dict[str, object], ...]:
         database_reads()
         entered.set()
-        await release.wait()
+        if "neighbor" not in _data:
+            await release.wait()
         asyncio.get_running_loop().call_soon(finished.set)
         return (
             {
@@ -208,7 +210,7 @@ async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(
 
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
     monkeypatch.setattr("litellm.integrations.lens.policy.LENS_ADMISSION_TIMEOUT_SECONDS", deadline)
-    owners: Final = tuple(UserAPIKeyAuth(user_id=str(i)) for i in range(12))
+    owners: Final = tuple(UserAPIKeyAuth(user_id=str(i), team_id="team" if shared else None) for i in range(12))
     tasks: Final = tuple(asyncio.create_task(record_lens_admission(owner)) for owner in owners)
     try:
         await entered.wait()
@@ -216,10 +218,14 @@ async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(
             await asyncio.gather(*tasks)
         reads_before_retry: Final = database_reads.call_count
         assert 0 < reads_before_retry <= 4
-        retry: Final = UserAPIKeyAuth(user_id="retry")
+        retry: Final = UserAPIKeyAuth(user_id="retry", team_id="team" if shared else None)
         await record_lens_admission(retry)
         assert retry.lens_admission and retry.lens_admission.lookup_failed
         assert database_reads.call_count == reads_before_retry
+        monkeypatch.setattr("litellm.integrations.lens.policy.LENS_ADMISSION_TIMEOUT_SECONDS", float("inf"))
+        neighbor: Final = UserAPIKeyAuth(user_id="neighbor", team_id="another-team")
+        await record_lens_admission(neighbor)
+        assert neighbor.lens_admission and neighbor.lens_admission.enabled is shared
     finally:
         release.set()
         await asyncio.gather(*tasks)

@@ -4016,7 +4016,7 @@ class ProxyLogging:
             independent_snapshot(data) if needs_raw_request_snapshot else None
         )
 
-        return await self._dispatch_pre_call(
+        result: Final = await self._dispatch_pre_call(
             _PreCallRun(
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
@@ -4027,6 +4027,11 @@ class ProxyLogging:
                 latest=data,
             )
         )
+        if not guardrails_only and result is not None:
+            from litellm.integrations.lens.policy import admit_gateway_request
+
+            await admit_gateway_request(result)
+        return result
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict
         try:
