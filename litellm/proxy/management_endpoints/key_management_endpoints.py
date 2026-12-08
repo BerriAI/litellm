@@ -3598,6 +3598,8 @@ async def prepare_key_update_data(
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
+    if "allowed_scope" in data_json and data_json["allowed_scope"] == existing_key_row.allowed_scope:
+        data_json.pop("allowed_scope")
     if (
         data.metadata is not None
         and data.metadata.get("service_account_id") is not None

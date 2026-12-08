@@ -56,7 +56,7 @@ def personal_scope_denial(route: str, method: str | None, query: Mapping[str, st
 
 
 def _is_capped_to_internal_user(key: UserAPIKeyAuth, role: str | None) -> bool:
-    return key.token is not None and not key.is_session_token and key.allowed_scope is not None and role in _ADMIN_ROLES
+    return not key.is_session_token and key.allowed_scope is not None and role in _ADMIN_ROLES
 
 
 def with_scope_permissions(key: UserAPIKeyAuth) -> UserAPIKeyAuth:
@@ -74,7 +74,7 @@ def owner_with_scope_permissions(key: UserAPIKeyAuth, owner: LiteLLM_UserTable |
 def key_scope_denial(
     key: UserAPIKeyAuth, route: str, method: str | None, query_string: bytes, is_impersonating: bool
 ) -> str | None:
-    if key.token is None or key.is_session_token or key.allowed_scope is None:
+    if key.is_session_token or key.allowed_scope is None:
         return None
     if is_impersonating:
         return "a personal key cannot impersonate a user"

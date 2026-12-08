@@ -160,6 +160,21 @@ async def test_omitting_typed_lens_update_preserves_existing_metadata_replacemen
     assert prepared == {"metadata": {"cost_center": "new"}}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "requested", "is_written"),
+    [(None, None, False), ("personal", "personal", False), (None, "personal", True), ("personal", None, True)],
+)
+async def test_key_update_writes_the_scope_only_when_the_request_changes_it(
+    stored: str | None, requested: Literal["personal"] | None, is_written: bool
+) -> None:
+    prepared: Final = await prepare_key_update_data(
+        UpdateKeyRequest(key="key-hash", allowed_scope=requested),
+        LiteLLM_VerificationToken(token="key-hash", user_id="owner", allowed_scope=stored),
+    )
+    assert ("allowed_scope" in prepared, prepared.get("allowed_scope")) == (is_written, requested if is_written else None)
+
+
 @pytest.mark.parametrize("value", ("false", 0, 1))
 def test_typed_lens_key_update_rejects_coerced_values(value: object) -> None:
     with pytest.raises(ValidationError):

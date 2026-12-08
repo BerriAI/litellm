@@ -3500,15 +3500,16 @@ async def test_refused_request_is_attributed_to_the_key_only_when_its_scope_refu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [{"api_key": "sk-custom-personal"}, {}])
 async def test_personal_identity_from_custom_auth_is_held_to_its_scope_as_an_internal_user(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, credential: dict[str, str]
 ) -> None:
     server: Final = litellm.proxy.proxy_server
     identity: Final = UserAPIKeyAuth(
-        api_key="sk-custom-personal",
         user_id="custom-owner",
         user_role=LitellmUserRoles.PROXY_ADMIN,
         allowed_scope="personal",
+        **credential,
     )
     monkeypatch.setattr(server, "master_key", MASTER_KEY)
     monkeypatch.setattr(server, "general_settings", {})
