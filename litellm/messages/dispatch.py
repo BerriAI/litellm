@@ -231,11 +231,20 @@ def _python_messages_handler(
     return _PYTHON_MESSAGES(*args, **kwargs)
 
 
+def _positionals_by_name(
+    legacy: inspect.Signature, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> tuple[tuple[object, ...], Mapping[str, object]]:
+    if not args or bind(legacy, args, kwargs) is None:
+        return args, kwargs
+    return (), {**native_call(legacy, args, kwargs).positional, **kwargs}
+
+
 async def _python_anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     refusal: Final = _rust_only_refusal(_AMESSAGES, _FEATURES, args, kwargs)
     if refusal is not None:
         raise refusal
-    return await _PYTHON_AMESSAGES(*args, **kwargs)
+    call_args, call_kwargs = _positionals_by_name(_AMESSAGES, args, kwargs)
+    return await _PYTHON_AMESSAGES(*call_args, **call_kwargs)
 
 
 def anthropic_messages_handler(

@@ -1304,7 +1304,7 @@ impl PythonBinding for MessagesPythonHost {
             .safeguards
             .configure(py, &effective)
             .map_err(InvokeError::Python)?;
-        self.requested_stream = arguments
+        self.requested_stream = effective
             .get_item("stream")
             .map_err(InvokeError::Python)?
             .is_some_and(|stream| stream.is(pyo3::types::PyBool::new(py, true)));

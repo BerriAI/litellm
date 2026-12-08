@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, TypeVar, cast  # noqa: TID251  # narrows caller-owned containers without copying them
 
@@ -79,7 +79,7 @@ class NativeCall:
     args: tuple[object, ...]
     kwargs: Mapping[str, object]
     base: Mapping[str, object]
-    positional: Mapping[str, object] = MappingProxyType({})
+    positional: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def resolved(self) -> Mapping[str, object]:

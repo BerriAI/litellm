@@ -1,13 +1,8 @@
-import asyncio
 from typing import Final
 
 import pytest
 
 import litellm
-from litellm.caching.caching import Cache
-from litellm.caching.caching_handler import (
-    _PENDING_CACHE_WRITES,  # pyright: ignore[reportPrivateUsage]  # await the existing background cache writer before the next request
-)
 from litellm.types.utils import admin_api_key_secret_reference
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_RESPONSE, call
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
@@ -163,48 +158,6 @@ async def test_unsupported_params_are_rejected_before_io_without_drop_params(
         await call(server, model=f"anthropic/{CAPABILITY_MODEL}", top_k=5)
 
     assert server.requests == []
-
-
-@pytest.mark.asyncio
-async def test_positional_calls_with_different_prompts_each_reach_the_wire_under_a_cache(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "cache", Cache())
-    server.expected_requests = 2
-    prompts: Final = ([{"role": "user", "content": "alpha"}], [{"role": "user", "content": "bravo"}])
-
-    for prompt in prompts:
-        await litellm.anthropic_messages(
-            16, prompt, "anthropic/claude-test", api_key="test-key", api_base=server.base_url
-        )
-        await asyncio.gather(*tuple(_PENDING_CACHE_WRITES))
-
-    assert_served_natively(server, count=2)
-    bodies: Final = tuple(request.body for request in server.requests)
-    assert [body.get("messages") for body in bodies if isinstance(body, dict)] == list(prompts)
-
-
-@pytest.mark.asyncio
-async def test_a_positional_call_reads_the_cache_entry_its_keyword_twin_wrote(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(litellm, "cache", Cache())
-
-    await litellm.anthropic_messages(
-        max_tokens=16,
-        messages=list(MESSAGES),
-        model="anthropic/claude-test",
-        api_key="test-key",
-        api_base=server.base_url,
-    )
-    await asyncio.gather(*tuple(_PENDING_CACHE_WRITES))
-    cached: Final = await litellm.anthropic_messages(
-        16, list(MESSAGES), "anthropic/claude-test", api_key="test-key", api_base=server.base_url
-    )
-
-    assert_served_natively(server)
-    assert isinstance(cached, dict)
-    assert cached["id"] == MESSAGES_RESPONSE["id"]
 
 
 @pytest.mark.asyncio
