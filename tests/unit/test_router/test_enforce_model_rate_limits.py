@@ -1150,7 +1150,9 @@ _CACHED_USAGE: Final = {
 
 def _cached_success_kwargs(setting: bool | None, usage_object: dict[str, object] | None) -> dict[str, object]:
     return {
-        "litellm_params": {"metadata": {} if setting is None else {"tpm_counts_cached_tokens": setting}},
+        "litellm_params": {
+            "metadata": {"model_info": {} if setting is None else {"tpm_counts_cached_tokens": setting}}
+        },
         "standard_logging_object": {
             "model_id": "daily-test-id",
             "total_tokens": _CACHED_RESPONSE_TOKENS,

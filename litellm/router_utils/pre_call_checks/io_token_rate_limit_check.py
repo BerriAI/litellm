@@ -309,17 +309,16 @@ def _cached_prompt_tokens(usage: object) -> int:
     )
 
 
-def stamp_tpm_counts_cached_tokens(
+def model_info_with_tpm_counts_cached_tokens(
     deployment_params: Mapping[str, object],
-    kwargs: Mapping[str, object],
-) -> None:
-    excludes: Final = deployment_params.get(TPM_COUNTS_CACHED_TOKENS_KEY) is False
-    for bucket in (kwargs.get("metadata"), kwargs.get("litellm_metadata")):
-        if isinstance(bucket, dict):
-            if excludes:
-                bucket[TPM_COUNTS_CACHED_TOKENS_KEY] = False
-            else:
-                bucket.pop(TPM_COUNTS_CACHED_TOKENS_KEY, None)  # pyright: ignore[reportUnknownMemberType]  # the request's untyped metadata dict
+    model_info: Mapping[str, object],
+) -> Mapping[str, object]:
+    configured: Final = {
+        key: value for key, value in model_info.items() if key != TPM_COUNTS_CACHED_TOKENS_KEY
+    }  # mutable-ok: the attempt's own model_info, which the request kwargs carry as a dict
+    if deployment_params.get(TPM_COUNTS_CACHED_TOKENS_KEY) is False:
+        return {**configured, TPM_COUNTS_CACHED_TOKENS_KEY: False}
+    return configured
 
 
 def _prompt_tokens_holding_cache_reads(usage: object) -> object:
@@ -337,22 +336,22 @@ def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int
     return 0 if isinstance(prompt_tokens, int | float) and cached > prompt_tokens else cached
 
 
-def _leaves_cache_reads_out(kwargs: Mapping[str, object]) -> bool:
-    litellm_params: Final = kwargs.get("litellm_params")
-    return any(
-        _usage_field(_usage_field(litellm_params, bucket), TPM_COUNTS_CACHED_TOKENS_KEY) is False
-        for bucket in ("metadata", "litellm_metadata")
-    )
+def _leaves_cache_reads_out(model_info: object) -> bool:
+    return _usage_field(model_info, TPM_COUNTS_CACHED_TOKENS_KEY) is False
 
 
 def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
-    if not _leaves_cache_reads_out(kwargs):
+    litellm_params: Final = kwargs.get("litellm_params")
+    if not any(
+        _leaves_cache_reads_out(_usage_field(_usage_field(litellm_params, bucket), "model_info"))
+        for bucket in ("metadata", "litellm_metadata")
+    ):
         return total_tokens
     return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
 
 
 def response_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
-    if not _leaves_cache_reads_out(kwargs):
+    if not _leaves_cache_reads_out(_usage_field(kwargs.get("litellm_params"), "model_info")):
         return total_tokens
     return max(0, total_tokens - cache_read_tokens({}, response_obj))
 

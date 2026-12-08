@@ -53,9 +53,9 @@ from litellm.router_strategy.tag_based_routing import (
 )
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     deployment_has_io_token_limits,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    model_info_with_tpm_counts_cached_tokens,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
-    stamp_tpm_counts_cached_tokens,
 )
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
@@ -806,6 +806,9 @@ def update_kwargs_with_deployment(
                 function_name,
             )
         )
+    model_info = model_info_with_tpm_counts_cached_tokens(  # rebind-ok: rebound as the Python router rebinds it
+        deployment_params, model_info
+    )
 
     metadata_variable_name: Final = get_router_metadata_variable_name(function_name=function_name)
     routing: Final = deployment.get(KUBERNETES_POD_ROUTING_KEY)
@@ -819,7 +822,6 @@ def update_kwargs_with_deployment(
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
     )
-    stamp_tpm_counts_cached_tokens(deployment_params, kwargs)
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:

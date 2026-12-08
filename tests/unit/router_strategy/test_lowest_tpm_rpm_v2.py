@@ -149,7 +149,11 @@ async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_usa
         "kwargs": {
             "litellm_params": {
                 "model": deployment,
-                "metadata": {"model_group": "opus", "deployment": deployment, **deployment_setting},
+                "metadata": {
+                    "model_group": "opus",
+                    "deployment": deployment,
+                    "model_info": {"id": "1234", **deployment_setting},
+                },
                 "model_info": {"id": "1234"},
             },
             "standard_logging_object": payload,

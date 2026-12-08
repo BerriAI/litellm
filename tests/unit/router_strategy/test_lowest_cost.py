@@ -95,15 +95,24 @@ def _chat_response_reading_30_of_50_tokens_from_cache() -> litellm.ModelResponse
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    ("deployment_setting", "minute_tokens"),
+    ("deployment_setting", "parallel_call_metadata", "minute_tokens"),
     [
-        pytest.param({}, 50, id="unset-counts-cache-reads"),
-        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
-        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+        pytest.param({}, {}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, {}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, {}, 20, id="false-leaves-cache-reads-out"),
+        pytest.param(
+            {},
+            {"tpm_counts_cached_tokens": False, "model_info": {"id": "parallel", "tpm_counts_cached_tokens": False}},
+            50,
+            id="unset-counts-cache-reads-when-shared-metadata-names-a-parallel-deployment-that-excludes-them",
+        ),
     ],
 )
 async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_cost_routing_tpm(
-    deployment_setting: dict[str, bool], minute_tokens: int, use_async: bool
+    deployment_setting: dict[str, bool],
+    parallel_call_metadata: dict[str, object],
+    minute_tokens: int,
+    use_async: bool,
 ):
     cache = DualCache()
     handler = LowestCostLoggingHandler(router_cache=cache)
@@ -112,7 +121,8 @@ async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_cos
             "standard_logging_object": _LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE,
             "litellm_params": {
                 **KWARGS["litellm_params"],
-                "metadata": {**KWARGS["litellm_params"]["metadata"], **deployment_setting},
+                "metadata": {**KWARGS["litellm_params"]["metadata"], **parallel_call_metadata},
+                "model_info": {**KWARGS["litellm_params"]["model_info"], **deployment_setting},
             },
         },
         "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
