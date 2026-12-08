@@ -5804,17 +5804,12 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
-            unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, e, read_tap, upstream)
-            if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
-                request_data, e
-            ):
-                await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-                ProxyLogging.fire_deferred_stream_logging(request_data)
-                raise
-            await ProxyLogging._bill_refused_stream(
+            await ProxyLogging._settle_failed_stream(
                 request_data,
                 served_chunks,
-                unlogged_billing,
+                e,
+                read_tap,
+                upstream,
                 partial(
                     self.post_call_failure_hook,  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
                     request_data=request_data,
@@ -5822,6 +5817,7 @@ class ProxyLogging:
                     user_api_key_dict=user_api_key_dict,
                 ),
             )
+            ProxyLogging.fire_deferred_stream_logging(request_data)
             raise
 
         # Fire deferred logging AFTER all guardrail end-of-stream blocks
@@ -6081,6 +6077,25 @@ class ProxyLogging:
         back once its stream ends never reaches items the next layer is still holding."""
         async for item in items:
             yield copy.copy(item)
+
+    @staticmethod
+    async def _settle_failed_stream(
+        request_data: Mapping[str, object],
+        served_chunks: Sequence[object],
+        error: Exception,
+        read_tap: "_ReadBytesTap[object] | None",
+        provider_stream: object,
+        fail_request: Callable[[], Awaitable[HTTPException | None]],
+    ) -> None:
+        unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, provider_stream)
+        if (
+            unlogged_billing is not None
+            or ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error)
+            or _is_refused_stream(request_data.get("litellm_logging_obj"))
+        ):
+            await ProxyLogging._bill_refused_stream(request_data, served_chunks, unlogged_billing, fail_request)
+            return
+        await ProxyLogging._record_served_stream_output(request_data, served_chunks)
 
     @staticmethod
     async def _close_guarded_layers(layers: Sequence[AsyncGenerator[object, None]]) -> None:
