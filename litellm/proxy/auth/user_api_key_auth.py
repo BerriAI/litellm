@@ -1606,6 +1606,7 @@ async def user_api_key_auth_websocket_for_model(
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
         "method": "GET",
+        "litellm.websocket_inference": True,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
@@ -3676,9 +3677,9 @@ async def _authorize_authenticated_request_checks(
                 billable=request_data.get("method")
                 in (None, "message/send", "message/stream", "SendMessage", "SendStreamingMessage"),
             )
-        if request.method == "POST" and (
+        if (
             "request_tag_mappings" in general_settings or "request_pattern_tag_mappings" in general_settings
-        ):
+        ) and request.method == "POST":
             from litellm.proxy.common_utils.request_tag_mappings import is_baggage_mapped_route
             from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
@@ -3910,6 +3911,8 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
+        if request.scope.get("litellm.websocket_inference") is True and settings.get("request_pattern_tag_mappings"):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Pattern budget assignments require HTTP inference")
         request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)

@@ -2712,7 +2712,8 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         description=(
             "Map matching request headers or string body fields to existing budgeted tags. "
             "Patterns are case-sensitive shell wildcards (*, ? and character classes). Header names are "
-            "case-insensitive. Body fields use dot notation. All matching tags apply, sharing each tag's budget."
+            "case-insensitive. Body fields use dot notation. All matching tags apply, sharing each tag's budget. "
+            "When configured, new WebSocket inference connections are refused."
         ),
     )
 

@@ -11,7 +11,7 @@ from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY
 from litellm.models.budget import LiteLLM_BudgetTable
 from litellm.models.tag import LiteLLM_TagTable
 from litellm.proxy._types import ConfigGeneralSettings, ProxyException
-from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body, read_request_body
 from litellm.proxy.common_utils.request_tag_mappings import (
     is_baggage_mapped_route,
     resolve_baggage_tag_mappings,
@@ -71,11 +71,15 @@ def test_invalid_patterns_are_rejected_at_config_validation(source: str, field: 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_baggage", [False, True])
 @pytest.mark.parametrize(
+    "client_tags,expected_tags",
+    [(["client"], ["client", "coding"]), ({"group": "tools"}, ["coding"])],
+)
+@pytest.mark.parametrize(
     "route,slot",
     [("/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata"), ("/v1/responses", "litellm_metadata")],
 )
 async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budget(
-    route: str, slot: str, include_baggage: bool
+    route: str, slot: str, include_baggage: bool, client_tags: object, expected_tags: list[str]
 ) -> None:
     from litellm import BudgetExceededError
     from litellm.proxy._types import UserAPIKeyAuth
@@ -83,7 +87,7 @@ async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budg
     from litellm.proxy.auth.user_api_key_auth import _read_request_body_deferring_parse_failure
     from litellm.proxy.proxy_server import ProxyConfig, proxy_logging_obj
 
-    body: Final = {"model": "qa-model", "metadata": {"tags": ["client"]}}
+    body: Final = {"model": "qa-model", "metadata": {"tags": client_tags}}
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": json.dumps(body).encode()}
@@ -133,9 +137,11 @@ async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budg
         proxy_config=ProxyConfig(),
         general_settings={},
     )
-    assert enriched[slot]["tags"] == ["client", "coding"]
+    assert enriched[slot]["tags"] == expected_tags
     with pytest.raises(BudgetExceededError, match="Tag=coding"):
-        await tag_max_budget_check_for_tags(("coding",), MagicMock(), cache, proxy_logging_obj, None)
+        await tag_max_budget_check_for_tags(
+            get_tags_from_request_body(data), MagicMock(), cache, proxy_logging_obj, None
+        )
 
 
 def test_accounting_enrichment_without_request_state_preserves_legacy_metadata():
@@ -379,9 +385,7 @@ async def test_budgeted_mapper_admits_a_tag_with_a_max_budget_and_unbudgeted_rul
             {"key": "region", "tag_prefix": "region:"},
         ]
     }
-    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
-        request, data, config, MagicMock(), cache
-    )
+    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(request, data, config, MagicMock(), cache)
     assert data["metadata"]["tags"] == ["app:a", "region:sg"]
 
 

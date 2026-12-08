@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import type { budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
 import { useCustomers, type EndUser } from "@/app/(dashboard)/hooks/customers/useCustomers";
-import { teamKeys, useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
+import { invalidateTeamQueries, useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { apiClient } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -16,6 +16,7 @@ import { toast } from "@/lib/toast";
 import {
   assignBudget,
   budgetTagName,
+  findCustomer,
   loadPatternMappings,
   samePatternRule,
   savePatternMappings,
@@ -31,6 +32,7 @@ const TARGETS = [
   { value: "header", labelKey: "budgets.assignModal.targets.header" },
 ] as const;
 type Target = (typeof TARGETS)[number]["value"];
+type AssignmentInput = Exclude<BudgetAssignment, { kind: "customer" }> | { kind: "customer"; value: string };
 const patternKeys = ["budget-pattern-assignments"] as const;
 
 interface AssignBudgetModalProps {
@@ -131,11 +133,21 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
   const isPattern = target !== "customer" && target !== "team";
   const assignedPatterns = patternConfiguration.rules.filter((rule) => rule.tag === budgetTagName(budget.budget_id));
   const assignment = useMutation({
-    mutationFn: (value: BudgetAssignment) => assignBudget(apiClient, accessToken, budget, value),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: patternKeys });
-      await queryClient.invalidateQueries({ queryKey: teamKeys.all });
-      await queryClient.invalidateQueries({ queryKey: ["get", "/customer/list"] });
+    mutationFn: async (assignment: AssignmentInput) => {
+      if (assignment.kind !== "customer") return assignBudget(apiClient, accessToken, budget, assignment);
+
+      const customer = await findCustomer(apiClient, accessToken, assignment.value);
+      if (!customer) throw new Error(t("budgets.assignModal.customer.ambiguousName"));
+      return assignBudget(apiClient, accessToken, budget, { kind: "customer", ...customer });
+    },
+    onSuccess: async (_result, assignment) => {
+      if (assignment.kind === "team") {
+        await invalidateTeamQueries(queryClient);
+      } else if (assignment.kind === "customer") {
+        await queryClient.invalidateQueries({ queryKey: ["get", "/customer/list"] });
+      } else {
+        await queryClient.invalidateQueries({ queryKey: patternKeys });
+      }
       toast.success(t("budgets.assignModal.assigned"));
       onClose();
     },
@@ -160,22 +172,14 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
     event.preventDefault();
     setError(null);
     if (target === "customer") {
-      const value = customer.trim();
-      const exact = customerList.find((entry) => entry.user_id === value);
-      const aliases = customerList.filter((entry) => entry.alias === value);
-      if (!exact && aliases.length > 1) {
-        setError(t("budgets.assignModal.customer.ambiguousName"));
-        return;
-      }
-      const existing = exact ?? aliases[0];
-      assignment.mutate({ kind: "customer", userId: existing?.user_id ?? value, existing: Boolean(existing) });
+      assignment.mutate({ kind: "customer", value: customer.trim() });
       return;
     }
     if (target === "team") {
       if (teamId) assignment.mutate({ kind: "team", teamId });
       return;
     }
-    const patternAssignment: BudgetAssignment = {
+    const patternAssignment: AssignmentInput = {
       kind: "pattern",
       source: target === "body" ? "body" : "header",
       field: target === "user-agent" ? "user-agent" : field.trim(),

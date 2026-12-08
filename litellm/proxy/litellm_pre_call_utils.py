@@ -2899,6 +2899,7 @@ class LiteLLMProxyRequestSetup:
         mapped_tags: Final = tuple(dict.fromkeys(tag for tag, _ in mapped))
         request.state.litellm_baggage_client_metadata_tags = client_has_tags  # rebind-ok: request input flag
         request.state.litellm_baggage_mapped_tags = mapped_tags  # rebind-ok: per-request immutable mapped tags
+        request.state.litellm_has_budgeted_mapped_tags = bool(budgeted_tags)  # rebind-ok: per-request budget policy
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
 
     @staticmethod
@@ -2915,7 +2916,11 @@ class LiteLLMProxyRequestSetup:
         slot: Final = metadata_key if metadata_key is not None else get_metadata_variable_name_from_kwargs(request_data)
         metadata: Final = normalized_metadata_slot(request_data, slot)
         existing: Final = metadata.get("tags")
-        if existing and not isinstance(existing, list):
+        if (
+            existing
+            and not isinstance(existing, list)
+            and not getattr(request_state, "litellm_has_budgeted_mapped_tags", False)
+        ):
             return
         existing_tags: Final = _CLIENT_TAGS_ADAPTER.validate_python(existing) if isinstance(existing, list) else ()
         prior_stamp: Final = metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)

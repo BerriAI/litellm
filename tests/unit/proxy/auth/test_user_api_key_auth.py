@@ -2922,6 +2922,25 @@ async def test_websocket_inference_is_denied_when_a_required_baggage_mapping_is_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source,field", [("header", "user-agent"), ("body", "metadata.group")])
+async def test_pattern_budgets_require_http_inference(monkeypatch: pytest.MonkeyPatch, source: str, field: str) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+    sent: Final[list[Message]] = []
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": "*", "tag": "budget:qa"}]},
+    )
+    with pytest.raises(HTTPException, match="Pattern budget assignments require HTTP inference") as error:
+        await user_api_key_auth_websocket(_websocket_with_authorization(sent, f"Bearer {MASTER_KEY}"))
+
+    assert error.value.status_code == 403
+    assert sent == [{"type": "websocket.close", "code": status.WS_1008_POLICY_VIOLATION, "reason": ""}]
+
+
+@pytest.mark.asyncio
 async def test_websocket_invalid_key_is_rejected_before_the_required_baggage_mapping_denial():
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket_for_model
 

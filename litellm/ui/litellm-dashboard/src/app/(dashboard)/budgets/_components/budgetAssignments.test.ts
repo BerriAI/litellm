@@ -104,8 +104,26 @@ describe("budget assignment", () => {
     ]);
   });
 
+  it("creates a stored budgeted tag when the name only exists in spend history", async () => {
+    const api = server([], true, [{ name: "budget:qa-budget", models: null }]);
+    await assignBudget(api.client, "qa-token", budget, agentAssignment);
+    expect(api.writes()).toEqual([
+      { path: "/tag/new", body: { name: "budget:qa-budget", budget_id: budget.budget_id } },
+      {
+        path: "/config/field/update",
+        body: {
+          config_type: "general_settings",
+          field_name: "request_pattern_tag_mappings",
+          field_value: [{ source: "header", field: "user-agent", pattern: "claude-code/*", tag: "budget:qa-budget" }],
+        },
+      },
+    ]);
+  });
+
   it("adds another pattern to the same tag without resetting its spend", async () => {
-    const api = server([], true, [{ name: "budget:qa-budget", litellm_budget_table: { budget_id: budget.budget_id } }]);
+    const api = server([], true, [
+      { name: "budget:qa-budget", models: [], litellm_budget_table: { budget_id: budget.budget_id } },
+    ]);
     const assignment: BudgetAssignment = {
       kind: "pattern",
       source: "body",
@@ -132,7 +150,9 @@ describe("budget assignment", () => {
       pattern: "claude-code/*",
       tag: "budget:qa-budget",
     };
-    const api = server([rule], true, [{ name: rule.tag, litellm_budget_table: { budget_id: budget.budget_id } }]);
+    const api = server([rule], true, [
+      { name: rule.tag, models: [], litellm_budget_table: { budget_id: budget.budget_id } },
+    ]);
     await assignBudget(api.client, "qa-token", budget, agentAssignment);
     expect(api.writes()).toEqual([]);
   });

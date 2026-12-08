@@ -3877,7 +3877,7 @@
       },
       "patterns": {
         "label": "Pattern",
-        "description": "Case-sensitive wildcards. * matches any text and ? matches one character. Body fields must contain strings. All matching requests share this budget",
+        "description": "Case-sensitive wildcards. * matches any text and ? matches one character. Body fields must contain strings. All matching requests share this budget. Pattern assignments disable new WebSocket inference connections",
         "spendLimitRequired": "Set a spend limit on this budget before assigning patterns",
         "configManaged": "Pattern assignments are managed in the proxy configuration file",
         "assigned": "Assigned patterns",

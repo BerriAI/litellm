@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import type { EndUser } from "@/app/(dashboard)/hooks/customers/useCustomers";
 import type { ApiClient } from "@/lib/http/client";
 
 const patternMappingShape = {
@@ -48,6 +49,33 @@ export async function savePatternMappings(client: ApiClient, accessToken: string
   });
 }
 
+export async function findCustomer(
+  client: ApiClient,
+  accessToken: string,
+  search: string,
+): Promise<{ userId: string; existing: boolean } | null> {
+  const pageSize = 20;
+  const aliases = new Set<string>();
+  const normalizedSearch = search.toLowerCase();
+  for (let page = 1; ; page += 1) {
+    const customers = await client.get<EndUser[]>("/customer/list", {
+      accessToken,
+      query: { page, page_size: pageSize, search },
+    });
+    const exactId = customers.find((customer) => customer.user_id === search);
+    if (exactId) return { userId: exactId.user_id, existing: true };
+
+    for (const customer of customers) {
+      if (customer.alias?.toLowerCase() === normalizedSearch) aliases.add(customer.user_id);
+    }
+    if (customers.length < pageSize) break;
+  }
+
+  if (aliases.size > 1) return null;
+  const [aliasId] = aliases;
+  return aliasId === undefined ? { userId: search, existing: false } : { userId: aliasId, existing: true };
+}
+
 export async function assignBudget(
   client: ApiClient,
   accessToken: string,
@@ -83,9 +111,15 @@ export async function assignBudget(
   const rule = patternMappingSchema.parse({ ...assignment, tag });
 
   const tags = z
-    .array(z.object({ name: z.string(), litellm_budget_table: z.object({ budget_id: z.string() }).nullish() }))
+    .array(
+      z.object({
+        name: z.string(),
+        models: z.array(z.string()).nullable(),
+        litellm_budget_table: z.object({ budget_id: z.string() }).nullish(),
+      }),
+    )
     .parse(await client.get<unknown>("/tag/list", { accessToken }));
-  const existingTag = tags.find((entry) => entry.name === tag);
+  const existingTag = tags.find((entry) => entry.name === tag && entry.models !== null);
   if (existingTag && existingTag.litellm_budget_table?.budget_id !== budget.budget_id) {
     throw new Error(`Tag ${tag} already exists with a different budget`);
   }

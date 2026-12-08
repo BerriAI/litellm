@@ -1,9 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import { useTeamsTable } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { chooseSelectOption } from "../../../../../tests/test-utils";
 import AssignBudgetModal from "./AssignBudgetModal";
 
@@ -21,12 +23,18 @@ const budget: budgetItem = {
 };
 const fetchMock = vi.fn<typeof fetch>();
 
-function renderDialog() {
+function TeamBudget() {
+  const { data } = useTeamsTable(1, 20);
+  return <output aria-label="Engineering spend limit">{data?.teams[0]?.max_budget}</output>;
+}
+
+function renderDialog(children?: ReactNode) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const onClose = vi.fn();
   render(
     <QueryClientProvider client={client}>
       <AssignBudgetModal budget={budget} accessToken="qa-token" onClose={onClose} />
+      {children}
     </QueryClientProvider>,
   );
   return { onClose };
@@ -49,14 +57,26 @@ describe("budget assignment form", () => {
     fetchMock.mockImplementation(async (input) => {
       const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
       const path = url.pathname;
+      const search = url.searchParams.get("search");
+      const existing = { user_id: "qa-end-user", alias: "Support", spend: 0, blocked: false };
+      const customers = !search
+        ? [{ user_id: "qa-other", alias: "First page", spend: 0, blocked: false }]
+        : url.searchParams.get("page") === "2"
+          ? [existing]
+          : Array.from({ length: 20 }, (_, index) => ({
+              user_id: `${search}-other-${index}`,
+              alias: null,
+              spend: 0,
+              blocked: false,
+            }));
+      const team = { team_id: "qa-team", team_alias: "Engineering" };
+      const savedTeam = writes().some((write) => write.path === "/team/update");
       const responses: Record<string, object> = {
         "/management/v1/users/me": { user_id: "qa-admin", user_role: "proxy_admin" },
         "/litellm/.well-known/litellm-ui-config": { admin_ui_disabled: false },
-        "/customer/list":
-          url.searchParams.get("search") === "Support"
-            ? [{ user_id: "qa-end-user", alias: "Support", spend: 0, blocked: false }]
-            : [{ user_id: "qa-other", alias: "First page", spend: 0, blocked: false }],
-        "/team/list": [{ team_id: "qa-team", team_alias: "Engineering" }],
+        "/customer/list": customers,
+        "/team/list": [team],
+        "/v2/team/list": { teams: [{ ...team, max_budget: savedTeam ? budget.max_budget : 10 }], total: 1 },
         "/config/list": [{ field_name: "request_pattern_tag_mappings", field_value: [], editable: true }],
         "/tag/list": [],
       };
@@ -69,11 +89,11 @@ describe("budget assignment form", () => {
     vi.unstubAllGlobals();
   });
 
-  it("finds an existing customer by name outside the initial page", async () => {
+  it.each(["support", "qa-end-user"])("finds %s past the first page of search results", async (search) => {
     const user = userEvent.setup();
     const { onClose } = renderDialog();
     await screen.findByText("First page", { selector: "option" });
-    fireEvent.change(screen.getByLabelText("Customer name or end-user ID"), { target: { value: "Support" } });
+    fireEvent.change(screen.getByLabelText("Customer name or end-user ID"), { target: { value: search } });
     await waitFor(() => expect(screen.getByRole("button", { name: "Assign budget" })).toBeEnabled());
     await user.click(screen.getByRole("button", { name: "Assign budget" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
@@ -102,13 +122,15 @@ describe("budget assignment form", () => {
     ]);
   });
 
-  it("copies the selected budget to the chosen team", async () => {
+  it("copies the selected budget and refreshes the team's displayed spend limit", async () => {
     const user = userEvent.setup();
-    const { onClose } = renderDialog();
+    const { onClose } = renderDialog(<TeamBudget />);
+    await waitFor(() => expect(screen.getByLabelText("Engineering spend limit")).toHaveTextContent("10"));
     await chooseSelectOption(user, screen.getByRole("combobox", { name: "Assign to" }), "Team / group");
     await chooseSelectOption(user, screen.getByRole("combobox", { name: "Team" }), "Engineering");
     await user.click(screen.getByRole("button", { name: "Assign budget" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(screen.getByLabelText("Engineering spend limit")).toHaveTextContent("50");
     expect(writes()).toEqual([
       {
         path: "/team/update",
