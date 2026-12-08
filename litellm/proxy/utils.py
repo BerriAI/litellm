@@ -6140,7 +6140,14 @@ class ProxyLogging:
         ):
             await log_served_stream()
             return
+        ProxyLogging._refuse_stream_its_failure_log_billed(request_data)
         await ProxyLogging._bill_refused_stream(request_data, log_served_stream, fail_request)
+
+    @staticmethod
+    def _refuse_stream_its_failure_log_billed(request_data: Mapping[str, object]) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging) and logging_obj.failure_dispatched_for_current_attempt:
+            logging_obj.refuse_stream_success()
 
     @staticmethod
     async def _log_served_stream_output(request_data: Mapping[str, object], served_chunks: Sequence[object]) -> None:

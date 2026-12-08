@@ -3751,7 +3751,6 @@ class Logging(LiteLLMLoggingBaseClass):
         stream bills later, at teardown, is dropped."""
         self.end_stream_with_refusal()
         self._stream_success_refused = True
-        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
 
     @property
     def stream_success_refused(self) -> bool:
@@ -5820,6 +5819,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
         self._copy_logged_provider_to_litellm_params()
+        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = self._stream_success_refused
 
         previous_exception: Final[object] = (
             self._failure_exception_ref()
