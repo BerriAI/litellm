@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import (
     get_masked_values,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
@@ -345,6 +346,16 @@ def _masks_outside_policy(
                 and not _keeps_prefix(output.get("text"), value_prefixes.get(index))
                 for index, (output, item) in enumerate(zip(outputs, content, strict=True))
             )
+
+
+def _is_extracted_text(item: object, declared_tools: frozenset[str]) -> bool:
+    if is_tool_reference_part(item):
+        return undeclared_tool_reference_text(item, declared_tools) is not None
+    match item:
+        case {"text": text}:
+            return text is not None
+        case _:
+            return False
 
 
 def _keeps_prefix(text: str | None, prefix: str | None) -> bool:
@@ -817,12 +828,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             return 1
         if isinstance(content, list):
             styles: Final = len(message_speech_styles(message)) if speech_styles_in_texts else 0
-            return styles + sum(
-                1
-                for item in content
-                if isinstance(item, dict)
-                and (item.get("text") is not None or undeclared_tool_reference_text(item, declared_tools) is not None)
-            )
+            return styles + sum(1 for item in content if _is_extracted_text(item, declared_tools))
         return 0
 
     def _speech_styles_in_texts(

@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     loads_json_object,
 )
-from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part, tool_reference_text
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -630,7 +630,7 @@ def _tools_after_guardrail(
 def _scanned_tool_result_block(
     block: Mapping[str, object], msg_idx: int, content_idx: int, block_idx: int, declared_tools: frozenset[str]
 ) -> ScannedText | None:
-    text: Final = block.get("text")
+    text: Final = None if is_tool_reference_part(block) else block.get("text")
     if isinstance(text, str):
         return ScannedText(text, ToolResultBlockTextTarget(msg_idx, content_idx, block_idx))
     reference: Final = undeclared_tool_reference_text(block, declared_tools)

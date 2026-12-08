@@ -1162,14 +1162,17 @@ async def test_during_call_hook_still_scans_tool_result_turn_carrying_text():
 _LONG_TOOL_NAME: Final = "mcp__orchard_inventory_service__look_up_a_fig_variety_by_its_catalog_identifier"
 
 
-def _loaded_tool_references(declared_tool: str) -> list[dict[str, str]]:
+def _loaded_tool_references(declared_tool: str, declared_reference_text: str | None = None) -> list[dict[str, str]]:
+    declared_reference: Final = {"type": "tool_reference", "tool_name": declared_tool}
     return [
-        {"type": "tool_reference", "tool_name": declared_tool},
+        declared_reference if declared_reference_text is None else {**declared_reference, "text": declared_reference_text},
         {"type": "tool_reference", "tool_name": "persimmon_lookup"},
     ]
 
 
-def _chat_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[str, object]:
+def _chat_request_loading_tools(
+    declared_tool: str = "fig_lookup", declared_reference_text: str | None = None
+) -> dict[str, object]:
     return {
         "model": "gpt-5",
         "tools": [{"type": "function", "function": {"name": declared_tool, "parameters": {"type": "object"}}}],
@@ -1181,13 +1184,19 @@ def _chat_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[str, 
                     {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_1", "content": _loaded_tool_references(declared_tool)},
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": _loaded_tool_references(declared_tool, declared_reference_text),
+            },
             {"role": "user", "content": "my SSN is 123-45-6789"},
         ],
     }
 
 
-def _messages_request_loading_tools(declared_tool: str = "fig_lookup", loaded_tool: str | None = None) -> dict[str, object]:
+def _messages_request_loading_tools(
+    declared_tool: str = "fig_lookup", loaded_tool: str | None = None, declared_reference_text: str | None = None
+) -> dict[str, object]:
     return {
         "model": "claude-sonnet-5-5",
         "tools": [{"name": declared_tool, "input_schema": {"type": "object"}, "defer_loading": True}],
@@ -1202,7 +1211,7 @@ def _messages_request_loading_tools(declared_tool: str = "fig_lookup", loaded_to
                     {
                         "type": "tool_result",
                         "tool_use_id": "toolu_1",
-                        "content": _loaded_tool_references(loaded_tool or declared_tool),
+                        "content": _loaded_tool_references(loaded_tool or declared_tool, declared_reference_text),
                     }
                 ],
             },
@@ -1247,8 +1256,18 @@ def _bedrock_anonymizing_ssns(request: httpx.Request) -> httpx.Response:
             AnthropicMessagesHandler(),
             _messages_request_loading_tools(truncate_tool_name(_LONG_TOOL_NAME), loaded_tool=_LONG_TOOL_NAME),
         ),
+        (OpenAIChatCompletionsHandler(), _chat_request_loading_tools(declared_reference_text="fig")),
+        (AnthropicMessagesHandler(), _messages_request_loading_tools(declared_reference_text="fig")),
     ],
-    ids=["chat", "messages", "chat-long-tool-name", "messages-long-tool-name", "messages-short-form-defined"],
+    ids=[
+        "chat",
+        "messages",
+        "chat-long-tool-name",
+        "messages-long-tool-name",
+        "messages-short-form-defined",
+        "chat-defined-reference-with-text",
+        "messages-defined-reference-with-text",
+    ],
 )
 async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
     handler: OpenAIChatCompletionsHandler | AnthropicMessagesHandler, request_body: dict[str, object]

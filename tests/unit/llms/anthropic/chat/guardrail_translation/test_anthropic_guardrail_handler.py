@@ -4638,3 +4638,20 @@ class TestContentFilterReadsLoadedToolNames:
         await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
 
         assert data["messages"] == [_tool_search_call(), _tool_search_result(persimmon_reference)]
+
+    async def test_a_text_field_on_a_reference_leaves_its_loaded_tool_name_masked(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "messages": [
+                _tool_search_call(),
+                _tool_search_result({"type": "tool_reference", "tool_name": "persimmon_lookup", "text": "fig"}),
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert "persimmon" not in json.dumps(data["messages"])

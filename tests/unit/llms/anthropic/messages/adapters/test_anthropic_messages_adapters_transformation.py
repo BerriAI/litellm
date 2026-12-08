@@ -5512,6 +5512,20 @@ def test_tool_result_text_beside_tool_reference_keeps_both_parts_in_order():
     ]
 
 
+@pytest.mark.parametrize("tool_name", [["persimmon_lookup"], {"name": "persimmon_lookup"}, 17], ids=["list", "dict", "int"])
+def test_a_tool_reference_without_a_string_name_is_not_sent(tool_name):
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        messages=[
+            _anthropic_tool_use_turn("toolu_01"),
+            _anthropic_tool_result_turn(
+                {"toolu_01": [{"type": "text", "text": "loaded"}, _tool_reference_block(tool_name)]}
+            ),
+        ]
+    )
+
+    assert result[1]["content"] == "loaded"
+
+
 @pytest.mark.parametrize(
     "tool_result_content",
     [

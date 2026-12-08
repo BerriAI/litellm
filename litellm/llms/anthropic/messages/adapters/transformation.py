@@ -1726,10 +1726,8 @@ class LiteLLMAnthropicMessagesAdapter:
                 return None if text is None else ChatCompletionTextObject(type="text", text=text)
             case "image" | "document":
                 return self._source_image_url_part(block.get("source"))
-            case "tool_reference":
-                return ChatCompletionToolReferenceObject(
-                    type="tool_reference", tool_name=truncate_tool_name(str(block.get("tool_name") or ""))
-                )
+            case "tool_reference" if isinstance(tool_name := block.get("tool_name"), str):
+                return ChatCompletionToolReferenceObject(type="tool_reference", tool_name=truncate_tool_name(tool_name))
             case _:
                 return None
 

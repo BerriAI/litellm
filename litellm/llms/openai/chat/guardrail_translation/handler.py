@@ -31,7 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tool_names,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list
-from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import is_tool_reference_part, tool_reference_text
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -396,15 +396,15 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 # List content (e.g., multimodal with text and images)
                 for content_idx, content_item in enumerate(content):
                     # Extract text
-                    text_str = content_item.get("text", None)
+                    text_str = (
+                        None
+                        if is_tool_reference_part(part := _content_part(message, content_idx))
+                        else content_item.get("text", None)
+                    )
                     if text_str is not None:
                         texts_to_check.append(text_str)
                         text_task_mappings.append((msg_idx, int(content_idx)))
-                    elif (
-                        reference_text := undeclared_tool_reference_text(
-                            _content_part(message, content_idx), declared_tools
-                        )
-                    ) is not None:
+                    elif (reference_text := undeclared_tool_reference_text(part, declared_tools)) is not None:
                         texts_to_check.append(reference_text)
                         text_task_mappings.append((msg_idx, int(content_idx), "tool_reference"))
 
