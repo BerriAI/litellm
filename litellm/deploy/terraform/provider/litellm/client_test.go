@@ -77,8 +77,9 @@ func TestProviderHeadersAreSentWithoutReplacingTheProvidersOwn(t *testing.T) {
 		"api_base": srv.URL,
 		"api_key":  "test-key",
 		"headers": map[string]interface{}{
-			"Proxy-Authorization": "Bearer proxy-token",
-			"x-api-key":           "not-the-key",
+			"X-Gateway-Header": "from-provider-config",
+			"x-api-key":        "not-the-key",
+			"Accept":           "text/html",
 		},
 	})
 	meta, err := providerConfigure(d)
@@ -106,11 +107,14 @@ func TestProviderHeadersAreSentWithoutReplacingTheProvidersOwn(t *testing.T) {
 			if err := send(); err != nil {
 				t.Fatalf("request returned error: %v", err)
 			}
-			if v := got.Get("Proxy-Authorization"); v != "Bearer proxy-token" {
-				t.Errorf("Proxy-Authorization = %q, want %q", v, "Bearer proxy-token")
+			if v := got.Get("X-Gateway-Header"); v != "from-provider-config" {
+				t.Errorf("X-Gateway-Header = %q, want %q", v, "from-provider-config")
 			}
 			if v := got.Get("x-api-key"); v != "test-key" {
 				t.Errorf("x-api-key = %q, want the provider's api_key", v)
+			}
+			if v := got.Get("Accept"); v != "application/json" {
+				t.Errorf("Accept = %q, want %q", v, "application/json")
 			}
 		})
 	}
@@ -126,6 +130,9 @@ func TestRedirectsMayNotLeaveTheHostOrDropTLS(t *testing.T) {
 	allowed := map[string][2]string{
 		"same host":             {"https://litellm.example.com/team/info", "https://litellm.example.com/v2/team/info"},
 		"http to https upgrade": {"http://litellm.example.com/team/info", "https://litellm.example.com/team/info"},
+		"host in another case":  {"https://LiteLLM.example.com/team/info", "https://litellm.example.com/team/info/"},
+		"explicit default port": {"https://litellm.example.com/team/info", "https://litellm.example.com:443/team/info/"},
+		"same non-default port": {"https://litellm.example.com:8443/team/info", "https://litellm.example.com:8443/team/info/"},
 	}
 	for name, urls := range allowed {
 		if err := redirect(urls[0], urls[1]); err != nil {
@@ -136,6 +143,7 @@ func TestRedirectsMayNotLeaveTheHostOrDropTLS(t *testing.T) {
 	refused := map[string][2]string{
 		"another host":            {"https://litellm.example.com/team/info", "https://login.example.net/"},
 		"https to http downgrade": {"https://litellm.example.com/team/info", "http://litellm.example.com/team/info"},
+		"another port":            {"https://litellm.example.com/team/info", "https://litellm.example.com:8443/team/info"},
 	}
 	for name, urls := range refused {
 		if err := redirect(urls[0], urls[1]); err == nil {
@@ -151,22 +159,47 @@ func TestProviderHeadersAreNotSentToARedirectsOtherHost(t *testing.T) {
 	}))
 	defer other.Close()
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, other.URL+"/login", http.StatusFound)
+		http.Redirect(w, r, other.URL+"/login?state=oauth-state", http.StatusFound)
 	}))
 	defer gateway.Close()
 
 	client := NewClient(gateway.URL, "test-key", false)
-	client.Headers = map[string]string{"Proxy-Authorization": "Bearer proxy-token"}
+	client.Headers = map[string]string{"X-Gateway-Header": "from-provider-config"}
 
-	if _, err := client.sendRequest("GET", "/team/info", nil); err == nil {
+	_, err := client.sendRequest("GET", "/team/info", nil)
+	if err == nil {
 		t.Error("sendRequest followed the redirect, want an error")
+	} else if strings.Contains(err.Error(), "oauth-state") {
+		t.Errorf("sendRequest error leaks the redirect's URL: %v", err)
 	}
-	if resp, err := MakeRequest(client, "GET", "/team/info", nil); err == nil {
+	resp, err := MakeRequest(client, "GET", "/team/info", nil)
+	if err == nil {
 		resp.Body.Close()
 		t.Error("MakeRequest followed the redirect, want an error")
+	} else if strings.Contains(err.Error(), "oauth-state") {
+		t.Errorf("MakeRequest error leaks the redirect's URL: %v", err)
 	}
 	if reached {
 		t.Error("the redirect's other host received a request")
+	}
+}
+
+func TestRequestErrorsLeaveOutTheQueryString(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+	client := NewClient(srv.URL, "test-key", false)
+
+	_, err := client.sendRequest("GET", "/key/info?key=virtual-key-value", nil)
+	if err == nil {
+		t.Fatal("sendRequest to a closed server succeeded, want an error")
+	}
+	if strings.Contains(err.Error(), "virtual-key-value") {
+		t.Errorf("sendRequest error leaks the query string: %v", err)
+	}
+	if _, err := MakeRequest(client, "GET", "/key/info?key=virtual-key-value", nil); err == nil {
+		t.Fatal("MakeRequest to a closed server succeeded, want an error")
+	} else if strings.Contains(err.Error(), "virtual-key-value") {
+		t.Errorf("MakeRequest error leaks the query string: %v", err)
 	}
 }
 

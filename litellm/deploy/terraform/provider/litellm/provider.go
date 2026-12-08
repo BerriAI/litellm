@@ -96,7 +96,7 @@ func Provider() *schema.Provider {
 				Optional:    true,
 				Sensitive:   true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
-				Description: "Extra HTTP headers sent on every request, such as a token for an authenticating proxy in front of LiteLLM. They cannot replace `Content-Type`, `accept` or `x-api-key`, which the provider sets itself",
+				Description: "Extra HTTP headers sent on every request, such as a token for an authenticating proxy in front of LiteLLM. They cannot replace `Content-Type`, `accept`, or `x-api-key`, which the provider sets itself",
 			},
 		},
 		ConfigureFunc: providerConfigure,

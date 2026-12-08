@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -50,19 +52,36 @@ func NewClient(apiBase, apiKey string, insecureSkipVerify bool) *Client {
 	}
 }
 
-// Go follows a redirect with x-api-key and the provider's headers to any host, and keeps every header
-// on a redirect from https to http, so a redirect must stay on the host it started on, and on https.
+// Go's default policy sends x-api-key and the provider's headers to any host a redirect names.
 func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if first := via[0].URL; req.URL.Host != first.Host {
+	if first := via[0].URL; comparableHost(req.URL) != comparableHost(first) {
 		return fmt.Errorf("refusing to follow a redirect from %s to another host, %s", first.Host, req.URL.Host)
 	}
 	if previous := via[len(via)-1].URL; previous.Scheme == "https" && req.URL.Scheme != "https" {
 		return fmt.Errorf("refusing to follow a redirect from https to %s on %s", req.URL.Scheme, req.URL.Host)
 	}
 	return nil
+}
+
+func comparableHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	resp, err := c.httpClient.Do(req)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		urlErr.URL, _, _ = strings.Cut(urlErr.URL, "?")
+	}
+	return resp, err
 }
 
 // Organization member methods
@@ -465,7 +484,7 @@ func (c *Client) sendRequest(method, path string, body interface{}) (map[string]
 	req.Header.Set("x-api-key", c.APIKey)
 	req.Header.Set("accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("error making request: %v", err)
 	}
