@@ -9155,6 +9155,7 @@ async def atranscription(
     ### PASS ARGS TO Image Generation ###
     kwargs["atranscription"] = True
     file: Final = kwargs.get("file", None)
+    request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
     try:
         provider_hints: Final = _PROVIDER_ROUTING_HINTS.validate_python(kwargs)
         api_base_hint: Final = provider_hints.get("api_base") or _BASE_URL_HINT.validate_python(kwargs).get("base_url")
@@ -9190,7 +9191,7 @@ async def atranscription(
             response = await loop.run_in_executor(None, func_with_context)
         if isinstance(response, AsyncStream):
             if file is not None:
-                calculated_duration = _uploaded_transcription_duration(file, custom_llm_provider, kwargs)
+                calculated_duration = _uploaded_transcription_duration(file, custom_llm_provider, request_kwargs)
                 if calculated_duration is not None:
                     response._litellm_audio_duration = (  # pyright: ignore[reportAttributeAccessIssue]  # SDK omits it
                         calculated_duration
@@ -9208,7 +9209,9 @@ async def atranscription(
         if response is not None and not isinstance(response, Coroutine) and file is not None:
             existing_duration: Final[object] = getattr(response, "duration", None)
             if existing_duration is None:
-                sync_calculated_duration: Final = _uploaded_transcription_duration(file, custom_llm_provider, kwargs)
+                sync_calculated_duration: Final = _uploaded_transcription_duration(
+                    file, custom_llm_provider, request_kwargs
+                )
                 if sync_calculated_duration is not None:
                     response.set_audio_transcription_duration(sync_calculated_duration)
                     response.report_duration_usage_when_provider_sent_none(sync_calculated_duration)
@@ -9328,7 +9331,8 @@ def transcription(
 
     api_key = dynamic_api_key if dynamic_api_key is not None else api_key
 
-    litellm_params_dict: Final = get_litellm_params(**_REQUEST_KWARGS_ADAPTER.validate_python(kwargs))
+    request_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+    litellm_params_dict: Final = get_litellm_params(**request_kwargs)
     configured_base_model: Final = litellm_params_dict.get("base_model")
     pricing_model: Final = (
         configured_base_model.removeprefix(f"{custom_llm_provider}/")
@@ -9546,7 +9550,9 @@ def transcription(
                 api_base=caller_api_base if custom_llm_provider == "sarvam" else api_base,
                 api_key=api_key,
                 custom_llm_provider=custom_llm_provider,
-                headers=(extra_headers or {}) if custom_llm_provider == "sarvam" else {},
+                headers=dict(as_str_mapping(request_kwargs.get("extra_headers")) or {})
+                if custom_llm_provider == "sarvam"
+                else {},
                 provider_config=provider_config,
                 shared_session=shared_session,
             )
@@ -9566,7 +9572,7 @@ def transcription(
     if not isinstance(response, Coroutine) and (
         isinstance(response, (Stream, AsyncStream)) or getattr(response, "duration", None) is None
     ):
-        calculated_duration: Final = _uploaded_transcription_duration(file, custom_llm_provider, kwargs)
+        calculated_duration: Final = _uploaded_transcription_duration(file, custom_llm_provider, request_kwargs)
         if isinstance(response, (Stream, AsyncStream)):
             if calculated_duration is not None:
                 response._litellm_audio_duration = (  # pyright: ignore[reportAttributeAccessIssue]  # SDK omits it
