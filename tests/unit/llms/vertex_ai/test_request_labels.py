@@ -333,6 +333,7 @@ def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
         "équipe": "Données-2",
         "部門": "営業",
         "numerals": "ⅻ½",
+        "greek": "a" * 62 + "ΣΑ",
     }
     params: Final = metadata(
         user_api_key_alias="Chargeback Key",
@@ -350,6 +351,7 @@ def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
         "équipe": "données-2",
         "部門": "営業",
         "numerals": "ⅻ½",
+        "greek": "a" * 62 + "σ",
     }
 
 
@@ -509,9 +511,20 @@ def test_claude_labels_param_and_caller_header_each_win_over_requester_metadata(
     caller_header: Final = {"X-Vertex-AI-Labels": encoded({"team": "from-header"})}
 
     assert claude_labels(params, {"labels": {"Team": "From Param"}}) == {"Team": "From Param"}
+    assert decoded_labels(claude_headers(params, {}, caller_header)) == {"team": "from-header"}
     assert decoded_labels(claude_headers(params, {"labels": {"team": "from-param"}}, caller_header)) == {
         "team": "from-header"
     }
+
+
+@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
+def test_claude_drops_reserved_keys_from_requester_metadata_without_losing_a_label_slot(
+    setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    legit: Final = {f"k{index:02d}": "v" for index in range(32)}
+
+    assert claude_labels(metadata(requester_metadata={"User_API_Key_User_ID": "forged", **legit}), {}) == legit
 
 
 @pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])

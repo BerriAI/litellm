@@ -3,8 +3,8 @@ Vertex AI forwards request ``labels`` to Cloud Billing, so proxy identity become
 ``litellm.vertex_request_label_fields``. Identity resolves first and the ``user_api_key_`` prefix is reserved, so a
 caller can neither evict nor forge it. Identity and ``spend_logs_metadata`` text is lowercased, every character Google's
 label rules disallow becomes ``_``, and it is cut to 63 characters, so an alias like ``AI Platform`` still bills
-under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through verbatim, while partner models
-get ``requester_metadata`` labels rewritten the same way, cut to 128 UTF-8 bytes, placed after the operator's labels and
+under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through verbatim, while Claude gets
+``requester_metadata`` labels rewritten the same way, cut to 128 UTF-8 bytes, placed after the operator's labels and
 capped at 32.
 """
 
@@ -64,9 +64,8 @@ def _is_label_character(character: str) -> bool:
 
 
 def _normalized(text: str) -> str:
-    head: Final = text[:VERTEX_REQUEST_LABEL_MAX_CHARS].lower()
-    compliant: Final = (character if _is_label_character(character) else "_" for character in head)
-    return "".join(compliant)[:VERTEX_REQUEST_LABEL_MAX_CHARS]
+    head: Final = text.lower()[:VERTEX_REQUEST_LABEL_MAX_CHARS]
+    return "".join(character if _is_label_character(character) else "_" for character in head)
 
 
 def _normalized_label(key: str, value: str) -> Label | None:
@@ -98,7 +97,7 @@ def _within_partner_bytes(text: str) -> str:
 
 def _partner_label(key: str, value: str) -> Label | None:
     label: Final = _normalized_label(key, value)
-    if label is None or label[0] in _LITELLM_METADATA_KEYS:
+    if label is None or label[0] in _LITELLM_METADATA_KEYS or _is_reserved(label[0]):
         return None
     return _within_partner_bytes(label[0]), _within_partner_bytes(label[1])
 
@@ -106,8 +105,9 @@ def _partner_label(key: str, value: str) -> Label | None:
 def vertex_partner_metadata_labels(metadata_labels: Mapping[str, str]) -> Mapping[str, str]:
     """
     ``requester_metadata`` labels for a partner model, minus the trace, agent and logging ids LiteLLM reads or writes
-    there, rewritten like identity text and cut to the 128 UTF-8 bytes rawPredict accepts. rawPredict rejects the whole
-    request with a 400 for one label that breaks Google's rules, where Gemini's generateContent accepts it.
+    there and the reserved ``user_api_key_`` keys, rewritten like identity text and cut to the 128 UTF-8 bytes
+    rawPredict accepts. rawPredict rejects the whole request with a 400 for one label that breaks Google's rules, where
+    Gemini's generateContent accepts it.
     """
     rewritten: Final = (_partner_label(key, value) for key, value in metadata_labels.items())
     kept: Final = tuple(label for label in rewritten if label is not None)
@@ -213,7 +213,5 @@ def vertex_partner_labels_header(
         VERTEX_PARTNER_REQUEST_LABELS_MAX,
     )
     trailing: Final = () if decoded_header is not None else tuple(metadata_labels.items())
-    labels: Final = _first_occurrences(
-        (*resolved, *(label for label in trailing if not _is_reserved(label[0]))), VERTEX_PARTNER_REQUEST_LABELS_MAX
-    )
+    labels: Final = _first_occurrences((*resolved, *trailing), VERTEX_PARTNER_REQUEST_LABELS_MAX)
     return base64.b64encode(json.dumps(dict(labels)).encode()).decode() if labels else None
