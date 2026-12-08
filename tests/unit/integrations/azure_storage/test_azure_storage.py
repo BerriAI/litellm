@@ -19,6 +19,7 @@ from litellm.integrations.azure_storage.azure_storage import (
     _cached_credential_chain_token_provider,
     adls_safe_file_name,
 )
+from litellm.secret_managers.get_azure_ad_token_provider import single_flight_bearer_token_provider
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
@@ -1149,9 +1150,9 @@ async def test_account_key_reader_returns_the_log_without_waiting_for_its_client
 
 
 async def _threads_held_while_tokens_are_requested(logger: AzureBlobStorageLogger, release: threading.Event) -> None:
-    """Runs 8 token requests on a 2 thread default executor, then proves a thread is still free for other work"""
+    """Runs 8 token requests on a 3 thread default executor, then proves a thread is still free for other work"""
     loop: Final = asyncio.get_running_loop()
-    executor: Final = ThreadPoolExecutor(max_workers=2)
+    executor: Final = ThreadPoolExecutor(max_workers=3)
     loop.set_default_executor(executor)
     try:
         waiting: Final = [asyncio.create_task(logger.set_valid_azure_ad_token()) for _ in range(8)]
@@ -1168,21 +1169,60 @@ async def _threads_held_while_tokens_are_requested(logger: AzureBlobStorageLogge
         executor.shutdown(wait=True)
 
 
+class _SlowChainCredential:
+    """Hands out a token that azure-core wants refreshed and is still valid, then holds every later request"""
+
+    def __init__(self, first_token_lifetime_seconds: int | None) -> None:
+        self.first_token_lifetime_seconds: Final = first_token_lifetime_seconds
+        self.tokens_requested = 0
+        self.slow_request_started: Final = threading.Event()
+        self.release: Final = threading.Event()
+
+    def get_token_info(self, *scopes: str, options: object = None) -> "AccessTokenInfo":
+        from azure.core.credentials import AccessTokenInfo
+
+        self.tokens_requested += 1
+        if self.tokens_requested == 1 and self.first_token_lifetime_seconds is not None:
+            return AccessTokenInfo("held-token", int(time.time()) + self.first_token_lifetime_seconds)
+        self.slow_request_started.set()
+        self.release.wait(timeout=30)
+        return AccessTokenInfo("chain-token", int(time.time()) + 3600)
+
+
+def _logger_on_the_real_chain_provider(credential: _SlowChainCredential) -> AzureBlobStorageLogger:
+    provider: Final = single_flight_bearer_token_provider(credential, "https://storage.azure.com/.default")
+    return AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: provider)
+
+
 @pytest.mark.asyncio
-async def test_waiting_chain_token_readers_share_one_worker_thread(workload_identity_env_vars):
-    release: Final = threading.Event()
-    calls: Final[list[str]] = []
+async def test_waiting_chain_token_readers_hold_two_worker_threads_at_most(workload_identity_env_vars):
+    credential: Final = _SlowChainCredential(first_token_lifetime_seconds=None)
+    logger: Final = _logger_on_the_real_chain_provider(credential)
 
-    def slow_provider() -> str:
-        calls.append("called")
-        release.wait(timeout=30)
-        return "chain-token"
+    await _threads_held_while_tokens_are_requested(logger, credential.release)
 
-    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=MagicMock(return_value=slow_provider))
+    assert credential.tokens_requested == 1
+    assert logger.azure_auth_token == "chain-token"
 
-    await _threads_held_while_tokens_are_requested(logger, release)
 
-    assert calls == ["called"]
+@pytest.mark.asyncio
+async def test_storage_callers_keep_the_held_token_while_one_of_them_refreshes(workload_identity_env_vars):
+    credential: Final = _SlowChainCredential(first_token_lifetime_seconds=120)
+    logger: Final = _logger_on_the_real_chain_provider(credential)
+    await logger.set_valid_azure_ad_token()
+    assert logger.azure_auth_token == "held-token"
+
+    refresher: Final = asyncio.create_task(logger.set_valid_azure_ad_token())
+    assert await asyncio.to_thread(credential.slow_request_started.wait, 5)
+    others: Final = [asyncio.create_task(logger.set_valid_azure_ad_token()) for _ in range(5)]
+    try:
+        _, still_waiting = await asyncio.wait(others, timeout=2)
+        assert logger.azure_auth_token == "held-token"
+    finally:
+        credential.release.set()
+    await asyncio.gather(refresher, *others)
+
+    assert len(still_waiting) == 0, "callers that arrive during a refresh get the valid token the provider holds"
     assert logger.azure_auth_token == "chain-token"
 
 
@@ -1212,19 +1252,32 @@ async def test_waiting_service_principal_token_requests_share_one_worker_thread(
 
 
 @pytest.mark.asyncio
-async def test_failed_chain_token_request_fails_every_waiter_and_the_next_caller_asks_again(workload_identity_env_vars):
-    answers: Final = iter([RuntimeError("no identity"), "chain-token"])
+async def test_failed_service_principal_token_request_fails_every_waiter_and_the_next_caller_asks_again(
+    mock_env_vars, monkeypatch
+):
+    from azure.core.credentials import AccessToken
 
-    def provider() -> str:
-        answer: Final = next(answers)
-        if isinstance(answer, Exception):
-            raise answer
-        return answer
+    answers: Final = iter(
+        [RuntimeError("no identity"), AccessToken("service-principal-token", int(time.time()) + 3600)]
+    )
 
-    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=MagicMock(return_value=provider))
+    class FailsOnceClientSecretCredential:
+        def __init__(self, *service_principal: str) -> None:
+            pass
 
-    failed: Final = await asyncio.gather(*(logger.set_valid_azure_ad_token() for _ in range(3)), return_exceptions=True)
-    await logger.set_valid_azure_ad_token()
+        def get_token(self, *scopes: str, **_options: object) -> AccessToken:
+            answer: Final = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    monkeypatch.setenv("AZURE_STORAGE_TENANT_ID", "tenant-whose-first-token-request-fails")
+    with patch("azure.identity.ClientSecretCredential", FailsOnceClientSecretCredential):
+        logger: Final = AzureBlobStorageLogger()
+        failed: Final = await asyncio.gather(
+            *(logger.set_valid_azure_ad_token() for _ in range(3)), return_exceptions=True
+        )
+        await logger.set_valid_azure_ad_token()
 
     assert [str(error) for error in failed] == ["no identity"] * 3
-    assert logger.azure_auth_token == "chain-token"
+    assert logger.azure_auth_token == "service-principal-token"

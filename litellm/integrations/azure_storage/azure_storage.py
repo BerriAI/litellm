@@ -130,27 +130,36 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
     )
 
 
-_TOKEN_REQUESTS_IN_FLIGHT: Final[  # mutable-ok: one request in flight per event loop and owner
-    dict[tuple[asyncio.AbstractEventLoop, object], asyncio.Future[str]]
+_TOKEN_REQUESTS_IN_FLIGHT: Final[  # mutable-ok: the requests in flight per event loop and owner, oldest first
+    dict[tuple[asyncio.AbstractEventLoop, object], list[asyncio.Future[str]]]
 ] = {}
+_CHAIN_TOKEN_THREADS: Final = 2
 
 
 def _forget_token_request(key: tuple[asyncio.AbstractEventLoop, object], token_request: asyncio.Future[str]) -> None:
-    _TOKEN_REQUESTS_IN_FLIGHT.pop(key, None)
+    in_flight: Final = _TOKEN_REQUESTS_IN_FLIGHT.get(key, [])
+    if token_request in in_flight:
+        in_flight.remove(token_request)
+    if not in_flight:
+        _TOKEN_REQUESTS_IN_FLIGHT.pop(key, None)
     if not token_request.cancelled():
         token_request.exception()
 
 
-async def _token_from_one_shared_thread(owner: object, request_token: Callable[[], str]) -> str:
-    """Callers waiting on the same owner's token share one worker thread, and a caller that stops waiting leaves
-    the request running for the others. An identity that fails slowly would otherwise hold one default executor
-    thread per waiting Logs page open, and every chat completion runs on that executor too"""
+async def _token_from_shared_threads(owner: object, request_token: Callable[[], str], *, threads: int) -> str:
+    """One owner's token requests hold at most `threads` worker threads. A caller that finds them all busy shares
+    the newest request, and a caller that stops waiting leaves its request running for the others. An identity that
+    fails slowly would otherwise hold one default executor thread per waiting caller, and every chat completion
+    runs on that executor too.
+
+    The credential chain gets two threads because its provider answers a second caller with the token it still
+    holds while the first caller refreshes, so a slow refresh delays only the caller that started it"""
     key: Final = (asyncio.get_running_loop(), owner)
-    in_flight: Final = _TOKEN_REQUESTS_IN_FLIGHT.get(key)
-    if in_flight is not None:
-        return await asyncio.shield(in_flight)
+    in_flight: Final = _TOKEN_REQUESTS_IN_FLIGHT.setdefault(key, [])
+    if len(in_flight) >= threads:
+        return await asyncio.shield(in_flight[-1])
     token_request: Final = asyncio.ensure_future(asyncio.to_thread(request_token))
-    _TOKEN_REQUESTS_IN_FLIGHT[key] = token_request
+    in_flight.append(token_request)
     token_request.add_done_callback(lambda done: _forget_token_request(key, done))
     return await asyncio.shield(token_request)
 
@@ -500,19 +509,22 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
         """
         if self.tenant_id is None and self.client_id is None and self.client_secret is None:
             token_provider: Final = self._build_credential_chain_token_provider()
-            self.azure_auth_token = await _token_from_one_shared_thread(token_provider, token_provider)
+            self.azure_auth_token = await _token_from_shared_threads(
+                token_provider, token_provider, threads=_CHAIN_TOKEN_THREADS
+            )
             return
 
         # Check if token needs refresh
         if self._azure_ad_token_is_expired() or self.azure_auth_token is None:
             verbose_logger.debug("Azure AD token needs refresh")
-            self.azure_auth_token = await _token_from_one_shared_thread(
+            self.azure_auth_token = await _token_from_shared_threads(
                 self,
                 lambda: self.get_azure_ad_token_from_azure_storage(
                     tenant_id=self.tenant_id,
                     client_id=self.client_id,
                     client_secret=self.client_secret,
                 ),
+                threads=1,
             )
             # Token typically expires in 1 hour
             self.token_expiry = datetime.now() + timedelta(hours=1)
