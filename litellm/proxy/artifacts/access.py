@@ -2,11 +2,11 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum
 from typing import Final, Protocol
 
 
-class ArtifactVisibility(StrEnum):
+class ArtifactVisibility(str, Enum):
     PRIVATE = "private"
     TEAM = "team"
     ORG = "org"
