@@ -331,7 +331,10 @@ nothing here imports outside it:
   can still receive one copy of a span the operator excludes if tenant routing
   allows it. Tenant exclusions still identify datastores by span attributes, so
   this can happen even when both exclude the datastore if SDK limits drop or
-  truncate the identifying attributes.
+  truncate the identifying attributes. With a low SDK span attribute limit,
+  a Postgres tenant copy can retain endpoint metadata, such as the database
+  namespace, that the tenant export normally strips. Without operator filtering,
+  the same account already receives that metadata in the operator copy.
   If you embed LiteLLM, keep this setting constant across operator logger
   instances. With different policies in one process, shared-account deduplication
   can skip the tenant copy based on a sibling logger that does not receive service
