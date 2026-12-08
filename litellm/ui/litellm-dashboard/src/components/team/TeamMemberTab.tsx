@@ -19,7 +19,10 @@ import type { ParseKeys, TFunction } from "i18next";
 import { CircleHelp } from "lucide-react";
 import { useMemo, useState, type ComponentProps } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { BulkAddMembersButton } from "./BulkAddMembersDialog";
+import { BulkGenerateKeysButton } from "./BulkGenerateKeysDialog";
 import { TeamData, TeamMemberBudgetSource, TeamMembership } from "./TeamInfo";
+import { AIToolBudgetCell } from "./AIToolBudgets";
 
 const BUDGET_SOURCE_LABEL_KEYS: Record<Exclude<TeamMemberBudgetSource, "none">, ParseKeys> = {
   team_default: "teams.memberTab.budgetSource.teamDefault",
@@ -55,22 +58,28 @@ export const seedMemberBudgetFields = (
 interface TeamMemberTabProps {
   teamData: TeamData;
   canEditTeam: boolean;
+  canCreateMemberKeys: boolean;
   handleMemberDelete: (member: Member) => void;
   setSelectedEditMember: (member: Member) => void;
   setIsEditMemberModalVisible: (visible: boolean) => void;
   setIsAddMemberModalVisible: (visible: boolean) => void;
   onMemberSpendReset: () => void;
   onMemberBudgetReset: () => void;
+  onMemberKeysCreated: () => void;
+  onMembersAdded: () => void;
 }
 
 export default function TeamMemberTab({
   teamData,
   canEditTeam,
+  canCreateMemberKeys,
   handleMemberDelete,
   setSelectedEditMember,
   setIsEditMemberModalVisible,
   setIsAddMemberModalVisible,
   onMemberSpendReset,
+  onMemberKeysCreated,
+  onMembersAdded,
   onMemberBudgetReset,
 }: TeamMemberTabProps) {
   const { t } = useTranslation();
@@ -87,6 +96,17 @@ export default function TeamMemberTab({
 
   const findMembership = (userId: string | null): TeamMembership | undefined =>
     userId ? membershipsByUserId.get(userId) : undefined;
+
+  const openMemberEditor = (member: Member) => {
+    setSelectedEditMember(
+      seedMemberBudgetFields(
+        member,
+        findMembership(member.user_id)?.litellm_budget_table,
+        teamData.team_info.team_member_budget_table?.model_max_budget,
+      ),
+    );
+    setIsEditMemberModalVisible(true);
+  };
 
   const formatNumber = (value: number | null): string => {
     if (value === null || value === undefined) return "0";
@@ -147,6 +167,10 @@ export default function TeamMemberTab({
   const disableTeamAdminDeleteTeamUser = Boolean(uiSettingsData?.values?.disable_team_admin_delete_team_user);
   const isUserTeamAdmin = isUserTeamAdminForSingleTeam(teamData.team_info.members_with_roles, userId || "");
   const isProxyAdmin = isProxyAdminRole(userRole || "");
+  const aiToolColumns = useMemo(
+    () => (canEditTeam && isProxyAdmin ? [{ key: "ai_tools" }] : []),
+    [canEditTeam, isProxyAdmin],
+  );
 
   const getUserAllowedModels = (userId: string | null): string[] | null => {
     if (!userId) return null;
@@ -174,6 +198,14 @@ export default function TeamMemberTab({
   };
 
   const extraColumns: NonNullable<ComponentProps<typeof MemberTable>["extraColumns"]> = [
+    ...aiToolColumns.map((column) => ({
+      ...column,
+      title: t("teams.aiToolBudgets.column"),
+      render: (record: Member) =>
+        record.user_id && (
+          <AIToolBudgetCell teamId={teamData.team_id} userId={record.user_id} onOpen={() => openMemberEditor(record)} />
+        ),
+    })),
     {
       title: (
         <span className="flex items-center gap-1">
@@ -347,21 +379,25 @@ export default function TeamMemberTab({
 
   return (
     <>
+      <div className="mb-4 flex justify-end gap-2 empty:hidden">
+        <BulkAddMembersButton
+          canEdit={canEditTeam}
+          teamId={teamData.team_id}
+          members={teamData.team_info.members_with_roles}
+          onMembersAdded={onMembersAdded}
+        />
+        <BulkGenerateKeysButton
+          teamId={teamData.team_id}
+          members={teamData.team_info.members_with_roles}
+          canEdit={canCreateMemberKeys}
+          onKeysCreated={onMemberKeysCreated}
+        />
+      </div>
       <MemberTable
         key={teamData.team_id}
         members={teamData.team_info.members_with_roles}
         canEdit={canEditTeam}
-        onEdit={(record) => {
-          const membership = findMembership(record.user_id);
-          setSelectedEditMember(
-            seedMemberBudgetFields(
-              record,
-              membership?.litellm_budget_table,
-              teamData.team_info.team_member_budget_table?.model_max_budget,
-            ),
-          );
-          setIsEditMemberModalVisible(true);
-        }}
+        onEdit={openMemberEditor}
         onDelete={handleMemberDelete}
         onAddMember={() => setIsAddMemberModalVisible(true)}
         roleColumnTitle={t("teams.memberTab.roleColumn.title")}

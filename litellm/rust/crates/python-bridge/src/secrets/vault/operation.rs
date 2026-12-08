@@ -15,7 +15,7 @@ pub(crate) enum FailureStage {
 
 #[derive(veil::Redact)]
 pub(crate) enum FailureKind {
-    Native(RawOperationError),
+    Rust(RawOperationError),
     UnsafeName(#[redact] String),
     Json(#[redact] Vec<u8>),
     MissingGet(#[redact] Vec<u8>),
@@ -51,11 +51,11 @@ impl Failure {
     }
 }
 
-fn native_failure(name: &str, error: RawOperationError) -> Failure {
+fn rust_failure(name: &str, error: RawOperationError) -> Failure {
     if error.is_unsafe_secret_name() {
         return FailureKind::UnsafeName(name.to_owned()).into();
     }
-    FailureKind::Native(error).into()
+    FailureKind::Rust(error).into()
 }
 
 pub(crate) async fn write(
@@ -67,7 +67,7 @@ pub(crate) async fn write(
     client
         .write_raw(name, value, context)
         .await
-        .map_err(|error| native_failure(name, error))
+        .map_err(|error| rust_failure(name, error))
 }
 
 pub(crate) async fn delete(
@@ -78,7 +78,7 @@ pub(crate) async fn delete(
     client
         .delete_raw(name, context)
         .await
-        .map_err(|error| native_failure(name, error))
+        .map_err(|error| rust_failure(name, error))
 }
 
 pub(crate) async fn rotate(
@@ -92,8 +92,7 @@ pub(crate) async fn rotate(
         .read_raw(current_name, context)
         .await
         .map_err(|error| {
-            native_failure(current_name, error)
-                .during(FailureStage::Current(current_name.to_owned()))
+            rust_failure(current_name, error).during(FailureStage::Current(current_name.to_owned()))
         })?;
     let response = write(
         client,
@@ -116,7 +115,7 @@ pub(crate) async fn rotate(
         return Ok(response);
     }
     let verification = client.read_raw(new_name, context).await.map_err(|error| {
-        native_failure(new_name, error).during(FailureStage::Replacement(new_name.to_owned()))
+        rust_failure(new_name, error).during(FailureStage::Replacement(new_name.to_owned()))
     })?;
     let parsed: &RawValue = serde_json::from_slice(&verification).map_err(|_| {
         Failure::from(FailureKind::Json(verification.clone()))

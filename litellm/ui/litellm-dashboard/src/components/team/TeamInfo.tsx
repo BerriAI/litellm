@@ -1,3 +1,7 @@
+import { displayTimestamp } from "@/i18n/displayDate";
+import { LensControls, LensTabTrigger } from "@/components/lens/LensControls";
+import { readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
+import { lensEntityHref } from "@/components/lens/entityLinks";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import ResourceActivity from "@/components/UsagePage/ResourceActivity";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -91,6 +95,7 @@ import MetadataKeyValueFields, {
   metadataPairsToObject,
 } from "../common_components/MetadataKeyValueFields";
 import { useTeamMetadataSchema } from "@/app/(dashboard)/hooks/teams/useTeamMetadataSchema";
+import { SemanticCacheControls } from "@/components/shared/SemanticCacheControls";
 import ModelAliasManager from "../common_components/ModelAliasManager";
 import AgentSelector from "../agent_management/AgentSelector";
 import DeleteResourceModal from "../common_components/DeleteResourceModal";
@@ -144,6 +149,7 @@ import { Alert, AlertDescription } from "@/components/shared/Alert";
 import { BudgetAlertEmailsEditor } from "../key_team_helpers/BudgetAlertEmailsEditor";
 import { TeamVirtualKeysTable } from "./TeamVirtualKeysTable";
 import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
+import { AIToolBudgets } from "./AIToolBudgets";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
@@ -380,6 +386,7 @@ export interface TeamInfoProps {
   userModels: string[];
   editTeam: boolean;
   premiumUser?: boolean;
+  framed?: boolean;
 }
 
 const SUPPRESSED_BY_DESCRIPTION = "";
@@ -646,8 +653,10 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   editTeam,
   premiumUser = false,
   onUpdate,
+  framed = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
+  const rootClassName = framed ? undefined : "p-4";
   const teamUpdateSchema = useMemo(
     () =>
       buildTeamUpdateFieldsSchema(t).superRefine((values, ctx) => {
@@ -744,6 +753,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const teamEditAccess = useMemo(() => parseTeamEditAccess(teamData?.team_info?.caller_edit_access), [teamData]);
   const canEditTeam = is_team_admin || is_proxy_admin || teamEditAccess.kind !== "none";
+  const canCreateMemberKeys =
+    is_team_admin ||
+    canEditAsProxyAdmin ||
+    teamEditAccess.kind === "team_admin" ||
+    teamEditAccess.kind === "team_admin_disabled";
   const visibleTabs = useMemo(() => getTeamInfoVisibleTabs(canEditTeam), [canEditTeam]);
   const defaultTabKey = useMemo(() => getTeamInfoDefaultTab(editTeam, canEditTeam), [editTeam, canEditTeam]);
   const [activeTab, setActiveTab] = useUrlTab(
@@ -1390,14 +1404,27 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   };
 
   if (loading) {
-    return <div className="p-4">{t("teams.teamInfo.loading")}</div>;
+    return <div className={rootClassName}>{t("teams.teamInfo.loading")}</div>;
   }
 
   if (!teamData?.team_info) {
-    return <div className="p-4">{t("teams.teamInfo.notFound")}</div>;
+    return <div className={rootClassName}>{t("teams.teamInfo.notFound")}</div>;
   }
 
   const { team_info: info } = teamData;
+
+  const updateLensPolicy = async (policy: LensPolicy): Promise<void> => {
+    if (!accessToken || !canEditAsProxyAdmin) return;
+    const metadata = { ...info.metadata, lens_enabled: policy };
+    await fetchClient.PATCH("/team/{team_id}", {
+      params: { path: { team_id: teamId } },
+      body: { metadata: { lens_enabled: policy } },
+    });
+    const updatedTeam = { ...teamData, team_info: { ...info, metadata } };
+    setTeamData(updatedTeam);
+    onUpdate(updatedTeam);
+    void invalidateTeamQueries(queryClient);
+  };
   const customMetadata = metadataObjectToPairs(
     info.metadata,
     teamEditAccess.kind === "team_admin"
@@ -1737,6 +1764,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   })}
                 </p>
               )}
+              {canEditAsProxyAdmin && (
+                <div className="mt-4">
+                  <AIToolBudgets key={teamId} teamId={teamId} />
+                </div>
+              )}
             </div>
           </Card>
 
@@ -1914,6 +1946,19 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       children: <ResourceActivity scope="team" id={teamId} />,
     },
     {
+      key: TEAM_INFO_TAB_KEYS.LENS,
+      label: t(TEAM_INFO_TAB_LABELS[TEAM_INFO_TAB_KEYS.LENS]),
+      children: (
+        <LensControls
+          kind="team"
+          policy={readLensPolicy(info.metadata)}
+          canEdit={canEditAsProxyAdmin}
+          href={lensEntityHref({ kind: "team", teamId })}
+          onPolicyChange={updateLensPolicy}
+        />
+      ),
+    },
+    {
       key: TEAM_INFO_TAB_KEYS.MY_USER,
       label: t(TEAM_INFO_TAB_LABELS[TEAM_INFO_TAB_KEYS.MY_USER]),
       children: <MyUserTab teamId={teamId} />,
@@ -1928,6 +1973,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           teamAlias={info.team_alias}
           organization={organization}
           initialOwnerFilter={keyOwnerFilter}
+          canManageKeys={canCreateMemberKeys}
         />
       ),
     },
@@ -1938,9 +1984,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         <TeamMembersComponent
           teamData={teamData}
           canEditTeam={canEditTeam}
+          canCreateMemberKeys={canCreateMemberKeys}
           handleMemberDelete={handleMemberDelete}
           onMemberSpendReset={refreshTeamData}
           onMemberBudgetReset={refreshTeamData}
+          onMemberKeysCreated={refreshTeamData}
+          onMembersAdded={refreshTeamData}
           setSelectedEditMember={setSelectedEditMember}
           setIsEditMemberModalVisible={setIsEditMemberModalVisible}
           setIsAddMemberModalVisible={setIsAddMemberModalVisible}
@@ -2192,6 +2241,19 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                     {({ ref, value, ...field }) => <NumericalInput {...field} ref={ref} value={value ?? ""} step={1} />}
                   </FormField>
 
+                  <FormField control={form.control} name="metadata">
+                    {({ value, onChange }) => (
+                      <SemanticCacheControls
+                        value={metadataPairsToObject(value).cache_params}
+                        onChange={(params) =>
+                          onChange([
+                            ...(value ?? []).filter(({ key }) => key !== "cache_params"),
+                            ...(params ? [{ key: "cache_params", value: JSON.stringify(params) }] : []),
+                          ])
+                        }
+                      />
+                    )}
+                  </FormField>
                   <Field>
                     <FieldLabel>{t("teams.teamInfo.editForm.metadata")}</FieldLabel>
                     <FormField control={form.control} name="metadata">
@@ -2656,7 +2718,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               </div>
               <div>
                 <p className="font-medium">{t("teams.teamInfo.settingsView.createdAt")}</p>
-                <div>{new Date(info.created_at).toLocaleString()}</div>
+                <div>{displayTimestamp(new Date(info.created_at), locale.language)}</div>
               </div>
               <div>
                 <h4 className="font-medium">{t("teams.teamInfo.editForm.metadata")}</h4>
@@ -2916,7 +2978,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   ].filter((tab) => visibleTabs.includes(tab.key));
 
   return (
-    <div className="p-4">
+    <div className={rootClassName}>
       <div className="flex justify-between items-center mb-6">
         <div>
           <Button variant="ghost" onClick={onClose} className="mb-4">
@@ -2944,11 +3006,15 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
       <Tabs value={activeTab} className="mb-4" onValueChange={handleTabChange}>
         <TabsList variant="line" className="mb-4 h-auto w-full flex-wrap justify-start rounded-none border-b p-0">
-          {tabItems.map(({ key, label }) => (
-            <TabsTrigger key={key} value={key} className="flex-none rounded-none px-4 py-2">
-              {label}
-            </TabsTrigger>
-          ))}
+          {tabItems.map(({ key, label }) =>
+            key === TEAM_INFO_TAB_KEYS.LENS ? (
+              <LensTabTrigger key={key} />
+            ) : (
+              <TabsTrigger key={key} value={key} className="flex-none rounded-none px-4 py-2">
+                {label}
+              </TabsTrigger>
+            ),
+          )}
         </TabsList>
         {tabItems.map(({ key, children }) => (
           <TabsContent key={key} value={key} keepMounted={hasVisited(key)}>
@@ -2963,6 +3029,11 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         onSubmit={handleMemberUpdate}
         initialData={selectedEditMember}
         mode="edit"
+        perToolLimits={
+          canEditAsProxyAdmin && isEditMemberModalVisible && selectedEditMember?.user_id ? (
+            <AIToolBudgets key={selectedEditMember.user_id} teamId={teamId} userId={selectedEditMember.user_id} />
+          ) : null
+        }
         config={{
           title: t("teams.teamInfo.editMember.title"),
           showEmail: true,

@@ -438,7 +438,7 @@ async def extract_user_id_from_request(request: Request) -> str | None:
     """Resolve the caller for identity binding without granting credential-write permission."""
     from litellm.proxy.auth.jwt import JwtIdentity  # noqa: PLC0415  # proxy import cycle
 
-    resolved: Final = await _resolve_request_auth(request)
+    resolved: Final = await resolve_mcp_request_auth(request)
     if isinstance(resolved, JwtIdentity):
         return resolved.user_id
     return _active_key_user_id(resolved) if resolved is not None else None
@@ -450,7 +450,7 @@ _extract_user_id_from_request: Final = extract_user_id_from_request
 async def authorize_oauth_credential_request(request: Request, server_id: str) -> str | None:
     from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
 
-    resolved: Final = await _resolve_request_auth(request, f"/v1/mcp/server/{server_id}/oauth-user-credential")
+    resolved: Final = await resolve_mcp_request_auth(request, f"/v1/mcp/server/{server_id}/oauth-user-credential")
     if not isinstance(resolved, UserAPIKeyAuth) or not _active_key_user_id(resolved):
         return None
     if not await can_store_oauth_credential(request, resolved, server_id):
@@ -458,16 +458,20 @@ async def authorize_oauth_credential_request(request: Request, server_id: str) -
     return resolved.user_id
 
 
-async def _resolve_request_auth(
-    request: Request, write_route: str | None = None
+async def resolve_mcp_request_auth(
+    request: Request, write_route: str | None = None, *, report_outages: bool = False
 ) -> "UserAPIKeyAuth | JwtIdentity | None":
     from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
 
     token: Final = _litellm_key_from_request(request)
     if token is not None and proxy_jwt.is_jwt(token):
-        return await _resolve_jwt_auth(request, token, write_route)
+        return await _resolve_jwt_auth(request, token, write_route, report_outages=report_outages)
     resolved: Final = await _resolve_active_litellm_key(request)
-    return resolved.key if isinstance(resolved, _ResolvedKey) else None
+    if isinstance(resolved, _ResolvedKey):
+        return resolved.key
+    if report_outages and resolved != "no_active_key":
+        raise HTTPException(503, "Gateway credential lookup is unavailable.")
+    return None
 
 
 async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", server_id: str) -> bool:
@@ -502,6 +506,8 @@ async def _resolve_jwt_auth(
     request: Request,
     token: str,
     write_route: str | None,
+    *,
+    report_outages: bool = False,
 ) -> "UserAPIKeyAuth | JwtIdentity | None":
     from litellm.proxy._types import UserAPIKeyAuth  # noqa: PLC0415  # proxy import cycle
     from litellm.proxy.auth import core as auth_core  # noqa: PLC0415  # proxy import cycle
@@ -513,7 +519,11 @@ async def _resolve_jwt_auth(
         prisma_client,
     )
 
-    if general_settings.get("enable_jwt_auth") is not True or premium_user is not True or prisma_client is None:
+    if general_settings.get("enable_jwt_auth") is not True or premium_user is not True:
+        return None
+    if prisma_client is None:
+        if report_outages:
+            raise HTTPException(503, "Gateway credential lookup is unavailable.")
         return None
     try:
         settings: Final = auth_core.proxy_settings()
@@ -536,6 +546,14 @@ async def _resolve_jwt_auth(
             return None
         return proxy_jwt.auth_from_result(authorized)
     except Exception as exc:  # noqa: BLE001  # public OAuth exchange stays available; unvalidated identities never write credentials
+        if report_outages:
+            from litellm.proxy.db.exception_handler import (
+                PrismaDBExceptionHandler,  # noqa: PLC0415  # proxy import cycle
+            )
+
+            status: Final = str(getattr(exc, "status_code", "") or getattr(exc, "code", ""))
+            if status.startswith("5") or PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(exc):
+                raise HTTPException(503, "Gateway credential lookup is unavailable.") from exc
         verbose_logger.debug("OAuth JWT identity could not be validated (%s)", type(exc).__name__)
         return None
 

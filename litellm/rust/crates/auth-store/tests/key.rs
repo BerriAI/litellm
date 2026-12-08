@@ -2,17 +2,18 @@
 //! ones `tests/unit/redis/stores/test_auth_cache_key.py` runs Python's own models and key writer
 //! on, so this crate and Python are pinned to the same bytes. Change both together.
 
-use std::{str::FromStr, sync::Arc};
+mod support;
+
+use std::sync::Arc;
 
 use litellm_auth_store::KeyDatabase;
-use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
 use litellm_db_testing::MigratedPostgres;
 use litellm_gateway_auth_core::KeyHash;
-use litellm_redis_store::IntoValue;
-use litellm_repositories::{Database, KeyRepository, ObjectPermissionRepository, Side};
-use litellm_secret_value::SecretValue;
+use litellm_repositories::{KeyRepository, ObjectPermissionRepository, Side};
 use rstest::rstest;
-use sqlx::{PgPool, postgres::PgConnectOptions};
+use sqlx::PgPool;
+
+use support::{database, dumped, execute};
 
 const BARE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TEAM_KEY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -119,7 +120,8 @@ const TEAM_ENTRY: &str = concat!(
     r#" "mcp_access_groups": [], "mcp_tool_permissions": {"server-a": ["search"]},"#,
     r#" "vector_stores": ["store-a"], "agents": [], "agent_access_groups": [], "models": [],"#,
     r#" "mcp_toolsets": [], "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,"#,
-    r#" "skills": [], "apps": null}, "access_group_ids": [], "rotation_count": 0, "auto_rotate": false,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}, "access_group_ids": [], "rotation_count": 0, "auto_rotate": false,"#,
     r#" "rotation_interval": null, "last_rotation_at": null, "key_rotation_at": null,"#,
     r#" "router_settings": null, "budget_limits": null, "team_spend": 2.25, "team_alias": "Team KV","#,
     r#" "team_tpm_limit": null, "team_rpm_limit": null, "team_tpd_limit": null,"#,
@@ -145,13 +147,29 @@ const PERMISSION_ROW: &str = concat!(
     r#"{"object_permission_id":"kv-permission","mcp_servers":["server-a"],"mcp_access_groups":[],"#,
     r#""mcp_tool_permissions":{"server-a": ["search"]},"vector_stores":["store-a"],"agents":[],"#,
     r#""agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"search_tools":[],"#,
-    r#""mcp_tool_search_enabled":null,"skills":[]}"#,
+    r#""mcp_tool_search_enabled":null,"mcp_tool_search_ranking":null,"mcp_tool_search_embedding_model":null,"skills":[],"mcp_auth_profiles":{"server-a": "Build"}}"#,
 );
 const PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
     r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
     r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
-    r#" "search_tools": [], "mcp_tool_search_enabled": null, "skills": [], "apps": null}"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": {"server-a": "Build"}}"#,
+);
+const UNREADABLE_PERMISSION_ROW: &str = concat!(
+    r#"{"object_permission_id":"kv-permission","mcp_servers":["server-a"],"mcp_access_groups":[],"#,
+    r#""mcp_tool_permissions":{"server-a": ["search"]},"vector_stores":["store-a"],"agents":[],"#,
+    r#""agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"search_tools":[],"#,
+    r#""mcp_tool_search_enabled":null,"mcp_tool_search_ranking":null,"mcp_tool_search_embedding_model":null,"skills":[],"mcp_auth_profiles":{"server-a": 9}}"#,
+);
+const UNREADABLE_PERMISSION_ENTRY: &str = concat!(
+    r#"{"object_permission_id": "kv-permission", "mcp_servers": ["server-a"], "mcp_access_groups": [],"#,
+    r#" "mcp_tool_permissions": {"server-a": ["search"]}, "vector_stores": ["store-a"], "agents": [],"#,
+    r#" "agent_access_groups": [], "models": [], "mcp_toolsets": [], "blocked_tools": [],"#,
+    r#" "search_tools": [], "mcp_tool_search_enabled": null,"#,
+    r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
+    r#" "skills": [], "apps": null, "mcp_auth_profiles": "unreadable"}"#,
 );
 const FULL_ROW: &str = concat!(
     r#"{"token":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","#,
@@ -204,7 +222,9 @@ const FULL_ENTRY: &str = concat!(
     r#" "mcp_access_groups": ["mcp-group"], "mcp_tool_permissions": {"server": ["tool"]},"#,
     r#" "vector_stores": ["store"], "agents": ["agent"], "agent_access_groups": ["agent-group"],"#,
     r#" "models": ["p-model"], "mcp_toolsets": ["toolset"], "blocked_tools": ["blocked-tool"],"#,
-    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true, "skills": ["skill"],"#,
+    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true,"#,
+    r#" "mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "key-emb","#,
+    r#" "skills": ["skill"],"#,
     r#" "apps": null}, "access_group_ids": ["group-a"], "rotation_count": 3, "auto_rotate": true,"#,
     r#" "rotation_interval": "90d", "last_rotation_at": "2026-05-05T05:05:05Z","#,
     r#" "key_rotation_at": "2026-08-08T08:08:08Z","#,
@@ -236,67 +256,25 @@ const FULL_PERMISSION_ROW: &str = concat!(
     r#""mcp_access_groups":["mcp-group"],"mcp_tool_permissions":{"server": ["tool"]},"#,
     r#""vector_stores":["store"],"agents":["agent"],"agent_access_groups":["agent-group"],"#,
     r#""models":["p-model"],"blocked_tools":["blocked-tool"],"mcp_toolsets":["toolset"],"#,
-    r#""search_tools":["search-tool"],"mcp_tool_search_enabled":true,"skills":["skill"]}"#,
+    r#""search_tools":["search-tool"],"mcp_tool_search_enabled":true,"mcp_tool_search_ranking":"embedding","mcp_tool_search_embedding_model":"key-emb","skills":["skill"],"#,
+    r#""mcp_auth_profiles":null}"#,
 );
 const FULL_PERMISSION_ENTRY: &str = concat!(
     r#"{"object_permission_id": "full-key-permission", "mcp_servers": ["server"],"#,
     r#" "mcp_access_groups": ["mcp-group"], "mcp_tool_permissions": {"server": ["tool"]},"#,
     r#" "vector_stores": ["store"], "agents": ["agent"], "agent_access_groups": ["agent-group"],"#,
     r#" "models": ["p-model"], "mcp_toolsets": ["toolset"], "blocked_tools": ["blocked-tool"],"#,
-    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true, "skills": ["skill"],"#,
+    r#" "search_tools": ["search-tool"], "mcp_tool_search_enabled": true,"#,
+    r#" "mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "key-emb","#,
+    r#" "skills": ["skill"],"#,
     r#" "apps": null}"#,
 );
-
-struct NoEvents;
-
-impl Observer for NoEvents {
-    fn record(&self, _event: QueryEvent) {}
-}
-
-fn database(postgres: &MigratedPostgres) -> Database {
-    let options = PgConnectOptions::from_str(postgres.url()).unwrap();
-    let endpoint = Endpoint {
-        host: options.get_host().to_owned(),
-        port: options.get_port(),
-        socket: None,
-        username: "postgres".to_owned(),
-        password: Some(SecretValue::new("postgres")),
-        database: "postgres".to_owned(),
-        ssl_mode: SslMode::Disable,
-        ssl_root_cert: None,
-        ssl_client: None,
-        application_name: None,
-        options: Vec::new(),
-        statement_cache_capacity: 100,
-        pool: PoolLimits {
-            max_connections: 2,
-            acquire_timeout_seconds: Some(10.0),
-            idle_timeout_seconds: None,
-            socket_timeout_seconds: None,
-        },
-    };
-    Database::new(
-        Pools::new(&endpoint, None).unwrap(),
-        Arc::new(NoEvents),
-        None,
-        endpoint.names_statements(),
-    )
-}
 
 fn key_database(postgres: &MigratedPostgres) -> KeyDatabase {
     KeyDatabase::new(
         Arc::new(KeyRepository::new(database(postgres))),
         Arc::new(ObjectPermissionRepository::new(database(postgres))),
     )
-}
-
-async fn execute(pool: &PgPool, sql: &'static str) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Fixture statements are outside the compile-checked query set"
-    )]
-    let statement = sqlx::query(sql);
-    statement.execute(pool).await.unwrap();
 }
 
 /// A key as `/key/generate` stores it when asked for nothing.
@@ -328,8 +306,8 @@ async fn insert_team_key(pool: &PgPool) {
     .await;
     execute(
         pool,
-        r#"INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, vector_stores, mcp_tool_permissions)
-           VALUES ('kv-permission', ARRAY['server-a'], ARRAY['store-a'], '{"server-a": ["search"]}')"#,
+        r#"INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, vector_stores, mcp_tool_permissions, mcp_auth_profiles)
+           VALUES ('kv-permission', ARRAY['server-a'], ARRAY['store-a'], '{"server-a": ["search"]}', '{"server-a":"Build"}')"#,
     )
     .await;
     execute(
@@ -375,10 +353,11 @@ async fn insert_full_key(pool: &PgPool) {
         pool,
         r#"INSERT INTO "LiteLLM_ObjectPermissionTable"
                (object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores, agents,
-                agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools, mcp_tool_search_enabled, skills)
-           VALUES ('full-team-permission', ARRAY['team-server'], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+                agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools, mcp_tool_search_enabled, skills, mcp_auth_profiles,
+                mcp_tool_search_ranking, mcp_tool_search_embedding_model)
+           VALUES ('full-team-permission', ARRAY['team-server'], NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
                   ('full-key-permission', ARRAY['server'], ARRAY['mcp-group'], '{"server": ["tool"]}', ARRAY['store'], ARRAY['agent'],
-                   ARRAY['agent-group'], ARRAY['p-model'], ARRAY['blocked-tool'], ARRAY['toolset'], ARRAY['search-tool'], true, ARRAY['skill'])"#,
+                   ARRAY['agent-group'], ARRAY['p-model'], ARRAY['blocked-tool'], ARRAY['toolset'], ARRAY['search-tool'], true, ARRAY['skill'], '{}', 'embedding', 'key-emb')"#,
     )
     .await;
     execute(
@@ -446,10 +425,6 @@ fn stamped(json: &str) -> String {
     format!("{}{STAMP}{}", &json[..value], &json[end..])
 }
 
-fn dumped(value: impl IntoValue) -> String {
-    litellm_python_compat::json::dumps(&value.into_value()).unwrap()
-}
-
 #[rstest]
 #[case::as_generated(BARE, BARE_ROW, BARE_ENTRY)]
 #[case::in_a_team(TEAM_KEY, TEAM_ROW, TEAM_ENTRY)]
@@ -483,8 +458,8 @@ async fn a_key_read_from_the_database_is_the_entry_python_caches(
 }
 
 #[rstest]
-#[case::its_defaults(TEAM_KEY, "kv-permission", PERMISSION_ROW, PERMISSION_ENTRY)]
-#[case::every_column_set(
+#[case::named_grants(TEAM_KEY, "kv-permission", PERMISSION_ROW, PERMISSION_ENTRY)]
+#[case::every_column_set_and_no_grants(
     FULL,
     "full-key-permission",
     FULL_PERMISSION_ROW,
@@ -544,7 +519,7 @@ async fn the_key_row_alone_is_read_while_the_object_permission_table_does_not_an
     let _stalled = stall_permission_reads(postgres.pool()).await;
 
     let key = key_database(&postgres)
-        .key(&hash(TEAM_KEY), Side::Read)
+        .find_key(&hash(TEAM_KEY), Side::Read)
         .await
         .unwrap()
         .unwrap();
@@ -596,6 +571,39 @@ async fn insert_key_with_an_unreadable_permission(pool: &PgPool) {
 }
 
 #[rstest]
+#[case::replica(Side::Read)]
+#[case::writer(Side::Writer)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_profile_grants_preserve_other_permissions(#[case] side: Side) {
+    let postgres = MigratedPostgres::start().await.unwrap();
+    insert_team_key(postgres.pool()).await;
+    execute(
+        postgres.pool(),
+        r#"UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = '{"server-a": 9}' WHERE object_permission_id = 'kv-permission'"#,
+    )
+    .await;
+
+    let found = ObjectPermissionRepository::new(database(&postgres))
+        .find_by_object_permission_id("kv-permission", side)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = key_database(&postgres)
+        .read(&hash(TEAM_KEY), side)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        (
+            serde_json::to_string(&found).unwrap().as_str(),
+            key.object_permission.map(dumped).as_deref(),
+        ),
+        (UNREADABLE_PERMISSION_ROW, Some(UNREADABLE_PERMISSION_ENTRY))
+    );
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_whose_object_permission_the_model_refuses_is_read_without_it() {
     let postgres = MigratedPostgres::start().await.unwrap();
@@ -627,7 +635,8 @@ async fn a_writer_read_fails_on_an_object_permission_the_model_refuses() {
         matches!(
             read,
             Err(litellm_auth_store::Error::Row {
-                column: "mcp_tool_permissions"
+                column: "mcp_tool_permissions",
+                within: Some("object_permission"),
             })
         ),
         "{:?}",
@@ -637,30 +646,40 @@ async fn a_writer_read_fails_on_an_object_permission_the_model_refuses() {
 
 #[rstest]
 #[case::metadata_that_is_a_list(
+    BARE,
     r#"UPDATE "LiteLLM_VerificationToken" SET metadata = '[]'"#,
-    "metadata"
+    ("metadata", None)
 )]
 #[case::fallbacks_that_are_not_lists(
+    BARE,
     r#"UPDATE "LiteLLM_VerificationToken" SET budget_fallbacks = '{"m": "n"}'"#,
-    "budget_fallbacks"
+    ("budget_fallbacks", None)
 )]
 #[case::budget_limits_that_are_no_list(
+    BARE,
     r#"UPDATE "LiteLLM_VerificationToken" SET budget_limits = '{"m": 1}'"#,
-    "budget_limits"
+    ("budget_limits", None)
+)]
+#[case::a_team_member_role_the_model_does_not_take(
+    TEAM_KEY,
+    r#"UPDATE "LiteLLM_TeamTable" SET members_with_roles = '[{"user_id": "kv-user", "role": "owner"}]'"#,
+    ("role", Some("team_member"))
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_row_the_model_refuses_fails_the_read(
+    #[case] token: &str,
     #[case] corrupt: &'static str,
-    #[case] column: &str,
+    #[case] refused: (&str, Option<&str>),
 ) {
     let postgres = MigratedPostgres::start().await.unwrap();
     insert_bare_key(postgres.pool()).await;
+    insert_team_key(postgres.pool()).await;
     execute(postgres.pool(), corrupt).await;
 
-    let read = key_database(&postgres).read(&hash(BARE), Side::Read).await;
+    let read = key_database(&postgres).read(&hash(token), Side::Read).await;
 
     assert!(
-        matches!(&read, Err(litellm_auth_store::Error::Row { column: refused }) if *refused == column),
+        matches!(&read, Err(litellm_auth_store::Error::Row { column, within }) if (*column, *within) == refused),
         "{:?}",
         read.err()
     );

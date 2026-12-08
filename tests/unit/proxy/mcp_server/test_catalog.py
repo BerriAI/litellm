@@ -1,5 +1,8 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+import json
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -26,6 +29,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import catalog
 from litellm.proxy.mcp_server import operations as mcp_operations
+from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
 from litellm.proxy.mcp_server.faults.list_outcomes import (
@@ -424,7 +428,6 @@ async def test_page_limit_rejects_an_unending_upstream(monkeypatch):
         {"_caller": None},
         {"mcp_auth_header": "another upstream credential"},
         {"mcp_servers": ("another-scope",)},
-        {"client_ip": "192.0.2.2"},
         {"raw_headers": {"Authorization": "another bearer"}},
         {"oauth2_headers": {"Authorization": "another upstream bearer"}},
         {"mcp_server_auth_headers": {"a": {"Authorization": "another per-server bearer"}}},
@@ -698,6 +701,167 @@ async def test_continuation_rate_limit_raises_without_refetching_completed_serve
     charged_server_ids: Final = [call.args[1].server_id for call in limiter.await_args_list]
     assert charged_server_ids.count("catalog-a") == 2
     assert charged_server_ids.count("catalog-b") == 1
+
+
+def catalog_page_label(server_id: str, cursor: str | None) -> str:
+    return f"{server_id}-page-{1 if cursor is None else 2}"
+
+
+def next_cursor_after(cursor: str | None) -> str | None:
+    return "next" if cursor is None else None
+
+
+def ip_filtered_catalog_setup(monkeypatch: pytest.MonkeyPatch, kind: CatalogKind) -> AsyncMock:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "catalog-ip-test-key")
+    servers: Final = (
+        MCPServer(
+            server_id="catalog-public",
+            name="catalog-public",
+            transport=MCPTransport.http,
+            available_on_public_internet=True,
+        ),
+        MCPServer(
+            server_id="catalog-internal",
+            name="catalog-internal",
+            transport=MCPTransport.http,
+            available_on_public_internet=False,
+        ),
+    )
+    manager: Final = operations.global_mcp_server_manager
+    monkeypatch.setattr(litellm, "public_mcp_servers", [])
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "proxy_logging_obj",
+        SimpleNamespace(enforce_mcp_server_rate_limits=AsyncMock(return_value=None)),
+    )
+    monkeypatch.setattr(manager, "config_mcp_servers", {})
+    monkeypatch.setattr(manager, "registry", {server.server_id: server for server in servers})
+    monkeypatch.setattr(
+        manager, "get_allowed_mcp_servers", AsyncMock(return_value=[server.server_id for server in servers])
+    )
+    upstream: Final = AsyncMock(return_value=None)
+
+    async def fetch_tools(
+        server: MCPServer,
+        *,
+        context: OperationContext,
+        allowed_mcp_servers: Sequence[MCPServer],
+        prefetched_oauth_creds: Mapping[str, object],
+        params: PaginatedRequestParams | None = None,
+        record_listing: bool = False,
+        listing_updates: ExitStack | None = None,
+        use_tool_list_cache: bool = True,
+    ) -> tuple[ListToolsResult, ServerListOk]:
+        assert server in allowed_mcp_servers
+        cursor: Final = params.cursor if params is not None else None
+        await upstream(server.server_id, cursor)
+        return ListToolsResult(
+            tools=[Tool(name=f"{catalog_page_label(server.server_id, cursor)}-item", input_schema={"type": "object"})],
+            next_cursor=next_cursor_after(cursor),
+        ), ServerListOk(tool_count=1)
+
+    async def fetch_optional(
+        _context: OperationContext,
+        _request: ListPromptsRequest | ListResourcesRequest | ListResourceTemplatesRequest,
+        server: MCPServer,
+        allowed: Sequence[MCPServer],
+        cursor: str | None,
+    ) -> OptionalCatalogResult:
+        assert server in allowed
+        await upstream(server.server_id, cursor)
+        return optional_catalog_page(kind, catalog_page_label(server.server_id, cursor), next_cursor_after(cursor))
+
+    if kind == "tools":
+        monkeypatch.setattr(catalog, "get_filtered_server_tools", fetch_tools)
+    else:
+        monkeypatch.setattr(catalog, "fetch_optional_catalog_page", fetch_optional)
+    return upstream
+
+
+async def list_catalog_from_ip(
+    kind: CatalogKind, api_key: str, client_ip: str, cursor: str | None = None
+) -> ListToolsResult | OptionalCatalogResult:
+    from mcp import types
+
+    from litellm.proxy.mcp_server import operations
+
+    request: Final = {
+        "tools": types.ListToolsRequest,
+        "prompts": types.ListPromptsRequest,
+        "resources": types.ListResourcesRequest,
+        "templates": types.ListResourceTemplatesRequest,
+    }[kind](params=PaginatedRequestParams(cursor=cursor))
+    context: Final = operations.prepare_context(
+        user_api_key_auth=UserAPIKeyAuth(api_key=api_key, user_id="catalog-ip-user"), client_ip=client_ip
+    )
+    return await catalog.list_gateway_catalog(context, request, log_list_tools_to_spendlogs=False)
+
+
+def listed_names(result: ListToolsResult | OptionalCatalogResult) -> list[str]:
+    if isinstance(result, ListToolsResult):
+        return sorted(tool.name for tool in result.tools)
+    if isinstance(result, ListPromptsResult):
+        return sorted(prompt.name for prompt in result.prompts)
+    if isinstance(result, ListResourcesResult):
+        return sorted(resource.name for resource in result.resources)
+    return sorted(template.name for template in result.resource_templates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize(
+    "first_ip,next_ip,visible",
+    [
+        ("10.0.0.5", "10.0.0.5", ("catalog-internal", "catalog-public")),
+        ("10.0.0.5", "10.0.0.6", ("catalog-internal", "catalog-public")),
+        ("203.0.113.5", "198.51.100.7", ("catalog-public",)),
+    ],
+    ids=["same-client-ip", "another-internal-ip", "another-external-ip"],
+)
+async def test_continuation_returns_the_next_page_while_the_client_ip_keeps_the_same_visible_servers(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, first_ip: str, next_ip: str, visible: tuple[str, ...]
+) -> None:
+    upstream: Final = ip_filtered_catalog_setup(monkeypatch, kind)
+
+    first: Final = await list_catalog_from_ip(kind, "catalog-ip-key", first_ip)
+    assert listed_names(first) == [f"{server_id}-page-1-item" for server_id in visible]
+    assert first.next_cursor is not None
+    second: Final = await list_catalog_from_ip(kind, "catalog-ip-key", next_ip, first.next_cursor)
+
+    assert listed_names(second) == [f"{server_id}-page-2-item" for server_id in visible]
+    assert second.next_cursor is None
+    assert Counter(call.args for call in upstream.await_args_list) == Counter(
+        [(server_id, None) for server_id in visible] + [(server_id, "next") for server_id in visible]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["tools", "prompts", "resources", "templates"])
+@pytest.mark.parametrize(
+    "next_ip,next_api_key",
+    [("203.0.113.9", "catalog-ip-key"), ("10.0.0.6", "another-catalog-ip-key")],
+    ids=["client-ip-hides-a-listed-server", "another-caller"],
+)
+async def test_continuation_rejects_lost_server_visibility_or_another_caller_before_upstream_dispatch(
+    monkeypatch: pytest.MonkeyPatch, kind: CatalogKind, next_ip: str, next_api_key: str
+) -> None:
+    upstream: Final = ip_filtered_catalog_setup(monkeypatch, kind)
+    first: Final = await list_catalog_from_ip(kind, "catalog-ip-key", "10.0.0.5")
+    assert listed_names(first) == ["catalog-internal-page-1-item", "catalog-public-page-1-item"]
+    assert first.next_cursor is not None
+    dispatched: Final = upstream.await_count
+
+    with pytest.raises(MCPError, match="Pagination scope or snapshot changed; start a fresh listing"):
+        await list_catalog_from_ip(kind, next_api_key, next_ip, first.next_cursor)
+
+    assert upstream.await_count == dispatched
+
 
 @pytest.mark.parametrize("kind", ("prompts", "resources", "templates"))
 @pytest.mark.parametrize("ttls,expected", (((9000, 4000), 4000), ((9000, 0), 0)))
@@ -1070,4 +1234,86 @@ async def test_the_challenge_names_the_url_the_client_addressed(request_path: st
     start: Final = send.await_args_list[0].args[0]
     assert dict(start["headers"])[b"www-authenticate"].decode() == (
         f'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/{resource}"'
+    )
+
+
+def _server_with_profiles(profiles: Sequence[Mapping[str, object]]) -> MCPServer:
+    parsed: Final = parse_auth_profiles("tickets", profiles)
+    assert isinstance(parsed, tuple)
+    return MCPServer(server_id="tickets", name="tickets", transport=MCPTransport.http, additional_auth=parsed)
+
+
+def _profiled_server(*, token: str, second_token: str = "ops-token-1") -> MCPServer:
+    return _server_with_profiles(
+        [
+            {"id": "build", "auth_type": "basic", "auth_value": token},
+            {"id": "ops", "auth_type": "basic", "auth_value": second_token},
+        ]
+    )
+
+
+def _bare_server(**fields: object) -> MCPServer:
+    return MCPServer.model_validate(
+        {"server_id": "tickets", "name": "tickets", "transport": MCPTransport.http, **fields}
+    )
+
+
+_OAUTH_PROFILE: Final = {
+    "id": "ops",
+    "auth_type": "oauth2",
+    "oauth2_flow": "client_credentials",
+    "client_id": "id-1",
+    "client_secret": "secret-1",
+    "token_url": "https://issuer.example/token",
+}
+_STATIC_PROFILE: Final = {"id": "build", "auth_type": "basic", "auth_value": "token-1"}
+_CHANGED_SERVERS: Final[dict[str, Callable[[], MCPServer]]] = {
+    "rotated secret": lambda: _profiled_server(token="token-2"),
+    "rotated secret of the second profile": lambda: _profiled_server(token="token-1", second_token="ops-token-2"),
+    "stored profiles became unreadable": lambda: _bare_server(auth_profiles_unreadable=True),
+    "profiles removed": _bare_server,
+    "rotated oauth client id": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, {**_OAUTH_PROFILE, "client_id": "id-2"}]
+    ),
+    "rotated oauth client secret": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, {**_OAUTH_PROFILE, "client_secret": "secret-2"}]
+    ),
+    "changed token url": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, {**_OAUTH_PROFILE, "token_url": "https://other.example/token"}]
+    ),
+    "changed scopes": lambda: _server_with_profiles([_STATIC_PROFILE, {**_OAUTH_PROFILE, "scopes": ["read"]}]),
+    "a third profile": lambda: _server_with_profiles(
+        [_STATIC_PROFILE, _OAUTH_PROFILE, {**_STATIC_PROFILE, "id": "extra"}]
+    ),
+}
+
+
+@pytest.mark.parametrize("build_changed", _CHANGED_SERVERS.values(), ids=_CHANGED_SERVERS.keys())
+def test_configuration_identity_changes_with_the_profiles_a_server_carries(
+    build_changed: Callable[[], MCPServer],
+) -> None:
+    baseline: Final = _server_with_profiles([_STATIC_PROFILE, _OAUTH_PROFILE])
+    assert catalog._configuration_identity(build_changed()) != catalog._configuration_identity(baseline)
+
+
+def test_configuration_identity_of_unreadable_profiles_differs_from_a_server_without_profiles() -> None:
+    unreadable: Final = catalog._configuration_identity(_bare_server(auth_profiles_unreadable=True))
+    assert unreadable != catalog._configuration_identity(_bare_server())
+
+
+def test_configuration_identity_never_holds_a_profile_secret() -> None:
+    identity: Final = catalog._configuration_identity(_server_with_profiles([_STATIC_PROFILE, _OAUTH_PROFILE]))
+    assert all(secret not in identity for secret in ("token-1", "id-1", "secret-1"))
+
+
+@pytest.mark.parametrize("profiles", (None, ()), ids=("none", "empty"))
+def test_configuration_identity_of_a_server_without_profiles_is_that_of_a_bare_server(
+    profiles: tuple[object, ...] | None,
+) -> None:
+    identity: Final = catalog._configuration_identity(_bare_server(additional_auth=profiles))
+    assert identity == catalog._configuration_identity(_bare_server())
+    assert (
+        json.loads(identity)
+        .keys()
+        .isdisjoint({"additional_auth", "additional_auth_secrets_digest", "auth_profiles_unreadable"})
     )

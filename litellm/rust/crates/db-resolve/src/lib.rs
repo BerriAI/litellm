@@ -10,7 +10,7 @@ use litellm_db::Endpoint;
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
-pub use endpoint::{Limits, Overlay, Rule};
+pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use location::{REPLICA_URL, WRITER_URL};
 
@@ -70,10 +70,10 @@ impl ConfiguredDatabase {
     }
 
     async fn resolve(&self) -> Result<Database, Error> {
-        let (writer, writer_ignored) = resolved(&self.writer, &self.pool.writer()).await?;
+        let (writer, writer_ignored) = resolve_endpoint(&self.writer, &self.pool.writer()).await?;
         let (reader, reader_ignored) = match &self.reader {
             Some(location) => {
-                let (endpoint, ignored) = resolved(location, &self.pool.replica()).await?;
+                let (endpoint, ignored) = resolve_endpoint(location, &self.pool.replica()).await?;
                 (Some(endpoint), ignored)
             }
             None => (None, Vec::new()),
@@ -93,10 +93,10 @@ pub async fn interpret(
     url: &str,
     overlay: &Overlay,
 ) -> Result<(Endpoint, Vec<Ignored>), Error> {
-    resolved(&Location::from_url(source, url)?, overlay).await
+    resolve_endpoint(&Location::from_url(source, url)?, overlay).await
 }
 
-async fn resolved(
+async fn resolve_endpoint(
     location: &Location,
     overlay: &Overlay,
 ) -> Result<(Endpoint, Vec<Ignored>), Error> {

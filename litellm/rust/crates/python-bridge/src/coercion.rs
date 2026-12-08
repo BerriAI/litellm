@@ -129,7 +129,7 @@ impl<'py> Field<'py> {
         Self::new(self.group, self.name, value)
     }
 
-    pub(crate) fn expected(
+    pub(crate) fn mismatch_detail(
         &self,
         expected: &'static str,
     ) -> Result<ProjectionDetail, ProjectionError> {
@@ -142,7 +142,7 @@ impl<'py> Field<'py> {
     }
 
     pub(crate) fn invalid(&self, expected: &'static str) -> ProjectionError {
-        match self.expected(expected) {
+        match self.mismatch_detail(expected) {
             Ok(detail) => ProjectionError::InvalidConfiguration(detail),
             Err(error) => error,
         }
@@ -163,7 +163,7 @@ impl<'py> Field<'py> {
     pub(crate) fn schema_bool(&self) -> Result<bool, ProjectionError> {
         if !self.value.is_instance_of::<PyBool>() {
             return Err(ProjectionError::InternalSchemaFailure(
-                self.expected("a Boolean")?,
+                self.mismatch_detail("a Boolean")?,
             ));
         }
         Ok(self.exact_true())
@@ -179,7 +179,7 @@ impl<'py> Field<'py> {
     pub(crate) fn schema_string(&self) -> Result<String, ProjectionError> {
         if !self.value.is_instance_of::<PyString>() {
             return Err(ProjectionError::InternalSchemaFailure(
-                self.expected("a string")?,
+                self.mismatch_detail("a string")?,
             ));
         }
         self.strict_string()

@@ -20,11 +20,13 @@ pub(crate) struct Params {
     pub schema: Option<String>,
     pub sslmode: Option<String>,
     pub sslaccept: Option<String>,
+    pub libpq_sslmode: Option<String>,
     pub sslcert: Option<String>,
     pub sslrootcert: Option<String>,
     pub sslidentity: Option<String>,
     pub connection_limit: Option<String>,
     pub pool_timeout: Option<String>,
+    pub connect_timeout: Option<String>,
     pub socket_timeout: Option<String>,
     pub max_idle_connection_lifetime: Option<String>,
     pub pgbouncer: Option<String>,
@@ -50,7 +52,8 @@ impl Params {
     }
 
     pub(crate) fn ssl_mode(&self) -> SslModeText {
-        self.sslmode.as_deref().map_or(SslModeText::Prefer, |text| {
+        let text = self.libpq_sslmode.as_deref().or(self.sslmode.as_deref());
+        text.map_or(SslModeText::Prefer, |text| {
             text.parse().unwrap_or(SslModeText::Unknown)
         })
     }

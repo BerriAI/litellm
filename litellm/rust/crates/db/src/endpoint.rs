@@ -48,6 +48,7 @@ pub struct ClientIdentity {
 pub struct PoolLimits {
     pub max_connections: u32,
     pub acquire_timeout_seconds: Option<f64>,
+    pub connect_timeout_seconds: Option<f64>,
     pub idle_timeout_seconds: Option<f64>,
     pub socket_timeout_seconds: Option<f64>,
 }
@@ -79,8 +80,12 @@ impl Endpoint {
             .username(&self.username)
             .database(&self.database)
             .ssl_mode(self.ssl_mode.into())
-            .options(self.options.iter().map(|(name, value)| (name, value)))
+            .extra_float_digits(None)
             .statement_cache_capacity(self.statement_cache_capacity);
+        let options = match self.options.as_slice() {
+            [] => options,
+            settings => options.options(settings.iter().map(|(name, value)| (name, value))),
+        };
         let options = match &self.socket {
             Some(directory) => options.socket(directory),
             None => options,
@@ -127,6 +132,10 @@ impl Endpoint {
     pub fn socket_timeout(&self) -> Result<Option<Duration>, Error> {
         seconds(self.pool.socket_timeout_seconds)
     }
+
+    pub fn connect_timeout(&self) -> Result<Option<Duration>, Error> {
+        seconds(self.pool.connect_timeout_seconds)
+    }
 }
 
 fn seconds(value: Option<f64>) -> Result<Option<Duration>, Error> {
@@ -142,7 +151,8 @@ mod tests {
 
     use litellm_secret_value::SecretValue;
     use rstest::rstest;
-    use sqlx::postgres::PgSslMode;
+    use sqlx::{Connection, PgConnection, postgres::PgSslMode};
+    use tokio::{io::AsyncReadExt, net::TcpListener};
 
     use super::{Endpoint, PoolLimits, SslMode, WAIT_FOREVER};
     use crate::{Error, test_support::database_endpoint};
@@ -150,6 +160,7 @@ mod tests {
     const LIMITS: PoolLimits = PoolLimits {
         max_connections: 7,
         acquire_timeout_seconds: Some(2.5),
+        connect_timeout_seconds: Some(5.0),
         idle_timeout_seconds: Some(60.0),
         socket_timeout_seconds: None,
     };
@@ -184,6 +195,60 @@ mod tests {
         assert_eq!(options.get_application_name(), Some("litellm-native"));
         assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
         assert_eq!(options.get_options(), Some("-c statement_timeout=30000"));
+    }
+
+    // What PgBouncer before 1.20 tracks, which refuses any other startup parameter (`options` included)
+    // unless ignore_startup_parameters lists it: https://www.pgbouncer.org/config.html#ignore_startup_parameters
+    // and the 1.20.0 entry of https://www.pgbouncer.org/changelog.html (both read 2026-12-03)
+    const PGBOUNCER_STARTUP_PARAMETERS: [&str; 7] = [
+        "user",
+        "database",
+        "client_encoding",
+        "datestyle",
+        "timezone",
+        "standard_conforming_strings",
+        "application_name",
+    ];
+
+    async fn startup_parameter_names(endpoint: Endpoint) -> Result<Vec<String>, Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local = Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port: listener.local_addr()?.port(),
+            ssl_mode: SslMode::Disable,
+            ..endpoint
+        };
+        let client =
+            tokio::spawn(async move { PgConnection::connect_with(&local.connect_options()).await });
+        let (mut socket, _) = listener.accept().await?;
+        let length = usize::try_from(socket.read_u32().await?)?;
+        let mut packet = vec![0; length - 4];
+        socket.read_exact(&mut packet).await?;
+        client.abort();
+        Ok(packet[4..]
+            .split(|byte| *byte == 0)
+            .step_by(2)
+            .take_while(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).to_lowercase())
+            .collect())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn sends_only_startup_parameters_pgbouncer_accepts() -> Result<(), Box<dyn StdError>> {
+        let names = startup_parameter_names(Endpoint {
+            options: Vec::new(),
+            ..endpoint()
+        })
+        .await?;
+
+        let refused: Vec<&String> = names
+            .iter()
+            .filter(|name| !PGBOUNCER_STARTUP_PARAMETERS.contains(&name.as_str()))
+            .collect();
+        assert_eq!(refused, Vec::<&String>::new());
+        assert!(names.contains(&"application_name".to_owned()));
+        Ok(())
     }
 
     #[test]

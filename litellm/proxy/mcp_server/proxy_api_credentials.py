@@ -22,6 +22,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ProxyCredentialMintFailure,
     ReloadUserFailure,
 )
+from litellm.types.proxy.agent_identity import AgentStamp
 
 
 async def lookup_consent_teams(user_id: str) -> tuple[ConsentTeam, ...] | ReloadUserFailure:
@@ -48,7 +49,13 @@ async def _consent_teams(user: LiteLLM_UserTable | ReloadUserFailure) -> tuple[C
 
 
 async def mint_proxy_credential(
-    user_id: str, team_id: str | None, *, allowed_routes: Sequence[str] | None = None
+    user_id: str,
+    team_id: str | None,
+    *,
+    allowed_routes: Sequence[str] | None = None,
+    expires_in: int | None = None,
+    dpop_jkt: str | None = None,
+    agent: AgentStamp | None = None,
 ) -> MintedProxyCredential | ProxyCredentialMintFailure:
     """Mint the ``lite login`` credential for a consented grant. Membership is checked
     live against the database row, so a team the user left between consent and redemption (or between refreshes)
@@ -64,7 +71,9 @@ async def mint_proxy_credential(
     proxy already enforces for the user on every request, so a row with no role (JWT auth's
     upsert writes none) mints as an internal user instead of being refused. ``allowed_routes``
     narrows the credential to those route groups, the way a virtual key's ``allowed_routes`` does,
-    for a grant whose scope asked for less than the full credential."""
+    for a grant whose scope asked for less than the full credential. ``expires_in`` shortens the
+    credential's lifetime and ``dpop_jkt`` binds it to a client key every request must prove, for one
+    that will live on a server instead of the user's machine."""
     user: Final = await load_active_user_by_id(user_id, source="database")
     if isinstance(user, str):
         return user
@@ -78,21 +87,24 @@ async def mint_proxy_credential(
     selected: Final = selected_cli_sso_team_detail(details, team_id)
     if selected is None:
         return "not_a_member"
+    role: Final = effective_user_role(user.user_role).value
     key: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
-        user_info=LiteLLM_UserTable(
-            user_id=user.user_id, user_role=effective_user_role(user.user_role).value, models=user.models
-        ),
+        user_info=LiteLLM_UserTable(user_id=user.user_id, user_role=role, models=user.models),
         team_id=team_id,
         team_alias=selected.team_alias,
         team_models=selected.team_models,
         team_model_aliases=selected.team_model_aliases,
         allowed_routes=allowed_routes,
+        expires_in_seconds=expires_in,
+        dpop_jkt=dpop_jkt,
+        agent=agent,
     )
     return MintedProxyCredential(
         key=key,
-        expires_in=CLI_JWT_EXPIRATION_HOURS * 3600,
+        expires_in=expires_in or CLI_JWT_EXPIRATION_HOURS * 3600,
         user_id=user.user_id,
         team_id=team_id,
+        user_role=role,
     )
 
 
