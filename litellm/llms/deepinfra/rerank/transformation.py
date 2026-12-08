@@ -3,11 +3,12 @@ Translate between Cohere's `/rerank` format and Deepinfra's `/rerank` format.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final, Protocol
 
 import httpx
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -57,6 +58,19 @@ class _DeepinfraRerankResponseSource(Protocol):
 def _deepinfra_rerank_body(response: _DeepinfraRerankResponseSource) -> _DeepinfraRerankResponse:
     """Decode the body of a DeepInfra ``/rerank`` response."""
     return response.json()
+
+
+@dataclass(frozen=True, slots=True)
+class _InvalidTopN:
+    pass
+
+
+def _parse_top_n(top_n: object) -> int | None | _InvalidTopN:
+    if top_n is None:
+        return None
+    if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
+        return _InvalidTopN()
+    return top_n
 
 
 class DeepinfraRerankConfig(BaseRerankConfig):
@@ -170,11 +184,14 @@ class DeepinfraRerankConfig(BaseRerankConfig):
     ) -> dict[str, object]:
         if optional_rerank_params is None:
             return {}
-        top_n: Final = optional_rerank_params.get("top_n")
-        if top_n is not None:
-            if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
-                raise BaseLLMException(status_code=400, message=f"top_n must be a positive integer, got: {top_n!r}")
-            self._client_side_top_n = top_n
+        top_n: Final = _parse_top_n(optional_rerank_params.get("top_n"))
+        match top_n:
+            case _InvalidTopN():
+                raise BaseLLMException(status_code=400, message="top_n must be a positive integer")
+            case int() | None:
+                self._client_side_top_n = top_n
+            case _:
+                assert_never(top_n)
         return {k: v for k, v in optional_rerank_params.items() if k != "top_n"}
 
     def transform_rerank_response(
