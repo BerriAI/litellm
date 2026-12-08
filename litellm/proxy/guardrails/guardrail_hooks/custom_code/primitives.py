@@ -9,6 +9,7 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final, Literal
 from urllib.parse import urlparse
 
@@ -111,46 +112,66 @@ def modify(
 # Regex Primitives
 # =============================================================================
 
+_REGEX_FLAG_LETTERS: Final = MappingProxyType(
+    {
+        "a": re.ASCII,
+        "i": re.IGNORECASE,
+        "m": re.MULTILINE,
+        "s": re.DOTALL,
+        "x": re.VERBOSE,
+    }
+)
 
-def regex_match(text: str, pattern: str, flags: int = 0) -> bool:
+
+def _regex_flags(flags: int | str) -> int:
+    if isinstance(flags, int):
+        return flags
+    letters: Final = frozenset(flags.lower())
+    unknown: Final = letters - _REGEX_FLAG_LETTERS.keys()
+    if unknown:
+        raise re.error(f"unknown regex flags {''.join(sorted(unknown))!r}, expected letters from 'aimsx'")
+    return sum(_REGEX_FLAG_LETTERS[letter] for letter in letters)
+
+
+def regex_match(text: str, pattern: str, flags: int | str = 0) -> bool:
     """
     Check if a regex pattern matches anywhere in the text.
 
     Args:
         text: The text to search in
         pattern: The regex pattern to match
-        flags: Optional regex flags (default: 0)
+        flags: Optional regex flags, as an int or letters from "aimsx" such as "i" (default: 0)
 
     Returns:
         True if pattern matches, False otherwise
     """
     try:
-        return bool(re.search(pattern, text, flags))
+        return bool(re.search(pattern, text, _regex_flags(flags)))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_match error: %s", e)
         return False
 
 
-def regex_match_all(text: str, pattern: str, flags: int = 0) -> bool:
+def regex_match_all(text: str, pattern: str, flags: int | str = 0) -> bool:
     """
     Check if a regex pattern matches the entire text.
 
     Args:
         text: The text to match
         pattern: The regex pattern
-        flags: Optional regex flags
+        flags: Optional regex flags, as an int or letters from "aimsx" such as "i"
 
     Returns:
         True if pattern matches entire text, False otherwise
     """
     try:
-        return bool(re.fullmatch(pattern, text, flags))
+        return bool(re.fullmatch(pattern, text, _regex_flags(flags)))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_match_all error: %s", e)
         return False
 
 
-def regex_replace(text: str, pattern: str, replacement: str, flags: int = 0) -> str:
+def regex_replace(text: str, pattern: str, replacement: str, flags: int | str = 0) -> str:
     """
     Replace all occurrences of a pattern in text.
 
@@ -158,32 +179,32 @@ def regex_replace(text: str, pattern: str, replacement: str, flags: int = 0) -> 
         text: The text to modify
         pattern: The regex pattern to find
         replacement: The replacement string
-        flags: Optional regex flags
+        flags: Optional regex flags, as an int or letters from "aimsx" such as "i"
 
     Returns:
         The text with replacements applied
     """
     try:
-        return re.sub(pattern, replacement, text, flags=flags)
+        return re.sub(pattern, replacement, text, flags=_regex_flags(flags))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_replace error: %s", e)
         return text
 
 
-def regex_find_all(text: str, pattern: str, flags: int = 0) -> list[str]:
+def regex_find_all(text: str, pattern: str, flags: int | str = 0) -> list[str]:
     """
     Find all occurrences of a pattern in text.
 
     Args:
         text: The text to search
         pattern: The regex pattern to find
-        flags: Optional regex flags
+        flags: Optional regex flags, as an int or letters from "aimsx" such as "i"
 
     Returns:
         List of all matches
     """
     try:
-        return re.findall(pattern, text, flags)
+        return re.findall(pattern, text, _regex_flags(flags))
     except re.error as e:
         verbose_proxy_logger.warning("Starlark regex_find_all error: %s", e)
         return []
