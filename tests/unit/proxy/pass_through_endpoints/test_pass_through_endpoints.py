@@ -8107,11 +8107,24 @@ async def test_configured_websocket_rejects_session_ids_over_the_byte_limit(head
 
 
 @pytest.mark.asyncio
-async def test_configured_websocket_closes_at_its_deadline_and_releases_its_slot() -> None:
+async def test_configured_websocket_closes_before_setup_and_releases_admission(
+    monkeypatch: pytest.MonkeyPatch, native_budgets_on: None
+) -> None:
     from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+    from litellm.proxy import proxy_server
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
 
     upstream: Final = RecordingUpstreamWebSocket()
     socket: Final = _client_websocket(_pending_receive)
+    auth: Final = UserAPIKeyAuth(api_key="deadline-test-key")
+    counter: Final = "spend:key:deadline-test-key"
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    monkeypatch.setattr(proxy_server, "spend_counter_store", store)
+    auth.budget_reservation = await native_reservation(
+        store, auth, [{"counter_key": counter, "entity_type": "Key", "entity_id": "deadline-test-key"}], 0.5
+    )
+    assert store.get_local(counter) == pytest.approx(0.5)
 
     async def configure() -> SonioxPassthroughSession:
         return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001, deadline=0.0)
@@ -8122,15 +8135,17 @@ async def test_configured_websocket_closes_at_its_deadline_and_releases_its_slot
                 websocket=socket,
                 target="wss://example.invalid/transcribe-websocket",
                 custom_headers={},
-                user_api_key_dict=UserAPIKeyAuth(),
+                user_api_key_dict=auth,
                 endpoint="/soniox",
                 accept_websocket=False,
                 prepare_session=configure,
             )
 
+    upstream.send.assert_not_awaited()
     upstream.close.assert_awaited_once()
     socket.close.assert_awaited_once_with(code=1000, reason="Maximum session duration reached")
     proxy_logging.arelease_responses_websocket_slot.assert_awaited_once()
+    assert store.get_local(counter) == pytest.approx(0.0)
 
 
 @pytest.mark.asyncio

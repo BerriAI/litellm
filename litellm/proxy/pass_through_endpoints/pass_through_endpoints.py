@@ -202,6 +202,7 @@ from litellm.proxy.route_priority import (
     configured_pass_through_routes_first,
     shadowed_by_builtin_claim,
 )
+from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.proxy.utils import normalize_route_for_root_path
 from litellm.repositories.team_repository import TeamRepository
@@ -4000,6 +4001,7 @@ async def websocket_passthrough_request(
             deadline: Final = None if configured_session is None else configured_session.deadline
             if configured_session is not None:
                 if deadline is not None and deadline <= asyncio.get_running_loop().time():
+                    await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
                     await upstream_ws.close()
                     await websocket.close(code=1000, reason="Maximum session duration reached")
                     return
