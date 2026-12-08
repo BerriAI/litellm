@@ -4501,7 +4501,7 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        reads_on: Final = read_stream_on_after_disconnect and not cancel_on_disconnect
+        reads_on: Final = read_stream_on_after_disconnect and cancel_setting is not True
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 
