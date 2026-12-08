@@ -1,10 +1,12 @@
 import json
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
 @pytest.mark.asyncio
@@ -107,9 +109,7 @@ async def test_aws_polly_tts_with_native_voice():
     mock_httpx_response.status_code = 200
     mock_httpx_response.headers = {"content-type": "audio/mpeg"}
 
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post"
-    ) as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.return_value = mock_httpx_response
 
         response = await litellm.aspeech(
@@ -169,30 +169,27 @@ async def test_aws_polly_tts_sends_engine_from_model(engine: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_provider_credentials")
 async def test_aws_polly_tts_requests_ogg_opus_for_opus_response_format() -> None:
-    mock_httpx_response = MagicMock(spec=httpx.Response)
-    mock_httpx_response.content = b"fake_audio_data"
-    mock_httpx_response.status_code = 200
-    mock_httpx_response.headers = {"content-type": "audio/ogg"}
+    def polly_echoes_the_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=request.content, headers={"content-type": "audio/ogg"})
 
-    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
-        mock_post.return_value = mock_httpx_response
+    polly: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(polly_echoes_the_request)))
 
-        await litellm.aspeech(
-            model="aws_polly/neural",
-            voice="Joanna",
-            input="Hello",
-            response_format="opus",
-            aws_region_name="us-east-1",
-        )
+    response: Final = await litellm.aspeech(
+        model="aws_polly/neural",
+        voice="Joanna",
+        input="Hello",
+        response_format="opus",
+        aws_region_name="us-east-1",
+        client=polly,
+    )
 
-        request_body = json.loads(mock_post.call_args.kwargs["data"])
-        assert request_body == {
-            "Engine": "neural",
-            "OutputFormat": "ogg_opus",
-            "Text": "Hello",
-            "VoiceId": "Joanna",
-            "TextType": "text",
-        }
+    assert json.loads(response.content) == {
+        "Engine": "neural",
+        "OutputFormat": "ogg_opus",
+        "Text": "Hello",
+        "VoiceId": "Joanna",
+        "TextType": "text",
+    }
 
 
 @pytest.mark.asyncio
@@ -213,9 +210,7 @@ async def test_aws_polly_tts_with_openai_voice_mapping():
     mock_httpx_response.status_code = 200
     mock_httpx_response.headers = {"content-type": "audio/mpeg"}
 
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post"
-    ) as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.return_value = mock_httpx_response
 
         response = await litellm.aspeech(
@@ -259,9 +254,7 @@ async def test_aws_polly_tts_with_ssml():
 
     ssml_input = '<speak>Hello, <break time="500ms"/> this is SSML.</speak>'
 
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post"
-    ) as mock_post:
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
         mock_post.return_value = mock_httpx_response
 
         response = await litellm.aspeech(

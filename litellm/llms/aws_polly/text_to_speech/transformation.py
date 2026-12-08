@@ -22,6 +22,7 @@ from litellm.llms.bedrock.web_identity_session_policy import POLLY_SESSION_POLIC
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.types.llms.openai import HttpxBinaryResponseContent
 else:
@@ -87,6 +88,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
         api_base: str | None,
         api_key: str | None,
         stream: bool = False,
+        client: "HTTPHandler | AsyncHTTPHandler | None" = None,
         **kwargs: object,
     ) -> Union[
         "HttpxBinaryResponseContent",
@@ -131,7 +133,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
             logging_obj=logging_obj,
             timeout=timeout,
             extra_headers=extra_headers,
-            client=None,
+            client=client,
             _is_async=aspeech,
             stream=stream,
         )
