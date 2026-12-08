@@ -1624,10 +1624,13 @@ def bedrock_request_needs_converse(
     ):
         return False
     declared: Final = (model_info or {}).get("supports_bedrock_runtime_chat_completions_tools_with_reasoning")
-    if isinstance(declared, bool):
+    if declared is False:
+        return True
+    catalog_serves: Final = bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
+    if declared is True and not catalog_serves:
         extra_body: Final = as_str_mapping(request_params.get("extra_body"))
-        return not declared or (extra_body is not None and _bedrock_body_needs_converse(model, extra_body))
-    return not bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
+        return extra_body is not None and _bedrock_body_needs_converse(model, extra_body)
+    return not catalog_serves
 
 
 def _chat_completions_unless_converse_needed(

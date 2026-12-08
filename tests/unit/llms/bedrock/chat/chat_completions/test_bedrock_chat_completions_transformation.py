@@ -2033,13 +2033,31 @@ def test_tools_with_reasoning_opt_in_preserves_other_converse_requirements(
     assert bedrock_route_for_request(model, params, None, model_info) == "converse"
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"extra_body": {"performanceConfig": {"latency": "optimized"}}}, {"extra_body": {"top_k": 5}}],
+)
+@pytest.mark.parametrize("catalog_flag", [False, True])
+def test_deployment_flag_matching_the_catalog_routes_like_no_flag(
+    local_cost_map: None, monkeypatch: pytest.MonkeyPatch, catalog_flag: bool, extra: dict[str, object]
+) -> None:
+    flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
+    model_id: Final = "us.moonshotai.kimi-k3.1"
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: catalog_flag})
+    model: Final = f"chat_completions/{model_id}"
+    params: Final = {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "high", **extra}
+    assert bedrock_route_for_request(model, params, None, {flag: catalog_flag}) == bedrock_route_for_request(
+        model, params, None, {}
+    )
+
+
 @pytest.mark.parametrize("tool_field", ["tools", "functions"])
 def test_deployment_reasoning_ignores_dropped_nested_fields_on_wire(
     local_cost_map: None, fake_aws_env: None, monkeypatch: pytest.MonkeyPatch, tool_field: str
 ) -> None:
     flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
     model_id: Final = "us.moonshotai.kimi-k3.1"
-    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: True})
+    monkeypatch.setitem(litellm.model_cost, model_id, {**litellm.model_cost[model_id], flag: False})
     requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
     tool_params: Final = {tool_field: [GET_WEATHER_TOOL if tool_field == "tools" else GET_WEATHER_TOOL["function"]]}
     litellm.completion(
