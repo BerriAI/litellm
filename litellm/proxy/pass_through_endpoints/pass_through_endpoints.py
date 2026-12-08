@@ -877,6 +877,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             _metadata[CUSTOMER_USAGE_METADATA_KEY] = customer_usage.attribution.model_dump_json()
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
+        if request.method == "WEBSOCKET" and user_api_key_dict.request_route == "/soniox":
             _metadata["agent_id"] = user_api_key_dict.agent_id
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this

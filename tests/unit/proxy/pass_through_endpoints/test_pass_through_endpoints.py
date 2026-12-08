@@ -11910,7 +11910,7 @@ async def test_pass_through_request_leaves_cost_router_logger_working():
 
 
 @pytest.mark.parametrize("session_id", (None, "trace"))
-def test_passthrough_logging_metadata_omits_budget_counters_and_auth(session_id: str | None) -> None:
+def test_soniox_logging_keeps_agent_attribution_and_omits_budget_counters(session_id: str | None) -> None:
     from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, scope_accounting_counters
 
     scope: Final = ScopeCounter(
@@ -11921,9 +11921,11 @@ def test_passthrough_logging_metadata_omits_budget_counters_and_auth(session_id:
         window_start=datetime.fromisoformat("2026-01-01T00:00:00+00:00"),
         reset_at=datetime.fromisoformat("2026-01-02T00:00:00+00:00"),
     )
-    auth: Final = UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,), request_route="/soniox")
+    auth: Final = UserAPIKeyAuth(
+        api_key="hashed-key", agent_id="agent-fixture", budget_scope_counters=(scope,), request_route="/soniox"
+    )
     request: Final = MagicMock(spec=Request)
-    request.method = "GET"
+    request.method = "WEBSOCKET"
     request.url = httpx.URL("http://localhost/soniox")
     request.headers = Headers({})
     request.scope = {}
@@ -11943,6 +11945,7 @@ def test_passthrough_logging_metadata_omits_budget_counters_and_auth(session_id:
     assert "user_api_key_scope_counters" not in metadata
     assert scope_accounting_counters(kwargs) == ()
     assert metadata.get("session_id") == session_id
+    assert metadata.get("agent_id") == "agent-fixture"
 
 
 @pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
