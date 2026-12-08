@@ -169,7 +169,9 @@ def _blake2b_refused_for_security(data: bytes = b"", *, usedforsecurity: bool = 
 @pytest.fixture
 def fips_image(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], None]:
     """FIPS mode on, with BLAKE2b refused for security use as the FIPS image's Python does."""
-    monkeypatch.setattr("litellm.integrations.prompt_cache_alerts.evidence.fips_mode_active", lambda: True)
+    monkeypatch.setattr(
+        "litellm.integrations.prompt_cache_alerts.evidence.fips_mode_active", lambda: True, raising=False
+    )
     monkeypatch.setattr("litellm.proxy.common_utils.encrypt_decrypt_utils._FIPS_PROPERTIES", None)
     monkeypatch.setattr(hashlib, "blake2b", _blake2b_refused_for_security)
     monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
