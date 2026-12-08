@@ -113,6 +113,9 @@ fn claimed_ids<R: Rows>(
     claims: &Claims,
     settings: &JwtSettings,
 ) -> (Option<String>, Option<String>) {
+    if caller.agent.is_some() {
+        return (None, info.user_id.clone());
+    }
     let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
     match (caller.rbac_role, object_id) {
         (Some(RbacRole::Team), Some(object_id)) => (Some(object_id), info.user_id.clone()),
@@ -1187,6 +1190,62 @@ mod tests {
                 "resolve_user u1 team=t5",
                 "record_agent agent a1",
             ]
+        );
+    }
+
+    #[rstest]
+    #[case::delegated_user_role(
+        AgentMode::Delegated,
+        JwtAuthSettings {
+            enforce_rbac: true,
+            user_id_jwt_field: Some("sub".into()),
+            object_id_jwt_field: Some("oid".into()),
+            ..config()
+        },
+        json!({"iss": "https://idp", "sub": "human-1", "oid": "other-oid"}),
+        Ok(Some("u1")),
+    )]
+    #[case::delegated_missing_role_is_denied(
+        AgentMode::Delegated,
+        JwtAuthSettings {
+            enforce_rbac: true,
+            user_id_jwt_field: None,
+            ..config()
+        },
+        json!({"iss": "https://idp", "sub": "human-1"}),
+        Err(crate::RbacDenial::UnmatchedRole.into()),
+    )]
+    #[case::delegated_malformed_scope_is_denied(
+        AgentMode::Delegated,
+        JwtAuthSettings { enforce_rbac: true, ..config() },
+        json!({"iss": "https://idp", "sub": "human-1", "scope": 123}),
+        Err(crate::ClaimDenial::UnmappedScopeType { kind: "number" }.into()),
+    )]
+    #[case::autonomous_skips_human_rbac(
+        AgentMode::Autonomous,
+        JwtAuthSettings { enforce_rbac: true, ..config() },
+        json!({"iss": "https://idp", "sub": "app-1"}),
+        Ok(None),
+    )]
+    #[tokio::test]
+    async fn managed_agent_rbac_enforcement_follows_agent_mode(
+        #[case] mode: AgentMode,
+        #[case] jwt_config: JwtAuthSettings,
+        #[case] claims: Value,
+        #[case] expected: Result<Option<&str>, Error>,
+    ) {
+        let host = ScriptedHost {
+            managed: Some(agent(mode)),
+            delegated_team: Some("t5"),
+            teams: HashMap::from([("t5", team("t5"))]),
+            users: HashMap::from([("u1", user("u1", "internal_user", &[]))]),
+            ..host(claims)
+        };
+        let outcome =
+            authorize_with(&host, request(CHAT), &settings(jwt_config), PROVISIONED).await;
+        assert_eq!(
+            outcome.map(|identity| identity.user_id),
+            expected.map(|id| id.map(str::to_owned)),
         );
     }
 
