@@ -496,12 +496,37 @@ def test_set_model_list_rebuilds_an_edited_adaptive_router(make_core: MakeCore) 
     assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
 
 
+def test_set_model_list_rebuilds_an_adaptive_router_whose_candidate_model_was_repriced(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    marker_and_x: Final = _adaptive_list()[:2]
+
+    core.set_model_list([*marker_and_x, deployment("y", "y", model_info={"input_cost_per_token": 0.75})])  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy.model_to_cost == {"x": 0.5, "y": 0.75}
+
+
 def test_set_model_list_keeps_an_unchanged_adaptive_router_and_what_it_learned(make_core: MakeCore) -> None:
     core: Final = make_core(model_list=_adaptive_list())
     learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
 
     core.set_model_list(_adaptive_list())  # pyright: ignore[reportAttributeAccessIssue]
 
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+
+
+def test_a_failed_set_model_list_rename_keeps_the_adaptive_router_and_what_it_learned(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+    out_of_range_quality_tier: Final = [
+        adaptive_marker("renamed", "ar1", ["x", "y"]),
+        deployment("x", "x", model_info={"adaptive_router_preferences": {"quality_tier": 9}}),
+        deployment("y", "y"),
+    ]
+
+    with pytest.raises(ValueError, match="quality_tier"):
+        core.set_model_list(out_of_range_quality_tier)  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert registered_tags(core, "adaptive") == {"ar": [()]}
     assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
 
 
