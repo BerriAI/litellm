@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from itertools import accumulate
 from types import MappingProxyType
@@ -289,6 +289,16 @@ def split_responses_ws_logging_object_by_service_tier(
         )
         for tier, group in partition.items()
     )
+
+
+def responses_ws_cost_by_service_tier(
+    completion_response: LiteLLMRealtimeStreamLoggingObject,
+    price_tier_part: Callable[[LiteLLMRealtimeStreamLoggingObject], float],
+) -> float | None:
+    tier_parts: Final = split_responses_ws_logging_object_by_service_tier(completion_response)
+    if tier_parts is None:
+        return None
+    return sum(price_tier_part(part) for part in tier_parts)
 
 
 class _LiveResponsePayload(BaseModel):

@@ -1110,6 +1110,60 @@ export interface paths {
         patch: operations["anthropic_proxy_route_anthropic__endpoint__patch"];
         trace?: never;
     };
+    "/antigravity/code-assist/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Status */
+        get: operations["status_antigravity_code_assist_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/antigravity/code-assist/v1internal/operations/{operation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Code Assist Operation */
+        get: operations["code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/antigravity/code-assist/v1internal:{method}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Code Assist Method
+         * @description Forward a Google Code Assist method using the caller's Google subscription.
+         */
+        post: operations["code_assist_method_antigravity_code_assist_v1internal__method__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/event_logging/batch": {
         parameters: {
             query?: never;
@@ -11779,6 +11833,7 @@ export interface paths {
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
          *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
          *
          *
          *
@@ -32587,6 +32642,8 @@ export interface components {
          * @description Represents an OpenAI Responses API reasoning item for round-tripping in conversation history.
          */
         ChatCompletionReasoningItem: {
+            /** Content */
+            content?: components["schemas"]["ChatCompletionReasoningTextBlock"][];
             /** Encrypted Content */
             encrypted_content?: string | null;
             /** Id */
@@ -32610,6 +32667,18 @@ export interface components {
              * @constant
              */
             type: "summary_text";
+        } & {
+            [key: string]: unknown;
+        };
+        /** ChatCompletionReasoningTextBlock */
+        ChatCompletionReasoningTextBlock: {
+            /** Text */
+            text?: string;
+            /**
+             * Type
+             * @constant
+             */
+            type: "reasoning_text";
         } & {
             [key: string]: unknown;
         };
@@ -59698,6 +59767,95 @@ export interface operations {
             };
         };
     };
+    status_antigravity_code_assist_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                operation: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    code_assist_method_antigravity_code_assist_v1internal__method__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                method: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     event_logging_batch_api_event_logging_batch_post: {
         parameters: {
             query?: never;
@@ -76035,6 +76193,7 @@ export interface operations {
         parameters: {
             query?: {
                 model_group?: string | null;
+                team_id?: string | null;
             };
             header?: never;
             path?: never;

@@ -412,6 +412,29 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
     assert "document text" not in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_model"),
+    [
+        ("accounts/acme/deployments/abc123", "accounts/acme/deployments/abc123"),
+        ("fireworks_ai/accounts/acme/deployments/abc123", "accounts/acme/deployments/abc123"),
+        ("accounts/fireworks/models/qwen3-reranker-8b", "accounts/fireworks/models/qwen3-reranker-8b"),
+        ("fireworks/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
+        ("qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
+        ("fireworks_ai/fireworks_ai/fireworks_ai/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
+        ("fireworks_ai/fireworks_ai/accounts/acme/deployments/abc123", "accounts/acme/deployments/abc123"),
+        ("fireworks_ai/fireworks/fireworks_ai/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
+    ],
+)
+def test_transform_rerank_request_sends_full_resource_paths_unchanged(model: str, sent_model: str):
+    request_body: Final = FireworksAIRerankConfig().transform_rerank_request(
+        model=model,
+        optional_rerank_params={"query": "capital of France", "documents": ["Berlin", "Paris"]},
+        headers={},
+    )
+
+    assert request_body == {"model": sent_model, "query": "capital of France", "documents": ["Berlin", "Paris"]}
+
+
 def _fireworks_request_body(instruction: str | None) -> dict[str, object]:
     config: Final = FireworksAIRerankConfig()
     model: Final = "fireworks/qwen3-reranker-8b"
