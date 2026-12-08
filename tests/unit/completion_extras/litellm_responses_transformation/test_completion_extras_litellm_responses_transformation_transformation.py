@@ -7647,6 +7647,7 @@ def test_bedrock_system_prompt_follows_native_responses_capability(
         "global",
         "client-breakpoint",
         "top-level",
+        "envelope",
         "marked-system",
         "marked-tool",
         "one-shot-subagent",
@@ -7685,6 +7686,7 @@ async def test_bedrock_system_cache_policy_through_the_public_api(
         "proxy_server_request": {"headers": {"user-agent": "claude-cli/2.1.263 (external, cli)"}},
         **({} if case == "default" else {"enable_prompt_caching": case != "global"}),
         **({"cache_control": {"type": "ephemeral"}} if case == "top-level" else {}),
+        **({"extra_body": {"cache_control": {"type": "ephemeral"}}} if case == "envelope" else {}),
         **({"tools": [{**tool, "cache_control": {"type": "ephemeral"}}]} if case == "marked-tool" else {}),
     }
     history: Final = [{"role": "user", "content": user}]

@@ -1558,11 +1558,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 message=_PREVIOUS_RESPONSE_ID_UNSUPPORTED, model=model, llm_provider=_served_provider(litellm_params)
             )
         preserve_system_instructions: Final = any(params.get("truncation") == "auto" for params in sent_params)
-        optional_params = self._extract_extra_body_params(optional_params)
         provider: Final = _served_provider(litellm_params)
-        base_model: Final = litellm_params.get("base_model")
-        model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
         supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
             provider == LlmProviders.BEDROCK.value
             and AnthropicCacheControlHook.default_caching_enabled(litellm_params.get("enable_prompt_caching"))
@@ -1576,6 +1572,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 bridged_chat=True,
             )
         )
+        optional_params = self._extract_extra_body_params(optional_params)
+        base_model: Final = litellm_params.get("base_model")
+        model_info: Final = routed_model_info(litellm_params.get("model_info"))
+        named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
