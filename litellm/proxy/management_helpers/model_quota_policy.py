@@ -472,11 +472,15 @@ def limits_added_by_team_write(
     model: str,
     write: TeamRouteWrite | None = None,
 ) -> frozenset[QuotaLimit]:
+    """The limits the projects listing ``model`` must hold for the write: what the route requires beyond what it
+    requires now, or all of it where proxy-wide deployments with a ``wildcard_order`` share the route."""
     after: Final = team_route_after_write(llm_router, team_id, public_name, replaced_id, written_params, model, write)
     if after is None:
         return frozenset()
-    now: Final = router_model_routes(llm_router, team_id)(model)
-    return required_limits(policy, model, after) - required_limits(policy, model, now)
+    required: Final = required_limits(policy, model, after)
+    if after.team_deployments and after.providers:
+        return required
+    return required - required_limits(policy, model, router_model_routes(llm_router, team_id)(model))
 
 
 def exempts_any_route(policy: ModelQuotaPolicy) -> bool:
