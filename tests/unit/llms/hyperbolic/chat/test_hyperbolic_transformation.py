@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 
+import httpx
 import pytest
 
 import litellm
@@ -180,66 +181,48 @@ _SCALAR_DEFAULTS = {
 }
 
 
-def test_get_llm_provider_hyperbolic_non_default_port_requires_explicit_api_key(monkeypatch):
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        *(
+            (model, api_base)
+            for model in ("deepseek-v3", "hyperbolic/deepseek-v3")
+            for api_base in (
+                "https://api.hyperbolic.ai:8443/inference/v1",
+                "https://api.hyperbolic.ai/inference/v1/../../v2/ssh-keys",
+                "https://api.hyperbolic.ai/inference/v1?x=1",
+                "https://api.hyperbolic.ai/inference/v1#x",
+                "https://api.hyperbolic.ai/inference/v1?",
+                "https://user@api.hyperbolic.ai/inference/v1",
+                "https://api.hyperbolic.ai/inference/v1/%2e%2e/x",
+                "https://api.hyperbolic.xyz/v1/extra",
+            )
+        ),
+        ("hyperbolic/deepseek-v3", "https://api.hyperbolic.ai./inference/v1"),
+        ("hyperbolic/deepseek-v3", "https://api%2ehyperbolic.ai/inference/v1"),
+        ("hyperbolic/deepseek-v3", "http://localhost:8080/v1"),
+    ],
+)
+def test_get_llm_provider_hyperbolic_withholds_stored_key_from_non_default_api_base(monkeypatch, model, api_base):
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
-    api_base = "https://api.hyperbolic.ai:8443/inference/v1"
-    with pytest.raises(litellm.exceptions.BadRequestError, match="requires an explicit api_key"):
-        get_llm_provider(model="deepseek-v3", api_base=api_base)
-    _, provider, api_key, _ = get_llm_provider(model="deepseek-v3", api_base=api_base, api_key="caller-key")
-    assert (provider, api_key) == ("hyperbolic", "caller-key")
+    _, provider, api_key, resolved = get_llm_provider(model=model, api_base=api_base)
+    assert (provider, api_key, resolved) == ("hyperbolic", None, api_base)
+    _, provider, api_key, resolved = get_llm_provider(model=model, api_base=api_base, api_key="caller-key")
+    assert (provider, api_key, resolved) == ("hyperbolic", "caller-key", api_base)
 
 
-@pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])
 @pytest.mark.parametrize(
     "api_base",
     [
-        "https://api.hyperbolic.ai/inference/v1/../../v2/ssh-keys",
-        "https://api.hyperbolic.ai/inference/v1?x=1",
-        "https://api.hyperbolic.ai/inference/v1#x",
-        "https://api.hyperbolic.ai/inference/v1?",
-        "https://user@api.hyperbolic.ai/inference/v1",
-        "https://api.hyperbolic.ai/inference/v1/%2e%2e/x",
-        "https://api.hyperbolic.xyz/v1/extra",
+        "http://api.hyperbolic.ai/inference/v1",
+        "http://api.hyperbolic.ai./inference/v1",
+        "http://api%2ehyperbolic.ai/inference/v1",
     ],
 )
-def test_get_llm_provider_hyperbolic_non_canonical_api_base_requires_explicit_api_key(monkeypatch, model, api_base):
-    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
-    with pytest.raises(litellm.exceptions.BadRequestError, match="requires an explicit api_key"):
-        get_llm_provider(model=model, api_base=api_base)
-    _, provider, api_key, _ = get_llm_provider(model=model, api_base=api_base, api_key="caller-key")
-    assert (provider, api_key) == ("hyperbolic", "caller-key")
-
-
-def test_get_llm_provider_rejects_plaintext_hyperbolic_api_base_with_provider_prefix(monkeypatch):
+def test_get_llm_provider_rejects_plaintext_hyperbolic_api_base_with_provider_prefix(monkeypatch, api_base):
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
     with pytest.raises(litellm.exceptions.BadRequestError, match="Hyperbolic api_base must use https"):
-        get_llm_provider(model="hyperbolic/deepseek-v3", api_base="http://api.hyperbolic.ai/inference/v1")
-
-
-@pytest.mark.parametrize(
-    ("api_base", "error"),
-    [
-        ("https://api.hyperbolic.ai./inference/v1", "requires an explicit api_key"),
-        ("https://api%2ehyperbolic.ai/inference/v1", "requires an explicit api_key"),
-        ("http://api.hyperbolic.ai./inference/v1", "Hyperbolic api_base must use https"),
-        ("http://api%2ehyperbolic.ai/inference/v1", "Hyperbolic api_base must use https"),
-    ],
-)
-def test_get_llm_provider_hyperbolic_host_alias_gets_no_stored_key(monkeypatch, api_base, error):
-    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
-    with pytest.raises(litellm.exceptions.BadRequestError, match=error):
-        get_llm_provider(model="hyperbolic/deepseek-v3", api_base=api_base)
-
-
-def test_get_llm_provider_hyperbolic_other_host_requires_explicit_api_key(monkeypatch):
-    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
-    api_base = "http://localhost:8080/v1"
-    with pytest.raises(litellm.exceptions.BadRequestError, match="requires an explicit api_key"):
-        get_llm_provider(model="hyperbolic/deepseek-v3", api_base=api_base)
-    _, provider, api_key, resolved = get_llm_provider(
-        model="hyperbolic/deepseek-v3", api_base=api_base, api_key="caller-key"
-    )
-    assert (provider, api_key, resolved) == ("hyperbolic", "caller-key", api_base)
+        get_llm_provider(model="hyperbolic/deepseek-v3", api_base=api_base, api_key="caller-key")
 
 
 def test_get_llm_provider_hyperbolic_env_api_base_uses_stored_key(monkeypatch):
@@ -250,12 +233,48 @@ def test_get_llm_provider_hyperbolic_env_api_base_uses_stored_key(monkeypatch):
     assert (provider, api_key, resolved) == ("hyperbolic", "hyperbolic-env-key", api_base)
 
 
-def test_hyperbolic_completion_without_key_does_not_fall_back_to_openai_key(monkeypatch):
+def _capture_outbound_requests(monkeypatch) -> list[tuple[str, str | None]]:
+    sent: list[tuple[str, str | None]] = []
+
+    def send(self, request, **kwargs):
+        sent.append((str(request.url), request.headers.get("authorization")))
+        return httpx.Response(404, json={"error": "not found"}, request=request)
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    return sent
+
+
+@pytest.mark.parametrize(
+    ("stored_key", "api_base"),
+    [(None, None), ("hyperbolic-env-key", "http://localhost:8080/v1")],
+)
+def test_hyperbolic_completion_without_usable_key_sends_nothing(monkeypatch, stored_key, api_base):
+    monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
+    if stored_key:
+        monkeypatch.setenv("HYPERBOLIC_API_KEY", stored_key)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    monkeypatch.setattr(litellm, "api_key", None)
+    sent = _capture_outbound_requests(monkeypatch)
+    with pytest.raises(litellm.exceptions.AuthenticationError, match="pass api_key"):
+        litellm.completion(
+            model="hyperbolic/deepseek-v3", messages=[{"role": "user", "content": "hi"}], api_base=api_base
+        )
+    assert sent == []
+
+
+def test_hyperbolic_completion_with_authorization_header_sends_only_that_header(monkeypatch):
     monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
     monkeypatch.setattr(litellm, "api_key", None)
-    with pytest.raises(litellm.exceptions.AuthenticationError, match="Set HYPERBOLIC_API_KEY or pass api_key"):
-        litellm.completion(model="hyperbolic/deepseek-v3", messages=[{"role": "user", "content": "hi"}])
+    sent = _capture_outbound_requests(monkeypatch)
+    with pytest.raises(litellm.exceptions.NotFoundError):
+        litellm.completion(
+            model="hyperbolic/deepseek-v3",
+            messages=[{"role": "user", "content": "hi"}],
+            headers={"Authorization": "Bearer caller-token"},
+            num_retries=0,
+        )
+    assert sent == [("https://api.hyperbolic.ai/inference/v1/chat/completions", "Bearer caller-token")]
 
 
 @pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])

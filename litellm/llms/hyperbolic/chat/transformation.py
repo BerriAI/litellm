@@ -34,16 +34,13 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
         if inference_path is not None and parsed.scheme.lower() != "https":
             raise ValueError("Hyperbolic api_base must use https")
         # the stored key only goes to the exact inference base or the operator's HYPERBOLIC_API_BASE, so a caller-chosen host, port or path cannot redirect it
-        is_inference_base: Final = (
-            inference_path is not None
-            and parsed.hostname in _HYPERBOLIC_INFERENCE_PATHS
+        uses_stored_key: Final = api_base == env_api_base or (
+            parsed.hostname in _HYPERBOLIC_INFERENCE_PATHS
             and parsed.port in (None, 443)
             and parsed.path.rstrip("/") == inference_path
             and not any(char in api_base for char in "?#@;\\")
         )
-        if not api_key and not is_inference_base and api_base != env_api_base:
-            raise ValueError("A non-default Hyperbolic api_base requires an explicit api_key")
-        dynamic_api_key: Final = api_key or get_secret_str("HYPERBOLIC_API_KEY")
+        dynamic_api_key: Final = api_key or (get_secret_str("HYPERBOLIC_API_KEY") if uses_stored_key else None)
         return api_base, dynamic_api_key
 
     def get_openai_compatible_provider_info(
