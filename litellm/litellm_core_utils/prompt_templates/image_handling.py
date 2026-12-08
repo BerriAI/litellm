@@ -361,7 +361,7 @@ def parse_data_uri_leniently(url: str) -> DataUri | None:
         return None
     header: Final = trimmed[5 : split[0]]
     return DataUri(
-        header.partition(";")[0].replace("\\/", "/").strip().lower(),
+        header.partition(";")[0].partition(",")[0].replace("\\/", "/").strip().lower(),
         trimmed[split[1] :],
         separator is not None or _LENIENT_BASE64_MARKER.search(header) is not None,
     )
