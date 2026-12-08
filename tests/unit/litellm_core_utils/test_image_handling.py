@@ -703,7 +703,7 @@ async def test_async_inline_remote_media_raises_image_fetch_error_when_the_fetch
         await async_inline_remote_media([{"role": "user", "content": [{"type": "image_url", "image_url": url}]}])
 
 
-def test_content_bytes_counts_text_as_utf8_and_inline_media_as_its_decoded_bytes():
+def test_content_bytes_counts_text_as_utf8_and_inline_media_as_its_media_type_and_decoded_bytes():
     inline_png: Final = f"data:image/png;base64,{base64.b64encode(b'bb').decode()}"
     messages: Final = [
         {
@@ -717,7 +717,7 @@ def test_content_bytes_counts_text_as_utf8_and_inline_media_as_its_decoded_bytes
     ]
 
     assert content_bytes(messages) == (
-        len("user") + len("text") + len("héllo".encode()) + len("image_url") + 2 + len("image") + 4
+        len("user") + len("text") + len("héllo".encode()) + len("image_url") + len("image/png") + 2 + len("image") + 4
     )
     assert content_bytes([{"function": {"name": "get_weather", "strict": True}}]) == len("get_weather")
 
@@ -729,6 +729,7 @@ def test_content_bytes_measures_a_value_nested_past_the_recursion_limit_without_
 
 
 PNG_BODY: Final = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+_INLINED_PNG_BYTES: Final = len("image/png") + len(PNG_BODY)
 
 
 @pytest.fixture
@@ -751,7 +752,7 @@ async def _inline_remote_media(mode, messages, **kwargs):
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_inline_remote_media_downloads_every_link_when_their_total_fits_the_budget(two_png_links, mode):
-    inlined: Final = await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * len(PNG_BODY))
+    inlined: Final = await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * _INLINED_PNG_BYTES)
 
     assert [part["image_url"]["url"] for part in inlined[0]["content"]] == [
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
@@ -761,7 +762,7 @@ async def test_inline_remote_media_downloads_every_link_when_their_total_fits_th
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_inline_remote_media_fails_when_the_links_together_pass_the_budget(two_png_links, mode):
     with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
-        await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * len(PNG_BODY) - 1)
+        await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * _INLINED_PNG_BYTES - 1)
 
 
 def _serve_png_links(monkeypatch, served: Response, *links: str):
@@ -789,7 +790,7 @@ def _one_png_link_twice(monkeypatch):
 async def test_inline_remote_media_downloads_a_repeated_link_once_when_every_copy_fits_the_budget(monkeypatch, mode):
     links, fetched = _one_png_link_twice(monkeypatch)
 
-    inlined: Final = await _inline_remote_media(mode, links, max_total_bytes=2 * len(PNG_BODY))
+    inlined: Final = await _inline_remote_media(mode, links, max_total_bytes=2 * _INLINED_PNG_BYTES)
 
     assert [part["image_url"]["url"] for part in inlined[0]["content"]] == [
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
@@ -802,7 +803,7 @@ async def test_inline_remote_media_fails_when_the_copies_of_a_repeated_link_toge
     links, _ = _one_png_link_twice(monkeypatch)
 
     with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
-        await _inline_remote_media(mode, links, max_total_bytes=2 * len(PNG_BODY) - 1)
+        await _inline_remote_media(mode, links, max_total_bytes=2 * _INLINED_PNG_BYTES - 1)
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))

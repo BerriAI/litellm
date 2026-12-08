@@ -109,7 +109,8 @@ def _base64_bytes(encoded: str) -> int:
 def _data_url_bytes(candidate: object) -> int:
     if not isinstance(candidate, str) or not candidate.startswith("data:"):
         return 0
-    return _base64_bytes(candidate.partition(",")[2])
+    header, _, encoded = candidate.partition(",")
+    return len(header.removeprefix("data:").removesuffix(";base64").encode()) + _base64_bytes(encoded)
 
 
 def _cached_image(url: str, max_bytes: int | None) -> str | None:
@@ -518,6 +519,13 @@ def content_bytes(content: object, depth: int = 0) -> int:
             return 0
 
 
+def _budget_left(available: int, copies: int, data_url: str) -> int:
+    left: Final = available - copies * _data_url_bytes(data_url)
+    if left < 0:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {available} bytes")
+    return left
+
+
 def _data_urls_within(
     references: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
 ) -> tuple[str, ...]:
@@ -525,7 +533,7 @@ def _data_urls_within(
     for url, copies in Counter(references).items():
         available, data_urls = state
         data_url = convert_url_to_base64(url, timeout, max_bytes=available // copies)
-        state = (available - copies * _data_url_bytes(data_url), (*data_urls, data_url))
+        state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
     return state[1]
 
 
@@ -536,7 +544,7 @@ async def _async_data_urls_within(
     for url, copies in Counter(references).items():
         available, data_urls = state
         data_url = await async_convert_url_to_base64(url, timeout, max_bytes=available // copies)
-        state = (available - copies * _data_url_bytes(data_url), (*data_urls, data_url))
+        state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
     return state[1]
 
 
