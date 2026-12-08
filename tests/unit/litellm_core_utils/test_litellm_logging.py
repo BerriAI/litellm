@@ -36,6 +36,7 @@ from litellm._service_logger import ServiceLogging
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LOGGING_WORKER_CONCURRENCY,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     REDACTED_BY_LITELLM,
     SENTRY_PII_DENYLIST,
@@ -1649,6 +1650,38 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
         assert await finished_batch_cost("finished-batch", price) == priced
         assert price.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_distinct_finished_batches_price_no_more_at_once_than_the_logging_worker_runs_callbacks(
+        self,
+    ) -> None:
+        from litellm.batches.batch_utils import BatchCostUsageResult
+
+        priced: Final = BatchCostUsageResult(
+            cost=0.5,
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+            models=["fake-regional-batch-model"],
+            successful_requests=1,
+            failed_requests=0,
+        )
+        outputs_downloaded: Final = asyncio.Event()
+
+        async def download_and_price() -> BatchCostUsageResult:
+            await outputs_downloaded.wait()
+            return priced
+
+        price: Final = AsyncMock(side_effect=download_and_price)
+        reads: Final = tuple(
+            asyncio.ensure_future(finished_batch_cost(f"finished-batch-{n}", price))
+            for n in range(LOGGING_WORKER_CONCURRENCY + 1)
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert price.await_count == LOGGING_WORKER_CONCURRENCY
+        outputs_downloaded.set()
+        assert await asyncio.gather(*reads) == [priced] * (LOGGING_WORKER_CONCURRENCY + 1)
+        assert price.await_count == LOGGING_WORKER_CONCURRENCY + 1
 
     @pytest.mark.asyncio
     async def test_a_finished_batch_that_takes_longer_to_price_than_the_logging_deadline_is_still_billed_once(
