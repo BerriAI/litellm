@@ -1093,7 +1093,7 @@ def test_is_pdf_data_uri_matches_the_pdf_payload_reader(url: str, expected: bool
 
 @pytest.mark.parametrize(
     "read_header",
-    [is_pdf_data_uri, parse_data_uri_header],
+    [is_pdf_data_uri, parse_data_uri_header, image_handling.has_data_scheme],
 )
 def test_reading_only_the_media_type_does_not_copy_a_large_payload(read_header: Callable[[str], object]) -> None:
     url: Final = "  data:image/png;base64," + "A" * 8_000_000 + "  "
