@@ -13,6 +13,7 @@ from typing import Final, Literal, Optional, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from litellm.models.budget import BudgetLimit
+from litellm.models.budget_scope import ScopePolicy
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
@@ -131,6 +132,7 @@ class LiteLLM_TeamTable(TeamBase):
 
 class LiteLLM_TeamTableCachedObj(LiteLLM_TeamTable):
     last_refreshed_at: float | None = None
+    budget_scopes: tuple[ScopePolicy, ...] | None = None
 
 
 class LiteLLM_TeamRebuiltFromToken(LiteLLM_TeamTableCachedObj):  # frozen-ok: same mutability as its cached base

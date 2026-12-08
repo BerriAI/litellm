@@ -1,10 +1,12 @@
 mod auth;
 mod billable_route;
 mod budget_counters;
+mod budget_scopes;
 mod budgets;
 mod cache;
 mod callable;
 mod callbacks_model_capacity;
+mod claude_code;
 mod coercion;
 mod cost;
 mod credentials;
@@ -43,10 +45,10 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 }
 
 #[pymodule(gil_used = true)]
-mod _native {
+mod _rust {
     #[pymodule_export]
-    use litellm_host_python::{ForkedAfterNativeRuntimeStarted, ProcessReservedForForking};
-    use pyo3::{prelude::*, types::PyModule};
+    use litellm_host_python::{ForkedAfterRustRuntimeStarted, ProcessReservedForForking};
+    use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyModule};
 
     #[pymodule_export]
     use crate::auth::{
@@ -63,98 +65,104 @@ mod _native {
     #[pymodule_export]
     use crate::billable_route::{billable_route_passthrough_prefixes, classify_billable_route};
     #[pymodule_export]
-    use crate::budgets::NativeBudgets;
+    use crate::budget_scopes::{
+        budget_scope_ai_tool_id, budget_scope_counters, budget_scope_match,
+        budget_scope_valid_duration, budget_scope_window,
+    };
+    #[pymodule_export]
+    use crate::budgets::PyBudgets;
     #[pymodule_export]
     use crate::budgets::budget_check_decision;
     #[pymodule_export]
-    use crate::callbacks_model_capacity::{NativeModelCapacity, NativeModelCapacityState};
+    use crate::callbacks_model_capacity::{ModelCapacityState, PyModelCapacity};
+    #[pymodule_export]
+    use crate::claude_code::{
+        claude_code_listed_id, claude_code_looks_listed, claude_code_picker_accepts,
+        claude_code_read_back,
+    };
     #[pymodule_export]
     use crate::cost::billable_service_tier;
     #[pymodule_export]
     use crate::cost::{
-        NativeCallContext, NativePriced, NativePrices, NativeQuote, NativeRateCard,
-        NativeTokenUsage,
+        AdjustedCost, RateCard, RustCallContext, RustPriced, RustPrices, RustQuote, RustTokenUsage,
     };
     #[pymodule_export]
-    use crate::db::{DatabaseEndpoint, NativeDatabase, NativeDatabaseFailure};
+    use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
     #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
-        RustBudgetRepository, RustEndUserRepository, RustJwtKeyMappingRepository,
-        RustKeyOwnersRepository, RustKeyRepository, RustModelAccessGroupRepository,
-        RustObjectPermissionRepository, RustOrganizationRepository, RustProjectRepository,
-        RustSpendLogRepository, RustTagRepository, RustTeamMembershipRepository,
-        RustTeamRepository, RustUserRepository,
+        RustBudgetRepository, RustBudgetScopeRepository, RustEndUserRepository,
+        RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
+        RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
+        RustProjectRepository, RustSpendLogRepository, RustTagRepository,
+        RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
     #[pymodule_export]
     use crate::diagnostics::_panic_for_test;
     #[pymodule_export]
-    use crate::diagnostics::{gil_stats, process_state_started, reserve_process_for_forking};
+    use crate::diagnostics::{
+        gil_stats, process_state_started, reserve_process_for_forking, rust_log_lines_delivered,
+    };
     #[pymodule_export]
-    use crate::errors::{RustBridgeDeclined, RustDocumentFetchError, RustUpstreamError};
+    use crate::errors::{
+        RustBridgeDeclined, RustDocumentFetchError, RustUpstreamError, StsFailure,
+    };
     #[pymodule_export]
     use crate::http::unsupported_tls_settings;
     #[pymodule_export]
     use crate::model_cost::{
-        CostMapKept, CostMapRefreshStop, CostMapRefreshed, NativeCostMapSource, NativeFetchFailed,
-        NativeFetchPolicy, NativeFetched, NativeInstalled, NativeModelCostMap,
-        NativeModelCostMapState, NativeProvenance, NativeRegistered, NativeRejected,
-        NativeTableSwapped,
+        CostMapKept, CostMapRefreshStop, CostMapRefreshed, CostMapSource, FetchPolicy,
+        ModelCostMap, ModelCostMapState, RustFetchFailed, RustFetched, RustInstalled,
+        RustProvenance, RustRegistered, RustRejected, RustTableSwapped,
     };
     #[pymodule_export]
     use crate::model_registry::bundled_model_cost_map;
     #[pymodule_export]
-    use crate::parallel_request_limiter::{
-        NativeParallelRequestLimiter, NativeParallelRequestLimiterState,
-    };
+    use crate::parallel_request_limiter::{ParallelRequestLimiterState, PyParallelRequestLimiter};
     #[pymodule_export]
-    use crate::redaction::{NativeDiagnosticProcessor, NativeTokenRedactor};
+    use crate::redaction::{DiagnosticProcessor, PyTokenRedactor};
     #[pymodule_export]
-    use crate::redis::breaker::{NativeAdmission, NativeRedisBreaker, native_redis_breaker_states};
+    use crate::redis::breaker::{RedisBreaker, RustAdmission, redis_breaker_states};
     #[pymodule_export]
-    use crate::redis::client::NativeRedisClient;
+    use crate::redis::client::PyRedisClient;
     #[pymodule_export]
-    use crate::redis::store::active_teams::{NativeActiveTeams, PyActiveMember};
+    use crate::redis::store::active_teams::{PyActiveMember, PyActiveTeams};
     #[pymodule_export]
     use crate::redis::store::auth_cache::{
-        NativeAuthCache, NativeTeamRoster, PyAuthObject, PyLocalSizes,
+        PyAuthCache, PyAuthObject, PyLocalSizes, RustTeamRoster,
     };
     #[pymodule_export]
-    use crate::redis::store::cache_invalidation::NativeCacheInvalidation;
+    use crate::redis::store::cache_invalidation::RustCacheInvalidation;
     #[pymodule_export]
-    use crate::redis::store::deployment_health::NativeDeploymentHealth;
+    use crate::redis::store::deployment_health::PyDeploymentHealth;
     #[pymodule_export]
     use crate::redis::store::rate_limits::{
-        NativeRateLimits, PyAtomicApplied, PyAtomicOverLimit, PyGaugeOverLimit, PyGaugesAcquired,
-        PyGuardedReply, PyWindowCount,
+        PyAtomicApplied, PyAtomicOverLimit, PyGaugeOverLimit, PyGaugesAcquired, PyGuardedReply,
+        PyRateLimits, PyWindowCount,
     };
     #[pymodule_export]
-    use crate::redis::store::request::{
-        NativeRequestRedis, NativeSend, drain_post_call_redis_batches,
-    };
+    use crate::redis::store::request::{PyRequestRedis, RustSend, drain_post_call_redis_batches};
     #[pymodule_export]
-    use crate::redis::store::router_session_pins::NativeRouterSessionPins;
+    use crate::redis::store::router_session_pins::PyRouterSessionPins;
     #[pymodule_export]
-    use crate::redis::store::router_usage::{NativeRouterUsage, NativeUsageRead};
+    use crate::redis::store::router_usage::{RustRouterUsage, RustUsageRead};
     #[pymodule_export]
-    use crate::redis::store::sensitive_route_pins::NativeSensitiveRoutePins;
+    use crate::redis::store::sensitive_route_pins::PySensitiveRoutePins;
     #[pymodule_export]
-    use crate::redis::store::spend_counters::{NativeSpendCounters, PySpendRead};
+    use crate::redis::store::spend_counters::{PySpendCounters, PySpendRead};
     #[pymodule_export]
     use crate::redis::store::{
-        NativePending, NativeRedisStoreError, router_cooldowns::NativeRouterCooldowns,
+        RedisStoreError, RustPending, router_cooldowns::RustRouterCooldowns,
     };
     #[pymodule_export]
-    use crate::router::{AttemptShape, RouterCall, RouterCoreHandle};
+    use crate::router::{AttemptShape, NameServing, RouterCall, RouterCoreHandle, SelectorKey};
     #[pymodule_export]
     use crate::routes::audio_transcription::{atranscription, transcription};
     #[pymodule_export]
     use crate::routes::chat_completions::{acompletion, completion};
     #[pymodule_export]
-    use crate::routes::clickhouse_spend::{
-        NativeClickHouseSpendConfig, NativeClickHouseSpendStorage,
-    };
+    use crate::routes::clickhouse_spend::{ClickHouseSpendConfig, RustClickHouseSpendStorage};
     #[pymodule_export]
     use crate::routes::embeddings::{aembedding, embedding};
     #[pymodule_export]
@@ -168,7 +176,7 @@ mod _native {
     #[pymodule_export]
     use crate::routes::traces::trace_encode_error;
     #[pymodule_export]
-    use crate::s3_log::NativeS3Log;
+    use crate::s3_log::PyS3Log;
     #[pymodule_export]
     use crate::spend_log::RustSpendLog;
     #[pymodule_export]
@@ -181,11 +189,13 @@ mod _native {
     #[pymodule_export]
     use crate::tokenizer::Tokenizer;
     #[pymodule_export]
-    use litellm_callbacks_legacy_python::{NativeBilledRates, NativeReceipt};
+    use litellm_callbacks_legacy_python::{PyBilledRates, RustReceipt};
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         let _ = crate::crypto_provider().install_default();
+        litellm_gateway_auth_core::authn::jwt::install_crypto_provider()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         let _ = crate::logger::process().install_global();
         module.add(
             "JWT_ID_JAG_TYP",
@@ -199,7 +209,7 @@ mod _native {
         let dict = module.dict();
         dict.set_item(
             "_SecretManagerRuntime",
-            py.get_type::<crate::secrets::runtime::NativeSecretManager>(),
+            py.get_type::<crate::secrets::runtime::RustSecretManager>(),
         )
     }
 }
@@ -207,8 +217,8 @@ mod _native {
 use pyo3::prelude::*;
 
 #[cfg(test)]
-pub(crate) fn native_module(py: Python<'_>) -> Bound<'_, PyModule> {
-    pyo3::wrap_pymodule!(_native)(py).into_bound(py)
+pub(crate) fn rust_module(py: Python<'_>) -> Bound<'_, PyModule> {
+    pyo3::wrap_pymodule!(_rust)(py).into_bound(py)
 }
 
 #[cfg(test)]
@@ -223,7 +233,8 @@ mod tests {
                 "RustBridgeDeclined",
                 "RustUpstreamError",
                 "RustDocumentFetchError",
-                "ForkedAfterNativeRuntimeStarted",
+                "StsFailure",
+                "ForkedAfterRustRuntimeStarted",
                 "ProcessReservedForForking",
                 "ocr",
                 "aocr",
@@ -241,52 +252,53 @@ mod tests {
                 "responses",
                 "aresponses",
                 "ResponsesWebSocketConnection",
-                "NativeDiagnosticProcessor",
-                "NativeTokenRedactor",
+                "DiagnosticProcessor",
+                "TokenRedactor",
                 "RustSpendLogRowBuilder",
-                "NativeRedisClient",
-                "NativeRedisBreaker",
-                "NativeAdmission",
-                "NativeRequestRedis",
-                "NativeSend",
+                "RedisClient",
+                "RedisBreaker",
+                "RustAdmission",
+                "RequestRedis",
+                "RustSend",
                 "drain_post_call_redis_batches",
-                "NativeAuthCache",
-                "NativeTeamRoster",
-                "NativeDeploymentHealth",
-                "NativeRouterSessionPins",
+                "AuthCache",
+                "RustTeamRoster",
+                "DeploymentHealth",
+                "RouterSessionPins",
                 "AuthObject",
-                "NativeCacheInvalidation",
-                "NativeRateLimits",
+                "RustCacheInvalidation",
+                "RateLimits",
                 "WindowCount",
                 "AtomicApplied",
                 "AtomicOverLimit",
                 "GuardedReply",
                 "GaugesAcquired",
                 "GaugeOverLimit",
-                "NativeParallelRequestLimiter",
-                "NativeParallelRequestLimiterState",
-                "NativePending",
-                "NativeRouterCooldowns",
-                "NativeRouterUsage",
-                "NativeUsageRead",
-                "NativeSensitiveRoutePins",
-                "NativeActiveTeams",
+                "ParallelRequestLimiter",
+                "ParallelRequestLimiterState",
+                "RustPending",
+                "RustRouterCooldowns",
+                "RustRouterUsage",
+                "RustUsageRead",
+                "SensitiveRoutePins",
+                "ActiveTeams",
                 "ActiveMember",
-                "NativeRedisStoreError",
-                "NativeSpendCounters",
+                "RedisStoreError",
+                "SpendCounters",
                 "SpendRead",
                 "LocalSizes",
-                "native_redis_breaker_states",
-                "NativeClickHouseSpendConfig",
-                "NativeClickHouseSpendStorage",
+                "redis_breaker_states",
+                "ClickHouseSpendConfig",
+                "RustClickHouseSpendStorage",
                 "DatabaseEndpoint",
-                "NativeDatabase",
-                "NativeDatabaseFailure",
+                "RustDatabase",
+                "RustDatabaseFailure",
                 "RustKeyRepository",
                 "RustKeyOwnersRepository",
                 "RustJwtKeyMappingRepository",
                 "RustModelAccessGroupRepository",
                 "RustBudgetRepository",
+                "RustBudgetScopeRepository",
                 "RustEndUserRepository",
                 "RustUserRepository",
                 "RustOrganizationRepository",
@@ -301,25 +313,26 @@ mod tests {
                 "RustSpendLogRepository",
                 "trace_encode_error",
                 "bundled_model_cost_map",
-                "NativeModelCostMap",
-                "NativePrices",
-                "NativeTokenUsage",
-                "NativeCallContext",
-                "NativePriced",
-                "NativeQuote",
-                "NativeReceipt",
-                "NativeBilledRates",
-                "NativeRateCard",
-                "NativeModelCostMapState",
-                "NativeInstalled",
-                "NativeRejected",
-                "NativeRegistered",
-                "NativeTableSwapped",
-                "NativeProvenance",
-                "NativeCostMapSource",
-                "NativeFetchPolicy",
-                "NativeFetched",
-                "NativeFetchFailed",
+                "ModelCostMap",
+                "RustPrices",
+                "RustTokenUsage",
+                "RustCallContext",
+                "RustPriced",
+                "RustQuote",
+                "RustReceipt",
+                "BilledRates",
+                "RateCard",
+                "AdjustedCost",
+                "ModelCostMapState",
+                "RustInstalled",
+                "RustRejected",
+                "RustRegistered",
+                "RustTableSwapped",
+                "RustProvenance",
+                "CostMapSource",
+                "FetchPolicy",
+                "RustFetched",
+                "RustFetchFailed",
                 "CostMapRefreshed",
                 "CostMapRefreshStop",
                 "CostMapKept",
@@ -328,18 +341,30 @@ mod tests {
                 "RouterCoreHandle",
                 "RouterCall",
                 "AttemptShape",
+                "SelectorKey",
+                "NameServing",
                 "gil_stats",
+                "rust_log_lines_delivered",
                 "process_state_started",
                 "reserve_process_for_forking",
                 "unsupported_tls_settings",
-                "NativeBudgets",
+                "Budgets",
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",
+                "budget_scope_ai_tool_id",
+                "budget_scope_counters",
+                "budget_scope_match",
+                "budget_scope_valid_duration",
+                "budget_scope_window",
+                "claude_code_listed_id",
+                "claude_code_looks_listed",
+                "claude_code_picker_accepts",
+                "claude_code_read_back",
                 "budget_check_decision",
-                "NativeModelCapacity",
-                "NativeModelCapacityState",
-                "NativeS3Log",
+                "ModelCapacity",
+                "ModelCapacityState",
+                "S3Log",
                 "RustSpendLog",
                 "RustSpendLogWriter",
                 "auth_allowed_routes_grant",
@@ -374,7 +399,7 @@ mod tests {
             expected.push("HuggingFaceEncoding");
             expected.sort_unstable();
 
-            let mut public_names: Vec<String> = native_module(py)
+            let mut public_names: Vec<String> = rust_module(py)
                 .dict()
                 .keys()
                 .extract::<Vec<String>>()
@@ -390,11 +415,11 @@ mod tests {
     fn module_import_installs_the_build_crypto_provider() {
         Python::initialize();
         Python::attach(|py| {
-            native_module(py);
+            rust_module(py);
         });
 
         let installed = rustls::crypto::CryptoProvider::get_default()
-            .expect("importing _native should install a process crypto provider");
+            .expect("importing _rust should install a process crypto provider");
         assert_eq!(
             format!("{installed:?}"),
             format!("{:?}", crate::crypto_provider())

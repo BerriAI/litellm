@@ -1,5 +1,7 @@
+import operator
 from collections.abc import Mapping
 from datetime import datetime
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # moved UserAPIKeyAuth fields and the Span alias are typed Any
@@ -13,6 +15,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows the before-valid
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.models.team import Member
 from litellm.models.verification_token import LiteLLM_VerificationToken
+from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
 from litellm.types.agents import AgentCaller, AgentResponse
 from litellm.types.integrations.custom_logger_v2 import BudgetPlan
 from litellm.types.proxy.agent_identity import ManagedAgentContext
@@ -143,10 +146,30 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     """
 
     api_key: str | None = None
+    agent_binding_revision: str | None = Field(default=None, exclude_if=partial(operator.is_, None))
     _access_group_rule_grants: frozenset[str] = PrivateAttr(default=frozenset())
     _dashboard_session_origin: "UserAPIKeyAuth | None" = PrivateAttr(default=None)
     _dashboard_session_billing_team_id: str | None = PrivateAttr(default=None)
     _dashboard_session_model: str | None = PrivateAttr(default=None)
+    _catalog_key_permission: LiteLLM_ObjectPermissionTable | None = PrivateAttr(default=None)
+    _catalog_key_agent_changed: bool = PrivateAttr(default=False)
+
+    def attach_catalog_key(self, key: "UserAPIKeyAuth") -> None:
+        self.object_permission_id = key.object_permission_id
+        self.object_permission = key.object_permission
+        self._catalog_key_permission = key.object_permission
+        self._catalog_key_agent_changed = key.agent_id != self.agent_id
+
+    @property
+    def catalog_key_agent_changed(self) -> bool:
+        return self._catalog_key_agent_changed
+
+    def take_catalog_key_permission(self) -> "UserAPIKeyAuth":
+        if not self.requires_fresh_policy:
+            return self
+        permission: Final = self._catalog_key_permission
+        self._catalog_key_permission = None
+        return self.model_copy(update={"object_permission": permission})
 
     @property
     def dashboard_session_origin(self) -> "UserAPIKeyAuth | None":
@@ -212,6 +235,9 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     # resolve_model_budget validates the single entry a request actually needs.
     user_model_max_budget: Mapping[str, object] | None = None
     team_member_model_max_budget: Mapping[str, object] | None = Field(default=None, exclude=True)
+    organization_model_max_budgets: Mapping[str, Mapping[str, object]] | None = Field(default=None, exclude=True)
+    project_model_max_budgets: Mapping[str, Mapping[str, object]] | None = Field(default=None, exclude=True)
+    tag_model_max_budgets: Mapping[str, Mapping[str, object]] | None = Field(default=None, exclude=True)
     request_route: str | None = None
     is_session_token: bool = False
     # Server-only marker set exclusively by the MCP gateway admission path
@@ -242,6 +268,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     mcp_toolset_id: str | None = Field(default=None, exclude=True)
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
     impersonated_by: str | None = Field(default=None, exclude=True)
+    via_oauth2_introspection: bool = Field(default=False, exclude=True)
     via_virtual_key: bool = Field(
         default=False,
         exclude=True,
@@ -271,6 +298,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     )
     customer_hierarchy_started_at: datetime | None = Field(default=None, exclude=True)
     budget_reservation: dict[str, object] | None = Field(default=None, exclude=True)
+    budget_scope_counters: tuple[ScopeCounter, ...] = Field(default=(), exclude=True)
     budget_plan: BudgetPlan | None = Field(default=None, exclude=True)
     team_budget_snapshot: TeamBudgetSnapshot | None = Field(default=None, exclude=True)
     user_budget_snapshot: UserBudgetSnapshot | None = Field(default=None, exclude=True)
@@ -312,6 +340,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_forwards_caller_authorization", None)
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
+        values.pop("via_oauth2_introspection", None)
         values.pop("via_virtual_key", None)
         values.pop("authenticated_by_custom_auth", None)
         values.pop("impersonated_by", None)

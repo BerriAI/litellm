@@ -21,9 +21,11 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     Litellm_EntityType,
+    LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LiteLLM_UserTableFiltered,
     LitellmUserRoles,
+    Member,
     NewUserRequest,
     NewUserResponse,
     ProxyErrorTypes,
@@ -1455,6 +1457,42 @@ async def test_new_user_only_proxy_admin_sets_batch_limits_on_the_created_key(mo
 
 
 @pytest.mark.asyncio
+async def test_only_proxy_admin_can_enable_budget_throttle_on_auto_created_key(mocker) -> None:
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.count = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=None)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    create_user: Final = mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new_callable=mocker.AsyncMock,
+        return_value={"user_id": "alice", "token": "hashed-token"},
+    )
+    org_admin: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    def request(throttle: bool, auto_create_key: bool = True) -> NewUserRequest:
+        return NewUserRequest(
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            metadata={"throttle_on_budget_exceeded": throttle},
+            auto_create_key=auto_create_key,
+        )
+
+    with pytest.raises(ProxyException, match="Only proxy admins can enable throttle_on_budget_exceeded") as exc_info:
+        await new_user(data=request(throttle=True), user_api_key_dict=org_admin)
+    assert str(exc_info.value.code) == "403"
+    create_user.assert_not_awaited()
+
+    await new_user(data=request(throttle=False), user_api_key_dict=org_admin)
+    await new_user(data=request(throttle=True, auto_create_key=False), user_api_key_dict=org_admin)
+    await new_user(data=request(throttle=True), user_api_key_dict=admin)
+    assert [call.kwargs["metadata"] for call in create_user.await_args_list] == [
+        {"throttle_on_budget_exceeded": False},
+        {"throttle_on_budget_exceeded": True},
+        {"throttle_on_budget_exceeded": True},
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auto_create_key", [False, True])
 async def test_org_admin_cannot_set_semantic_cache_policy_on_user_creation(mocker, auto_create_key: bool) -> None:
     prisma_client: Final = mocker.MagicMock()
@@ -2519,7 +2557,10 @@ def test_update_internal_user_params_clears_model_budget(cleared_budget: dict[st
     assert update == {"user_id": "user-spruce", "model_max_budget": {}}
 
 
-def test_update_internal_user_params_preserves_model_budget_presence_and_neighbors() -> None:
+def test_update_internal_user_params_preserves_model_budget_presence_and_neighbors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
     omitted: Final = UpdateUserRequest(user_id="user-spruce", user_alias="Spruce")
     assert _update_internal_user_params(data_json=omitted.model_dump(), data=omitted) == {
         "user_id": "user-spruce",
@@ -2544,6 +2585,27 @@ def test_update_internal_user_params_preserves_model_budget_presence_and_neighbo
         "user_id": "user-spruce",
         "model_max_budget": replacement,
         "max_budget": 50,
+    }
+
+
+@pytest.mark.parametrize("cleared_budget", [{}, None], ids=["empty-map", "null"])
+def test_user_update_without_a_license_refuses_model_budget_but_still_clears_it(
+    monkeypatch: pytest.MonkeyPatch, cleared_budget: dict[str, object] | None
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    request: Final = UpdateUserRequest(
+        user_id="user-spruce", model_max_budget={"model-spruce": {"budget_limit": 5, "time_period": "1d"}}
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        _update_internal_user_params(data_json=request.model_dump(exclude_unset=True), data=request)
+
+    assert exc.value.status_code == 400
+    assert "enterprise license" in str(exc.value.detail)
+    clearing: Final = UpdateUserRequest(user_id="user-spruce", model_max_budget=cleared_budget)
+    assert _update_internal_user_params(data_json=clearing.model_dump(exclude_unset=True), data=clearing) == {
+        "user_id": "user-spruce",
+        "model_max_budget": {},
     }
 
 
@@ -2725,6 +2787,144 @@ async def test_user_update_keeps_existing_budget_reset_when_the_duration_is_rese
     assert ("budget_reset_at" in written) is moves_reset
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_role", "request_fields", "written_budget"),
+    [
+        (LitellmUserRoles.INTERNAL_USER, {}, {}),
+        (LitellmUserRoles.INTERNAL_USER, {"max_budget": 75.0}, {"max_budget": 75.0}),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, {}, {"max_budget": 10.0, "budget_duration": "30d"}),
+        (None, {}, {"max_budget": 10.0, "budget_duration": "30d"}),
+        (
+            LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            {"max_budget": 75.0},
+            {"max_budget": 75.0, "budget_duration": "30d"},
+        ),
+    ],
+)
+async def test_user_update_applies_internal_user_budget_defaults_only_when_the_user_joins_the_role(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_role: LitellmUserRoles | None,
+    request_fields: dict[str, object],
+    written_budget: dict[str, object],
+) -> None:
+    import litellm
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    monkeypatch.setattr(litellm, "max_internal_user_budget", 10.0)
+    monkeypatch.setattr(litellm, "internal_user_budget_duration", "30d")
+    saved_user: Final = LiteLLM_UserTable(
+        user_id="user-spruce",
+        user_role=stored_role,
+        max_budget=50.0,
+        budget_duration="1d",
+        budget_reset_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
+    prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
+    prisma_client.db.litellm_usertable.update = mocker.AsyncMock(return_value=saved_user)
+    prisma_client.jsonify_object = PrismaClient.jsonify_object.__get__(prisma_client)
+    transaction: Final = prisma_client.tx.return_value.__aenter__.return_value
+    transaction.query_raw = mocker.AsyncMock(return_value=[saved_user.model_dump()])
+    transaction.litellm_usertable.upsert = mocker.AsyncMock(return_value=saved_user)
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(
+            user_id=saved_user.user_id,
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            metadata={"department": "engineering"},
+            **request_fields,
+        ),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    written: Final = (
+        transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]
+        if transaction.litellm_usertable.upsert.await_count
+        else prisma_client.db.litellm_usertable.update.call_args.kwargs["data"]
+        if prisma_client.db.litellm_usertable.update.await_count
+        else prisma_client.update_data.call_args.kwargs["data"]
+    )
+    assert {
+        key: written[key] for key in ("max_budget", "budget_duration", "budget_reset_at") if key in written
+    } == written_budget | (
+        {"budget_reset_at": written.get("budget_reset_at")} if "budget_duration" in written_budget else {}
+    )
+    assert ("budget_reset_at" in written) is ("budget_duration" in written_budget)
+
+
+@pytest.mark.asyncio
+async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_joining_the_role(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    monkeypatch.setattr(litellm, "max_internal_user_budget", 10.0)
+    monkeypatch.setattr(litellm, "internal_user_budget_duration", "30d")
+    saved_users: Final = (
+        LiteLLM_UserTable(
+            user_id="user-spruce", user_role=LitellmUserRoles.INTERNAL_USER, max_budget=50.0, budget_duration="1d"
+        ),
+        LiteLLM_UserTable(user_id="user-fir", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, max_budget=50.0),
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=list(saved_users))
+    prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
+    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+
+    audit_log: Final = mocker.spy(UserManagementEventHooks, "create_internal_user_audit_log")
+
+    response: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"user_role": LitellmUserRoles.INTERNAL_USER}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+
+    budget_writes: Final = [
+        call.kwargs
+        for call in prisma_client.db.litellm_usertable.update_many.await_args_list
+        if call.kwargs["data"].keys() & {"max_budget", "budget_duration", "budget_reset_at"}
+    ]
+    assert [write["where"] for write in budget_writes] == [{"user_id": {"in": ["user-fir"]}}]
+    assert {key: budget_writes[0]["data"][key] for key in ("max_budget", "budget_duration")} == {
+        "max_budget": 10.0,
+        "budget_duration": "30d",
+    }
+    assert {result.user_id: (result.updated_user or {}).get("max_budget") for result in response.results} == {
+        "user-spruce": None,
+        "user-fir": 10.0,
+    }
+    audited: Final = json.loads(audit_log.call_args.kwargs["after_value"])
+    assert {
+        key: audited["internal_user_role_defaults"][key] for key in ("user_ids", "max_budget", "budget_duration")
+    } == {
+        "user_ids": ["user-fir"],
+        "max_budget": 10.0,
+        "budget_duration": "30d",
+    }
+
+
 _OWED_RESET: Final = datetime(2020, 1, 1, tzinfo=timezone.utc)
 _RUNNING_RESET: Final = datetime(2099, 1, 1, tzinfo=timezone.utc)
 _RESENT_WINDOWS: Final = (
@@ -2766,9 +2966,13 @@ async def test_user_window_edit_keeps_running_and_owed_resets(mocker: MockerFixt
     prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
     prisma_client.jsonify_object = PrismaClient.jsonify_object.__get__(prisma_client)
     transaction: Final = prisma_client.tx.return_value.__aenter__.return_value
-    transaction.query_raw = mocker.AsyncMock(return_value=[{
-        "budget_limits": saved_user.model_dump(mode="json")["budget_limits"],
-    }])
+    transaction.query_raw = mocker.AsyncMock(
+        return_value=[
+            {
+                "budget_limits": saved_user.model_dump(mode="json")["budget_limits"],
+            }
+        ]
+    )
     transaction.litellm_usertable.upsert = mocker.AsyncMock(return_value=saved_user)
     mocker.patch(
         "litellm.proxy.proxy_server.prisma_client", prisma_client
@@ -2785,7 +2989,9 @@ async def test_user_window_edit_keeps_running_and_owed_resets(mocker: MockerFixt
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
 
-    _assert_resent_windows_keep_their_resets(transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]["budget_limits"])
+    _assert_resent_windows_keep_their_resets(
+        transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]["budget_limits"]
+    )
 
 
 @pytest.mark.asyncio
@@ -2800,9 +3006,15 @@ async def test_user_window_write_keeps_a_reset_committed_after_admin_read() -> N
     transaction: Final = database.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[{"budget_limits": [{**original, "reset_at": reset}]}])
     transaction.litellm_usertable.upsert = AsyncMock(return_value=user)
-    await _write_user_update(database, user.user_id, {
-        "user_id": user.user_id, "budget_limits": json.dumps([{**original, "max_budget": 50.0}]),
-    }, user)
+    await _write_user_update(
+        database,
+        user.user_id,
+        {
+            "user_id": user.user_id,
+            "budget_limits": json.dumps([{**original, "max_budget": 50.0}]),
+        },
+        user,
+    )
     assert json.loads(transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]["budget_limits"]) == [
         {**original, "max_budget": 50.0, "reset_at": reset},
     ]
@@ -2964,6 +3176,40 @@ async def test_bulk_user_update_that_expires_inside_the_transaction_changes_no_u
 
     assert caught.value.status_code == 500
     prisma_client.update_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_bulk_user_update_without_a_license_refuses_model_budget(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(
+        return_value=[LiteLLM_UserTable(user_id="user-spruce")]
+    )
+    prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
+    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+
+    with pytest.raises(HTTPException) as exc:
+        await bulk_user_update(
+            data=BulkUpdateUserRequest(
+                all_users=True,
+                user_updates={"model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+            ),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+            litellm_changed_by=None,
+        )
+
+    assert exc.value.status_code == 400
+    assert "enterprise license" in str(exc.value.detail)
+    prisma_client.db.litellm_usertable.update_many.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -3491,7 +3737,7 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
             JWTMappingRow("hashed-jwt-key", "sub", "jwt-user"),
             JWTMappingRow("hashed-issuer-key", "sub", "jwt-user", "https://issuer.example"),
             JWTMappingRow("hashed-unrelated-key", "sub", "other-user"),
-        ]
+        ],
     )
     cache: Final = UserApiKeyCache()
     for cache_key, hashed_token in (
@@ -4150,24 +4396,13 @@ async def test_user_info_v2_team_admin_can_query_team_member(mocker):
     mock_caller.teams = ["shared-team-id"]
 
     # Target user (team member)
-    mock_target = mocker.MagicMock()
-    mock_target.teams = ["shared-team-id"]
-    mock_target.model_dump.return_value = {
-        "user_id": "target-member",
-        "user_email": "member@example.com",
-        "user_alias": None,
-        "user_role": "internal_user",
-        "spend": 0.0,
-        "max_budget": None,
-        "models": [],
-        "budget_duration": None,
-        "budget_reset_at": None,
-        "metadata": None,
-        "created_at": None,
-        "updated_at": None,
-        "sso_user_id": None,
-        "teams": ["shared-team-id"],
-    }
+    mock_target: Final = LiteLLM_UserTable(
+        user_id="target-member",
+        user_email="member@example.com",
+        user_role="internal_user",
+        teams=["shared-team-id"],
+        organization_memberships=[],
+    )
 
     async def mock_find_unique(*args, **kwargs):
         uid = kwargs.get("where", {}).get("user_id")
@@ -4195,6 +4430,8 @@ async def test_user_info_v2_team_admin_can_query_team_member(mocker):
         return [mock_team]
 
     mock_prisma_client.db.litellm_teamtable.find_many = mocker.AsyncMock(side_effect=mock_find_many_teams)
+
+    mock_prisma_client.db.litellm_organizationmembership.find_many = mocker.AsyncMock(return_value=[])
 
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
@@ -5843,9 +6080,7 @@ _DB_OUTAGE_503_BODY: Final = {
 }
 
 
-def _user_read_raising(
-    mocker: MockerFixture, stores: RustAuthStores, error: Exception
-) -> tuple[MagicMock, MagicMock]:
+def _user_read_raising(mocker: MockerFixture, stores: RustAuthStores, error: Exception) -> tuple[MagicMock, MagicMock]:
     prisma_client = MagicMock()
     stores.user.error = error
     cache = MagicMock()
@@ -5869,7 +6104,9 @@ def _db_unavailable_fallback_identity(route: str) -> UserAPIKeyAuth:
 
 @pytest.mark.asyncio
 async def test_authorize_user_list_request_propagates_a_db_outage_instead_of_answering_403(mocker, rust_auth_stores):
-    prisma_client, cache = _user_read_raising(mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed"))
+    prisma_client, cache = _user_read_raising(
+        mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed")
+    )
 
     with pytest.raises(httpx.ConnectError):
         await _authorize_user_list_request(
@@ -5885,7 +6122,9 @@ async def test_authorize_user_list_request_propagates_a_db_outage_instead_of_ans
 async def test_resolve_org_filter_for_user_search_propagates_a_db_outage_instead_of_answering_403(
     mocker, rust_auth_stores
 ):
-    prisma_client, cache = _user_read_raising(mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed"))
+    prisma_client, cache = _user_read_raising(
+        mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed")
+    )
     mocker.patch(
         "litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints.get_ui_settings_cached",
         return_value={"scope_user_search_to_org": True},
@@ -5905,7 +6144,9 @@ async def test_resolve_org_filter_for_user_search_propagates_a_db_outage_instead
 async def test_ui_view_users_answers_a_db_outage_as_503_no_db_connection_not_as_its_own_500(
     mocker, caplog, rust_auth_stores
 ):
-    prisma_client, cache = _user_read_raising(mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed"))
+    prisma_client, cache = _user_read_raising(
+        mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed")
+    )
     mocker.patch(
         "litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints.get_ui_settings_cached",
         return_value={"scope_user_search_to_org": True},
@@ -5945,7 +6186,9 @@ def test_user_routes_answer_503_no_db_connection_when_the_callers_user_read_hits
 ):
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    prisma_client, cache = _user_read_raising(mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed"))
+    prisma_client, cache = _user_read_raising(
+        mocker, rust_auth_stores, httpx.ConnectError("All connection attempts failed")
+    )
     mocker.patch(
         "litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints.get_ui_settings_cached",
         return_value={"scope_user_search_to_org": True},
@@ -6260,13 +6503,18 @@ async def test_user_info_v2_without_budget_windows_reads_no_window_spend(mocker)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stored_duration,stored_reset,expected", [
-    ("5h", "2026-07-15T15:00:00Z", "2026-07-15T10:45:00Z"),
-    ("45m", "2026-07-15T11:30:00Z", "2026-07-15T11:30:00Z"),
-    ("45m", "2026-07-15T10:00:00Z", "2026-07-15T10:00:00Z"),
-])
+@pytest.mark.parametrize(
+    "stored_duration,stored_reset,expected",
+    [
+        ("5h", "2026-07-15T15:00:00Z", "2026-07-15T10:45:00Z"),
+        ("45m", "2026-07-15T11:30:00Z", "2026-07-15T11:30:00Z"),
+        ("45m", "2026-07-15T10:00:00Z", "2026-07-15T10:00:00Z"),
+    ],
+)
 async def test_user_duration_edits_use_the_writers_current_schedule(
-    stored_duration: str, stored_reset: str, expected: str,
+    stored_duration: str,
+    stored_reset: str,
+    expected: str,
 ) -> None:
     import time_machine
     from litellm.proxy.management_endpoints.internal_user_endpoints import _write_user_update
@@ -6284,3 +6532,144 @@ async def test_user_duration_edits_use_the_writers_current_schedule(
     persisted: Final = {**stored, **transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]}
     assert persisted["budget_duration"] == "45m"
     assert persisted["budget_reset_at"] == datetime.fromisoformat(expected)
+
+
+class _TeamTable:
+    def __init__(self, admin_user_id: str, admin_of: Sequence[str]) -> None:
+        self._admin_user_id: Final = admin_user_id
+        self._admin_of: Final = frozenset(admin_of)
+
+    async def find_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> tuple[LiteLLM_TeamTable, ...]:
+        return tuple(
+            LiteLLM_TeamTable(
+                team_id=team_id,
+                members_with_roles=[
+                    Member(user_id=self._admin_user_id, role="admin" if team_id in self._admin_of else "user")
+                ],
+            )
+            for team_id in where["team_id"]["in"]
+        )
+
+
+class _OrgMembershipTable:
+    def __init__(self, memberships: Sequence[SimpleNamespace]) -> None:
+        self._memberships: Final = memberships
+
+    async def find_many(self, where: Mapping[str, object]) -> Sequence[SimpleNamespace]:
+        return [
+            membership
+            for membership in self._memberships
+            if membership.user_id == where["user_id"]
+            and ("user_role" not in where or membership.user_role == where["user_role"])
+        ]
+
+
+_CALLER_IS_ORG_ADMIN_OF_TARGET_ORG: Final = (
+    SimpleNamespace(user_id="user-a", organization_id="org-a", user_role="org_admin"),
+    SimpleNamespace(user_id="user-b", organization_id="org-a", user_role="internal_user"),
+)
+
+
+async def _user_info_v2_teams(
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    caller_teams: Sequence[str],
+    caller_admin_of: Sequence[str],
+    target_teams: Sequence[str],
+    memberships: Sequence[SimpleNamespace] = (),
+) -> Sequence[str]:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import user_info_v2
+
+    users: Final = UserTable(
+        LiteLLM_UserTable(user_id="user-a", teams=list(caller_teams), organization_memberships=[]),
+        LiteLLM_UserTable(user_id="user-b", teams=list(target_teams), organization_memberships=[]),
+    )
+    prisma_client: Final = prisma_over(users)
+    prisma_client.db.litellm_teamtable = _TeamTable("user-a", caller_admin_of)
+    prisma_client.db.litellm_organizationmembership = _OrgMembershipTable(memberships)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+
+    response: Final = await user_info_v2(request=MagicMock(), user_id="user-b", user_api_key_dict=caller)
+    return response.teams
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_role, caller_teams, caller_admin_of, target_teams, expected",
+    (
+        (LitellmUserRoles.INTERNAL_USER, ["team-a"], ["team-a"], ["team-a", "team-b", "team-c"], ["team-a"]),
+        (
+            LitellmUserRoles.INTERNAL_USER,
+            ["team-a", "team-d"],
+            ["team-a"],
+            ["team-b", "team-d", "team-a"],
+            ["team-d", "team-a"],
+        ),
+        (LitellmUserRoles.INTERNAL_USER, ["team-a"], ["team-a"], ["team-a"], ["team-a"]),
+        (LitellmUserRoles.PROXY_ADMIN, [], [], ["team-a", "team-b"], ["team-a", "team-b"]),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, [], [], ["team-a", "team-b"], ["team-a", "team-b"]),
+    ),
+    ids=(
+        "team_admin_sees_only_teams_both_belong_to",
+        "team_admin_keeps_teams_where_caller_is_a_member",
+        "team_admin_with_only_shared_team_unchanged",
+        "proxy_admin_sees_every_team",
+        "proxy_admin_viewer_sees_every_team",
+    ),
+)
+async def test_user_info_v2_teams_are_scoped_to_the_callers_teams(
+    monkeypatch: pytest.MonkeyPatch,
+    caller_role: LitellmUserRoles,
+    caller_teams: Sequence[str],
+    caller_admin_of: Sequence[str],
+    target_teams: Sequence[str],
+    expected: Sequence[str],
+) -> None:
+    teams: Final = await _user_info_v2_teams(
+        monkeypatch,
+        UserAPIKeyAuth(user_id="user-a", user_role=caller_role),
+        caller_teams,
+        caller_admin_of,
+        target_teams,
+    )
+
+    assert teams == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_teams, caller_admin_of",
+    ((["team-a"], ["team-a"]), ([], [])),
+    ids=("team_admin_who_is_also_org_admin", "org_admin_without_teams"),
+)
+async def test_user_info_v2_org_admin_of_the_targets_org_sees_every_team(
+    monkeypatch: pytest.MonkeyPatch, caller_teams: Sequence[str], caller_admin_of: Sequence[str]
+) -> None:
+    teams: Final = await _user_info_v2_teams(
+        monkeypatch,
+        UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER),
+        caller_teams,
+        caller_admin_of,
+        ["team-a", "team-b", "team-c"],
+        memberships=_CALLER_IS_ORG_ADMIN_OF_TARGET_ORG,
+    )
+
+    assert teams == ["team-a", "team-b", "team-c"]
+
+
+@pytest.mark.asyncio
+async def test_user_info_v2_user_sees_every_team_of_their_own_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import user_info_v2
+
+    users: Final = UserTable(
+        LiteLLM_UserTable(user_id="user-b", teams=["team-a", "team-b"], organization_memberships=[])
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_over(users))
+
+    response: Final = await user_info_v2(
+        request=MagicMock(),
+        user_id="user-b",
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-b", user_role=LitellmUserRoles.INTERNAL_USER),
+    )
+
+    assert response.teams == ["team-a", "team-b"]

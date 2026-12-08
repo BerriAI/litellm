@@ -12,18 +12,23 @@ litellm-call-scope.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 jiff.workspace = true
 litellm-core-utils.workspace = true
+litellm-budget-scopes.workspace = true
 litellm-db.workspace = true
 litellm-error.workspace = true
 litellm-python-compat.workspace = true
 macro_rules_attribute.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_with.workspace = true
 sqlx.workspace = true
+strum.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 veil.workspace = true
 
 [dev-dependencies]
+litellm-db-resolve.workspace = true
+litellm-db-testing.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

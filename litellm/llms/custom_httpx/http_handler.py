@@ -9,18 +9,20 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, TypeAlias, TypedDict, TypeVar
 
+import anyio
 import certifi
 import httpx
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 from httpx import USE_CLIENT_DEFAULT, AsyncHTTPTransport, HTTPTransport
+from httpx._client import UseClientDefault
 from httpx._config import DEFAULT_LIMITS
-from httpx._types import CertTypes, RequestFiles
+from httpx._types import CertTypes, QueryParamTypes, RequestFiles
 from httpx._utils import get_environment_proxies
 from pydantic import TypeAdapter
 
@@ -54,6 +56,8 @@ from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connecti
 from litellm.types.llms.custom_http import *
 
 if TYPE_CHECKING:
+    from botocore.awsrequest import HTTPHeaders
+
     from litellm import LlmProviders
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LiteLLMLoggingObject,
@@ -78,6 +82,39 @@ _AIOHTTP_SUPPORTS_SOCKET_FACTORY: Final = "socket_factory" in inspect.signature(
 _AddrInfo: TypeAlias = tuple[int | socket.AddressFamily, int | socket.SocketKind, int, str, tuple[object, ...]]
 
 _RequestContent: TypeAlias = str | bytes | Iterable[bytes] | AsyncIterable[bytes]
+_OptionalRequestHeaders: TypeAlias = "Mapping[str, object] | HTTPHeaders | None"
+_RequestParams: TypeAlias = Mapping[str, object] | QueryParamTypes
+
+
+def _query_params_of(params: _RequestParams | None) -> httpx.QueryParams:
+    return httpx.QueryParams(params)  # pyright: ignore[reportArgumentType]  # httpx handles a non-primitive value itself
+
+
+def _build_request(
+    client: httpx.Client | httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    params: _RequestParams | None,
+    headers: _OptionalRequestHeaders,
+    data: Mapping[str, object] | None = None,
+    json: object = None,
+    files: RequestFiles | None = None,
+    content: _RequestContent | None = None,
+    timeout: float | httpx.Timeout | UseClientDefault | None = USE_CLIENT_DEFAULT,
+) -> httpx.Request:
+    return client.build_request(
+        method,
+        url,
+        params=params,  # pyright: ignore[reportArgumentType]  # httpx handles a non-primitive value itself
+        headers=headers,  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
+        data=data,
+        json=json,
+        files=files,
+        content=content,
+        timeout=timeout,
+    )
+
 
 _IPV4_LOCAL_ADDRESS: Final = "0.0.0.0"
 
@@ -210,7 +247,7 @@ _DEFAULT_TIMEOUT: Final = httpx.Timeout(
 )
 
 
-def _default_cached_client_timeout() -> httpx.Timeout:
+def default_cached_client_timeout() -> httpx.Timeout:
     """Timeout for cached default httpx clients; honors an explicit litellm.request_timeout."""
     configured: Final = get_configured_request_timeout()
     if configured is None:
@@ -258,6 +295,72 @@ def anchor_handler_to(response: httpx.Response, handler: object) -> None:
     each anchor holds it separately.
     """
     weakref.finalize(response, _drop_streaming_anchor, handler)
+
+
+class _RetryClientStream(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream, client: httpx.AsyncClient) -> None:
+        self._stream = stream
+        self._client = client
+        self._cleanup: asyncio.Task[None] | None = None
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        try:
+            async for chunk in self._stream:
+                yield chunk
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        started_cleanup: Final = self._cleanup is None
+        if self._cleanup is None:
+            self._cleanup = _start_retry_client_cleanup(self._client, self._stream)
+        await _wait_for_retry_client_cleanup(self._cleanup, report_error=started_cleanup)
+
+
+def _start_retry_client_cleanup(
+    client: httpx.AsyncClient, stream: httpx.AsyncByteStream | None = None
+) -> asyncio.Task[None]:
+    async def close() -> None:
+        try:
+            if stream is not None:
+                await stream.aclose()
+        finally:
+            await client.aclose()
+
+    return asyncio.create_task(close())
+
+
+async def _wait_for_retry_client_cleanup(cleanup: asyncio.Task[None], *, report_error: bool = True) -> None:
+    try:
+        await asyncio.wait((cleanup,))
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not cleanup.done():
+                try:
+                    await asyncio.wait((cleanup,))
+                except asyncio.CancelledError:
+                    continue
+        if not cleanup.cancelled():
+            cleanup.exception()
+        raise
+    if report_error:
+        cleanup.result()
+
+
+async def _close_retry_client(client: httpx.AsyncClient) -> None:
+    await _wait_for_retry_client_cleanup(_start_retry_client_cleanup(client))
+
+
+async def _hand_retry_client_to(response: httpx.Response, client: httpx.AsyncClient) -> httpx.Response:
+    if response.is_closed:
+        await _close_retry_client(client)
+    else:
+        stream: Final = response.stream
+        if not isinstance(stream, httpx.AsyncByteStream):
+            await _close_retry_client(client)
+            raise TypeError("An async retry must return an async stream")
+        response.stream = _RetryClientStream(stream, client)  # rebind-ok: preserve HTTPX response identity
+    return response
 
 
 def blocked_cookie_jar() -> CookieJar:
@@ -656,6 +759,16 @@ async def _with_current_bearer(
     return MappingProxyType({**headers, auth_key: f"Bearer {current.access_token.get_secret_value()}"})
 
 
+async def _with_refreshed_bearer(
+    headers: _OptionalRequestHeaders, url: str, engine: JwtBearerTokenExchangeEngine
+) -> _OptionalRequestHeaders:
+    return await _with_current_bearer(
+        headers,  # pyright: ignore[reportArgumentType]  # the refresh reads only a str Authorization value
+        url,
+        engine,
+    )
+
+
 async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn:
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
@@ -893,8 +1006,8 @@ class AsyncHTTPHandler:
     async def get(
         self,
         url: str,
-        params: dict | None = None,
-        headers: dict | None = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         follow_redirects: bool | None = None,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
@@ -902,8 +1015,8 @@ class AsyncHTTPHandler:
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
-        query: Final = httpx.QueryParams(params).merge(HTTPHandler.extract_query_params(url))
-        request_headers: Final = httpx.Headers(headers)
+        query: Final = _query_params_of(params).merge(HTTPHandler.extract_query_params(url))
+        request_headers: Final = httpx.Headers(headers)  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
 
         if stream:
             return await self._send_streaming_get(
@@ -1015,9 +1128,9 @@ class AsyncHTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | None = None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         logging_obj: LiteLLMLoggingObject | None = None,
@@ -1032,7 +1145,8 @@ class AsyncHTTPHandler:
             # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
-            req: Final = self.client.build_request(
+            req: Final = _build_request(
+                self.client,
                 "POST",
                 url,
                 data=request_data,
@@ -1054,7 +1168,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="POST",
                     client=new_client,
@@ -1065,8 +1179,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1078,9 +1194,9 @@ class AsyncHTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | None = None,
-        params: dict | None = None,
-        headers: Mapping[str, str] | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
@@ -1095,7 +1211,8 @@ class AsyncHTTPHandler:
             # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
-            req: Final = self.client.build_request(
+            req: Final = _build_request(
+                self.client,
                 "PUT",
                 url,
                 data=request_data,
@@ -1113,13 +1230,14 @@ class AsyncHTTPHandler:
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
                 retry_data, retry_content = _prepare_request_data_and_content(data, content)
-                retry: Final = new_client.build_request(
+                retry: Final = _build_request(
+                    new_client,
                     "PUT",
                     url,
                     data=retry_data,
                     json=json,
                     params=params,
-                    headers=await _with_current_bearer(headers, url, self.token_exchange_engine),
+                    headers=await _with_refreshed_bearer(headers, url, self.token_exchange_engine),
                     timeout=timeout,
                     content=retry_content,
                 )
@@ -1128,9 +1246,10 @@ class AsyncHTTPHandler:
                     retried.raise_for_status()
                 except httpx.HTTPStatusError as retried_error:
                     await _raise_masked_async_error(retried_error, stream)
-                return retried
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1142,9 +1261,9 @@ class AsyncHTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | None = None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
@@ -1157,7 +1276,8 @@ class AsyncHTTPHandler:
             # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
-            req: Final = self.client.build_request(
+            req: Final = _build_request(
+                self.client,
                 "PATCH",
                 url,
                 data=request_data,
@@ -1174,7 +1294,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="PATCH",
                     client=new_client,
@@ -1185,8 +1305,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.TimeoutException as e:
             _raise_timeout(e, start_time)
         except httpx.HTTPStatusError as e:
@@ -1198,9 +1320,9 @@ class AsyncHTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | None = None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
@@ -1212,7 +1334,8 @@ class AsyncHTTPHandler:
             # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
-            req: Final = self.client.build_request(
+            req: Final = _build_request(
+                self.client,
                 "DELETE",
                 url,
                 data=request_data,
@@ -1231,7 +1354,7 @@ class AsyncHTTPHandler:
             # Retry the request with a new session if there is a connection error
             new_client: Final = self.create_client(timeout=timeout, event_hooks=self.event_hooks)
             try:
-                return await self.single_connection_request(
+                retried: Final = await self.single_connection_request(
                     url=url,
                     method="DELETE",
                     client=new_client,
@@ -1242,8 +1365,10 @@ class AsyncHTTPHandler:
                     stream=stream,
                     content=content,
                 )
-            finally:
-                await new_client.aclose()
+            except BaseException:
+                await _close_retry_client(new_client)
+                raise
+            return await _hand_retry_client_to(retried, new_client)
         except httpx.HTTPStatusError as e:
             await _raise_masked_async_error(e, stream)
         except Exception as e:
@@ -1255,9 +1380,9 @@ class AsyncHTTPHandler:
         method: str,
         client: httpx.AsyncClient,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | None = None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         stream: bool = False,
         content: _RequestContent | None = None,
     ):
@@ -1269,17 +1394,23 @@ class AsyncHTTPHandler:
         # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
         request_data, request_content = _prepare_request_data_and_content(data, content)
 
-        req: Final = client.build_request(
+        req: Final = _build_request(
+            client,
             method,
             url,
             data=request_data,
             json=json,
             params=params,
-            headers=await _with_current_bearer(headers, url, self.token_exchange_engine),
+            headers=await _with_refreshed_bearer(headers, url, self.token_exchange_engine),
             content=request_content,
         )
         response: Final = await client.send(req, stream=stream)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if not stream:
+                raise
+            await _raise_masked_async_error(e, stream)
         return response
 
     # Strong references to finalizer-scheduled client-close tasks. A bare
@@ -1688,8 +1819,8 @@ class HTTPHandler:
     def get(
         self,
         url: str,
-        params: dict | None = None,
-        headers: Mapping[str, Any] | None = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         follow_redirects: bool | None = None,
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
@@ -1697,7 +1828,7 @@ class HTTPHandler:
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
-        query: Final = httpx.QueryParams(params).merge(self.extract_query_params(url))
+        query: Final = _query_params_of(params).merge(self.extract_query_params(url))
 
         if stream:
             return self._send_streaming_get(
@@ -1717,7 +1848,7 @@ class HTTPHandler:
         response: Final = self.client.get(
             url,
             params=query,
-            headers=headers,
+            headers=headers,  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
         )
@@ -1729,12 +1860,13 @@ class HTTPHandler:
         url: str,
         *,
         params: httpx.QueryParams,
-        headers: Mapping[str, str] | None,
+        headers: _OptionalRequestHeaders,
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
     ) -> httpx.Response:
-        request: Final = self.client.build_request(
+        request: Final = _build_request(
+            self.client,
             "GET",
             url,
             headers=MappingProxyType({**(headers or {}), "accept-encoding": "identity"}),
@@ -1790,13 +1922,18 @@ class HTTPHandler:
         url: str,
         *,
         params: httpx.QueryParams,
-        headers: Mapping[str, str] | None,
+        headers: _OptionalRequestHeaders,
         follow_redirects: bool | None,
         timeout: float | httpx.Timeout | None,
     ) -> httpx.Response:
         start_time: Final = time.time()
-        request: Final = self.client.build_request(
-            "GET", url, params=params, headers=headers, timeout=USE_CLIENT_DEFAULT if timeout is None else timeout
+        request: Final = _build_request(
+            self.client,
+            "GET",
+            url,
+            params=params,
+            headers=headers,
+            timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         )
         try:
             response: Final = self.client.send(
@@ -1830,9 +1967,9 @@ class HTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | str | list | None = None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         stream: bool = False,
         timeout: float | httpx.Timeout | None = None,
         files: dict | RequestFiles | None = None,
@@ -1845,7 +1982,8 @@ class HTTPHandler:
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
             if timeout is not None:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "POST",
                     url,
                     data=request_data,
@@ -1857,7 +1995,8 @@ class HTTPHandler:
                     content=request_content,
                 )
             else:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "POST",
                     url,
                     data=request_data,
@@ -1883,9 +2022,9 @@ class HTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | str | None = None,
-        params: dict | None = None,
-        headers: Mapping[str, str] | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         stream: bool = False,
         timeout: float | httpx.Timeout | None = None,
         content: _RequestContent | None = None,
@@ -1896,7 +2035,8 @@ class HTTPHandler:
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
             if timeout is not None:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "PATCH",
                     url,
                     data=request_data,
@@ -1907,7 +2047,8 @@ class HTTPHandler:
                     content=request_content,
                 )
             else:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "PATCH",
                     url,
                     data=request_data,
@@ -1932,9 +2073,9 @@ class HTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | str | None = None,
-        params: dict | None = None,
-        headers: Mapping[str, str] | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         stream: bool = False,
         timeout: float | httpx.Timeout | None = None,
         content: _RequestContent | None = None,
@@ -1945,7 +2086,8 @@ class HTTPHandler:
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
             if timeout is not None:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "PUT",
                     url,
                     data=request_data,
@@ -1956,7 +2098,8 @@ class HTTPHandler:
                     content=request_content,
                 )
             else:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "PUT",
                     url,
                     data=request_data,
@@ -1980,9 +2123,9 @@ class HTTPHandler:
         self,
         url: str,
         data: Mapping[str, object] | str | bytes | None = None,
-        json: dict | None = None,
-        params: dict | None = None,
-        headers: dict | None = None,
+        json: object = None,
+        params: _RequestParams | None = None,
+        headers: _OptionalRequestHeaders = None,
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         content: _RequestContent | None = None,
@@ -1993,7 +2136,8 @@ class HTTPHandler:
             request_data, request_content = _prepare_request_data_and_content(data, content)
 
             if timeout is not None:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "DELETE",
                     url,
                     data=request_data,
@@ -2004,7 +2148,8 @@ class HTTPHandler:
                     content=request_content,
                 )
             else:
-                req = self.client.build_request(
+                req = _build_request(
+                    self.client,
                     "DELETE",
                     url,
                     data=request_data,
@@ -2104,7 +2249,7 @@ def get_async_httpx_client(
         _new_client = AsyncHTTPHandler(**handler_params)
     else:
         _new_client = AsyncHTTPHandler(
-            timeout=_default_cached_client_timeout(),
+            timeout=default_cached_client_timeout(),
             shared_session=shared_session,
         )
 
@@ -2152,7 +2297,7 @@ def get_httpx_client(params: dict | None = None) -> HTTPHandler:
         handler_params: Final = {k: v for k, v in params.items() if k != "disable_aiohttp_transport"}
         _new_client = HTTPHandler(**handler_params)
     else:
-        _new_client = HTTPHandler(timeout=_default_cached_client_timeout())
+        _new_client = HTTPHandler(timeout=default_cached_client_timeout())
 
     cache.set_cache(
         key=_cache_key_name,

@@ -53,7 +53,7 @@ QWEN3_0_6B_TEST_CASE: Final = TranslationTestCase(
         "id": "decision-9c26c028d7f4457e",
         "object": "structured_decision",
         "created": 1791517765,
-        "model": "Qwen/Qwen3-0.6B",
+        "model": "hosted_vllm/Qwen/Qwen3-0.6B",
         "answers": {
             "is_urgent": {
                 "type": "choice",
@@ -111,7 +111,7 @@ QWEN3_0_6B_DECISIONS_TEST_CASE: Final = replace(
         "diagnostics": {"is_defect": {"label_mass": 0.9998605790748358, "argmax_is_label": True}},
     },
     expected_litellm_response={
-        "model": "Qwen/Qwen3-0.6B",
+        "model": "hosted_vllm/Qwen/Qwen3-0.6B",
         "answers": [
             {
                 "type": "choice",

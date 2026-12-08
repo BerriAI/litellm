@@ -127,6 +127,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
 )
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams,
+    lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
 from litellm.secret_managers.main import get_secret_bool
@@ -320,6 +321,7 @@ def decode_state_hash(encrypted_state: str) -> dict:
 
 
 _MANAGED_AUTH_CODE_PREFIX: Final = "llm_scope_"
+_REFRESH_SCOPE: Final = "offline_access"
 _DECODED_JSON: Final = TypeAdapter(object)
 _DECODED_STATE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 
@@ -497,6 +499,18 @@ async def _session_cookie_user_id(request: Request) -> str | None:
     )
 
     return await get_authenticated_browser_user_id(request)
+
+
+async def _connected_moyai_url() -> str | None:
+    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to.
+    Read from the primary database on every call, so a disconnect ends sign-ins on every worker at once."""
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # circular import at module load
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (  # noqa: PLC0415  # circular import at module load
+        ui_setting_from_primary,
+    )
+
+    moyai_url: Final = None if prisma_client is None else await ui_setting_from_primary(prisma_client, "moyai_url")
+    return moyai_url if isinstance(moyai_url, str) and moyai_url else None
 
 
 def _redirect_to_litellm_login(request: Request) -> RedirectResponse:
@@ -708,8 +722,8 @@ async def _store_per_user_token_server_side(
     cimd_client_id: str | None = None,
     requested_scope: str | None = None,
     refreshed_from: str | None = None,
-) -> None:
-    """Persist the OAuth token server-side and warm the Redis cache.
+) -> bool:
+    """Persist the OAuth token server-side and warm the Redis cache, reporting whether the row was written.
 
     Called from the token endpoint after a successful code exchange or refresh.
     Errors are logged but NOT re-raised — the token is always returned to the
@@ -723,7 +737,7 @@ async def _store_per_user_token_server_side(
 
     access_token: Final[str | None] = token_response.get("access_token")
     if not access_token:
-        return
+        return False
 
     raw_expires: Final = token_response.get("expires_in")
     try:
@@ -758,7 +772,7 @@ async def _store_per_user_token_server_side(
             **({"refreshed_from": refreshed_from} if refreshed_from is not None else {}),
         )
         if stored is False:
-            return
+            return False
         verbose_logger.info(
             "_store_per_user_token_server_side: stored token for user=%s server=%s",
             user_id,
@@ -771,23 +785,30 @@ async def _store_per_user_token_server_side(
             server.server_id,
             exc,
         )
-        return  # Don't warm Redis if DB write failed
+        return False
 
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415
         global_mcp_server_manager,
     )
 
-    await global_mcp_server_manager.invalidate_user_oauth_token_cache(user_id, server.server_id)
-
-    # Warm the Redis cache so the first subsequent MCP call is a cache hit
-    ttl: Final = compute_per_user_token_ttl(server, expires_in)
-    await mcp_per_user_token_cache.set(
-        user_id=user_id,
-        server_id=server.server_id,
-        access_token=access_token,
-        ttl=ttl,
-        identity_binding_proof=identity_binding_proof,
-    )
+    try:
+        await global_mcp_server_manager.invalidate_user_oauth_token_cache(user_id, server.server_id)
+        # Warm the Redis cache so the first subsequent MCP call is a cache hit
+        await mcp_per_user_token_cache.set(
+            user_id=user_id,
+            server_id=server.server_id,
+            access_token=access_token,
+            ttl=compute_per_user_token_ttl(server, expires_in),
+            identity_binding_proof=identity_binding_proof,
+        )
+    except Exception as exc:  # noqa: BLE001  # the row is written, a cache fault must not report it as unsaved
+        verbose_logger.warning(
+            "_store_per_user_token_server_side: cache refresh failed for user=%s server=%s: %s",
+            user_id,
+            server.server_id,
+            exc,
+        )
+    return True
 
 
 def raise_if_not_oauth2(mcp_server: MCPServer) -> None:
@@ -1068,28 +1089,40 @@ async def _managed_authorization_scope(
         else None
     )
     prior_grant: Final = (
-        await get_user_oauth_credential(prisma_client, scope_user_id, server.server_id)
+        await get_user_oauth_credential(prisma_client, scope_user_id, server.server_id, include_invalidated=True)
         if scope_user_id and prisma_client is not None
         else None
     )
+    prior_scopes: Final = (prior_grant.get("scopes") if prior_grant is not None else None) or ()
+    metadata: Final = (
+        OAuthMetadata.model_validate(server.authorization_server_metadata)
+        if server.authorization_server_metadata is not None and (prior_grant is not None or scope is not None)
+        else None
+    )
+    requestable: Final = frozenset((*(server.scopes or ()), *((metadata.scopes_supported if metadata else None) or ())))
     kept_scope: Final = (
-        None if prior_grant is None or asks_for_wildcard(scope) else " ".join(prior_grant.get("scopes") or ())
+        None
+        if prior_grant is None or asks_for_wildcard(scope)
+        else " ".join(name for name in prior_scopes if not requestable or requestable.issuperset(name.split(",")))
     )
     refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
     merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
     selected_scope: Final = (
-        get_client_metadata_scopes(
-            merged_scope,
-            None,
-            OAuthMetadata.model_validate(server.authorization_server_metadata)
-            if server.authorization_server_metadata is not None
-            else None,
-            ["authorization_code", "refresh_token"],
-        )
+        get_client_metadata_scopes(merged_scope, None, metadata, ["authorization_code", "refresh_token"])
         if merged_scope is not None
         else None
     )
-    return selected_scope, scope_user_id
+    return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
+
+
+def _with_server_refresh_scope(selected_scope: str | None, server_scopes: Sequence[str] | None) -> str | None:
+    """Gateway resource metadata hides ``offline_access``, so a client echoing it never asks for refresh.
+    Restore it when the server's effective scopes (configured, else discovered) carry it, since the SDK
+    only adds it from authorization server metadata."""
+    requested: Final = (selected_scope or "").split()
+    if not requested or _REFRESH_SCOPE in requested or _REFRESH_SCOPE not in (server_scopes or ()):
+        return selected_scope
+    return f"{selected_scope} {_REFRESH_SCOPE}"
 
 
 async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request) -> None:
@@ -1557,50 +1590,9 @@ async def exchange_token_with_server(
         else None
     )
 
-    # Store server-side when the server is configured for per-user OAuth and
-    # the calling client has provided a valid LiteLLM identity.
-    # Errors are non-fatal: the token is still returned to the client.
-    if resolved_server.needs_user_oauth_token:
+    async def _store_relayed_token() -> bool:
         user_id: Final = resolved_user_id
-        if user_id:
-            try:
-                # Identity binding above must retain the verified caller even when a write is
-                # denied. Authorize persistence separately, immediately before its side effect.
-                from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
-
-                # A sealed code delegates a verified user for this authorized server. Raw
-                # request credentials retain their own JWT/key restrictions during resolution.
-                can_store: Final = (
-                    await can_store_oauth_credential(
-                        request, await MCPRequestHandler.reload_admitted_user(user_id), resolved_server.server_id
-                    )
-                    if bridge_identity is not None
-                    else await authorize_oauth_credential_request(request, resolved_server.server_id) == user_id
-                )
-                if can_store:
-                    await _store_per_user_token_server_side(
-                        server=resolved_server,
-                        user_id=user_id,
-                        token_response=token_response,
-                        identity_binding_proof=binding_proof,
-                        requested_scope=requested_scope,
-                        **({"refreshed_from": refresh_token} if grant_type == "refresh_token" else {}),
-                        **({"cimd_client_id": cimd_client_id} if cimd_client_id is not None else {}),
-                    )
-                else:
-                    verbose_logger.warning(
-                        "OAuth credential storage not authorized for user=%s server=%s",
-                        user_id,
-                        resolved_server.server_id,
-                    )
-            except Exception as exc:
-                verbose_logger.warning(
-                    "exchange_token_with_server: server-side storage failed for user=%s server=%s: %s",
-                    user_id,
-                    resolved_server.server_id,
-                    exc,
-                )
-        else:
+        if not user_id:
             verbose_logger.warning(
                 "exchange_token_with_server: could not resolve a LiteLLM user_id for the request, "
                 "so the per-user token for server=%s was NOT stored. The authorization_code egress "
@@ -1610,6 +1602,47 @@ async def exchange_token_with_server(
                 "or store it via POST /v1/mcp/server/{id}/oauth-user-credential.",
                 resolved_server.server_id,
             )
+            return False
+        try:
+            # Identity binding above must retain the verified caller even when a write is
+            # denied. Authorize persistence separately, immediately before its side effect.
+            from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+            # A sealed code delegates a verified user for this authorized server. Raw
+            # request credentials retain their own JWT/key restrictions during resolution.
+            can_store: Final = (
+                await can_store_oauth_credential(
+                    request, await MCPRequestHandler.reload_admitted_user(user_id), resolved_server.server_id
+                )
+                if bridge_identity is not None
+                else await authorize_oauth_credential_request(request, resolved_server.server_id) == user_id
+            )
+            if not can_store:
+                verbose_logger.warning(
+                    "OAuth credential storage not authorized for user=%s server=%s",
+                    user_id,
+                    resolved_server.server_id,
+                )
+                return False
+            return await _store_per_user_token_server_side(
+                server=resolved_server,
+                user_id=user_id,
+                token_response=token_response,
+                identity_binding_proof=binding_proof,
+                requested_scope=requested_scope,
+                **({"refreshed_from": refresh_token} if grant_type == "refresh_token" else {}),
+                **({"cimd_client_id": cimd_client_id} if cimd_client_id is not None else {}),
+            )
+        except Exception as exc:  # noqa: BLE001  # storage is best-effort, the token is still returned
+            verbose_logger.warning(
+                "exchange_token_with_server: server-side storage failed for user=%s server=%s: %s",
+                user_id,
+                resolved_server.server_id,
+                exc,
+            )
+            return False
+
+    credential_stored: Final = resolved_server.needs_user_oauth_token and await _store_relayed_token()
 
     # A DCR-bridge oauth_delegate server hands the client a gateway-bound envelope (identity plus the
     # upstream token) instead of the raw upstream token, so the one bearer both admits the caller and
@@ -1631,6 +1664,7 @@ async def exchange_token_with_server(
     result: Final = {
         "access_token": raw_access_token,
         "token_type": token_response.get("token_type", "Bearer"),
+        **({"litellm_credential_stored": True} if credential_stored else {}),
     }
 
     if token_response.get("expires_in") is not None:
@@ -1752,7 +1786,7 @@ async def _load_store_dcr_credentials(
     return credentials
 
 
-async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> None:
+async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> bool:
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # avoids circular import
         get_mcp_server_oauth_client_credentials_by_id,
     )
@@ -1760,7 +1794,7 @@ async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> None:
 
     candidates: Final = tuple(server for server in servers if not server.client_id)
     if not candidates:
-        return
+        return True
     try:
         prisma_client: Final = get_prisma_client_or_throw(
             "Database not connected. Cannot read MCP OAuth client registration."
@@ -1770,8 +1804,9 @@ async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> None:
         )
     except Exception as exc:  # noqa: BLE001  # configuration hydration is best effort
         verbose_logger.debug("Failed to read stored MCP OAuth clients: %s", exc)
-        return
+        return False
 
+    had_error = False  # rebind-ok: accumulate best-effort credential hydration failures
     for server in candidates:
         if server.client_id:
             continue
@@ -1786,9 +1821,11 @@ async def hydrate_config_dcr_clients(servers: Sequence[MCPServer]) -> None:
                     "hydrated persisted DCR client onto config MCP server server_id=%s", server.server_id
                 )
         except Exception as exc:  # noqa: BLE001  # one bad client must not block other servers
+            had_error = True
             verbose_logger.debug(
                 "load_servers_from_config: failed to hydrate DCR client for server_id=%s: %s", server.server_id, exc
             )
+    return not had_error
 
 
 async def _resolve_persisted_dcr_client(
@@ -1981,6 +2018,7 @@ async def _persist_dcr_client_registration(
     from litellm.proxy._types import UpdateMCPServerRequest  # noqa: PLC0415
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # avoids circular import
         McpIdentifierConflict,
+        McpInvalidIdentityBinding,
         create_mcp_server_oauth_client_credentials_if_absent,
         update_mcp_server,
         upsert_mcp_server_oauth_client_credentials,
@@ -2042,6 +2080,8 @@ async def _persist_dcr_client_registration(
             touched_by="mcp_oauth_dcr",
             expected_updated_at=stored.updated_at if stored else None,
         )
+        if isinstance(updated_row, McpInvalidIdentityBinding):
+            return "failed"
         if updated_row is not None and not isinstance(updated_row, McpIdentifierConflict):
             await _refresh_persisted_dcr_server(updated_row)
             _apply_persisted_dcr_credentials(mcp_server, _PersistedDcrCredentials.model_validate(credentials))
@@ -2459,6 +2499,8 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
+                lookup_teams_from_database=lookup_consent_teams_from_database,
+                lookup_hosted_redirect_origin=_connected_moyai_url,
             )
         return aggregate_authorize(
             request=request,
@@ -2571,6 +2613,7 @@ async def token_endpoint(
             assertion=assertion,
             client_secret=client_secret,
             redeem_assertion=redeem_id_jag_assertion,
+            lookup_hosted_redirect_origin=_connected_moyai_url,
         )
 
     lookup_name: Final = mcp_server_name or presented_client_id
@@ -2594,13 +2637,14 @@ async def token_endpoint(
     )
 
 
-async def _vendor_credential_state(user_id: str, server_id: str) -> VendorCredentialState:
+async def _vendor_credential_state(user_id: str, server: MCPServer) -> VendorCredentialState:
     """Whether the gateway itself can see a live vendor credential for this user and server.
 
     The one reading of "authorized" the connect page displays and the finish step enforces, so
     the button a user sees and the grant they get cannot disagree. A read fault is neither, and
     fails the scoped grant closed."""
     from litellm.proxy.mcp_server.db import (  # noqa: PLC0415  # circular import at module load
+        credential_satisfies_binding,
         get_user_oauth_credential,
         oauth_grant_state,
     )
@@ -2609,12 +2653,16 @@ async def _vendor_credential_state(user_id: str, server_id: str) -> VendorCreden
     if prisma_client is None:
         return "unavailable"
     try:
-        credential: Final = await get_user_oauth_credential(prisma_client, user_id, server_id)
+        credential: Final = await get_user_oauth_credential(prisma_client, user_id, server.server_id)
     except Exception:  # noqa: BLE001  # a credential-read fault must fail the scoped grant closed
         return "unavailable"
     if oauth_grant_state(credential) == "absent" or credential is None or credential.get("needs_scopes"):
         return "absent"
-    return "present"
+    try:
+        bound: Final = await credential_satisfies_binding(user_id, server, credential)
+    except Exception:  # noqa: BLE001  # a caller-principal read fault must fail the scoped grant closed
+        return "unavailable"
+    return "present" if bound else "absent"
 
 
 @router.get("/authorize/flow")

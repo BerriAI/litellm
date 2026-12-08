@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
@@ -4327,6 +4328,55 @@ class TestUsageTransformation:
         assert getattr(response_usage.input_tokens_details, "cache_write_tokens", None) == 800
         assert response_usage.input_tokens_details.model_dump()["cache_write_tokens"] == 800
 
+    @pytest.mark.parametrize("as_dict", [True, False])
+    def test_transform_usage_keeps_fast_speed_pricing_through_the_responses_roundtrip(
+        self, monkeypatch: pytest.MonkeyPatch, as_dict: bool
+    ):
+        """Regression for #53540: the Responses bridge dropped usage.speed, so fast mode priced at the standard rate."""
+        from litellm.responses.utils import ResponseAPILoggingUtils
+
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "fast-speed-roundtrip-model",
+            {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+                "provider_specific_entry": {"fast": 3.0},
+            },
+        )
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500, speed="fast")
+        )
+
+        back: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+            response_usage.model_dump() if as_dict else response_usage
+        )
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model="fast-speed-roundtrip-model", custom_llm_provider="anthropic", usage_object=back
+        )
+
+        assert response_usage.model_dump()["speed"] == "fast"
+        assert prompt_cost == pytest.approx(3.0 * 1000 * 1e-6)
+        assert completion_cost == pytest.approx(3.0 * 500 * 2e-6)
+
+    @pytest.mark.parametrize("speed", ["standard", 2.0])
+    def test_transform_usage_passes_other_speed_values_through_unchanged(self, speed: str | float):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, speed=speed)
+        )
+
+        assert response_usage.model_dump()["speed"] == speed
+
+    @pytest.mark.parametrize("speed_field", [{}, {"speed": None}], ids=["absent", "none"])
+    def test_transform_usage_without_speed_adds_no_speed_key(self, speed_field: dict[str, None]):
+        response_usage: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(
+            chat_completion_response=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **speed_field)
+        )
+
+        assert "speed" not in response_usage.model_dump()
+
     def test_transform_usage_preserves_input_modality_tokens(self):
         """Regression: the bridge dropped image and video input tokens.
 
@@ -8547,11 +8597,20 @@ def test_a_continued_chain_stores_the_replayed_turns_as_its_path_to_the_root(
 
 
 @pytest.mark.asyncio
-async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks():
+@pytest.mark.parametrize(("disable_counting", "buffered_usage"), ((False, None), (True, None), (True, 7)))
+async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks(
+    monkeypatch: pytest.MonkeyPatch, disable_counting: bool, buffered_usage: int | None
+) -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.responses.litellm_completion_transformation import streaming_iterator as bridge_module
     from litellm.responses.litellm_completion_transformation.streaming_iterator import (
         LiteLLMCompletionStreamingIterator,
     )
+    from litellm.types.utils import ModelResponseStream, Usage
 
+    monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": 0.001}})
     chat_stream: Final = await litellm.acompletion(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "tell me a story"}],
@@ -8572,17 +8631,30 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
         getattr(event, "delta", "") for event in events if event.type == "response.output_text.delta"
     )
     assert relayed_text, "the bridge should have relayed some text by now"
+    if buffered_usage is not None:
+        iterator.litellm_custom_stream_wrapper.chunks.append(
+            ModelResponseStream(
+                choices=[],
+                usage=Usage(prompt_tokens=0, completion_tokens=buffered_usage, total_tokens=buffered_usage),
+            )
+        )
+
+    builder_spy: Final = MagicMock(wraps=bridge_module.stream_chunk_builder)
+    monkeypatch.setattr(bridge_module, "stream_chunk_builder", builder_spy)
 
     incomplete_event: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete_event is not None
     assert incomplete_event.type == "response.incomplete"
     assert incomplete_event.response.status == "incomplete"
-    assert incomplete_event.response.usage is not None
-    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(
-        model="gpt-4o-mini", text=relayed_text
+    assert builder_spy.call_count == (1 if disable_counting and buffered_usage is None else 2)
+    expected: Final = (
+        buffered_usage if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
     )
-    assert incomplete_event.response.usage.input_tokens > 0
+    usage: Final = incomplete_event.response.usage
+    assert usage is not None
+    assert (usage.output_tokens, bool(incomplete_event.response.output)) == (expected or 0, True)
+    assert usage.cost is not None and usage.cost >= 0.001
 
 
 async def _input_tokens_billed_on_disconnect(request_input: ResponseInputParam) -> int:
@@ -9236,6 +9308,296 @@ def test_a_resumed_turn_that_repeats_a_shortened_call_from_history_gets_the_orig
     assert [(call.name, call.namespace) for call in calls] == [(_RESUMED_TOOL, _RESUMED_NAMESPACE)]
 
 
+_SLICED_RESPONSES_INPUT: Final = cast(
+    ResponseInputParam,
+    [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_file",
+                    "file_data": "data:application/pdf;base64,JVBERg==",
+                    "document_metadata": {"start_page": 2, "end_page": 3},
+                    "video_metadata": {"start_offset": "1s"},
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:audio/wav;base64,c291bmQ=",
+                    "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": "c291bmQ=",
+                        "format": "wav",
+                        "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                    },
+                    "audio_metadata": {"start_offset": "10s", "end_offset": "20s"},
+                },
+            ],
+        }
+    ],
+)
+
+
+_VERTEX_GEMINI_ENDPOINTS: Final = (
+    pytest.param("1234567890123", "vertex_ai", {"base_model": "vertex_ai/gemini-4-argon"}, True, id="endpoint"),
+    pytest.param(
+        "1234567890123",
+        "vertex_ai",
+        {"model_info": {"base_model": "vertex_ai/gemini-4-argon"}},
+        True,
+        id="endpoint_model_info",
+    ),
+    pytest.param("1234567890", "vertex_ai", {"api_base": "http://10.96.32.8"}, True, id="private_service_connect"),
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "route_params", "keeps_slices"),
+    [
+        ("gemini-4-argon", "gemini", {}, True),
+        ("gemini-4-argon", "vertex_ai", {}, True),
+        *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
+        ("mistral-large-latest", "mistral", {}, False),
+        ("llama-3.3-70b-versatile", "groq", {}, False),
+        ("claude-sonnet-5-5", "vertex_ai", {}, False),
+    ],
+)
+def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
+    model: str, custom_llm_provider: str, route_params: dict[str, object], keeps_slices: bool
+) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=_SLICED_RESPONSES_INPUT,
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+        **route_params,
+    )
+    file_part, image_part, audio_part = request["messages"][0]["content"]
+    assert file_part["file"]["file_data"] == "data:application/pdf;base64,JVBERg=="
+    assert image_part["image_url"]["url"] == "data:audio/wav;base64,c291bmQ="
+    assert audio_part["input_audio"]["data"] == "c291bmQ="
+    assert (
+        "document_metadata" in file_part["file"],
+        "video_metadata" in file_part["file"],
+        "audio_metadata" in image_part["image_url"],
+        "audio_metadata" in audio_part["input_audio"],
+        "audio_metadata" in audio_part,
+    ) == (keeps_slices,) * 5
+
+
+_MALFORMED_SLICE_ITEMS: Final = (
+    pytest.param(
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": "2-3"},
+        id="input_file",
+    ),
+    pytest.param(
+        {"type": "input_image", "image_url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": ["60s"]},
+        id="input_image",
+    ),
+    pytest.param(
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s"}},
+        id="inside-input_audio",
+    ),
+    pytest.param(
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
+        id="beside-input_audio",
+    ),
+    pytest.param(
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": []},
+        id="empty-list-beside-input_file",
+    ),
+    pytest.param(
+        {"type": "input_image", "image_url": {"url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": []}},
+        id="empty-list-inside-input_image",
+    ),
+)
+_SLICE_KEYS: Final = frozenset({"video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata"})
+
+
+def _slice_keys_in(part: Mapping[str, object]) -> frozenset[str]:
+    nested: Final = [value for value in part.values() if isinstance(value, Mapping)]
+    return _SLICE_KEYS.intersection(frozenset(part).union(*nested))
+
+
+@pytest.mark.parametrize("drop_params", [None, True])
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"), [("claude-sonnet-5-5", "anthropic"), ("mistral-small-latest", "mistral")]
+)
+@pytest.mark.parametrize("media_item", _MALFORMED_SLICE_ITEMS)
+def test_responses_bridge_drops_a_malformed_slice_sent_to_a_model_that_ignores_slices(
+    model: str, custom_llm_provider: str, media_item: dict[str, object], drop_params: bool | None
+) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, [{"role": "user", "content": [media_item]}]),
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+        drop_params=drop_params,
+    )
+
+    assert _slice_keys_in(request["messages"][0]["content"][0]) == frozenset()
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@respx.mock
+@pytest.mark.parametrize("media_item", _MALFORMED_SLICE_ITEMS)
+def test_responses_gemini_refuses_a_malformed_slice_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch, media_item: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    gemini: Final = respx.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:generateContent.*").respond(
+        json={
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 1, "totalTokenCount": 10},
+        }
+    )
+    sliced_input: Final = cast(ResponseInputParam, [{"role": "user", "content": [media_item]}])
+
+    with pytest.raises(litellm.BadRequestError, match="must be an object"):
+        litellm.responses(model="gemini/gemini-4-argon", input=sliced_input, api_key="gemini-test-key")
+    litellm.responses(model="gemini/gemini-4-argon", input=sliced_input, api_key="gemini-test-key", drop_params=True)
+
+    sent_part: Final = json.loads(gemini.calls.last.request.content)["contents"][0]["parts"][0]
+    assert ("inline_data" in sent_part, _slice_keys_in(sent_part)) == (True, frozenset())
+
+
+def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(500)
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gpt-5.5",
+        input=_SLICED_RESPONSES_INPUT,
+        responses_api_request={},
+        custom_llm_provider="github_copilot",
+    )
+
+    assert not device_login.called
+    assert request["messages"][0]["content"][0]["file"] == {"file_data": "data:application/pdf;base64,JVBERg=="}
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "route_params", "keeps_slices"),
+    [
+        ("gemini-4-argon", "gemini", {}, True),
+        *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
+        ("mistral-small-latest", "mistral", {}, False),
+        ("gpt-6-luna", "openai", {}, False),
+    ],
+)
+def test_responses_bridge_replays_stored_slices_only_to_gemini_models(
+    model: str, custom_llm_provider: str, route_params: dict[str, object], keeps_slices: bool
+) -> None:
+    stored_media: Final = [
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,cG5n", "audio_metadata": {"start_offset": "60s"}},
+        },
+        {"type": "file", "file": {"file_id": "file-abc", "document_metadata": {"start_page": 2, "end_page": 3}}},
+        {
+            "type": "input_audio",
+            "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": {"start_offset": "60s"}},
+        },
+    ]
+
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": stored_media}, {"role": "assistant", "content": "Red."}],
+            litellm_session_id=None,
+        )
+
+    request_input: Final = cast(ResponseInputParam, [{"role": "user", "content": "Say it in capitals."}])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=request_input,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider=custom_llm_provider,
+        **route_params,
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=request_input,
+            request_kwargs=route_params,
+        )
+    )
+
+    image_part, file_part, audio_part = request["messages"][0]["content"]
+    assert (image_part["image_url"]["url"], file_part["file"]["file_id"], audio_part["input_audio"]["data"]) == (
+        "data:image/png;base64,cG5n",
+        "file-abc",
+        "c291bmQ=",
+    )
+    assert (
+        "audio_metadata" in image_part["image_url"],
+        "document_metadata" in file_part["file"],
+        "audio_metadata" in audio_part["input_audio"],
+    ) == (keeps_slices,) * 3
+
+
+def test_responses_bridge_input_file_slices_beside_the_file_data_win_over_the_nested_ones() -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini-4-argon",
+        input=cast(
+            ResponseInputParam,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_file",
+                            "file": {
+                                "file_data": "data:audio/wav;base64,c291bmQ=",
+                                "audio_metadata": {"start_offset": "60s"},
+                                "video_metadata": {"start_offset": "1s"},
+                            },
+                            "audio_metadata": {"start_offset": "10s"},
+                            "video_metadata": {"start_offset": "2s"},
+                        }
+                    ],
+                }
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="gemini",
+    )
+    file: Final = request["messages"][0]["content"][0]["file"]
+    assert (file["audio_metadata"], file["video_metadata"]) == ({"start_offset": "10s"}, {"start_offset": "2s"})
+
+
+@pytest.mark.parametrize("key", ("video_metadata", "audio_metadata"))
+def test_responses_bridge_input_image_empty_nested_slice_keeps_the_slice_beside_it(key: str) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini-4-argon",
+        input=cast(
+            ResponseInputParam,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": {"url": "data:video/mp4;base64,dmlkZW8=", key: {}},
+                            key: {"start_offset": "35s"},
+                        }
+                    ],
+                }
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="gemini",
+    )
+    assert request["messages"][0]["content"][0]["image_url"][key] == {"start_offset": "35s"}
+
+
 @pytest.mark.parametrize(
     ("function", "expected"),
     (
@@ -9254,3 +9616,192 @@ def test_tool_call_status_passes_the_stored_value_through(function: object, expe
 def test_tool_call_status_rejects_a_receiver_without_get() -> None:
     with pytest.raises(AttributeError):
         _tool_call_status(object())
+
+
+_HEARTBEAT: Final = "<heartbeat>Check my open PRs and report anything new.</heartbeat>"
+_WATCH_TURN: Final = (
+    {"type": "message", "role": "user", "content": "watch my PRs"},
+    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+)
+
+
+def _heartbeat_output(call_id: object) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": _HEARTBEAT}
+
+
+def _roles_and_texts(messages: Sequence[object]) -> list[tuple[object, str]]:
+    def text(content: object) -> str:
+        if isinstance(content, str):
+            return content
+        return "".join(str(message_field(part, "text") or "") for part in content or ())
+
+    return [
+        (message_field(message, "role"), text(message_field(message, "content")))
+        for message in messages
+        if message_field(message, "role") != "system"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    (
+        ("azure_ai/claude-opus-5-5", "azure_ai"),
+        ("bedrock/us.anthropic.claude-sonnet-5-5", "bedrock"),
+        ("anthropic/claude-opus-5-5", "anthropic"),
+    ),
+)
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output(None)],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="null_call_id_after_an_assistant_reply",
+        ),
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output("")],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="empty_call_id_after_an_assistant_reply",
+        ),
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output("call_from_an_earlier_session")],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="call_id_no_call_in_the_request_made",
+        ),
+        pytest.param([_heartbeat_output(None)], [("user", _HEARTBEAT)], id="only_the_tool_output"),
+        pytest.param(
+            [
+                {"type": "message", "role": "user", "content": "list the files"},
+                {"type": "function_call", "call_id": "call_ls", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_ls", "output": "notes.txt"},
+                _heartbeat_output(None),
+            ],
+            [("user", "list the files"), ("assistant", ""), ("tool", "notes.txt"), ("user", _HEARTBEAT)],
+            id="null_call_id_after_an_answered_call",
+        ),
+    ),
+)
+def test_a_tool_output_that_answers_no_call_reaches_the_model_as_a_user_turn(
+    model: str, custom_llm_provider: str, input_items: list[dict[str, object]], expected: list[tuple[str, str]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={"tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert _roles_and_texts(chat_request["messages"]) == expected
+
+
+def test_a_tool_output_with_no_call_id_on_a_stored_follow_up_reaches_the_model_as_a_user_turn() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": "watch my PRs"}, {"role": "assistant", "content": "Done."}],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [_heartbeat_output(None)])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="bedrock/us.anthropic.claude-sonnet-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider="bedrock",
+    )
+
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "watch my PRs"),
+        ("assistant", "Done."),
+        ("user", _HEARTBEAT),
+    ]
+
+
+def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_check_with_the_tool_name_kept() -> None:
+    from litellm.utils import validate_chat_completion_user_messages
+
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(
+            ResponseInputParam,
+            [
+                *_WATCH_TURN,
+                {
+                    "type": "function_call_output",
+                    "call_id": None,
+                    "output": [
+                        {"type": "input_text", "text": "Loaded tools:"},
+                        {"type": "tool_reference", "tool_name": "get_weather"},
+                    ],
+                },
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    validate_chat_completion_user_messages(chat_request["messages"])
+    assert _roles_and_texts(chat_request["messages"])[-1] == ("user", "Loaded tools:[tool reference: get_weather]")
+
+
+def _shell_call(call_id: str) -> dict[str, object]:
+    return {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": '{"command":"ls"}'}
+
+
+def _shell_output(call_id: str) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": f"output of {call_id}"}
+
+
+def _reasoning(item_id: str) -> dict[str, object]:
+    return {"type": "reasoning", "id": item_id, "summary": [{"type": "summary_text", "text": "thinking"}]}
+
+
+_LIST_FILES: Final = {"type": "message", "role": "user", "content": "list the files"}
+
+
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [_LIST_FILES, _reasoning("rs_1"), _shell_call("a"), _reasoning("rs_2"), _shell_call("b")]
+            + [_shell_output("a"), _shell_output("b")],
+            [("tool", "a"), ("tool", "b")],
+            id="reasoning_between_two_calls",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _reasoning("rs_1"), _shell_output("a")],
+            [("tool", "a")],
+            id="reasoning_between_a_call_and_its_output",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("a"), *_WATCH_TURN[1:], _shell_output("a")],
+            [("tool", "a"), ("user", None)],
+            id="a_second_output_for_a_call_answered_before_a_plain_reply",
+        ),
+    ),
+)
+def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
+    input_items: list[dict[str, object]], expected: list[tuple[str, str | None]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    outputs: Final = [
+        (message_field(message, "role"), message_field(message, "tool_call_id"))
+        for message in chat_request["messages"]
+        if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
+    ]
+    assert outputs == expected

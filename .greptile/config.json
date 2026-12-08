@@ -1,0 +1,15 @@
+{
+  "rules": [
+    {
+      "id": "sql-work-budget",
+      "severity": "high",
+      "scope": [
+        "litellm/**/*.py",
+        "litellm/rust/**/*.rs",
+        "**/*.sql",
+        "**/schema.prisma"
+      ],
+      "rule": "For new or changed Prisma or SQL queries on large tables (end users, keys, teams, users, organizations, and spend logs), ask for EXPLAIN (ANALYZE, BUFFERS) on representative large data and which indexes support the filters. Flag unindexed filters and full-table reads unless the author shows why the broad scan is appropriate. Apply the same check when schema or migration changes remove or change a supporting index."
+    }
+  ]
+}

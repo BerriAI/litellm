@@ -20,7 +20,7 @@ from typing import (
 )
 
 from pydantic import TypeAdapter
-from typing_extensions import assert_never
+from typing_extensions import ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -248,6 +248,20 @@ def _needs_rollover_row_conversion(row: object) -> bool:
     return not isinstance(row, LiteLLM_UserTable) and getattr(row, "rollover_max_budget", None) is not None
 
 
+class _SelectedBudget(TypedDict):
+    expected_max_budget: ReadOnly[float | None]
+    expected_budget_duration: ReadOnly[str | None]
+
+
+def _selected_budget(row: object) -> _SelectedBudget:
+    max_budget: Final[object] = getattr(row, "max_budget", None)
+    budget_duration: Final[object] = getattr(row, "budget_duration", None)
+    return {
+        "expected_max_budget": float(max_budget) if isinstance(max_budget, (int, float)) else None,
+        "expected_budget_duration": budget_duration if isinstance(budget_duration, str) else None,
+    }
+
+
 def _rollover_cap(max_budget: float | None) -> float | None:
     if max_budget is None or not math.isfinite(max_budget):
         return None
@@ -435,15 +449,36 @@ def _template_governed_where(now: datetime) -> Mapping[str, object]:
     }
 
 
-def _enduser_invalidation_where(budget_ids: Sequence[str]) -> dict[str, object]:
-    """Customers whose cached spend a committed reset of these tiers invalidated.
+_KEY_DEFAULT_TIERS_QUERY: Final = (
+    """SELECT DISTINCT metadata->>'end_user_budget_id' AS budget_id FROM "LiteLLM_VerificationToken" """
+    """WHERE metadata->>'end_user_budget_id' = ANY($1::text[])"""
+)
+
+
+_KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
+    """SELECT daily.end_user_id AS user_id, MIN(token.metadata->>'end_user_budget_id') AS budget_id """
+    """FROM "LiteLLM_DailyEndUserSpend" daily JOIN "LiteLLM_VerificationToken" token ON token.token = daily.api_key """
+    """WHERE daily.end_user_id = ANY($1::text[]) AND token.metadata->>'end_user_budget_id' = ANY($2::text[]) """
+    """GROUP BY daily.end_user_id"""
+)
+
+
+def _unlinked_enduser_tier(budget_ids: Sequence[str]) -> str | None:
+    """The expiring proxy-wide default tier (litellm.max_end_user_budget_id), which every customer
+    with no budget link rides."""
+    proxy_default: Final = litellm.max_end_user_budget_id
+    return proxy_default if proxy_default in budget_ids else None
+
+
+def _enduser_candidates_where(cascade: "_BudgetCascade") -> dict[str, object]:
+    """Customers a reset of these tiers may touch: the linked ones, and the unlinked ones when a
+    default tier expires. ``_enduser_tiers`` then keeps the unlinked ones that ride an expiring tier.
 
     ``_enduser_reset_where`` adds the ``spend > 0`` filter, which post-commit
     would match nobody.
     """
-    linked: Final = _budget_link_where(budget_ids)
-    default_budget_id: Final = litellm.max_end_user_budget_id
-    if default_budget_id is None or default_budget_id not in budget_ids:
+    linked: Final = _budget_link_where(cascade.budget_ids)
+    if cascade.unlinked_enduser_tier is None and not cascade.key_default_tiers:
         return linked
     return {"OR": [linked, {"budget_id": None}]}
 
@@ -470,21 +505,21 @@ def _queue_budget_linked_resets(
 
 def _enduser_reset_where(cascade: "_BudgetCascade") -> Mapping[str, object]:
     """End users with spend to reset: linked to an expiring tier, or carrying
-    no link and riding the default tier (litellm.max_end_user_budget_id)."""
-    return {**_enduser_invalidation_where(cascade.budget_ids), **_SPENT_ROWS_WHERE}
+    no link and riding an expiring default tier (``_enduser_tiers``)."""
+    return {**_enduser_candidates_where(cascade), **_SPENT_ROWS_WHERE}
 
 
-def _enduser_tier(row: _EndUserRow) -> str | None:
-    return row.budget_id if row.budget_id is not None else litellm.max_end_user_budget_id
-
-
-def _enduser_ids_by_tier(rows: Sequence[_EndUserRow]) -> Mapping[str | None, tuple[str, ...]]:
-    tiers: Final = tuple(dict.fromkeys(_enduser_tier(row) for row in rows))
-    return MappingProxyType({tier: tuple(row.user_id for row in rows if _enduser_tier(row) == tier) for tier in tiers})
+def _enduser_ids_by_tier(tiers: Mapping[str, str]) -> Mapping[str, tuple[str, ...]]:
+    return MappingProxyType(
+        {
+            tier: tuple(user_id for user_id, user_tier in tiers.items() if user_tier == tier)
+            for tier in dict.fromkeys(tiers.values())
+        }
+    )
 
 
 def _queue_enduser_page_resets(
-    writes: WindowedSpendResetWrites, rows: Sequence[_EndUserRow], cascade: "_BudgetCascade"
+    writes: WindowedSpendResetWrites, tiers: Mapping[str, str], cascade: "_BudgetCascade"
 ) -> None:
     """The statements of ``_queue_budget_linked_resets`` for one page of end
     users, keyed by their user ids so each statement touches at most one page.
@@ -495,12 +530,9 @@ def _queue_enduser_page_resets(
     A page of ids stays under PostgreSQL's per-statement bind ceiling (#40564)
     and the spend predicates still classify each row at write time.
     """
-    for tier, user_ids in _enduser_ids_by_tier(rows).items():
+    for tier, user_ids in _enduser_ids_by_tier(tiers).items():
         _queue_enduser_tier_resets(
-            writes,
-            user_ids,
-            cap=cascade.rollover_caps.get(tier) if tier is not None else None,
-            window=cascade.windows.get(tier) if tier is not None else None,
+            writes, user_ids, cap=cascade.rollover_caps.get(tier), window=cascade.windows.get(tier)
         )
 
 
@@ -538,6 +570,8 @@ class _BudgetCascade:
     windows: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     customer_ids: Mapping[CustomerSpendEntity, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
     customer_org_alias_keys: tuple[str, ...] = ()
+    unlinked_enduser_tier: str | None = None
+    key_default_tiers: frozenset[str] = frozenset()
 
     @property
     def customer_budget_ids(self) -> tuple[str, ...]:
@@ -996,22 +1030,85 @@ class ResetBudgetJob:
             verbose_proxy_logger.warning("Failed to fetch %s for counter invalidation: %s", log_subject, e)
             return ()
 
-    async def _invalidate_enduser_caches(self, budget_ids: Sequence[str]) -> _EndUserWalk:
+    async def _key_default_tiers(self, budget_ids: Sequence[str]) -> frozenset[str]:
+        """The expiring tiers some key names as its ``end_user_budget_id``.
+
+        Not read when a proxy-wide default is set, which owns the unlinked customers then.
+        Read from the writer like ``_closing_windows``: a replica lagging behind a new key would
+        let the tier advance past its customers.
+        Raises on a failed read so the tiers stay due rather than advance past customers left unreset.
+        """
+        if litellm.max_end_user_budget_id is not None:
+            return frozenset()
+        writer: Final = self.prisma_client.writer_db
+        database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
+        rows: Final = await self._with_db_retry(
+            lambda: db_spanned(
+                "reset_budget_key_default_tiers",
+                "LiteLLM_VerificationToken",
+                lambda: database.query_raw(_KEY_DEFAULT_TIERS_QUERY, list(budget_ids)),
+            ),
+            reason="reset_budget_read_key_default_tiers_failure",
+        )
+        return frozenset(tier for row in rows if isinstance(tier := row.get("budget_id"), str))
+
+    async def _enduser_tiers(self, rows: Sequence[_EndUserRow], cascade: _BudgetCascade) -> Mapping[str, str]:
+        """The expiring tier each customer of one page rides. A customer riding none is left out.
+
+        A key default is applied at request time and never stored on the customer, so a customer with
+        no budget link rides a key's default tier when they spent through a key that names it. Several
+        expiring at once resolve to the lowest id, so a retried sweep stamps the same window and skips
+        the rows already reset. Read from the writer for the reason ``_key_default_tiers`` is.
+        """
+        linked: Final = {row.user_id: row.budget_id for row in rows if row.budget_id is not None}
+        unlinked: Final = tuple(row.user_id for row in rows if row.budget_id is None)
+        if cascade.unlinked_enduser_tier is not None:
+            return MappingProxyType({**linked, **dict.fromkeys(unlinked, cascade.unlinked_enduser_tier)})
+        if not unlinked or not cascade.key_default_tiers:
+            return MappingProxyType(linked)
+        writer: Final = self.prisma_client.writer_db
+        database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
+        key_customers: Final = await self._with_db_retry(
+            lambda: db_spanned(
+                "reset_budget_key_default_customers",
+                "LiteLLM_DailyEndUserSpend",
+                lambda: database.query_raw(
+                    _KEY_DEFAULT_CUSTOMERS_QUERY, list(unlinked), sorted(cascade.key_default_tiers)
+                ),
+            ),
+            reason="reset_budget_read_key_default_customers_failure",
+        )
+        return MappingProxyType(
+            {
+                **linked,
+                **{
+                    user_id: tier
+                    for row in key_customers
+                    if isinstance(user_id := row.get("user_id"), str) and isinstance(tier := row.get("budget_id"), str)
+                },
+            }
+        )
+
+    async def _invalidate_enduser_caches(self, cascade: _BudgetCascade) -> _EndUserWalk:
         """Drop the cached spend of every customer the committed tier reset zeroed.
 
         Paged like ``_reset_windows_for``, and capless for its reason too: the
         customers on one tier are unbounded, and a cap cannot keep its position
         across pod elections, so it would restart at the first customer forever.
         """
-        if not budget_ids:
+        if not cascade.budget_ids:
             return _ENDUSER_WALK_DONE
-        where: Final = _enduser_invalidation_where(budget_ids)
+        where: Final = _enduser_candidates_where(cascade)
         walk = _EndUserWalk()
         while walk.cursor is not None:
-            walk = await self._invalidate_enduser_page(where=where, cursor=walk.cursor, reached=walk.invalidated)
+            walk = await self._invalidate_enduser_page(
+                cascade, where=where, cursor=walk.cursor, reached=walk.invalidated
+            )
         return walk
 
-    async def _invalidate_enduser_page(self, where: Mapping[str, object], cursor: str, reached: int) -> _EndUserWalk:
+    async def _invalidate_enduser_page(
+        self, cascade: _BudgetCascade, where: Mapping[str, object], cursor: str, reached: int
+    ) -> _EndUserWalk:
         """Invalidate one page of customers and say where the walk goes next."""
         try:
             rows: Final = await self._fetch_enduser_page(where=where, cursor=cursor)
@@ -1026,14 +1123,32 @@ class ResetBudgetJob:
             return _EndUserWalk(cursor=None, invalidated=reached, truncated=True)
         if not rows:
             return _EndUserWalk(cursor=None, invalidated=reached)
+        reset_rows: Final = await self._rows_to_invalidate(rows, cascade)
         await self._invalidate_caches(
-            counter_keys=tuple(_enduser_counter_key(row) for row in rows),
-            cache_keys=tuple(key for row in rows for key in _enduser_cache_keys(row)),
+            counter_keys=tuple(_enduser_counter_key(row) for row in reset_rows),
+            cache_keys=tuple(key for row in reset_rows for key in _enduser_cache_keys(row)),
         )
-        walked: Final = reached + len(rows)
+        walked: Final = reached + len(reset_rows)
         if len(rows) < RESET_BUDGET_JOB_BATCH_SIZE:
             return _EndUserWalk(cursor=None, invalidated=walked)
         return _EndUserWalk(cursor=rows[-1].user_id, invalidated=walked)
+
+    async def _rows_to_invalidate(
+        self, rows: Sequence[_EndUserRow], cascade: _BudgetCascade
+    ) -> tuple[_EndUserRow, ...]:
+        """The page's customers on an expiring tier. A failed key default lookup keeps the linked
+        ones, so the walk goes on to the later pages."""
+        (tiers,) = await asyncio.gather(self._enduser_tiers(rows, cascade), return_exceptions=True)
+        if isinstance(tiers, Exception):
+            verbose_proxy_logger.warning(
+                "Failed to read which customers spent through a key default tier: %s. "
+                "The unlinked customers of this page keep their cached spend until it expires.",
+                tiers,
+            )
+            return tuple(row for row in rows if row.budget_id is not None)
+        if isinstance(tiers, BaseException):
+            raise tiers
+        return self._rows_on_expiring_tiers(rows, tiers)
 
     async def _closing_windows(
         self, budgets_to_reset: Sequence[LiteLLM_BudgetTableFull], now: datetime
@@ -1178,6 +1293,8 @@ class ResetBudgetJob:
                 )
             ),
             windows=windows,
+            unlinked_enduser_tier=_unlinked_enduser_tier(budget_ids),
+            key_default_tiers=await self._key_default_tiers(budget_ids),
             customer_ids=MappingProxyType({"org": tuple(row.customer_org_id for row in customer_orgs)}),
             customer_org_alias_keys=tuple(
                 AuthObject.customer_org_alias(row.alias).key for row in customer_orgs if row.alias
@@ -1216,15 +1333,18 @@ class ResetBudgetJob:
         rows: Final = await self._fetch_enduser_page(where=where, cursor=cursor)
         if not rows:
             return _EndUserWalk(cursor=None, invalidated=reached)
-        await self._with_db_write_retry(
-            lambda: self._commit_enduser_page(rows, cascade),
-            reason="reset_budget_write_endusers_failure",
-        )
-        await self._invalidate_caches(
-            counter_keys=tuple(_enduser_counter_key(row) for row in rows),
-            cache_keys=tuple(chain.from_iterable(_enduser_cache_keys(row) for row in rows)),
-        )
-        walked: Final = reached + len(rows)
+        tiers: Final = await self._enduser_tiers(rows, cascade)
+        reset_rows: Final = self._rows_on_expiring_tiers(rows, tiers)
+        if reset_rows:
+            await self._with_db_write_retry(
+                lambda: self._commit_enduser_page(tiers, cascade),
+                reason="reset_budget_write_endusers_failure",
+            )
+            await self._invalidate_caches(
+                counter_keys=tuple(_enduser_counter_key(row) for row in reset_rows),
+                cache_keys=tuple(chain.from_iterable(_enduser_cache_keys(row) for row in reset_rows)),
+            )
+        walked: Final = reached + len(reset_rows)
         if len(rows) < RESET_BUDGET_JOB_BATCH_SIZE:
             return _EndUserWalk(cursor=None, invalidated=walked)
         return _EndUserWalk(cursor=rows[-1].user_id, invalidated=walked)
@@ -1311,12 +1431,16 @@ class ResetBudgetJob:
         ):
             _queue_customer_page_resets(writes, id_field, ids_by_reset)
 
-    async def _commit_enduser_page(self, rows: Sequence[_EndUserRow], cascade: _BudgetCascade) -> None:
+    @staticmethod
+    def _rows_on_expiring_tiers(rows: Sequence[_EndUserRow], tiers: Mapping[str, str]) -> tuple[_EndUserRow, ...]:
+        return tuple(row for row in rows if row.user_id in tiers)
+
+    async def _commit_enduser_page(self, tiers: Mapping[str, str], cascade: _BudgetCascade) -> None:
         async with (
             db_span("reset_budget_endusers", "LiteLLM_EndUserTable"),
             enduser_spend_reset_unit_of_work(self._new_batch) as writes,
         ):
-            _queue_enduser_page_resets(writes, rows, cascade)
+            _queue_enduser_page_resets(writes, tiers, cascade)
 
     async def _commit_budget_cascade(self, cascade: _BudgetCascade) -> None:
         """Zero the gated spend and advance ``budget_reset_at`` in one transaction.
@@ -1422,7 +1546,7 @@ class ResetBudgetJob:
                 (advance.reset_at for advance in cascade.budget_resets),
                 cutoff=datetime.now(timezone.utc),
             ),
-            endusers=await self._invalidate_enduser_caches(cascade.budget_ids),
+            endusers=await self._invalidate_enduser_caches(cascade),
         )
 
     async def reset_budget_for_litellm_budget_table(self) -> None:
@@ -1513,6 +1637,7 @@ class ResetBudgetJob:
                     spend_decrement=k.spend_decrement,
                     expected_reset_at=k.expected_reset_at,
                     spend_after_reset=float(k.row.spend or 0.0),
+                    **_selected_budget(k.row),
                 )
 
     async def _write_user_reset_updates(self, updated_users: Sequence[_RowReset[LiteLLM_UserTable]]) -> None:
@@ -1542,6 +1667,7 @@ class ResetBudgetJob:
                         closed_spend=u.spend_decrement + u.row.spend,
                         spend_decrement=u.spend_decrement,
                         spend_after_reset=u.row.spend,
+                        **_selected_budget(u.row),
                     )
                     continue
                 uow.users.queue_spend_reset(
@@ -1550,6 +1676,7 @@ class ResetBudgetJob:
                     spend_decrement=u.spend_decrement,
                     expected_reset_at=u.expected_reset_at,
                     spend_after_reset=float(u.row.spend or 0.0),
+                    **_selected_budget(u.row),
                 )
 
     async def _write_team_reset_updates(self, updated_teams: Sequence[_RowReset[LiteLLM_TeamTable]]) -> None:
@@ -1577,6 +1704,7 @@ class ResetBudgetJob:
                     spend_decrement=t.spend_decrement,
                     expected_reset_at=t.expected_reset_at,
                     spend_after_reset=float(t.row.spend or 0.0),
+                    **_selected_budget(t.row),
                 )
 
     def _emit_phase_failure(

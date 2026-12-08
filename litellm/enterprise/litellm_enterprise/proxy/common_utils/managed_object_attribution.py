@@ -7,19 +7,23 @@ key, team, organization, user, end user, and tags carry the spend.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, cast
 
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import CLI_SESSION_KEY_PREFIX
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
+from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
     DeprecatedVerificationTokenRepository,
 )
+from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
@@ -53,6 +57,9 @@ class ManagedObjectRow(Protocol):
 
     @property
     def status(self) -> str | None: ...
+
+    @property
+    def batch_processed(self) -> bool: ...
 
     @property
     def file_object(self) -> object: ...
@@ -140,15 +147,24 @@ _CONTEXT_TIME: Final = TypeAdapter(datetime)
 
 
 def creator_billing_context(auth: UserAPIKeyAuth) -> Mapping[str, object] | None:
+    credential_context: Final = {"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}
     if auth.customer_hierarchy is None:
-        return None
+        return credential_context or None
     started_at: Final = auth.customer_hierarchy_started_at or datetime.now(timezone.utc)
-    return {"hierarchy": auth.customer_hierarchy.model_dump(mode="json"), "started_at": started_at.isoformat()}
+    return {
+        **credential_context,
+        "hierarchy": auth.customer_hierarchy.model_dump(mode="json"),
+        "started_at": started_at.isoformat(),
+    }
 
 
 def _billing_context(job: ManagedObjectRow) -> Mapping[str, object]:
     context: Final = getattr(job, "creator_billing_context", None)
     return _CONTEXT_FIELDS.validate_python(context) if isinstance(context, Mapping) else {}
+
+
+def creator_used_oauth2_introspection(job: ManagedObjectRow) -> bool:
+    return _billing_context(job).get("via_oauth2_introspection") is True
 
 
 def creator_billing_started_at(job: ManagedObjectRow) -> datetime | None:
@@ -174,7 +190,7 @@ def _customer_metadata(job: ManagedObjectRow) -> Mapping[str, object]:
 class ManagedObjectCreatorAttribution:
     """Rebuilds the spend-tracking metadata of whoever created a managed object, so the poll
     job's spend row is attributed like the creating request: key hash, team, organization,
-    user, aliases, and tags.
+    user, aliases, tags, and the creating key's project and its alias.
 
     Rows created before api_key and request_tags were persisted carry only created_by and
     team_id, and fall back to those. A named creating key owns user_api_key_alias; when it
@@ -182,7 +198,7 @@ class ManagedObjectCreatorAttribution:
     user's alias, because a resolvable name is more useful on the spend row than a null.
     user_api_key_org_id is resolved too: the spend update writer reads it off this metadata
     to increment organization spend, so leaving it out drops the cost from org accounting.
-    A background response also carries its end user, the creating key's project and its alias,
+    A background response also carries its end user,
     and the key, team, and user budgets and per-model budgets, the way the read that billed it
     before did, and never names a key-scoped creator as its user. A key that sets no budget of
     its own takes its budget tier's, the same rule auth applies. Its creator's key and team
@@ -210,7 +226,7 @@ class ManagedObjectCreatorAttribution:
                 f"settings: {e}"
             )
             return ResponseCreator(
-                metadata=_response_creator_metadata(job, await self._rows(job, object_id)),
+                metadata=await self._response_creator_metadata(job, object_id, await self._rows(job, object_id)),
                 key_metadata={},
                 team_id=getattr(job, "team_id", None),
                 team_metadata={},
@@ -226,13 +242,59 @@ class ManagedObjectCreatorAttribution:
             user=await self._user_row(object_id, _creator_user_id(job.created_by)),
         )
         return ResponseCreator(
-            metadata=_response_creator_metadata(job, rows),
+            metadata=await self._response_creator_metadata(job, object_id, rows),
             key_metadata=row_metadata(rows.key) if rows.key is not None else await self._retired_key_metadata(api_key),
             team_id=team_id,
             team_metadata=(
                 row_metadata(rows.team) if rows.team is not None else await self._deleted_team_metadata(team_id)
             ),
         )
+
+    async def _response_creator_metadata(
+        self, job: ManagedObjectRow, object_id: str, rows: _CreatorRows
+    ) -> Mapping[str, object]:
+        return {
+            **_response_creator_metadata(job, rows),
+            **_project_model_budget_metadata(rows.key),
+            **await self._organization_and_tag_model_budget_metadata(job, object_id, rows),
+        }
+
+    async def _organization_and_tag_model_budget_metadata(
+        self, job: ManagedObjectRow, object_id: str, rows: _CreatorRows
+    ) -> Mapping[str, object]:
+        org_id: Final = _creator_organization_id(job, rows)
+        tags: Final = _string_tags(getattr(job, "request_tags", None))
+        try:
+            organization: Final = (
+                await OrganizationRepository(self._prisma_client).table.find_unique(
+                    where={"organization_id": org_id}, include={"litellm_budget_table": True}
+                )
+                if org_id
+                else None
+            )
+            tag_rows: Final = tuple(
+                chain.from_iterable(
+                    [
+                        await TagRepository(self._prisma_client).table.find_many(
+                            # bounded-ok: sliced to IN_LIST_CHUNK_SIZE values per statement
+                            where={"tag_name": {"in": (tags or [])[start : start + IN_LIST_CHUNK_SIZE]}},
+                            include={"litellm_budget_table": True},
+                        )
+                        for start in range(0, len(tags or []), IN_LIST_CHUNK_SIZE)
+                    ]
+                )
+            )
+        except Exception as e:
+            verbose_proxy_logger.error(
+                f"{self._poller_name}: could not look up the organization or tag model budgets for {object_id}: {e}"
+            )
+            return {}
+        return {
+            "user_api_key_organization_model_max_budgets": _model_budgets_by_id(((org_id, organization),)),
+            "user_api_key_tag_model_max_budgets": _model_budgets_by_id(
+                (getattr(tag_row, "tag_name", None), tag_row) for tag_row in tag_rows
+            ),
+        }
 
     async def _retired_key_metadata(self, api_key: str | None) -> Mapping[str, object]:
         if not _names_a_key_row(api_key):
@@ -299,7 +361,11 @@ class ManagedObjectCreatorAttribution:
         if not api_key or _is_cli_session_key(api_key, created_by):
             return None
         return await _token_table(self._prisma_client).find_unique(
-            where={"token": api_key}, include={"litellm_budget_table": True, "litellm_project_table": True}
+            where={"token": api_key},
+            include={
+                "litellm_budget_table": True,
+                "litellm_project_table": {"include": {"litellm_budget_table": True}},
+            },
         )
 
     async def _team_row(self, object_id: str, team_id: str | None) -> prisma_models.LiteLLM_TeamTable | None:
@@ -326,8 +392,6 @@ def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Map
         "user_api_key_user_id": _creator_user_id(job.created_by),
         **_shared_metadata(job, rows),
         **({"user_api_key_end_user_id": end_user_id} if end_user_id else {}),
-        "user_api_key_project_id": getattr(rows.key, "project_id", None),
-        "user_api_key_project_alias": getattr(getattr(rows.key, "litellm_project_table", None), "project_alias", None),
         **_key_budget_fields(rows.key),
         **_budget_fields(
             rows.team,
@@ -344,17 +408,42 @@ def _response_creator_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Map
     }
 
 
+def _creator_organization_id(job: ManagedObjectRow, rows: _CreatorRows) -> str | None:
+    return getattr(job, "org_id", None) or _organization_id(rows.key) or _organization_id(rows.team)
+
+
+def _model_budgets_by_id(rows_by_id: Iterable[tuple[object, object]]) -> Mapping[str, object]:
+    return {
+        entity_id: model_max_budget
+        for entity_id, model_max_budget in (
+            (entity_id, getattr(getattr(row, "litellm_budget_table", None), "model_max_budget", None))
+            for entity_id, row in rows_by_id
+        )
+        if isinstance(entity_id, str) and model_max_budget
+    }
+
+
+def _project_model_budget_metadata(key: object) -> Mapping[str, object]:
+    return {
+        "user_api_key_project_model_max_budgets": _model_budgets_by_id(
+            ((getattr(key, "project_id", None), getattr(key, "litellm_project_table", None)),)
+        )
+    }
+
+
 def _shared_metadata(job: ManagedObjectRow, rows: _CreatorRows) -> Mapping[str, object]:
     api_key: Final = getattr(job, "api_key", None)
     team_id: Final = getattr(job, "team_id", None)
     key_alias: Final = _key_alias(api_key, job.created_by, rows.key)
     team_alias: Final = getattr(rows.team, "team_alias", None)
-    org_id: Final = getattr(job, "org_id", None) or _organization_id(rows.key) or _organization_id(rows.team)
+    org_id: Final = _creator_organization_id(job, rows)
     tags: Final = _string_tags(getattr(job, "request_tags", None))
     return {
         "user_api_key": api_key,
         "user_api_key_hash": api_key,
         "user_api_key_team_id": team_id,
+        "user_api_key_project_id": getattr(rows.key, "project_id", None),
+        "user_api_key_project_alias": getattr(getattr(rows.key, "litellm_project_table", None), "project_alias", None),
         **(
             {
                 "user_api_key_user_email": getattr(rows.user, "user_email", None),

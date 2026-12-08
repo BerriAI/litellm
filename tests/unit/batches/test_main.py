@@ -309,6 +309,47 @@ def test_retrieve__bedrock_model_invocation_job_arn(seams):
     seams.bedrock_arn.handle_async_invoke_status.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "status_host"),
+    [
+        ("bedrock", "https://bedrock-gateway.internal.example"),
+        ("openai", "https://bedrock-runtime.eu-west-1.amazonaws.com"),
+    ],
+)
+def test_retrieve__bedrock_async_invoke_arn_polls_api_base_only_when_it_is_a_bedrock_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str, status_host: str
+) -> None:
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    job_arn: Final = "arn:aws:bedrock:eu-west-1:123456789012:async-invoke/abc123def456"
+    status_route: Final = respx_mock.get(url__startswith=f"{status_host}/async-invoke/").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "invocationArn": job_arn,
+                "status": "completed",
+                "submitTime": 1796570889,
+                "lastModifiedTime": 1796570899,
+                "modelArn": "arn:aws:bedrock:eu-west-1::foundation-model/twelvelabs.marengo-embed-2-7-v1:0",
+                "outputDataConfig": {"s3OutputDataConfig": {"s3Uri": "s3://test-bucket/async-invoke-output/"}},
+            },
+        )
+    )
+
+    batch: Final = bm.retrieve_batch(
+        batch_id=job_arn,
+        custom_llm_provider=custom_llm_provider,
+        api_base="https://bedrock-gateway.internal.example",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+    )
+
+    assert batch.id == job_arn
+    assert status_route.call_count == 1
+
+
 def test_retrieve__unsupported_provider_raises_badrequest(seams):
     with pytest.raises(litellm.exceptions.BadRequestError):
         bm.retrieve_batch(batch_id="batch-1", custom_llm_provider="cohere")  # type: ignore[arg-type]
@@ -1697,3 +1738,19 @@ def test_retrieve__gemini_routes_to_base_http_handler_with_gemini_config(seams):
     forwarded = seams.base_http.retrieve_batch.call_args.kwargs
     assert type(forwarded["provider_config"]).__name__ == "GeminiBatchesConfig"
     assert forwarded["batch_id"] == "la6"
+
+
+def test_create__model_that_is_not_a_string_skips_provider_inference(seams: Seams) -> None:
+    with patch.object(bm, "get_llm_provider") as provider_inference:
+        result: Final = bm.create_batch(**CREATE_KW, custom_llm_provider="openai", model=123)
+
+    assert result is seams.openai.create_batch.return_value
+    assert provider_inference.call_count == 0, provider_inference.call_args_list
+
+
+def test_retrieve__model_that_is_not_a_string_skips_provider_config_lookup(seams: Seams) -> None:
+    with patch.object(bm.ProviderConfigManager, "get_provider_batches_config") as config_lookup:
+        result: Final = bm.retrieve_batch(batch_id="batch-1", custom_llm_provider="openai", model=123)
+
+    assert result is seams.openai.retrieve_batch.return_value
+    assert config_lookup.call_count == 0, config_lookup.call_args_list

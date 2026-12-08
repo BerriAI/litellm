@@ -13,13 +13,17 @@ import contextvars
 import os
 from collections.abc import Coroutine, Mapping
 from functools import partial
+from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
 import httpx
+from openai import OpenAI
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_attributes
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.llms.azure.fine_tuning.handler import AzureOpenAIFineTuningAPI
 from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
 from litellm.llms.vertex_ai.fine_tuning.handler import VertexFineTuningAPI
@@ -33,6 +37,8 @@ from litellm.utils import client, load_credentials_from_list, supports_httpx_tim
 openai_fine_tuning_apis_instance: Final = OpenAIFineTuningAPI()
 azure_fine_tuning_apis_instance: Final = AzureOpenAIFineTuningAPI()
 vertex_fine_tuning_apis_instance: Final = VertexFineTuningAPI()
+_LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
+_CALLER_TIMEOUT_AND_RETRIES: Final = frozenset({"timeout", "max_retries"})
 #################################################
 
 
@@ -142,8 +148,12 @@ def _build_fine_tuning_job_data(
     )
 
 
+def _openai_client_of(value: object) -> OpenAI | None:
+    return None if value is None else require_attributes(value, OpenAI, "fine_tuning")
+
+
 def _resolve_fine_tuning_timeout(
-    timeout: float | str | httpx.Timeout | None,
+    timeout: object,
     custom_llm_provider: str,
 ) -> float | httpx.Timeout:
     """Normalise a raw timeout value to a float (seconds) or httpx.Timeout for fine-tuning calls."""
@@ -152,14 +162,14 @@ def _resolve_fine_tuning_timeout(
         if not supports_httpx_timeout(custom_llm_provider):
             return float(timeout.read or 600)
         return timeout
-    return float(timeout)
+    return float_of(timeout)
 
 
 @client
 def create_fine_tuning_job(
     model: str,
     training_file: str,
-    hyperparameters: dict | None = {},
+    hyperparameters: dict[str, object] | None = {},
     suffix: str | None = None,
     validation_file: str | None = None,
     integrations: list[str] | None = None,
@@ -167,7 +177,7 @@ def create_fine_tuning_job(
     custom_llm_provider: Literal["openai", "azure", "vertex_ai"] = "openai",
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMFineTuningJob | Coroutine[object, object, LiteLLMFineTuningJob]:
     """
     Creates a fine-tuning job which begins the process of creating a new model from a given dataset.
@@ -191,9 +201,7 @@ def create_fine_tuning_job(
                 if key in hyperparameters:
                     azure_specific_hyperparams[key] = hyperparameters.pop(key)
 
-        _oai_hyperparameters: Final[Hyperparameters] = Hyperparameters(
-            **hyperparameters
-        )  # Typed Hyperparameters for OpenAI Spec
+        _oai_hyperparameters: Final = Hyperparameters.model_validate(hyperparameters)
         timeout: Final = _resolve_fine_tuning_timeout(
             optional_params.timeout or kwargs.get("request_timeout", 600),
             custom_llm_provider,
@@ -242,8 +250,8 @@ def create_fine_tuning_job(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
-                client=kwargs.get(
-                    "client", None
+                client=_openai_client_of(
+                    kwargs.get("client", None)
                 ),  # note, when we add this to `GenericLiteLLMParams` it impacts a lot of other tests + linting
                 litellm_params=optional_params.model_dump(exclude_none=True),
             )
@@ -293,6 +301,13 @@ def create_fine_tuning_job(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=MappingProxyType(
+                    {
+                        key: value
+                        for key, value in _LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)).items()
+                        if key not in _CALLER_TIMEOUT_AND_RETRIES
+                    }
+                ),
             )
         elif custom_llm_provider == "vertex_ai":
             api_base = optional_params.api_base or ""
@@ -383,7 +398,7 @@ def cancel_fine_tuning_job(
     custom_llm_provider: Literal["openai", "azure", "vertex_ai"] = "openai",
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMFineTuningJob | Coroutine[object, object, LiteLLMFineTuningJob]:
     """
     Immediately cancel a fine-tune job.
@@ -405,7 +420,7 @@ def cancel_fine_tuning_job(
             read_timeout: Final = timeout.read or 600
             timeout = read_timeout  # default 10 min timeout
         elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-            timeout = float(timeout)
+            timeout = float_of(timeout)
         elif timeout is None:
             timeout = 600.0
 
@@ -444,7 +459,7 @@ def cancel_fine_tuning_job(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
-                client=kwargs.get("client", None),
+                client=_openai_client_of(kwargs.get("client", None)),
                 litellm_params=optional_params.model_dump(exclude_none=True),
             )
         # Azure OpenAI
@@ -474,6 +489,7 @@ def cancel_fine_tuning_job(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
             raise litellm.exceptions.BadRequestError(
@@ -536,7 +552,7 @@ def list_fine_tuning_jobs(
     custom_llm_provider: Literal["openai", "azure", "vertex_ai"] = "openai",
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ):
     """
     List your organization's fine-tuning jobs
@@ -561,7 +577,7 @@ def list_fine_tuning_jobs(
             read_timeout: Final = timeout.read or 600
             timeout = read_timeout  # default 10 min timeout
         elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-            timeout = float(timeout)
+            timeout = float_of(timeout)
         elif timeout is None:
             timeout = 600.0
 
@@ -601,7 +617,7 @@ def list_fine_tuning_jobs(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
-                client=kwargs.get("client", None),
+                client=_openai_client_of(kwargs.get("client", None)),
                 litellm_params=optional_params.model_dump(exclude_none=True),
             )
         # Azure OpenAI
@@ -632,6 +648,7 @@ def list_fine_tuning_jobs(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
             raise litellm.exceptions.BadRequestError(
@@ -693,7 +710,7 @@ def retrieve_fine_tuning_job(
     custom_llm_provider: Literal["openai", "azure", "vertex_ai"] = "openai",
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, str] | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> LiteLLMFineTuningJob | Coroutine[object, object, LiteLLMFineTuningJob]:
     """
     Get info about a fine-tuning job.
@@ -712,7 +729,7 @@ def retrieve_fine_tuning_job(
             read_timeout: Final = timeout.read or 600
             timeout = read_timeout  # default 10 min timeout
         elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-            timeout = float(timeout)
+            timeout = float_of(timeout)
         elif timeout is None:
             timeout = 600.0
 
@@ -741,7 +758,7 @@ def retrieve_fine_tuning_job(
                 timeout=timeout,
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
-                client=kwargs.get("client", None),
+                client=_openai_client_of(kwargs.get("client", None)),
                 litellm_params=optional_params.model_dump(exclude_none=True),
             )
         # Azure OpenAI
@@ -771,6 +788,7 @@ def retrieve_fine_tuning_job(
                 max_retries=optional_params.max_retries,
                 _is_async=_is_async,
                 organization=optional_params.organization,
+                litellm_params=_LITELLM_PARAMS.validate_python(get_litellm_params(**kwargs)),
             )
         else:
             raise litellm.exceptions.BadRequestError(

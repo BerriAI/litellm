@@ -10,8 +10,10 @@ mod health;
 pub mod host;
 mod license;
 mod live;
+mod mcp_servers;
 pub mod middleware;
 mod periodic;
+mod prompt_estimate;
 mod redis;
 mod reload;
 mod resources;
@@ -19,17 +21,25 @@ mod state;
 mod stored;
 #[cfg(test)]
 mod test_support;
-pub use admit::{Admit, Reason, Refused};
+pub use admit::{
+    Admit, Companion, Enforcement, PythonEnforced, PythonEnforcedSettings, Reason, Refused,
+};
 pub use callbacks::{
     Callbacks, Registered, Unregistrable,
+    budget_check::BudgetCheck,
+    flushing::FlushSupervisor,
     model_capacity::{self, ModelCapacity},
     parallel_request_limiter::{self, KeyLimiter},
+    prometheus::{self, Metrics},
     spend_log::{SpendLog, SpendLogs},
+    standard_logging,
 };
 pub use cost_map::CostMapRefresh;
 pub use error::Error;
 pub use gateway_requests::{Category, GatewayRequests};
+pub use host::auth::JwtIo;
 pub use live::{Live, Served};
+pub use mcp_servers::McpServers;
 pub use periodic::PeriodicJob;
 pub use redis::RedisClients;
 pub use reload::{Poller, Source, reload_every};
@@ -37,14 +47,15 @@ pub use resources::Resources;
 pub use state::AppState;
 pub use stored::{Loaded, StoredConfig};
 
-/// The gateway served through the native host.
-pub type Gateway = litellm_gateway_inference::Gateway<host::NativeHost>;
+/// The gateway served through the Rust host.
+pub type Gateway = litellm_gateway_inference::Gateway<host::RustHost>;
 
 use std::{path::Path, sync::Arc};
 
 use axum::Router;
 
 use litellm_config::{Config, Environment};
+use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_gateway_inference::RoutingCache;
 use litellm_http::{
@@ -92,8 +103,10 @@ pub struct Inference {
 const LICENSE: &str = "LITELLM_LICENSE";
 
 /// The inference routes of `config` with the callbacks the gateway runs around their calls, in
-/// the order the proxy registers them: the config's `callbacks`, of which only the dynamic rate
-/// limiter is built, then the proxy's own key limiter. The keys' limits and the model groups'
+/// the order the proxy runs them: with a `spend_log`, the caller's budget checks first, as Python
+/// runs them while it authenticates, then the config's `callbacks` in the order it names them, of
+/// which only the dynamic rate limiter and `s3_v2` are built, then the proxy's own key limiter. The
+/// keys' limits and the model groups'
 /// capacity are counted in `redis`'s coordination client when there is one, and in this process's
 /// memory otherwise. `variables` holds the config's `environment_variables` in front of the
 /// process's, as the limiter reads its window from them on every call. With a `spend_log`, the
@@ -108,14 +121,28 @@ pub async fn build_inference(
 ) -> Result<Inference, Error> {
     let counters = parallel_request_limiter::counters(redis.coordination.clone());
     inference_over(
-        config, variables, resources, routing, redis, counters, spend_log,
+        config,
+        variables,
+        resources,
+        routing,
+        redis,
+        counters,
+        spend_log,
+        &FlushSupervisor::default(),
+        None,
     )
     .await
 }
 
 /// [`build_inference`] over the routing state and the limiters' counters a previous config's
 /// inference counted in, and its spend log callback, so a new config keeps its cooldowns, rate
-/// limit windows and queued spend logs.
+/// limit windows and queued spend logs. A batching callback this config registers is flushed by
+/// `flushes`, which keeps its sink for the next config that builds the same one. `metrics`, kept
+/// for the life of the process, records each call when the config names the Prometheus logger.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what a new config keeps of the previous one"
+)]
 pub(crate) async fn inference_over(
     config: &Config,
     variables: &Environment,
@@ -124,11 +151,14 @@ pub(crate) async fn inference_over(
     redis: &RedisClients,
     counters: Arc<RateLimits>,
     spend_log: Option<&SpendLog>,
+    flushes: &FlushSupervisor,
+    metrics: Option<&Arc<Metrics>>,
 ) -> Result<Inference, Error> {
     let catalog = Catalog::parse(BUNDLED_REGISTRY)?.value;
     let router = boot::router(config).await?;
     let deployments = router.registry().deployments(&DeploymentFilter::default());
     let windows = host::ContextWindows::read(&catalog, &deployments).await;
+    let free = Arc::new(host::FreeModels::read(&catalog, &router.registry()).await);
     let limits = parallel_request_limiter::Settings::read(config, variables);
     let key_limiter = KeyLimiter::new(limits, counters.clone(), router.clone());
     let licensed = resources.environment.get(LICENSE).is_some();
@@ -139,30 +169,89 @@ pub(crate) async fn inference_over(
         }));
         ModelCapacity::new(read, counters, active, router.clone())
     });
-    let callbacks = Callbacks::new(
+    let budget_check = spend_log.map(|spend_log| spend_log.budget_check(free));
+    let s3_log = callbacks::s3_log::build(config, resources, variables, flushes).await?;
+    let configured = in_config_order(
+        config,
         model_capacity
             .iter()
-            .map(|capacity| capacity.registered())
-            .chain([key_limiter.registered()])
-            .chain(spend_log.map(SpendLog::registered))
+            .map(|capacity| {
+                (
+                    litellm_callbacks_model_capacity::NAME,
+                    capacity.to_registered(),
+                )
+            })
+            .chain(s3_log.map(|s3_log| (litellm_callbacks_s3_log::NAME, s3_log)))
+            .chain(
+                metrics
+                    .filter(|_| {
+                        callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0
+                    })
+                    .map(|metrics| {
+                        (
+                            prometheus::NAME,
+                            metrics.to_registered(router.clone(), config),
+                        )
+                    }),
+            )
             .collect(),
-    )?;
+    );
+    let callbacks = Callbacks::new(
+        budget_check
+            .iter()
+            .map(BudgetCheck::to_registered)
+            .chain(configured)
+            .chain([key_limiter.to_registered()])
+            .chain(spend_log.map(SpendLog::to_registered))
+            .collect(),
+    )?
+    .logging_over(router.clone());
     let gateway = Gateway::new(
         resources.core.clone(),
         resources.http.clone(),
         resources.secrets.clone(),
         router,
-        boot::configured(&config.litellm_settings),
+        boot::configured(&config.litellm_settings, variables),
         routing,
-        host::NativeHost::new(Arc::new(callbacks), Arc::new(windows)),
+        host::RustHost::new(Arc::new(callbacks), Arc::new(windows)),
     )?
     .with_body_check(litellm_gateway_inference::BodyCheck::new(
         &config.general_settings,
-    ));
+    ))
+    .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
+    .with_forward_client_headers_to_llm_api(
+        config.general_settings.forward_client_headers_to_llm_api == Some(true),
+    )
+    .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
+    .with_cost_config(CostConfig {
+        discounts: Discounts::new(config.litellm_settings.cost_discount_config.iter().cloned()),
+        ..CostConfig::default()
+    });
+    let gateway = match redis::response_caching(config, redis) {
+        Some(caching) => gateway.with_cache(caching),
+        None => gateway,
+    };
     Ok(Inference {
         gateway: Arc::new(gateway),
         key_limiter,
     })
+}
+
+/// The config's callbacks the gateway built, each by its name, in the order `callbacks` names
+/// them, as `litellm.callbacks` holds them.
+fn in_config_order(config: &Config, mut built: Vec<(&str, Registered)>) -> Vec<Registered> {
+    let named: Vec<&str> = config
+        .litellm_settings
+        .callbacks
+        .iter()
+        .flatten()
+        .filter_map(litellm_config::Value::as_str)
+        .collect();
+    built.sort_by_key(|(name, _)| named.iter().position(|named| named == name));
+    built
+        .into_iter()
+        .map(|(_, registered)| registered)
+        .collect()
 }
 
 pub fn install_crypto_provider() {
@@ -185,14 +274,118 @@ pub fn router(state: AppState, config: &Config) -> Router {
     let inference = middleware::rate_limited(
         litellm_gateway_inference::router(state.inference.clone()),
         state.key_limiter.clone(),
+        state.inference.clone(),
     )
     .route_layer(axum::middleware::from_fn_with_state(
         state.auth(config),
-        litellm_gateway_auth::authenticate::<host::NativeRows>,
+        litellm_gateway_auth::authenticate::<host::RustRows>,
     ));
-    let inference = middleware::allowlisted(
+    let inference = middleware::add_allowlist_layer(
         inference,
         middleware::request_allowlist::Settings::from_general(&config.general_settings),
     );
-    middleware::inference(inference).merge(health::router(state))
+    let metrics = (callbacks::registration::PROMETHEUS.count_served_spellings(config) > 0)
+        .then(|| prometheus::router(state.metrics.clone(), state.auth(config), config));
+    let app = middleware::inference(inference).merge(health::router(state));
+    match metrics {
+        Some(metrics) => app.merge(metrics),
+        None => app,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use litellm_gateway_auth::Authenticated;
+    use litellm_gateway_auth_core::{Affiliation, Caller, Credential, Token, record::Budget};
+    use litellm_gateway_inference::{
+        CallHooks, HookError, Host, RouterTiers,
+        record::{self, CallRecord},
+    };
+    use rstest::rstest;
+    use serde_json::{Map, Value, json};
+
+    use super::*;
+    use crate::{
+        callbacks::parallel_request_limiter::KeyLimits,
+        host::{Key, auth::keys::Held},
+    };
+
+    const TOKEN: &str = "sk-spent";
+    const MAX_BUDGET: f64 = 10.0;
+
+    /// A caller whose key's row holds its whole budget and whose key allows no request a minute
+    /// is refused by the budget check, before the key limiter counts the call.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_over_its_budget_and_its_rate_limit_is_refused_over_its_budget() {
+        let held = Held::holding(
+            TOKEN,
+            json!({"spend": MAX_BUDGET, "max_budget": MAX_BUDGET}),
+        )
+        .await;
+        let config = Config::default();
+        let spend_log = SpendLog::start(
+            &held.database(),
+            &RedisClients::default(),
+            &Environment::default(),
+            std::time::Duration::from_secs(10),
+            crate::host::auth::keys::memory_cache(),
+        );
+        let inference = build_inference(
+            &config,
+            &Environment::default(),
+            &Resources::build(&config).unwrap(),
+            RoutingCache::new(None, RouterTiers::default()),
+            &RedisClients::default(),
+            Some(&spend_log),
+        )
+        .await
+        .unwrap();
+        let hash = Token::new(TOKEN).hash().to_string();
+        let caller = Authenticated::from(Caller {
+            credential: Credential::Key {
+                key: Key::from_hash(&hash, Some("spent"))
+                    .with_budget(Budget {
+                        max: Some(MAX_BUDGET),
+                        spend: 0.0,
+                    })
+                    .with_limits(KeyLimits {
+                        rpm: Some(0),
+                        ..KeyLimits::default()
+                    }),
+                via: litellm_gateway_auth_core::Via::OwnToken,
+            },
+            affiliation: Affiliation::nobody(),
+            end_user: None,
+        });
+        let body: Map<String, Value> = Map::from_iter([("model".to_owned(), json!("held-model"))]);
+
+        let refused = record::scope(CallRecord::new(), async {
+            let call = inference.gateway.host().hooks(&caller);
+            match call.pre_call(body).await {
+                Ok(_) => None,
+                Err(HookError::Refused(refusal)) => Some((refusal.status, refusal.message)),
+                Err(HookError::Failed(error)) => panic!("the call failed: {error}"),
+            }
+        })
+        .await;
+
+        assert_eq!(
+            (
+                refused,
+                inference
+                    .key_limiter
+                    .local_counter_value("requests", "api_key", &hash)
+            ),
+            (
+                Some((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Budget has been exceeded! Key=spent Current cost: 10.0, Max budget: 10.0"
+                        .to_owned()
+                )),
+                None
+            )
+        );
+    }
 }

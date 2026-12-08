@@ -6,15 +6,17 @@ import datetime
 import gc
 import gzip
 import json
+import queue
 import threading
 import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncIterable, Awaitable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import AsyncGenerator, Callable, Final, Iterator, Literal, Optional, Sequence, TypeAlias, TypeVar
+from typing import Final, Literal, TypeAlias, TypeVar
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import unquote_plus
 
@@ -24,6 +26,7 @@ import openai
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import litellm
@@ -37,7 +40,7 @@ from litellm.constants import (
     STREAM_SSE_KEEPALIVE_PING_BYTES,
 )
 from litellm.exceptions import APIError, InternalServerError, MidStreamFallbackError
-from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.opentelemetry import UserAPIKeyAuth
 from litellm.litellm_core_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
@@ -60,14 +63,15 @@ from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErro
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
 from litellm.proxy.auth.fallback_budget import RouterFallbackBudgetCheck
 from litellm.proxy.common_request_processing import (
-    OPENAI_FIRST_CHUNK_FRAMING,
     ANTHROPIC_LATE_SSE_FRAMING,
+    OPENAI_FIRST_CHUNK_FRAMING,
     RESPONSES_FIRST_CHUNK_FRAMING,
     RESPONSES_LATE_SSE_FRAMING,
     CostBreakdownHeaderValues,
     FirstChunkSseFraming,
     ProxyBaseLLMRequestProcessing,
     ProxyConfig,
+    _anthropic_messages_cache_key_header,
     _bill_partial_streamed_spend_on_disconnect,
     _buffer_first_chunk_honoring_disconnect,
     _cancel_llm_call_on_client_disconnect,
@@ -78,7 +82,6 @@ from litellm.proxy.common_request_processing import (
     _override_openai_response_model,
     _parse_event_data_for_error,
     _sse_error_frames,
-    _anthropic_messages_cache_key_header,
     _UpstreamClosingStreamingResponse,
     attach_guardrail_information,
     await_llm_call_cancelling_on_disconnect,
@@ -110,7 +113,15 @@ from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import StreamAttempt, open_attempt_stream
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
-from litellm.types.utils import CachingDetails, Delta, ModelResponseStream, SpecialEnums, StreamingChoices
+from litellm.types.utils import (
+    CachingDetails,
+    Delta,
+    GenericStreamingChunk,
+    ModelResponse,
+    ModelResponseStream,
+    SpecialEnums,
+    StreamingChoices,
+)
 from litellm.utils import ModelResponseListIterator
 from tests._support.clock_loops import AutojumpClockLoop
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -379,9 +390,7 @@ class _ManagedFilesCreatedBy(CustomLogger):
         super().__init__()
         self.creators: Final = creators
 
-    async def can_user_call_unified_file_id(
-        self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth
-    ) -> bool:
+    async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth) -> bool:
         if unified_file_id not in self.creators:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"File not found: {unified_file_id}")
         return self.creators[unified_file_id] == user_api_key_dict.user_id
@@ -397,9 +406,7 @@ class _ManagedFilesCountingLookups(_ManagedFilesCreatedBy):
         super().__init__(creators)
         self.looked_up: Final[list[str]] = []  # mutable-ok: the fake records the lookups the gate makes
 
-    async def can_user_call_unified_file_id(
-        self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth
-    ) -> bool:
+    async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: ProxyUserAPIKeyAuth) -> bool:
         self.looked_up.append(unified_file_id)
         return await super().can_user_call_unified_file_id(unified_file_id, user_api_key_dict)
 
@@ -2649,6 +2656,12 @@ class TestProxyBaseLLMRequestProcessing:
                 "llm_provider-x-amzn-requestid": "req-1",
                 "llm_provider-x-provider-region": "東京リージョン",
                 "llm_provider-x-provider-city": "Zürich",
+                "llm_provider-x-provider-note": "a\tb",
+                "x-litellm-model-group": "openai/gpt-5.4-mini\nfoo",
+                "llm_provider-x-provider-split": "a\r\nX-Injected: 1",
+                "llm_provider-x-provider-nul": "a\x00b",
+                "llm_provider-x-provider-del": "a\x7fb",
+                "llm_provider-x-provider-padded": " a b\t",
             },
         )
         response: Final = Response()
@@ -2656,11 +2669,20 @@ class TestProxyBaseLLMRequestProcessing:
 
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
         assert response.headers["llm_provider-x-provider-city"] == "Zürich"
-        assert "llm_provider-x-provider-region" not in response.headers
+        assert response.headers["llm_provider-x-provider-note"] == "a\tb"
+        assert response.headers["llm_provider-x-provider-del"] == "a\x7fb"
+        assert response.headers["llm_provider-x-provider-padded"] == "a b"
+        assert {
+            "llm_provider-x-provider-region",
+            "x-litellm-model-group",
+            "llm_provider-x-provider-split",
+            "x-injected",
+            "llm_provider-x-provider-nul",
+        }.isdisjoint(response.headers.keys())
 
     def test_get_cost_breakdown_from_logging_obj_prefers_finalized_cost_on_cache_hit(self):
+        from litellm.cost.shared.finalization import finalize_cost
         from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-        from litellm.litellm_core_utils.llm_cost_calc.finalization import finalize_cost
         from litellm.types.utils import CostBreakdown
 
         logging_obj = LiteLLMLoggingObj(
@@ -4114,6 +4136,31 @@ class TestOverrideOpenAIResponseModel:
         expected_model = "gpt-4o-mini" if return_raw_model_name else "auto_router/complexity_router"
         assert response_obj["model"] == expected_model
 
+    @pytest.mark.parametrize("as_dict", [False, True])
+    @pytest.mark.parametrize(
+        "downstream_model, litellm_model_prefix, expected_model",
+        [
+            ("databricks/meta-llama-3.3-70b-instruct-121024", "databricks/", "meta-llama-3.3-70b-instruct-121024"),
+            ("perplexity/sonar", None, "perplexity/sonar"),
+            ("openai/gpt-oss-120b", "databricks/", "openai/gpt-oss-120b"),
+            ("friendliai/", "friendliai/", "friendliai/"),
+        ],
+    )
+    def test_raw_model_name_drops_only_the_prefix_litellm_recorded(
+        self, downstream_model: str, litellm_model_prefix: str | None, expected_model: str, as_dict: bool
+    ) -> None:
+        response_obj: Final = {"model": downstream_model} if as_dict else ModelResponse(model=downstream_model)
+
+        result: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="public-alias",
+            log_context="test_context",
+            return_raw_model_name=True,
+            litellm_model_prefix=litellm_model_prefix,
+        )
+
+        assert (result["model"] if as_dict else result.model) == expected_model
+
     @pytest.mark.parametrize(
         "request_data, expected",
         [
@@ -4124,6 +4171,23 @@ class TestOverrideOpenAIResponseModel:
     )
     def test_raw_model_name_toggle_metadata(self, request_data, expected):
         assert should_return_raw_model_name(request_data) is expected
+
+    @pytest.mark.parametrize("global_opt_out", [False, True])
+    @pytest.mark.parametrize("request_opt_out", [False, True])
+    def test_global_raw_model_name_preserves_upstream_response(
+        self, global_opt_out: bool, request_opt_out: bool
+    ) -> None:
+        response_obj: Final = {"model": "provider-model"}
+        _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="public-alias",
+            log_context="test_context",
+            return_raw_model_name=should_return_raw_model_name(
+                {"litellm_metadata": {RETURN_RAW_MODEL_NAME_METADATA_KEY: request_opt_out}},
+                {"return_raw_model_name": global_opt_out},
+            ),
+        )
+        assert response_obj["model"] == ("provider-model" if global_opt_out or request_opt_out else "public-alias")
 
     def test_override_model_preserves_fallback_model_when_fallback_occurred_object(
         self,
@@ -4592,6 +4656,34 @@ class TestOverrideOpenAIResponseModel:
         assert stamped.model == "invoice-reader"
         assert stamped.answers == response_obj.answers
         assert stamped.hidden_params["response_cost"] == 0.0000052
+
+    def test_frozen_decisions_response_comes_back_with_the_requested_model(self):
+        from litellm.types.decisions import DecisionsResponse
+
+        response_obj: Final = DecisionsResponse(model="Cloudflare/clef-backend-name", answers={})
+        response_obj.set_hidden_params({"response_cost": 0.0000031})
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="clef",
+            log_context="test_context",
+        )
+
+        assert isinstance(stamped, DecisionsResponse)
+        assert stamped.model == "clef"
+        assert stamped.hidden_params["response_cost"] == 0.0000031
+
+    def test_mutable_model_response_is_restamped_in_place(self):
+        response_obj: Final = litellm.ModelResponse(model="hosted_vllm/backend-name")
+
+        stamped: Final = _override_openai_response_model(
+            response_obj=response_obj,
+            requested_model="my-model",
+            log_context="test_context",
+        )
+
+        assert stamped is response_obj
+        assert response_obj.model == "my-model"
 
 
 class TestIsAzureModelRouterRequest:
@@ -5206,7 +5298,7 @@ class TestHandleLLMApiExceptionDictDetail:
     through ProxyException instead of being str()-mangled into a Python repr.
     """
 
-    async def _invoke(self, exc: Exception, callback_headers: Optional[dict] = None):
+    async def _invoke(self, exc: Exception, callback_headers: dict | None = None):
         from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
         processor = ProxyBaseLLMRequestProcessing(data={})
@@ -5882,7 +5974,7 @@ async def test_failed_request_reports_its_billed_cost_in_the_cost_header(
 class TestHandleLLMApiExceptionRetryAfter:
     """RouterRateLimitError cooldown_time must surface as a retry-after header."""
 
-    async def _invoke(self, exc: Exception, callback_headers: Optional[dict] = None):
+    async def _invoke(self, exc: Exception, callback_headers: dict | None = None):
         from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
         processor = ProxyBaseLLMRequestProcessing(data={})
@@ -6144,10 +6236,10 @@ class TestHandleLLMApiExceptionFramingHeaders:
     proxy builds its own response, or they conflict with the framing the proxy
     itself sets. Non-framing headers must survive unchanged."""
 
-    async def _invoke(self, exc: Exception, callback_headers: Optional[dict] = None):
+    async def _invoke(self, exc: Exception, callback_headers: dict | None = None, data: dict | None = None):
         from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
-        processor = ProxyBaseLLMRequestProcessing(data={})
+        processor = ProxyBaseLLMRequestProcessing(data=data or {})
         user_api_key_dict = UserAPIKeyAuth(api_key="sk-test")
         proxy_logging_obj = MagicMock()
         proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
@@ -6243,6 +6335,102 @@ class TestHandleLLMApiExceptionFramingHeaders:
         assert "content-length" not in proxy_exc.headers
         assert proxy_exc.headers["x-custom-safe"] == "1"
         assert proxy_exc.headers["x-request-id"] == "abc-123"
+
+    @pytest.mark.parametrize(
+        ("raised_as_proxy_exception", "answered_authorization"),
+        [(False, None), (True, "<GUARDRAIL_CREDENTIAL>")],
+        ids=["http-exception", "proxy-exception"],
+    )
+    async def test_drops_headers_http_cannot_carry_and_credentials_only_from_an_http_exception(
+        self, raised_as_proxy_exception: bool, answered_authorization: str | None
+    ):
+        from litellm.proxy._types import ProxyException
+
+        raised_headers: Final = {
+            "retry-after": "3",
+            "authorization": "<GUARDRAIL_CREDENTIAL>",
+            "x-busy-reason": "queue full \u2192 retry",
+            "x-split": "1\r\nSet-Cookie: session=stolen",
+        }
+        exc: Final = (
+            ProxyException(message="busy", type="rate_limit_error", param=None, code=429, headers=dict(raised_headers))
+            if raised_as_proxy_exception
+            else HTTPException(status_code=429, detail="busy", headers=dict(raised_headers))
+        )
+
+        proxy_exc: Final = await self._invoke(exc)
+
+        assert proxy_exc.code == "429"
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers.get("authorization") == answered_authorization
+        assert not {"x-busy-reason", "x-split"} & proxy_exc.headers.keys(), proxy_exc.headers
+
+    @pytest.mark.parametrize("freeze", [dict, MappingProxyType])
+    async def test_keeps_the_hook_headers_without_writing_into_the_raised_ones(
+        self, freeze: Callable[[dict[str, str]], Mapping[str, str]]
+    ) -> None:
+        raised_headers: Final = freeze({"retry-after": "3"})
+
+        proxy_exc: Final = await self._invoke(
+            HTTPException(status_code=429, detail="busy", headers=raised_headers), callback_headers={"x-pod": "pod-1"}
+        )
+
+        assert proxy_exc.headers["retry-after"] == "3"
+        assert proxy_exc.headers["x-pod"] == "pod-1"
+        assert dict(raised_headers) == {"retry-after": "3"}
+
+    async def test_keeps_credential_named_headers_the_hook_sets_and_drops_raised_ones(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"retry-after": "3", "x-api-key": "<GUARDRAIL_API_KEY>"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"authorization": "<OPERATOR_CREDENTIAL>"})
+
+        assert proxy_exc.headers["authorization"] == "<OPERATOR_CREDENTIAL>"
+        assert "x-api-key" not in proxy_exc.headers
+
+    async def test_a_hook_header_replaces_a_raised_one_spelled_in_another_case(self) -> None:
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Request-Id": "raised"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
+
+        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
+            "set-by-hook"
+        ]
+
+    async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
+        from litellm.proxy._types import ProxyException
+
+        raised: Final = ProxyException(
+            message="nope", type="None", param=None, code=400, headers={"X-Litellm-Call-Id": "hook-call-id"}
+        )
+
+        proxy_exc: Final = await self._invoke(raised, data={"litellm_call_id": "logged-call-id"})
+
+        assert {name: value for name, value in proxy_exc.headers.items() if name.lower() == "x-litellm-call-id"} == {
+            "X-Litellm-Call-Id": "hook-call-id",
+            "x-litellm-call-id": "logged-call-id",
+        }
+
+    def test_an_http_exceptions_relayable_headers_survive_the_conversion_under_the_callers(self) -> None:
+        from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+
+        raised: Final = HTTPException(
+            status_code=429,
+            detail="busy",
+            headers={
+                "Retry-After": "3",
+                "Content-Length": "1",
+                "Authorization": "<GUARDRAIL_CREDENTIAL>",
+                "X-Litellm-Call-Id": "raised",
+            },
+        )
+
+        converted: Final = proxy_exception_from_http_exception(raised, {"x-litellm-call-id": "call-1"})
+
+        assert converted.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
 
 
 class _FakeClock:
@@ -6783,6 +6971,729 @@ async def test_nonstreaming_response_model_echoes_the_path_model_when_the_body_h
     assert getattr(response, "model", None) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_nonstreaming_response_model_keeps_the_upstream_model_when_the_global_opt_out_is_on(
+    return_raw_model_name: bool,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {"model": "openai/upstream-model", "api_key": "<API_KEY>", "mock_response": "pong"},
+            }
+        ]
+    )
+    response: Final = await ProxyBaseLLMRequestProcessing(
+        data={"model": "public-alias", "messages": [{"role": "user", "content": "hi"}]}
+    ).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+        route_type="acompletion",
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={"return_raw_model_name": return_raw_model_name},
+        proxy_config=RealProxyConfig(),
+        llm_router=router,
+        model="public-alias",
+    )
+
+    assert getattr(response, "model", None) == ("upstream-model" if return_raw_model_name else "public-alias")
+
+
+_UPSTREAM_SERVED_MODEL: Final = "meta-llama-3.3-70b-instruct-121024"
+
+
+def _upstream_chat_reply(model: str) -> httpx.Response:
+    if model.startswith("claude"):
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "OK"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        )
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        },
+    )
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_type, deployment_model, upstream_model, general_settings, litellm_metadata, expected_model",
+    [
+        pytest.param(
+            "acompletion",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="databricks-chat",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="databricks-messages",
+        ),
+        pytest.param(
+            "acompletion",
+            "deepinfra/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="openai-compatible-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "amazon_nova/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="openai-like-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "snowflake/claude-sonnet-4-5",
+            "claude-sonnet-4-5",
+            {"return_raw_model_name": True},
+            {},
+            "claude-sonnet-4-5",
+            id="snowflake-claude-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "fireworks_ai/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="fireworks-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "snowflake/endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {"return_raw_model_name": True},
+            {},
+            _UPSTREAM_SERVED_MODEL,
+            id="snowflake-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "openai/endpoint",
+            "openai/gpt-oss-120b",
+            {"return_raw_model_name": True},
+            {},
+            "openai/gpt-oss-120b",
+            id="upstream-own-slash",
+        ),
+        pytest.param(
+            "acompletion",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {},
+            {RETURN_RAW_MODEL_NAME_METADATA_KEY: True},
+            f"databricks/{_UPSTREAM_SERVED_MODEL}",
+            id="request-opt-out-chat",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "databricks/dbx-endpoint",
+            _UPSTREAM_SERVED_MODEL,
+            {},
+            {RETURN_RAW_MODEL_NAME_METADATA_KEY: True},
+            f"databricks/{_UPSTREAM_SERVED_MODEL}",
+            id="request-opt-out-messages",
+        ),
+        pytest.param(
+            "anthropic_messages", "databricks/dbx-endpoint", _UPSTREAM_SERVED_MODEL, {}, {}, "public-alias", id="off"
+        ),
+    ],
+)
+async def test_raw_model_name_returns_the_upstream_model_without_litellm_provider_prefix(
+    route_type: Literal["acompletion", "anthropic_messages"],
+    deployment_model: str,
+    upstream_model: str,
+    general_settings: Mapping[str, object],
+    litellm_metadata: Mapping[str, object],
+    expected_model: str,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        _ = mock.route(host="upstream.example").mock(return_value=_upstream_chat_reply(upstream_model))
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={
+                "model": "public-alias",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "Say OK."}],
+                "litellm_metadata": dict(litellm_metadata),
+            }
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/messages" if route_type == "anthropic_messages" else "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+            route_type=route_type,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings=dict(general_settings),
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            model="public-alias",
+        )
+
+    assert (response["model"] if isinstance(response, dict) else getattr(response, "model", None)) == expected_model
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "return_raw_model_name, expected_model", [(True, "e5-base-v2"), (False, "public-embedding-alias")]
+)
+async def test_raw_model_name_returns_the_upstream_embedding_model_without_litellm_provider_prefix(
+    return_raw_model_name: bool, expected_model: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-embedding-alias",
+                "litellm_params": {
+                    "model": "snowflake/e5-base-v2",
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        _ = mock.route(host="upstream.example").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [[0.1, 0.2]]}],
+                    "model": "e5-base-v2",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+        )
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={"model": "public-embedding-alias", "input": ["hi"]}
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/embeddings",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+            route_type="aembedding",
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={"return_raw_model_name": return_raw_model_name},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            model="public-embedding-alias",
+        )
+
+    assert getattr(response, "model", None) == expected_model
+
+
+_OLLAMA_REPLY_FIELDS: Final = {
+    "created_at": "2026-01-01T00:00:00Z",
+    "done": True,
+    "prompt_eval_count": 3,
+    "eval_count": 1,
+}
+_OPENAI_CHAT_REPLY: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+}
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_type, deployment_model, upstream_replies, env, expected_model",
+    [
+        pytest.param(
+            "acompletion",
+            "ollama_chat/llama3",
+            (("POST", {**_OLLAMA_REPLY_FIELDS, "model": "llama3", "message": {"role": "assistant", "content": "OK"}}),),
+            {},
+            "llama3",
+            id="ollama-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "ollama/llama3",
+            (("POST", {**_OLLAMA_REPLY_FIELDS, "model": "llama3", "response": "OK"}),),
+            {},
+            "llama3",
+            id="ollama-generate",
+        ),
+        pytest.param(
+            "aembedding",
+            "ollama/nomic-embed-text",
+            (("POST", {"model": "nomic-embed-text", "embeddings": [[0.1, 0.2]], "prompt_eval_count": 1}),),
+            {},
+            "nomic-embed-text",
+            id="ollama-embedding",
+        ),
+        pytest.param(
+            "acompletion",
+            "clarifai/openai.chat-completion.gpt-oss-120b",
+            (("POST", {**_OPENAI_CHAT_REPLY, "model": "gpt-oss-120b"}),),
+            {},
+            "gpt-oss-120b",
+            id="clarifai-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "clarifai/openai.chat-completion.gpt-oss-120b",
+            (("POST", {**_OPENAI_CHAT_REPLY, "model": "gpt-oss-120b"}),),
+            {"EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER": "true"},
+            "openai.chat-completion.gpt-oss-120b",
+            id="clarifai-chat-base-llm-http-handler",
+        ),
+        pytest.param(
+            "acompletion",
+            "compactifai/cai-llama-3-1-8b-slim",
+            (("POST", {**_OPENAI_CHAT_REPLY, "model": "served-by-upstream"}),),
+            {},
+            "cai-llama-3-1-8b-slim",
+            id="compactifai-chat",
+        ),
+        pytest.param(
+            "acompletion",
+            "replicate/meta/llama-3-8b-instruct",
+            (
+                ("POST", {"id": "p1", "status": "starting", "urls": {"get": "https://upstream.example/v1/p1"}}),
+                ("GET", {"id": "p1", "status": "succeeded", "output": ["OK"]}),
+            ),
+            {},
+            "meta/llama-3-8b-instruct",
+            id="replicate-chat",
+        ),
+    ],
+)
+async def test_raw_model_name_strips_the_provider_prefix_litellm_adds_to_the_requested_model(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: Literal["acompletion", "aembedding"],
+    deployment_model: str,
+    upstream_replies: tuple[tuple[Literal["GET", "POST"], Mapping[str, object]], ...],
+    env: Mapping[str, str],
+    expected_model: str,
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        for method, reply in upstream_replies:
+            _ = mock.route(method=method).mock(return_value=httpx.Response(200, json=dict(reply)))
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data=(
+                {"model": "public-alias", "input": ["hi"]}
+                if route_type == "aembedding"
+                else {"model": "public-alias", "max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]}
+            )
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/embeddings" if route_type == "aembedding" else "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+            route_type=route_type,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={"return_raw_model_name": True},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            model="public-alias",
+        )
+
+    assert getattr(response, "model", None) == expected_model
+
+
+@pytest.mark.usefixtures("httpx_transport", "router_redis")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route_type, path, deployment_model, request_fields, upstream_reply, expected_model, routed",
+    [
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            "databricks/dbx-endpoint",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            True,
+            id="chat",
+        ),
+        pytest.param(
+            "atext_completion",
+            "/v1/completions",
+            "databricks/dbx-endpoint",
+            {"max_tokens": 8, "prompt": "Say OK."},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            True,
+            id="text-completion",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            "databricks/dbx-endpoint",
+            {"max_output_tokens": 16, "input": "Say OK."},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            True,
+            id="responses",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            "databricks/dbx-endpoint",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            True,
+            id="anthropic-messages",
+        ),
+        pytest.param(
+            "anthropic_messages",
+            "/v1/messages",
+            "databricks/dbx-endpoint",
+            {"max_tokens": 8, "messages": [{"role": "user", "content": "Say OK."}]},
+            {**_OPENAI_CHAT_REPLY, "model": _UPSTREAM_SERVED_MODEL},
+            _UPSTREAM_SERVED_MODEL,
+            False,
+            id="anthropic-messages-without-router",
+        ),
+        pytest.param(
+            "aembedding",
+            "/v1/embeddings",
+            "ollama/nomic-embed-text",
+            {"input": ["hi"]},
+            {"model": "nomic-embed-text", "embeddings": [[0.1, 0.2]], "prompt_eval_count": 1},
+            "nomic-embed-text",
+            True,
+            id="embedding",
+        ),
+    ],
+)
+async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit(
+    monkeypatch: pytest.MonkeyPatch,
+    route_type: Literal["acompletion", "atext_completion", "aresponses", "anthropic_messages", "aembedding"],
+    path: str,
+    deployment_model: str,
+    request_fields: Mapping[str, object],
+    upstream_reply: Mapping[str, object],
+    expected_model: str,
+    routed: bool,
+) -> None:
+    from litellm.caching.caching import Cache
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+    from litellm.types.caching import LiteLLMCacheType
+
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.REDIS, url="redis://router-unit.example:6379/0"))
+    upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "<API_KEY>"}
+    router: Final = (
+        Router(
+            model_list=[{"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}],
+            cache_responses=True,
+        )
+        if routed
+        else None
+    )
+    request_model: Final = "public-alias" if routed else deployment_model
+    request_data: Final = {"model": request_model, **request_fields, **({} if routed else upstream_params)}
+
+    async def served_response() -> object:
+        response: Final = await ProxyBaseLLMRequestProcessing(data=dict(request_data)).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": path,
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+            route_type=route_type,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={"return_raw_model_name": True},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            model=request_model,
+            user_model=None if routed else deployment_model,
+        )
+        await asyncio.wait_for(asyncio.gather(*tuple(_PENDING_CACHE_WRITES)), timeout=10)
+        return response
+
+    with respx.mock(assert_all_called=True) as mock:
+        upstream: Final = mock.route(host="upstream.example").mock(
+            return_value=httpx.Response(200, json=dict(upstream_reply))
+        )
+        fresh, cached = await served_response(), await served_response()
+
+    assert upstream.call_count == 1
+    assert (jsonable_encoder(fresh)["model"], jsonable_encoder(cached)["model"]) == (expected_model, expected_model)
+    assert jsonable_encoder(cached).keys() == jsonable_encoder(fresh).keys()
+
+
+def _upstream_chat_stream_reply(model: str) -> httpx.Response:
+    chunks: Final = (
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "OK"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}},
+    )
+    return httpx.Response(
+        200,
+        text="".join(
+            f"data: {json.dumps({'id': 'c1', 'object': 'chat.completion.chunk', 'created': 1, 'model': model, **chunk})}\n\n"
+            for chunk in chunks
+        )
+        + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+_SAY_OK_MESSAGES: Final = ({"role": "user", "content": "Say OK."},)
+_STREAMED_REQUESTS: Final = {
+    "chat": (
+        "acompletion",
+        "/v1/chat/completions",
+        {"stream_options": {"include_usage": True}, "messages": list(_SAY_OK_MESSAGES)},
+        "my-endpoint",
+    ),
+    "responses": ("aresponses", "/v1/responses", {"input": "Say OK."}, "my-endpoint"),
+    "text": (
+        "atext_completion",
+        "/v1/completions",
+        {"stream_options": {"include_usage": True}, "prompt": "Say OK."},
+        "my-endpoint",
+    ),
+    "fake-stream chat": (
+        "acompletion",
+        "/v1/chat/completions",
+        {"fake_stream": True, "messages": list(_SAY_OK_MESSAGES)},
+        _UPSTREAM_SERVED_MODEL,
+    ),
+}
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_name", tuple(_STREAMED_REQUESTS))
+async def test_raw_model_name_strips_the_provider_prefix_from_every_streamed_model(
+    monkeypatch: pytest.MonkeyPatch, request_name: str
+) -> None:
+    route_type, path, request_fields, served_model = _STREAMED_REQUESTS[request_name]
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    monkeypatch.setitem(proxy_server.general_settings, "return_raw_model_name", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "public-alias",
+                "litellm_params": {
+                    "model": "deepinfra/my-endpoint",
+                    "api_base": "https://upstream.example/v1",
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        _ = mock.route(host="upstream.example").mock(
+            return_value=(
+                _upstream_chat_reply(_UPSTREAM_SERVED_MODEL)
+                if request_fields.get("fake_stream") is True
+                else _upstream_chat_stream_reply(_UPSTREAM_SERVED_MODEL)
+            )
+        )
+        response: Final = await ProxyBaseLLMRequestProcessing(
+            data={"model": "public-alias", "stream": True, **request_fields}
+        ).base_process_llm_request(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": path,
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+            route_type=route_type,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={"return_raw_model_name": True},
+            proxy_config=RealProxyConfig(),
+            llm_router=router,
+            select_data_generator=partial(
+                proxy_server.select_data_generator, responses_stream_errors=route_type == "aresponses"
+            ),
+            model="public-alias",
+        )
+        assert isinstance(response, StreamingResponse)
+        frames: Final = [
+            frame.decode() if isinstance(frame, bytes) else str(frame) async for frame in response.body_iterator
+        ]
+
+    events: Final = tuple(
+        json.loads(line.removeprefix("data: "))
+        for line in "".join(frames).splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    )
+    streamed_models: Final = frozenset(
+        model for event in events if isinstance(model := event.get("response", event).get("model"), str)
+    )
+
+    assert streamed_models == {served_model}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_messages_stream_start_keeps_the_upstream_model_when_the_global_opt_out_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    return_raw_model_name: bool,
+) -> None:
+    import litellm.proxy.common_request_processing as crp
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    message_start: Final = {
+        "type": "message_start",
+        "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-upstream", "content": []},
+    }
+
+    async def _stream():
+        yield f"event: message_start\ndata: {json.dumps(message_start)}\n\n".encode()
+
+    async def fake_route_request(**kwargs):
+        async def _llm_call():
+            return _stream()
+
+        return _llm_call()
+
+    monkeypatch.setattr(crp, "route_request", fake_route_request)
+    response: Final = await ProxyBaseLLMRequestProcessing(
+        data={
+            "model": "public-alias",
+            "max_tokens": 10,
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+    ).base_process_llm_request(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/messages",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
+        route_type="anthropic_messages",
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={"return_raw_model_name": return_raw_model_name},
+        proxy_config=RealProxyConfig(),
+        llm_router=None,
+        model="public-alias",
+    )
+    body: Final = b"".join(
+        [chunk if isinstance(chunk, bytes) else chunk.encode() async for chunk in response.body_iterator]
+    ).decode()
+    data_line: Final = next(line for line in body.splitlines() if line.startswith("data: "))
+
+    assert json.loads(data_line.removeprefix("data: "))["message"]["model"] == (
+        "claude-upstream" if return_raw_model_name else "public-alias"
+    )
+
+
 class TestStreamingClientDisconnectLogging:
     @pytest.mark.asyncio
     async def test_record_streaming_client_disconnect_sets_error_information(self):
@@ -6899,7 +7810,9 @@ class TestStreamingClientDisconnectLogging:
             "litellm_params": copy.deepcopy(logged_litellm_params),
         }
 
-        recorded: Final = await _record_streaming_client_disconnect_if_needed(None, request_data, client_disconnected=True)
+        recorded: Final = await _record_streaming_client_disconnect_if_needed(
+            None, request_data, client_disconnected=True
+        )
 
         logged: Final = get_litellm_metadata_from_kwargs(logging_obj.model_call_details)
         assert recorded is True
@@ -8959,7 +9872,7 @@ def _proxy_config(router_settings: Mapping[str, object] | None = None) -> MagicM
 class TestPreCallWithFallbacksOnLocalRateLimit:
     @pytest.fixture(autouse=True)
     def _every_key_may_call_every_fallback(self, monkeypatch):
-        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy import proxy_server
 
         monkeypatch.setitem(proxy_server.general_settings, "enforce_fallback_model_access", False)
 
@@ -9244,7 +10157,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         async def only_haiku(*, model, valid_token, llm_router):
             return model == "claude-3-haiku"
 
-        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy import proxy_server
 
         monkeypatch.setitem(proxy_server.general_settings, "enforce_fallback_model_access", True)
         monkeypatch.setattr("litellm.proxy.auth.fallback_model_access.is_model_authorized_for_token", only_haiku)
@@ -9818,7 +10731,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         async def only_haiku_shares_the_reserved_group(*, model, **kwargs):
             return ("primary-group",) if model == "claude-3-haiku" else ("other-group",)
 
-        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy import proxy_server
 
         monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
         monkeypatch.setattr(
@@ -9872,7 +10785,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             if "shared-group" in matched_model_access_groups:
                 raise RuntimeError("shared-group spend plus the request's own hold reached max_budget")
 
-        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy import proxy_server
 
         monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
         monkeypatch.setattr(
@@ -9927,7 +10840,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         async def backup_group_grants_the_fallback(*, model, **kwargs):
             return ("backup-group",) if model == "gpt-3.5-turbo" else ()
 
-        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy import proxy_server
 
         monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
         monkeypatch.setattr(
@@ -9979,7 +10892,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             if "gpt-3.5-turbo-group" in matched_model_access_groups:
                 raise BudgetExceededError(current_cost=2.0, max_budget=1.0)
 
-        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy import proxy_server
 
         monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
         monkeypatch.setattr(
@@ -10699,6 +11612,103 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert processor.data["litellm_logging_obj"].model == primary_model
         assert processor.data["litellm_call_id"]
 
+    @pytest.mark.parametrize(
+        ("scope", "descriptor"),
+        [("metadata", "model_per_key"), ("team_metadata", "model_per_team")],
+        ids=["key", "shared-team"],
+    )
+    @pytest.mark.asyncio
+    async def test_same_model_dict_fallback_preserves_local_tpm_refusal(
+        self, scope: str, descriptor: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        model: Final = "gpt-4.1"
+        shared_team: Final = scope == "team_metadata"
+        key: Final = self._otel_key().model_copy(
+            update={
+                scope: {"model_tpm_limit": {model: 35 if shared_team else 1}},
+                "team_id": "team-1" if shared_team else None,
+                "router_settings": {"fallbacks": [{model: [{"model": model, "service_tier": "default"}]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(monkeypatch, key, [{model: [model]}])
+        payload: Final = {
+            "model": model,
+            "input": "A request that costs more than one token.",
+            "max_output_tokens": 16,
+            "service_tier": "flex",
+        }
+
+        async def prepare(processor: ProxyBaseLLMRequestProcessing, auth: ProxyUserAPIKeyAuth) -> None:
+            await processor._pre_call_with_fallbacks(
+                request=Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+                general_settings={},
+                proxy_logging_obj=rig[0],
+                user_api_key_dict=auth,
+                version=None,
+                proxy_config=rig[2],
+                user_model=None,
+                user_temperature=None,
+                user_request_timeout=None,
+                user_max_tokens=None,
+                user_api_base=None,
+                model=None,
+                route_type="aresponses",
+                llm_router=rig[1],
+            )
+
+        if shared_team:
+            await prepare(
+                ProxyBaseLLMRequestProcessing(data=dict(payload)), key.model_copy(update={"api_key": "other-key"})
+            )
+
+        processor: Final = ProxyBaseLLMRequestProcessing(data=dict(payload))
+        with pytest.raises(ProxyRateLimitError) as exc_info:
+            await prepare(processor, key)
+
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.descriptor_key == descriptor
+        assert exc_info.value.headers["retry-after"]
+        assert processor.data["service_tier"] == "flex"
+        assert rig[3] == ([model, model] if shared_team else [model])
+
+    @pytest.mark.parametrize("allowed", [True, False], ids=["request-override", "proxy-owned-field"])
+    @pytest.mark.asyncio
+    async def test_distinct_model_dict_fallback_validates_overrides(
+        self, allowed: bool, monkeypatch: pytest.MonkeyPatch
+    ):
+        primary: Final = "gpt-4.1"
+        fallback: Final = "gpt-4.1-mini"
+        target: Final = {
+            "model": fallback,
+            "service_tier": "default",
+            **({} if allowed else {"model_list": []}),
+        }
+        key: Final = self._otel_key().model_copy(
+            update={
+                "metadata": {"model_tpm_limit": {primary: 1}},
+                "router_settings": {"fallbacks": [{primary: [target]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(monkeypatch, key, [{primary: [fallback]}])
+        request: Final = {
+            "model": primary,
+            "messages": [{"role": "user", "content": "A request that costs more than one token."}],
+            "service_tier": "flex",
+        }
+        processor: Final = ProxyBaseLLMRequestProcessing(data=request)
+
+        if not allowed:
+            with pytest.raises(ProxyRateLimitError) as exc_info:
+                await self._run(processor, key, rig)
+            assert exc_info.value.descriptor_key == "model_per_key"
+            assert rig[3] == [primary]
+            return
+
+        data, _ = await self._run(processor, key, rig)
+        assert data["model"] == fallback
+        assert data["service_tier"] == "default"
+        assert rig[3] == [primary, fallback]
+
     HARD_PER_MODEL_LIMITS: Final = MappingProxyType({"disable_fallbacks_on_per_model_rate_limits": True})
 
     @pytest.mark.parametrize("cap_owner", ["key", "team"])
@@ -11207,7 +12217,62 @@ class TestStreamingClientDisconnectBilling:
         return response
 
     @pytest.mark.asyncio
-    async def test_disconnect_bills_partial_streamed_spend(self):
+    @pytest.mark.parametrize(("reported_tokens", "fixed_margin"), ((None, None), (7, None), (None, 0.001)))
+    async def test_disconnect_without_local_counting_logs_499_with_the_partial_text_and_reported_usage(
+        self, monkeypatch: pytest.MonkeyPatch, reported_tokens: int | None, fixed_margin: float | None
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        from litellm.types.utils import ModelResponse, StandardLoggingPayload, Usage
+
+        monkeypatch.setattr(litellm, "disable_token_counter", True)
+        if fixed_margin is not None:
+            monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": fixed_margin}})
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        builder_threads: Final = queue.SimpleQueue[int]()
+        build_chunks: Final = litellm.stream_chunk_builder
+
+        def threaded_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+            builder_threads.put(threading.get_ident())
+            return build_chunks(*args, **kwargs)
+
+        monkeypatch.setattr(litellm, "stream_chunk_builder", threaded_builder)
+        stream_obj: Final[object] = await self._start_partial_stream()
+        assert isinstance(stream_obj, litellm.CustomStreamWrapper)
+        stream: Final = stream_obj
+        if reported_tokens is not None:
+            stream.chunks.append(
+                ModelResponseStream(
+                    choices=[],
+                    usage=Usage(prompt_tokens=0, completion_tokens=reported_tokens, total_tokens=reported_tokens),
+                )
+            )
+        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": stream.logging_obj},
+            response=stream,
+            client_disconnected=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        (event,) = recorder.success_events
+        partial: Final[object] = event["response_obj"]
+        payload: Final = TypeAdapter(StandardLoggingPayload).validate_python(event["kwargs"]["standard_logging_object"])
+        assert isinstance(partial, ModelResponse)
+        error: Final = payload.get("error_information")
+        assert error is not None
+        streamed_text: Final = partial.choices[0].message.content
+        assert (error.get("error_code"), payload["completion_tokens"]) == ("499", reported_tokens or 0)
+        assert streamed_text and "The codename is AZURE-FALCON-42 and the story is long.".startswith(streamed_text)
+        assert builder_threads.get_nowait() != threading.get_ident()
+        if fixed_margin is not None:
+            assert payload["response_cost"] == pytest.approx(fixed_margin)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disable_counting", (False, True))
+    async def test_disconnect_bills_partial_streamed_spend(self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool):
+        monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
         recorder = _RecordingSuccessLogger()
         original_callbacks = litellm.callbacks
         litellm.callbacks = [recorder]
@@ -11234,7 +12299,7 @@ class TestStreamingClientDisconnectBilling:
 
         assert len(recorder.success_events) == 1
         standard_logging_object = recorder.success_events[0]["kwargs"]["standard_logging_object"]
-        assert standard_logging_object["total_tokens"] > 0
+        assert (standard_logging_object["total_tokens"] == 0) is disable_counting
         assert standard_logging_object["response_cost"] >= 0.002
 
     @pytest.mark.asyncio
@@ -11501,7 +12566,7 @@ class TestStreamingClientDisconnectBilling:
             logging_obj=logging_obj,
             stream_options=None,
         )
-        routed: Final = await open_attempt_stream(stream_attempt, provider_stream)
+        routed: Final = await open_attempt_stream(stream_attempt, provider_stream, None)
         assert isinstance(routed, CustomStreamWrapper)
         return routed
 
@@ -11888,7 +12953,7 @@ class TestStreamingClientDisconnectBilling:
             logging_obj=logging_obj,
             stream_options=None,
         )
-        routed: Final = await open_attempt_stream(stream_attempt, provider_stream)
+        routed: Final = await open_attempt_stream(stream_attempt, provider_stream, None)
         assert isinstance(routed, CustomStreamWrapper)
         delivered: Final = await routed.__aiter__().__anext__()
         assert delivered.choices[0].finish_reason is None
@@ -11974,6 +13039,260 @@ class TestStreamingClientDisconnectBilling:
         }
         assert [len(choice.message.tool_calls) for choice in partial_response.choices] == [1, 1]
         assert partial_response.usage.total_tokens > 0
+
+    @pytest.mark.asyncio
+    async def test_disconnect_before_any_output_bills_the_usage_the_provider_reports_and_releases_the_slot_once(
+        self, monkeypatch
+    ):
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        response_fields: Final = {
+            "id": "resp_cut_while_reasoning",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-4o-mini",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        provider_usage: Final = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 1024},
+            "output_tokens": 900,
+            "output_tokens_details": {"reasoning_tokens": 832},
+            "total_tokens": 2100,
+        }
+        client_left: Final = asyncio.Event()
+
+        class UpstreamStillReasoningWhenTheClientLeaves:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {**response_fields, "status": "in_progress"},
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await client_left.wait()
+                completed: Final = {
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": {**response_fields, "status": "completed", "usage": provider_usage},
+                }
+                yield f"data: {json.dumps(completed)}\n\n".encode()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class CountsExplicitSlotReleases:
+            releases = 0
+
+            async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: object) -> None:
+                self.releases += 1
+
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 11, 26, 12, 0, 0),
+            litellm_call_id="cut-while-reasoning",
+            function_id="cut-while-reasoning",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-4o-mini",
+            optional_params={"stream": True},
+            litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        )
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+        upstream: Final = UpstreamStillReasoningWhenTheClientLeaves()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-4o-mini", "input": "think hard"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        client_left.set()
+        slot_releases: Final = CountsExplicitSlotReleases()
+        reservations_released_early: Final[list[object]] = []
+
+        async def record_early_release(budget_reservation: object) -> None:
+            reservations_released_early.append(budget_reservation)
+
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_early_release
+        )
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=stream,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-cut", budget_reservation={"reserved_cost": 1.0}),
+            proxy_logging_obj=slot_releases,
+            release_reservation_if_unbilled=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        (success_event,) = recorder.success_events
+        logged: Final = success_event["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1200, 900, 2100)
+        assert logged["response"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 832
+        assert logged["response"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 1024
+        assert slot_releases.releases == 0, (
+            "the success event releases the slot, a second release would free another request's"
+        )
+        assert reservations_released_early == [], (
+            "the budget reservation is settled by the provider's usage, never refunded while the provider still generates"
+        )
+        assert upstream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_a_response_the_provider_fails_after_the_client_left_is_billed_once_with_the_usage_it_reports(
+        self, monkeypatch
+    ):
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        response_fields: Final = {
+            "id": "resp_failed_after_the_client_left",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-4o-mini",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        provider_usage: Final = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 1024},
+            "output_tokens": 900,
+            "output_tokens_details": {"reasoning_tokens": 832},
+            "total_tokens": 2100,
+        }
+        client_left: Final = asyncio.Event()
+
+        class UpstreamStillReasoningWhenTheClientLeaves:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {**response_fields, "status": "in_progress"},
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await client_left.wait()
+                failed: Final = {
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {
+                        **response_fields,
+                        "status": "failed",
+                        "error": {"code": "server_error", "message": "The model had an internal error"},
+                        "usage": provider_usage,
+                    },
+                }
+                yield f"data: {json.dumps(failed)}\n\n".encode()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class CountsExplicitSlotReleases:
+            releases = 0
+
+            async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: object) -> None:
+                self.releases += 1
+
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 11, 26, 12, 0, 0),
+            litellm_call_id="failed-after-the-client-left",
+            function_id="failed-after-the-client-left",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-4o-mini",
+            optional_params={"stream": True},
+            litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        )
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+        upstream: Final = UpstreamStillReasoningWhenTheClientLeaves()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-4o-mini", "input": "think hard"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        client_left.set()
+        slot_releases: Final = CountsExplicitSlotReleases()
+        reservations_released_early: Final[list[object]] = []
+
+        async def record_early_release(budget_reservation: object) -> None:
+            reservations_released_early.append(budget_reservation)
+
+        monkeypatch.setattr(
+            "litellm.proxy.common_request_processing.release_budget_reservation_on_cancel", record_early_release
+        )
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=stream,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-cut", budget_reservation={"reserved_cost": 1.0}),
+            proxy_logging_obj=slot_releases,
+            release_reservation_if_unbilled=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        (success_event,) = recorder.success_events
+        logged: Final = success_event["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1200, 900, 2100)
+        assert logged["response"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 832
+        assert logged["response"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 1024
+        assert slot_releases.releases == 0, (
+            "the success event that bills the failed response releases the slot, a second release would free another's"
+        )
+        assert upstream.closed is True
 
     @pytest.mark.asyncio
     async def test_completed_stream_does_not_double_bill_on_late_disconnect(self):
@@ -12339,7 +13658,6 @@ class TestStreamingClientDisconnectBilling:
         assert usage.prompt_tokens_details is not None
         assert usage.prompt_tokens_details.cached_tokens == 7
 
-
     @pytest.mark.asyncio
     async def test_building_the_responses_disconnect_partial_leaves_the_event_loop_serving(self):
         other_request_served: Final = threading.Event()
@@ -12355,6 +13673,7 @@ class TestStreamingClientDisconnectBilling:
 
         logging_obj: Final = MagicMock(spec=LiteLLMLoggingObj)
         logging_obj.model_call_details = {}
+        logging_obj.stream_success_refused = False
         stream: Final = _SlowPartialStream()
         other_request: Final = asyncio.create_task(_serve_other_request())
 
@@ -12363,6 +13682,278 @@ class TestStreamingClientDisconnectBilling:
 
         assert stream.built_while_loop_served is True
         assert billed is False
+
+
+class _ProviderWithLateUsage(litellm.CustomLLM):
+    """Streams a few words, holds the rest until ``tail`` is set, then reports the usage it billed."""
+
+    def __init__(self, fail_after_tail: bool = False, usage_before_tail: bool = False) -> None:
+        super().__init__()
+        self.usage_before_tail: Final = usage_before_tail
+        self.tail: Final = asyncio.Event()
+        self.tail_streamed = False
+        self.stream_closed = False
+        self.fail_after_tail: Final = fail_after_tail
+
+    async def astreaming(self, *args: object, **kwargs: object) -> AsyncGenerator[GenericStreamingChunk, None]:
+        try:
+            for word in ("Once ", "upon ", "a "):
+                yield _generic_chunk(word)
+            if self.usage_before_tail:
+                yield _final_usage_chunk()
+                await self.tail.wait()
+                return
+            await self.tail.wait()
+            self.tail_streamed = True
+            if self.fail_after_tail:
+                raise litellm.InternalServerError(message="provider dropped", llm_provider="late", model="m")
+            for word in ("time ", "there ", "was "):
+                yield _generic_chunk(word)
+            yield _final_usage_chunk()
+        finally:
+            self.stream_closed = True
+
+
+def _final_usage_chunk() -> GenericStreamingChunk:
+    return {
+        **_generic_chunk(""),
+        "is_finished": True,
+        "finish_reason": "stop",
+        "usage": {"prompt_tokens": 50, "completion_tokens": 2000, "total_tokens": 2050},
+    }
+
+
+def _generic_chunk(text: str) -> GenericStreamingChunk:
+    return {"text": text, "is_finished": False, "finish_reason": None, "usage": None, "index": 0, "tool_use": None}
+
+
+class _RecordingFailureLogger(_RecordingSuccessLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_events: Final[list[Mapping[str, object]]] = []
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failure_events.append(kwargs)
+        self.logged.set()
+
+
+class TestStreamingDisconnectDrainsProviderUsage:
+    async def _disconnect_mid_read(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: _ProviderWithLateUsage,
+        recorder: _RecordingSuccessLogger,
+        use_router: bool = False,
+        release_tail: bool = True,
+        reads_before_disconnect: int = 3,
+        include_usage: bool = False,
+        settle: Callable[[], Awaitable[None]] | None = None,
+        drain_providers: Sequence[str] | None = ("late",),
+    ) -> Router | None:
+        from litellm.proxy import common_request_processing
+        from litellm.proxy.common_request_processing import arm_disconnect_drain
+
+        if drain_providers is not None:
+            monkeypatch.setattr(
+                common_request_processing, "CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS", frozenset(drain_providers)
+            )
+        monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "late", "custom_handler": provider}])
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        messages: Final = [{"role": "user", "content": "tell me a long story"}]
+        router: Final = (
+            Router(model_list=[{"model_name": "m", "litellm_params": {"model": "late/m", "tpm": 100000}}])
+            if use_router
+            else None
+        )
+        response: Final = (
+            await router.acompletion(
+                model="m", messages=messages, stream=True, stream_options={"include_usage": include_usage}
+            )
+            if router is not None
+            else await litellm.acompletion(model="late/m", messages=messages, stream=True)
+        )
+        arm_disconnect_drain(response)
+        stream: Final = response.__aiter__()
+        for _ in range(reads_before_disconnect):
+            await stream.__anext__()
+        if not provider.tail.is_set():
+            waiting_for_tail: Final = asyncio.ensure_future(stream.__anext__())
+            await asyncio.sleep(0.05)
+            waiting_for_tail.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting_for_tail
+        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": response.logging_obj},
+            response=response,
+            stream_completed=False,
+            client_disconnected=True,
+        )
+        if release_tail:
+            provider.tail.set()
+        if settle is not None:
+            await settle()
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        await asyncio.sleep(0.2)
+        return router
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_disconnect_bills_the_usage_the_provider_reported_after_the_client_left(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        router: Final = await self._disconnect_mid_read(monkeypatch, provider, recorder, use_router)
+
+        assert len(recorder.success_events) == 1, recorder.success_events
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (50, 2000)
+        if router is not None:
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_read_the_usage_chunk", [False, True])
+    async def test_disconnect_after_the_usage_chunk_still_counts_its_tokens_on_the_router(
+        self, monkeypatch: pytest.MonkeyPatch, client_read_the_usage_chunk: bool
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage(usage_before_tail=True)
+        recorder: Final = _RecordingSuccessLogger()
+        if client_read_the_usage_chunk:
+            provider.tail.set()
+
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch,
+            provider,
+            recorder,
+            use_router=True,
+            reads_before_disconnect=5 if client_read_the_usage_chunk else 4,
+            include_usage=client_read_the_usage_chunk,
+        )
+
+        assert router is not None
+        assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (2050, 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("drain_cap", [0, 1])
+    async def test_disconnect_over_the_drain_cap_bills_what_was_sent_and_stops_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, drain_cap: int
+    ) -> None:
+        from litellm.proxy import common_request_processing
+
+        monkeypatch.setattr(common_request_processing, "CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS", drain_cap)
+        running_drain: Final = asyncio.ensure_future(asyncio.Event().wait())
+        monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", {running_drain})
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+        try:
+            await self._disconnect_mid_read(monkeypatch, provider, recorder)
+        finally:
+            running_drain.cancel()
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        assert provider.tail_streamed is False, "the provider stream kept running past the drain cap"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_disconnect_from_a_provider_that_is_not_drained_bills_what_was_sent_and_stops_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        await self._disconnect_mid_read(monkeypatch, provider, recorder, use_router=use_router, drain_providers=None)
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        assert provider.tail_streamed is False, "a provider that stops on disconnect was read to the end"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_drain_past_its_time_limit_bills_what_was_read_and_closes_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        from litellm.proxy import common_request_processing
+
+        monkeypatch.setattr(common_request_processing, "CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch, provider, recorder, use_router=use_router, release_tail=False
+        )
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        if router is not None:
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
+        assert provider.tail_streamed is False
+        assert provider.stream_closed is True, "the stalled provider read was left running past the drain limit"
+        assert common_request_processing._DETACHED_STREAM_DRAINS == set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("use_router", [False, True])
+    async def test_drain_stopped_at_shutdown_bills_what_was_read_and_closes_the_provider(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    ) -> None:
+        from litellm.proxy import common_request_processing
+
+        monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
+        provider: Final = _ProviderWithLateUsage()
+        recorder: Final = _RecordingSuccessLogger()
+
+        router: Final = await self._disconnect_mid_read(
+            monkeypatch,
+            provider,
+            recorder,
+            use_router=use_router,
+            release_tail=False,
+            settle=partial(common_request_processing.bill_detached_stream_drains_on_shutdown, 5.0),
+        )
+
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert 0 < logged["completion_tokens"] < 2000
+        if router is not None:
+            assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
+        assert provider.tail_streamed is False
+        assert provider.stream_closed is True
+        assert common_request_processing._DETACHED_STREAM_DRAINS == set()
+
+    @pytest.mark.asyncio
+    async def test_provider_error_after_disconnect_logs_a_failure_not_a_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        provider: Final = _ProviderWithLateUsage(fail_after_tail=True)
+        recorder: Final = _RecordingFailureLogger()
+
+        await self._disconnect_mid_read(monkeypatch, provider, recorder)
+
+        assert recorder.success_events == []
+        assert len(recorder.failure_events) == 1
+        assert recorder.failure_events[0]["standard_logging_object"]["status"] == "failure"
+
+
+async def _usage_counted_within_the_last_minute(monkeypatch: pytest.MonkeyPatch, router: Router) -> tuple[int, int]:
+    """The router keys usage by wall-clock minute and counts the request when it starts and its tokens when it
+    settles, so a call that runs across the turn of a minute leaves each half in a different minute."""
+    from litellm.router_rust.surface import model_info
+
+    now: Final = model_info.get_utc_datetime()
+    with monkeypatch.context() as patched:
+        patched.setattr(model_info, "get_utc_datetime", lambda: now)
+        this_minute: Final = await router.get_model_group_usage("m")
+        patched.setattr(model_info, "get_utc_datetime", lambda: now - datetime.timedelta(minutes=1))
+        last_minute: Final = await router.get_model_group_usage("m")
+    return (this_minute[0] or 0) + (last_minute[0] or 0), (this_minute[1] or 0) + (last_minute[1] or 0)
 
 
 def _apply_stream_usage_tracking(
@@ -14543,7 +16134,7 @@ class TestResolveLitellmCallId:
 class _FailureHookRecorder:
     """Stands in for ProxyLogging.post_call_failure_hook, recording what the detached-failure closure hands it."""
 
-    def __init__(self, raises: Optional[Exception] = None, gate: Optional[asyncio.Event] = None):
+    def __init__(self, raises: Exception | None = None, gate: asyncio.Event | None = None):
         self.calls = []
         self.entered = asyncio.Event()
         self.reported = asyncio.Event()
@@ -15254,6 +16845,35 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
     assert exc_info.value.headers is not None
     assert exc_info.value.headers["llm_provider-x-amzn-requestid"] == "req-passthrough-500"
+
+
+@pytest.mark.asyncio
+async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_fails_with_an_http_status_error():
+    import httpx
+    from starlette.requests import Request
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.proxy_server import otlp_http_exception_handler
+
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse")
+    response: Final = httpx.Response(status_code=503, content=b'{"message": "busy"}', request=request)
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={"x-api-key": "<HOOK_API_KEY>"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+            e=httpx.HTTPStatusError("busy", request=request, response=response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    answered: Final = await otlp_http_exception_handler(
+        Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []}), exc_info.value
+    )
+
+    assert answered is not None
+    assert answered.status_code == 503
+    assert answered.headers["x-api-key"] == "<HOOK_API_KEY>"
 
 
 @pytest.mark.asyncio
@@ -16493,9 +18113,7 @@ async def test_a_chained_proxy_redacts_secrets_and_internal_details_from_relayed
     assert [value for value in _DOWNSTREAM_LEAKABLE_VALUES if value in json.dumps(answered)] == []
 
 
-_VLLM_BACKEND: Final = MappingProxyType(
-    {"api_base": "https://vllm-backend.example.com/v1", "api_key": "sk-vllm-key"}
-)
+_VLLM_BACKEND: Final = MappingProxyType({"api_base": "https://vllm-backend.example.com/v1", "api_key": "sk-vllm-key"})
 
 _VLLM_ROUTES: Final = (
     (
@@ -16540,9 +18158,7 @@ async def test_openai_compatible_backend_400_relays_param_and_unwrapped_message_
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -16599,7 +18215,10 @@ async def test_azure_responses_400_relays_param_and_unwrapped_message() -> None:
 
 @pytest.mark.usefixtures("httpx_transport")
 async def test_azure_chat_content_filter_400_relays_the_param_and_the_provider_code_next_to_azures_fields() -> None:
-    inner_error: Final = {"code": "ResponsibleAIPolicyViolation", "content_filter_result": {"jailbreak": {"filtered": True}}}
+    inner_error: Final = {
+        "code": "ResponsibleAIPolicyViolation",
+        "content_filter_result": {"jailbreak": {"filtered": True}},
+    }
     body: Final = {
         "error": {
             "message": "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
@@ -16758,9 +18377,7 @@ async def test_openai_compatible_backend_400_redacts_secrets_and_internal_detail
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -16798,9 +18415,7 @@ async def test_openai_compatible_backend_400_relays_the_error_fields_beyond_open
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -16900,9 +18515,7 @@ async def test_openai_compatible_backend_error_with_a_structured_message_relays_
         "code": None,
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(422, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(422, json=body))
         with pytest.raises((litellm.BadRequestError, litellm.UnprocessableEntityError)) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -16994,9 +18607,7 @@ async def test_openai_compatible_backend_400_redacts_internal_hosts_used_as_keys
         }
     }
     with respx.mock(assert_all_called=True) as mock:
-        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(
-            return_value=httpx.Response(400, json=body)
-        )
+        _ = mock.post(f"https://vllm-backend.example.com/v1/{route}").mock(return_value=httpx.Response(400, json=body))
         with pytest.raises(litellm.BadRequestError) as caught:
             _ = call()
     with pytest.raises(ProxyException) as relayed:
@@ -17408,3 +19019,108 @@ def test_get_custom_headers_leave_a_plain_request_without_a_fallback_reason() ->
 
     assert headers["x-litellm-attempted-fallbacks"] == "0"
     assert "x-litellm-fallback-reason" not in headers
+
+
+_RESPONSES_TOOL_TURN_INPUT: Final = (
+    {"role": "user", "content": "What is the weather in Bogota?"},
+    {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
+    {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 14}'},
+)
+_STRAY_MESSAGES: Final = ({"role": "user", "content": "stray messages field"},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "path", "body", "logged"),
+    [
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": list(_RESPONSES_TOOL_TURN_INPUT), "messages": list(_STRAY_MESSAGES)},
+            list(_RESPONSES_TOOL_TURN_INPUT),
+            id="responses-input-wins-over-a-messages-field",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "messages": list(_STRAY_MESSAGES)},
+            list(_STRAY_MESSAGES),
+            id="responses-messages-only-body-still-logs-messages",
+        ),
+        pytest.param(
+            "aresponses",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": "hello there"},
+            [{"role": "user", "content": "hello there"}],
+            id="responses-string-input-logs-a-user-message",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {"model": "gpt-4o", "messages": list(_STRAY_MESSAGES)},
+            list(_STRAY_MESSAGES),
+            id="chat-completions-logs-messages",
+        ),
+    ],
+)
+async def test_pre_call_logged_input_keeps_every_responses_input_item(
+    route_type: Literal["aresponses", "acompletion"], path: str, body: dict[str, object], logged: list[dict[str, str]]
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    _, logging_obj = await ProxyBaseLLMRequestProcessing(data=copy.deepcopy(body)).common_processing_pre_call_logic(
+        request=Request({"type": "http", "method": "POST", "path": path, "query_string": b"", "headers": []}),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type=route_type,
+    )
+
+    assert logging_obj.model_call_details["messages"] == logged
+
+
+class _MessagesOnlyMasker(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "messages": [{"role": "user", "content": "contact <EMAIL>"}]}
+
+
+class _InputOnlyMasker(CustomGuardrail):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: object, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "input": [{"role": "user", "content": "contact <EMAIL>"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "masker",
+    [
+        pytest.param(_MessagesOnlyMasker, id="guardrail-masks-messages-only"),
+        pytest.param(_InputOnlyMasker, id="guardrail-masks-input-only"),
+    ],
+)
+async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked(
+    masker: type[CustomGuardrail], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+
+    monkeypatch.setattr(litellm, "callbacks", [masker(guardrail_name="mask", event_hook="pre_call", default_on=True)])
+    raw: Final = [{"role": "user", "content": "contact jane.doe@example.com"}]
+
+    _, logging_obj = await ProxyBaseLLMRequestProcessing(
+        data={"model": "gpt-4o", "input": copy.deepcopy(raw), "messages": copy.deepcopy(raw)}
+    ).common_processing_pre_call_logic(
+        request=Request(
+            {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+        ),
+        general_settings={},
+        user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test", user_role=LitellmUserRoles.INTERNAL_USER),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        proxy_config=RealProxyConfig(),
+        route_type="aresponses",
+    )
+
+    assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]

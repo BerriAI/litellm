@@ -1,11 +1,13 @@
 import asyncio
 import re
+import zlib
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
-from datetime import datetime
-from itertools import groupby
+from datetime import datetime, timedelta
+from itertools import chain, groupby
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Final, Generic, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
@@ -107,6 +109,9 @@ class _DailyActivityDatabase(Protocol):
 
 
 class DailyActivityDatabase(Protocol):
+    @property
+    def read_db(self) -> "_ReadConnection": ...
+
     @property
     def db(self) -> _DailyActivityDatabase: ...
 
@@ -281,6 +286,107 @@ def _next_export_cursor(batch: tuple[ExportRow, ...], export_type: ExportType) -
     return ExportCursor(date=last.date, entity_id=last.entity_id, group_key=cursor_key or "")
 
 
+@dataclass(frozen=True, slots=True)
+class _CursorRow:
+    date: str | None
+    api_key: str | None
+    entity_id: str | None
+    payload: str
+
+
+_CURSOR_ROWS: Final = TypeAdapter(tuple[_CursorRow, ...])
+_REPORT_PAGE_SIZE: Final = 256
+_ReportRow = TypeVar("_ReportRow")
+
+
+@dataclass(frozen=True, slots=True)
+class PackedDailyRollups(Generic[_ReportRow]):
+    """Keep dated pages compressed until metadata recovery can run with the snapshot connection released."""
+
+    pages: Mapping[str | None, tuple[bytes, ...]]
+    api_keys: frozenset[str]
+    entity_ids: frozenset[str]
+    adapter: TypeAdapter[tuple[_ReportRow, ...]]
+
+    def rows(self, day: str | None) -> tuple[_ReportRow, ...]:
+        chunks: Final = (self.adapter.validate_json(zlib.decompress(page)) for page in self.pages.get(day, ()))
+        return tuple(chain.from_iterable(chunks))
+
+
+class _ReadTransaction(Protocol):
+    async def query_raw(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]] | None: ...
+
+    async def execute_raw(self, query: str, /, *args: object) -> int: ...
+
+
+class _ReadConnection(Protocol):
+    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[_ReadTransaction]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _PackedPage:
+    day: str | None
+    payload: bytes
+    api_keys: frozenset[str]
+    entity_ids: frozenset[str]
+
+
+def _pack_page(day: str | None, rows: tuple[_CursorRow, ...]) -> _PackedPage:
+    return _PackedPage(
+        day,
+        zlib.compress(("[" + ",".join(row.payload for row in rows) + "]").encode(), level=1),
+        frozenset(row.api_key for row in rows if row.api_key),
+        frozenset(row.entity_id for row in rows if row.entity_id),
+    )
+
+
+async def _read_rollup_pages(
+    transaction: _ReadTransaction, query: SqlQuery, with_entity_ids: bool
+) -> AsyncIterator[_PackedPage]:
+    from litellm.proxy.db.db_span import db_span
+    from litellm.proxy.db.prisma_query_span import sql_relation
+
+    async with db_span("daily_activity_query", sql_relation(query.sql)):
+        entity: Final = "r.entity_id" if with_entity_ids else "NULL::text"
+        await transaction.execute_raw(
+            f"DECLARE daily_activity NO SCROLL CURSOR FOR "
+            f"SELECT r.date, r.api_key, {entity} AS entity_id, row_to_json(r)::text AS payload FROM ({query.sql}) r "
+            "ORDER BY r.date DESC NULLS FIRST",
+            *query.params,
+        )
+        while batch := _CURSOR_ROWS.validate_python(
+            await transaction.query_raw(f"FETCH FORWARD {_REPORT_PAGE_SIZE} FROM daily_activity") or ()
+        ):
+            for day, day_rows in groupby(batch, key=lambda row: row.date):
+                yield _pack_page(day, tuple(day_rows))
+            if len(batch) < _REPORT_PAGE_SIZE:
+                break
+        await transaction.execute_raw("CLOSE daily_activity")
+
+
+async def _pack_rollups(
+    transaction: _ReadTransaction,
+    query: SqlQuery,
+    adapter: TypeAdapter[tuple[_ReportRow, ...]],
+    *,
+    with_entity_ids: bool = False,
+) -> PackedDailyRollups[_ReportRow]:
+    pages: Final = tuple([page async for page in _read_rollup_pages(transaction, query, with_entity_ids)])
+    return PackedDailyRollups(
+        MappingProxyType({day: tuple(p.payload for p in group) for day, group in groupby(pages, key=lambda p: p.day)}),
+        frozenset(chain.from_iterable(p.api_keys for p in pages)),
+        frozenset(chain.from_iterable(p.entity_ids for p in pages)),
+        adapter,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DailyReportSnapshot:
+    groups: PackedDailyRollups[GroupingSetsRow]
+    entities: PackedDailyRollups[EntityRollupRow] | None
+    guardrails: PackedDailyRollups[GuardrailSpendRow] | None
+
+
 class DailyActivityRepository:
     def __init__(self, prisma_client: DailyActivityDatabase, *, proxy_reads: DailyActivityProxyReads) -> None:
         self._prisma_client = prisma_client
@@ -299,6 +405,52 @@ class DailyActivityRepository:
         if result is None:
             return ()
         return tuple(result)
+
+    async def report_snapshot(
+        self, scope: DailyActivityScope, *, api_key_limit: int, include_entity_breakdown: bool, include_guardrails: bool
+    ) -> DailyReportSnapshot:
+        from prisma.errors import PrismaError
+
+        from litellm.proxy.db.db_span import db_span
+        from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+        async with self._prisma_client.read_db.tx(
+            max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
+            timeout=timedelta(minutes=5),
+        ) as transaction:
+            async with db_span("daily_activity_transaction", None):
+                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            groups: Final = await _pack_rollups(
+                transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
+            )
+            entities: Final = (
+                await _pack_rollups(
+                    transaction,
+                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit),
+                    _ENTITY_ADAPTER,
+                    with_entity_ids=True,
+                )
+                if include_entity_breakdown
+                else None
+            )
+            if not include_guardrails or scope.model:
+                return DailyReportSnapshot(groups, entities, None)
+            async with db_span("daily_activity_transaction", None):
+                await transaction.execute_raw("SAVEPOINT optional_guardrails")
+            try:
+                guardrails: Final = await _pack_rollups(
+                    transaction, build_guardrail_spend_sql(scope), _GUARDRAIL_SPEND_ADAPTER
+                )
+                return DailyReportSnapshot(groups, entities, guardrails)
+            except Exception as exc:
+                if not isinstance(
+                    exc, PrismaError
+                ) and not PrismaDBExceptionHandler.is_database_service_unavailable_error(exc):
+                    raise
+                async with db_span("daily_activity_transaction", None):
+                    await transaction.execute_raw("ROLLBACK TO SAVEPOINT optional_guardrails")
+                verbose_proxy_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
+                return DailyReportSnapshot(groups, entities, None)
 
     async def aggregated(
         self, scope: DailyActivityScope, *, include_entity_breakdown: bool, api_key_limit: int

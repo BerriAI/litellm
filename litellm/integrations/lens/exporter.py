@@ -17,7 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.policy import lens_logging_enabled_for_call
+from litellm.integrations.lens.policy import lens_owner_restrictions, lens_policy_for_call
 
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
@@ -147,6 +147,12 @@ def lens_export_counters() -> ExportCounters:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _QueuedRecord:
+    data: bytes
+    owner: str | None
+
+
 class LensExporter(CustomLogger):
     def __init__(
         self,
@@ -158,7 +164,7 @@ class LensExporter(CustomLogger):
         self.client: Final = client
         self.sleep: Final = sleep
         self.counters: Final = counters if counters is not None else lens_export_counters()
-        self.queue: Final[deque[bytes]] = deque()  # mutable-ok: bounded producer-consumer queue
+        self.queue: Final[deque[_QueuedRecord]] = deque()  # mutable-ok: bounded producer-consumer queue
         self.wake: Final = asyncio.Event()
         self.closed = False
         self.buffered_bytes = 0
@@ -180,7 +186,7 @@ class LensExporter(CustomLogger):
         self.rows_dropped += count
         self.counters.add_dropped(count)
 
-    def enqueue(self, record: bytes) -> bool:
+    def enqueue(self, record: bytes, owner: str | None = None) -> bool:
         if (
             self.closed
             or len(record) > MAX_EVENT_BYTES
@@ -189,7 +195,7 @@ class LensExporter(CustomLogger):
         ):
             self._drop(1)
             return False
-        self.queue.append(record)
+        self.queue.append(_QueuedRecord(data=record, owner=owner))
         self.buffered_events += 1
         self.buffered_bytes += len(record)
         self.wake.set()
@@ -207,7 +213,8 @@ class LensExporter(CustomLogger):
 
     def _log(self, kwargs: Mapping[str, object]) -> None:
         raw: Final = kwargs.get("standard_logging_object")
-        if raw is None or self.closed or not lens_logging_enabled_for_call(kwargs):
+        policy: Final = lens_policy_for_call(kwargs)
+        if raw is None or self.closed or not policy.enabled:
             return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)
@@ -220,7 +227,7 @@ class LensExporter(CustomLogger):
                 self._drop(1)
                 self._log_failure(record.value)
                 return
-            self.enqueue(record)
+            self.enqueue(record, policy.owner_id)
         except ValidationError as error:
             self._drop(1)
             fields: Final = tuple(
@@ -239,38 +246,58 @@ class LensExporter(CustomLogger):
             )
             self.last_error = reason
 
-    def _batch(self) -> tuple[bytes, ...]:
+    def _batch(self) -> tuple[_QueuedRecord, ...]:
         size = 2  # rebind-ok: count bytes in a bounded batch without copying records
-        records: Final[deque[bytes]] = deque()  # mutable-ok: finite batch drained from the queue
-        while self.queue and size + len(self.queue[0]) + 1 <= MAX_BATCH_BYTES:
+        records: Final[deque[_QueuedRecord]] = deque()  # mutable-ok: finite batch drained from the queue
+        while self.queue and size + len(self.queue[0].data) + 1 <= MAX_BATCH_BYTES:
             record: Final = self.queue.popleft()
-            size += len(record) + 1
+            size += len(record.data) + 1
             records.append(record)
         return tuple(records)
 
-    async def _send(self, records: tuple[bytes, ...]) -> bool:
-        body: Final = b"[" + b",".join(records) + b"]"
-        for attempt in range(3):
-            try:
-                async with self.client.stream(
-                    "POST",
-                    "/internal/spend",
-                    content=body,
-                    headers={"Content-Type": "application/json"},
-                    timeout=5,
-                ) as response:
-                    if response.status_code == 204:
-                        self.last_error = ""
-                        return True
-                    if response.status_code not in (429, 502, 503, 504):
-                        self._log_failure(f"HTTP {response.status_code}")
-                        return False
-            except httpx.HTTPError:
-                pass
-            if attempt < 2:
-                await self.sleep(float(1 << attempt))
-        self._log_failure("retry limit reached")
-        return False
+    async def _allowed_records(self, batch: tuple[_QueuedRecord, ...]) -> tuple[_QueuedRecord, ...]:
+        owners: Final = frozenset(record.owner for record in batch if record.owner is not None)
+        if not owners:
+            return batch
+        restrictions: Final = await lens_owner_restrictions(owners)
+        unavailable: Final = owners - restrictions.keys()
+        if unavailable:
+            self._drop(sum(record.owner in unavailable for record in batch))
+            self._log_failure("owner privacy unavailable")
+        return tuple(record for record in batch if record.owner is None or restrictions.get(record.owner) is False)
+
+    async def _send(self, batch: tuple[_QueuedRecord, ...]) -> None:
+        remaining = batch  # rebind-ok: a retry must discard any records newly excluded since the last attempt
+        try:
+            for attempt in range(3):
+                remaining = await self._allowed_records(remaining)
+                if not remaining:
+                    return
+                try:
+                    async with self.client.stream(
+                        "POST",
+                        "/internal/spend",
+                        content=b"[" + b",".join(record.data for record in remaining) + b"]",
+                        headers={"Content-Type": "application/json"},
+                        timeout=5,
+                    ) as response:
+                        if response.status_code == 204:
+                            self.last_error = ""
+                            self._wrote(len(remaining))
+                            return
+                        if response.status_code not in (429, 502, 503, 504):
+                            self._log_failure(f"HTTP {response.status_code}")
+                            self._drop(len(remaining))
+                            return
+                except httpx.HTTPError:
+                    pass
+                if attempt < 2:
+                    await self.sleep(float(1 << attempt))
+            self._log_failure("retry limit reached")
+            self._drop(len(remaining))
+        except asyncio.CancelledError:
+            self._drop(len(remaining))
+            raise
 
     async def _run(self) -> None:
         while not self.closed or self.queue:
@@ -283,16 +310,10 @@ class LensExporter(CustomLogger):
     async def _drain_batch(self) -> None:
         batch: Final = self._batch()
         try:
-            if await self._send(batch):
-                self._wrote(len(batch))
-            else:
-                self._drop(len(batch))
-        except asyncio.CancelledError:
-            self._drop(len(batch))
-            raise
+            await self._send(batch)
         finally:
             self.buffered_events -= len(batch)
-            self.buffered_bytes -= sum(len(record) for record in batch)
+            self.buffered_bytes -= sum(len(record.data) for record in batch)
 
     async def aclose(self) -> None:
         self.closed = True
