@@ -3434,6 +3434,37 @@ async def test_a_failed_completed_charge_moves_only_the_committed_counters_auth_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finalized", (False, True), ids=("recovered", "finalized"))
+async def test_billable_failure_debits_the_admitted_scope(
+    live_spend_counters: SpendCounterStore, finalized: bool
+) -> None:
+    from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, read_scope_counter
+
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    scope: Final = ScopeCounter(
+        counter_key="spend:scope:billing::1d@2026-01-01",
+        entity_id="billing:",
+        max_budget=0.5,
+        window_duration="1d",
+        window_start=start,
+        reset_at=start + timedelta(days=1),
+    )
+    live_spend_counters.set_local(scope.counter_key, 0.375)
+    failure: Final = (
+        {"standard_logging_object": {"cost_finalized": True, "response_cost": 0.125}}
+        if finalized
+        else {"response_cost": 0.125, "combined_usage_object": Usage()}
+    )
+    await ProxyDBLogger().async_post_call_failure_hook(
+        request_data={"model": "soniox/stt-rt-v5", **failure},
+        original_exception=RuntimeError("upstream stream failed"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,)),
+    )
+
+    assert await read_scope_counter(scope) == scope.max_budget
+
+
+@pytest.mark.asyncio
 async def test_a_completed_cost_failure_raises_the_live_spend_counters_once(live_spend_counters: SpendCounterStore):
     """A failure whose cost was already finalized settles through the success path's write, which raises the
     counters itself."""

@@ -892,6 +892,7 @@ class _ProxyDBLogger(CustomLogger):
         """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair, then the
         live spend counters raised by every charged row that cost something. A completed cost settles through the
         success path's write, which raises the counters against the kept reservation."""
+        scope_counters: Final = tuple(counter.for_accounting() for counter in user_api_key_dict.budget_scope_counters)
         if completed_cost:
             for row_cost, row_kwargs in spend_rows:
                 from litellm.proxy.proxy_server import increment_spend_counters, proxy_logging_obj
@@ -908,6 +909,7 @@ class _ProxyDBLogger(CustomLogger):
                     org_id=user_api_key_dict.org_id,
                     project_id=user_api_key_dict.project_id,
                     committed_spend_scope=_committed_spend_scope(user_api_key_dict),
+                    admitted_scope_counters=scope_counters,
                     kwargs=dict(row_kwargs),
                     completion_response=original_exception,
                     start_time=start_time,
@@ -940,6 +942,7 @@ class _ProxyDBLogger(CustomLogger):
             if any(cost > 0 for cost, _ in spend_rows)
             else ()
         )
+        accounting_counters: Final = (*customer_counters, *scope_counters)
         accounting_rows: Final = tuple((cost, dict(row)) for cost, row in spend_rows)
         charged: Final = [
             await self._spend_writer().update_database(
@@ -954,7 +957,7 @@ class _ProxyDBLogger(CustomLogger):
                 end_time=datetime.now(),
                 org_id=user_api_key_dict.org_id,
                 project_id=user_api_key_dict.project_id,
-                **_customer_counter_options(customer_counters),
+                **_customer_counter_options(accounting_counters),
             )
             for row_cost, row_kwargs in accounting_rows
         ]
@@ -963,7 +966,7 @@ class _ProxyDBLogger(CustomLogger):
         )
         if counted_rows and not ProxyUpdateSpend.disable_spend_updates():
             await self._increment_failure_spend_counters(
-                user_api_key_dict, token, end_user_id, counted_rows, start_time, customer_counters
+                user_api_key_dict, token, end_user_id, counted_rows, start_time, accounting_counters
             )
 
     async def _increment_failure_spend_counters(
@@ -1687,6 +1690,7 @@ async def _update_database_and_spend_counters(
     project_id: str | None = None,
     spend_writer: DBSpendUpdateWriter | None = None,
     committed_spend_scope: EntitySpendCounterKeys | None = None,
+    admitted_scope_counters: "Sequence[BudgetCounter] | None" = None,
 ) -> bool:
     """The reservation is reconciled before the spend is persisted, from its own read. One spend counter batch then
     spans the database write and the counter update, so the post-call counters are read with a single MGET after the
@@ -1705,7 +1709,10 @@ async def _update_database_and_spend_counters(
         if response_cost
         else ()
     )
-    accounting_counters: Final = (*customer_counters, *scope_accounting_counters(request_fields))
+    scope_counters: Final = (
+        scope_accounting_counters(request_fields) if admitted_scope_counters is None else admitted_scope_counters
+    )
+    accounting_counters: Final = (*customer_counters, *scope_counters)
     if budget_reservation is not None:
         await _reconcile_budget_reservation_before_db_update(
             budget_reservation=budget_reservation, response_cost=response_cost
