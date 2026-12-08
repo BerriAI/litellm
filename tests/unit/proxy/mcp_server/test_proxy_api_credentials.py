@@ -301,8 +301,14 @@ async def test_mint_narrows_the_credential_to_the_allowed_routes_the_route_check
         ("GET", "/v1/agents", 200),
         ("POST", "/a2a/agent-1/message/send", 200),
         ("GET", "/skill-hub/skills", 200),
+        ("GET", "/skill-hub/skills/release-notes", 200),
         ("GET", "/skill-hub/skills/release-notes/archive", 200),
         ("POST", "/skill-hub/skills/upload", 200),
+        ("POST", "/skill-hub/skills/release-notes/publish", 403),
+        ("POST", "/skill-hub/skills/release-notes/unpublish", 403),
+        ("POST", "/skill-hub/skills/release-notes/versions/v1/restore", 403),
+        ("GET", "/skill-hub/skills/release-notes/downloads/export", 403),
+        ("POST", "/skill-hub/submissions/s1/approve", 403),
         ("POST", "/key/generate", 403),
         ("POST", "/team/new", 403),
         ("POST", "/user/new", 403),
@@ -312,8 +318,9 @@ async def test_mint_narrows_the_credential_to_the_allowed_routes_the_route_check
 async def test_a_hosted_sign_in_reaches_what_a_user_works_with_and_no_management_route(
     load_user, fetch_teams, method, route, status
 ):
-    """Someone who signs in to a hosted app through the gateway uses their models, MCP tools, A2A agents
-    and Skills Hub from it, while the credential that app's server holds cannot manage keys, teams or users."""
+    """Someone who signs in to a hosted app through the gateway uses their models, MCP tools and A2A agents
+    from it and lists, downloads and uploads Skills Hub skills, while the credential that app's server holds
+    cannot manage keys, teams or users, nor publish, restore, export or review skills."""
     minted = await mint_proxy_credential("u1", "team-a", allowed_routes=HOSTED_CLIENT_ROUTES)
     assert isinstance(minted, MintedProxyCredential)
     assert _route_status(minted, route, method) == status

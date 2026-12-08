@@ -499,6 +499,13 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/submissions/{submission_id}/scan",
     )
 
+    skill_hub_catalog_routes = (
+        "/skill-hub/skills",
+        "/skill-hub/skills/upload",
+        "/skill-hub/skills/{name}",
+        "/skill-hub/skills/{name}/archive",
+    )
+
     litellm_native_routes = [
         "/rag/ingest",
         "/v1/rag/ingest",
