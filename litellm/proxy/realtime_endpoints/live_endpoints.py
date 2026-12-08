@@ -184,7 +184,7 @@ async def create_live_session(
         version,
     )
 
-    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
+    reject_realtime_pattern_budgets()
 
     requested: Final = await _requested_session(request)
     if requested is None:

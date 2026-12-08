@@ -322,6 +322,7 @@ _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_PASS_THROUGH_ENDPOINTS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
 async def _normalize_claude_model(
@@ -2856,7 +2857,7 @@ async def run_centralized_common_checks(
 
     pass_through_endpoints: Final[object] = general_settings.get("pass_through_endpoints")
     public_pass_through: Final = isinstance(pass_through_endpoints, (tuple, list)) and pass_through_auth_off(
-        route, pass_through_endpoints
+        route, _PASS_THROUGH_ENDPOINTS_ADAPTER.validate_python(pass_through_endpoints)
     )
     custom_auth_skips_common_checks: Final = user_custom_auth is not None and not general_settings.get(
         "custom_auth_run_common_checks", False
@@ -2876,9 +2877,20 @@ async def run_centralized_common_checks(
             for tag in LiteLLMProxyRequestSetup.authenticated_mapped_tags(request)
             if tag.startswith(PATTERN_BUDGET_TAG_PREFIX)
         )
-        await tag_max_budget_check_for_tags(
-            pattern_tags, prisma_client, user_api_key_cache, proxy_logging_obj, user_api_key_auth_obj
-        )
+        try:
+            await tag_max_budget_check_for_tags(
+                pattern_tags, prisma_client, user_api_key_cache, proxy_logging_obj, user_api_key_auth_obj
+            )
+        except litellm.BudgetExceededError as error:
+            if not unauthenticated_route:
+                raise
+            verbose_proxy_logger.info("Public request exceeded a pattern budget: %s", error)
+            raise ProxyException(
+                message="Request budget exceeded",
+                type=ProxyErrorTypes.budget_exceeded,
+                param=None,
+                code=error.status_code,
+            ) from None
         return
 
     parent_otel_span: Final = user_api_key_auth_obj.parent_otel_span
@@ -3669,17 +3681,26 @@ async def _authorize_authenticated_request_checks(
         if "request_pattern_tag_mappings" in general_settings or (
             "request_tag_mappings" in general_settings and request.scope.get("method") == "POST"
         ):
+            from litellm.proxy.auth.auth_checks import MCP_TOOL_CALL_ROUTES, is_zero_cost_mcp_tool_call
             from litellm.proxy.common_utils.request_tag_mappings import is_baggage_mapped_route
-            from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
-            if is_baggage_mapped_route(route):
+            mapping_settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
+            baggage_route: Final = is_baggage_mapped_route(route)
+            mcp_tool_route: Final = route in MCP_TOOL_CALL_ROUTES and request.method == "POST"
+            billable_mcp_route: Final = (
+                bool(mapping_settings.get("request_pattern_tag_mappings"))
+                and mcp_tool_route
+                and not is_zero_cost_mcp_tool_call(route, authorized_data)
+            )
+            if baggage_route or billable_mcp_route:
                 LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=authorized_data, route=route)
                 await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
                     request=request,
                     request_data=authorized_data,
-                    general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
+                    general_settings=mapping_settings,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
+                    include_baggage=baggage_route,
                 )
         await run_centralized_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,
@@ -3903,7 +3924,7 @@ async def user_api_key_auth(
         if request.scope.get("litellm.websocket_inference") is True:
             from litellm.proxy.common_utils.request_tag_mappings import reject_realtime_pattern_budgets
 
-            reject_realtime_pattern_budgets(settings.get("request_pattern_tag_mappings"))
+            reject_realtime_pattern_budgets()
         request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)

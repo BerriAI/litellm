@@ -2856,6 +2856,8 @@ class LiteLLMProxyRequestSetup:
         general_settings: Mapping[str, object],
         prisma_client: "PrismaClient | None",
         user_api_key_cache: "UserApiKeyCache",
+        *,
+        include_baggage: bool = True,
     ) -> None:
         """Resolve configured request tags before the existing tag-budget gate."""
         from litellm.proxy.common_utils.request_tag_mappings import (
@@ -2867,7 +2869,9 @@ class LiteLLMProxyRequestSetup:
         )
 
         raw_rules: Final = (
-            general_settings.get("request_tag_mappings") if request.scope.get("method", "POST") == "POST" else None
+            general_settings.get("request_tag_mappings")
+            if include_baggage and request.scope.get("method", "POST") == "POST"
+            else None
         )
         raw_patterns: Final = general_settings.get("request_pattern_tag_mappings")
         if not raw_rules and not raw_patterns:
@@ -3646,7 +3650,9 @@ async def add_litellm_data_to_request(
     data[_metadata_variable_name]["caller_tags"] = tuple(  # rebind-ok: matches file idiom
         dict.fromkeys((*(tags or ()), *_client_sent_metadata_tags))
     )
-    strip_caller_system_tags(data)
+    strip_caller_system_tags(
+        cast("MutableMapping[str, object]", data)  # cast-ok: sanitize the shared request without copying it
+    )
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(
         request=request, request_data=data, metadata_key=_metadata_variable_name
     )

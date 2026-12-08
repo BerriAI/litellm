@@ -3809,6 +3809,39 @@ async def test_track_cost_callback_logs_unauthenticated_pass_through_request(cal
         assert mock_proxy_logging.db_spend_update_writer.update_database.await_count == (1 if expect_spend_log else 0)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted", [False, True])
+async def test_track_cost_callback_only_debits_trusted_pattern_budgets_without_identity(trusted: bool) -> None:
+    from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY
+    from litellm.types.router import BaggageMappedTagsStamp
+
+    tag: Final = "litellm:budget:qa"
+    stamp: Final = BaggageMappedTagsStamp(tags=(tag,)) if trusted else {"tags": [tag]}
+    kwargs: Final = {
+        "call_type": "acompletion",
+        "model": "qa-model",
+        "litellm_params": {"metadata": {BAGGAGE_MAPPED_TAGS_METADATA_KEY: stamp, "tags": [tag]}},
+        "standard_logging_object": {"response_cost": 0.5, "request_tags": [tag]},
+    }
+    with (
+        patch("litellm.proxy.proxy_server.increment_spend_counters", new_callable=AsyncMock) as increment,
+        patch("litellm.proxy.proxy_server.update_cache", new_callable=AsyncMock),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as logging_obj,
+    ):
+        write: Final = AsyncMock(return_value=True)
+        logging_obj.db_spend_update_writer.update_database = write
+        logging_obj.slack_alerting_instance.customer_spend_alert = AsyncMock()
+        now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        await ProxyDBLogger().async_log_success_event(kwargs, None, now, now)
+        if not trusted:
+            write.assert_not_awaited()
+            increment.assert_not_awaited()
+            return
+        assert write.await_args.kwargs["token"] is None
+        assert increment.await_args.kwargs["tags"] == [tag]
+        assert increment.await_args.kwargs["response_cost"] == 0.5
+
+
 class _FakeDeploymentLookup:
     """Deployment lookup returning the access groups each deployment declares."""
 

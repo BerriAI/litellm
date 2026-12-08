@@ -134,6 +134,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "redact_tokens_in_spend_logs",
     "reject_clientside_metadata_tags",
     "reject_unregistered_guardrails",
+    "request_pattern_tag_mappings",
     "request_tag_mappings",
     "require_key_mcp_access_defined",
     "responses_websocket_session_limit_seconds",

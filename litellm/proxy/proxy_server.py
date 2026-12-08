@@ -21964,7 +21964,7 @@ async def _replace_pattern_mappings(
     rules: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.validate_python(replacement or ())
     expected_json: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.dump_json(expected_rules)
     replacement_json: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.dump_json(rules)
-    json_value: Final = TypeAdapter(JsonValue)
+    json_value: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
     proxy_config.reject_config_owned_writes(
         section_name="general_settings", changed_keys={field_name: json_value.validate_json(replacement_json)}
     )

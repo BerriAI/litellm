@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 from starlette.datastructures import Headers
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.proxy._types import LiteLLMRoutes, ProxyErrorTypes, ProxyException
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.types.proxy.request_tag_mappings import RequestPatternTagMapping, RequestTagMapping
@@ -27,7 +28,13 @@ def _dotted_string(current: object, parts: tuple[str, ...]) -> str | None:
 
 
 def _body_string(body: Mapping[str, object], field: str) -> str | None:
-    return _dotted_string(body, tuple(field.split(".")))
+    root, separator, nested = field.partition(".")
+    value: Final = body.get(root)
+    if not separator:
+        return value if isinstance(value, str) else None
+    metadata: Final = root in ("metadata", "litellm_metadata")
+    nested_value: Final = safe_json_loads_value(value) if metadata and isinstance(value, str) else value
+    return _dotted_string(nested_value, tuple(nested.split(".")))
 
 
 def resolve_pattern_tag_mappings(
@@ -57,8 +64,12 @@ def is_baggage_mapped_route(route: str) -> bool:
     )
 
 
-def reject_realtime_pattern_budgets(patterns: object) -> None:
-    if patterns:
+def reject_realtime_pattern_budgets() -> None:
+    from litellm.proxy.proxy_server import general_settings
+
+    raw_settings: Final[object] = general_settings
+    settings: Final = as_str_mapping(raw_settings)
+    if settings is not None and settings.get("request_pattern_tag_mappings"):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Pattern budget assignments require HTTP inference")
 
 

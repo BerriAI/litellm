@@ -37,8 +37,9 @@ def test_user_agent_pattern_shares_one_budget_across_versions(
     assert resolve_pattern_tag_mappings({"user-agent": agent}, {}, rules) == expected
 
 
-def test_body_patterns_match_nested_string_fields_without_changing_the_request() -> None:
-    body: Final = {"user": "external-42", "metadata": {"group": "engineering"}, "count": 42}
+@pytest.mark.parametrize("metadata", [{"group": "engineering"}, '{"group": "engineering"}'])
+def test_body_patterns_match_nested_string_fields_without_changing_the_request(metadata: object) -> None:
+    body: Final = {"user": "external-42", "metadata": metadata, "count": 42}
     rules: Final = (
         RequestPatternTagMapping(source="body", field="user", pattern="external-*", tag="litellm:budget:external"),
         RequestPatternTagMapping(source="body", field="metadata.group", pattern="eng*", tag="litellm:budget:engineering"),
@@ -46,7 +47,7 @@ def test_body_patterns_match_nested_string_fields_without_changing_the_request()
         RequestPatternTagMapping(source="body", field="missing", pattern="*", tag="litellm:budget:missing"),
     )
     assert resolve_pattern_tag_mappings({}, body, rules) == (("litellm:budget:external", True), ("litellm:budget:engineering", True))
-    assert body == {"user": "external-42", "metadata": {"group": "engineering"}, "count": 42}
+    assert body == {"user": "external-42", "metadata": metadata, "count": 42}
 
 
 def test_overlapping_patterns_apply_every_budget_once() -> None:

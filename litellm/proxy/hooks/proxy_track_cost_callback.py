@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_batch import flush_post_call_redis_batches
 from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
+    BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
@@ -103,7 +104,8 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 )
 from litellm.types.proxy.auth.user_api_key_auth import committed_budget_spend_of_row
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
-from litellm.types.router import Deployment
+from litellm.types.proxy.request_tag_mappings import PATTERN_BUDGET_TAG_PREFIX
+from litellm.types.router import BaggageMappedTagsStamp, Deployment
 from litellm.types.utils import (
     CallTypes,
     StandardLoggingPayload,
@@ -691,8 +693,13 @@ class _ProxyDBLogger(CustomLogger):
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
+        callback_kwargs: Final = dict(kwargs)
         if self.spend_event_producer is None or not is_offloadable_success(response_obj, kwargs):
-            await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
+            await self._PROXY_track_cost_callback(callback_kwargs, response_obj, start_time, end_time)
+            return
+        metadata: Final[object] = get_litellm_metadata_from_kwargs(kwargs=callback_kwargs)
+        if _has_assigned_pattern_budget(metadata):
+            await self._PROXY_track_cost_callback(callback_kwargs, response_obj, start_time, end_time)
             return
         event: Final = build_spend_event(
             kwargs,
@@ -1161,6 +1168,7 @@ class _ProxyDBLogger(CustomLogger):
                     app_id=_tracked_app_id(
                         metadata,  # pyright: ignore[reportUnknownArgumentType]  # validated legacy callback metadata
                     ),
+                    has_pattern_budget=_has_assigned_pattern_budget(metadata),
                 ):
                     ## UPDATE DATABASE
                     charged_cost: Final = await _charge_request_cost(
@@ -1493,6 +1501,13 @@ def _tracked_app_id(metadata: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _has_assigned_pattern_budget(metadata: object) -> bool:
+    stamp: Final = _str_keyed_fields(metadata).get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
+    return isinstance(stamp, BaggageMappedTagsStamp) and any(
+        tag.startswith(PATTERN_BUDGET_TAG_PREFIX) for tag in stamp.tags
+    )
+
+
 def _should_track_cost_callback(
     user_api_key: str | None,
     user_id: str | None,
@@ -1501,6 +1516,7 @@ def _should_track_cost_callback(
     call_type: str | None = None,
     agent_id: str | None = None,
     app_id: str | None = None,
+    has_pattern_budget: bool = False,
 ) -> bool:
     """
     Determine if the cost callback should be tracked based on the kwargs
@@ -1526,7 +1542,7 @@ def _should_track_cost_callback(
         or end_user_id is not None
     ):
         return True
-    return call_type in _UNATTRIBUTED_TRACKABLE_CALL_TYPES
+    return has_pattern_budget or call_type in _UNATTRIBUTED_TRACKABLE_CALL_TYPES
 
 
 def _metadata_keys(metadata: object) -> tuple[str, ...]:

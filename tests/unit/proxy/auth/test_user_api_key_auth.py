@@ -2981,10 +2981,36 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
 
 
 @pytest.mark.asyncio
-async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "path,body,allowed,public",
+    [
+        ("/v1/chat/completions", b'{"model":"qa-model"}', False, False),
+        ("/v1/chat/completions", b'{"model":"qa-model"}', False, True),
+        ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"paid"}', False, False),
+        ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"free"}', True, False),
+    ],
+)
+async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: bytes, allowed: bool, public: bool
+) -> None:
     from litellm.models.budget import LiteLLM_BudgetTable
     from litellm.models.tag import LiteLLM_TagTable
     from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = mcp_server_manager.MCPServerManager()
+    manager.config_mcp_servers = {
+        "qa_tools": MCPServer(
+            server_id="qa_tools",
+            name="qa_tools",
+            url="https://example.invalid/mcp",
+            transport=MCPTransport.http,
+            mcp_info={"server_name": "qa_tools", "mcp_server_cost_info": {"tool_name_to_cost_per_query": {"paid": 0.5}}},
+        )
+    }
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
 
     async def authenticate(request: StarletteRequest, api_key: str) -> UserAPIKeyAuth:
         return UserAPIKeyAuth(api_key=api_key)
@@ -3004,26 +3030,35 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
     monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(proxy_server, "premium_user", public)
     monkeypatch.setattr(
         proxy_server,
         "general_settings",
-        {"request_pattern_tag_mappings": [{"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}]},
+        {
+            "request_pattern_tag_mappings": [{"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}],
+            "public_routes": [path] if public else [],
+        },
     )
 
     async def receive() -> Message:
-        return {"type": "http.request", "body": b'{"model":"qa-model"}'}
+        return {"type": "http.request", "body": body}
 
     request: Final = StarletteRequest(
         {
             "type": "http",
             "method": "POST",
-            "path": "/v1/chat/completions",
+            "path": path,
             "headers": [(b"content-type", b"application/json"), (b"user-agent", b"qa/1")],
         },
         receive,
     )
-    with pytest.raises(ProxyException, match=f"Tag={tag}") as error:
-        await user_api_key_auth(request=request, api_key="Bearer sk-qa-custom")
+    if allowed:
+        identity: Final = await user_api_key_auth(request=request, api_key="Bearer sk-qa-custom")
+        assert identity.api_key is not None
+        return
+    error_message: Final = "^Request budget exceeded$" if public else f"Tag={tag}"
+    with pytest.raises(ProxyException, match=error_message) as error:
+        await user_api_key_auth(request=request, api_key="" if public else "Bearer sk-qa-custom")
     assert error.value.code == "422"
 
 

@@ -522,7 +522,7 @@ async def create_realtime_client_secret(
         version,
     )
 
-    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
+    reject_realtime_pattern_budgets()
 
     data: dict[str, object] = {}
     try:
@@ -771,7 +771,7 @@ async def proxy_realtime_calls(
         return Response(
             content=_REVOKED_KEY_REFUSAL, status_code=http_status.HTTP_401_UNAUTHORIZED, media_type="application/json"
         )
-    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
+    reject_realtime_pattern_budgets()
     raw_deployment_id: Final = None if decoded_payload is None else decoded_payload.get("deployment_id")
     token_deployment_id: Final = raw_deployment_id if isinstance(raw_deployment_id, str) else None
 
@@ -915,7 +915,7 @@ async def create_realtime_transcription_session(
         version,
     )
 
-    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
+    reject_realtime_pattern_budgets()
 
     data: dict[str, object] = {}
     try:

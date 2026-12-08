@@ -362,7 +362,11 @@ fn general(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     )
     .chain(other(
         "general_settings.",
-        additional_fields.keys(),
+        additional_fields.iter().filter_map(|(key, value)| {
+            let inactive_pattern_budget = key == "request_pattern_tag_mappings"
+                && (value.is_null() || value.as_sequence().is_some_and(Vec::is_empty));
+            (!inactive_pattern_budget).then_some(key)
+        }),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
@@ -625,6 +629,31 @@ mod tests {
 
     fn written(yaml: &str) -> Vec<String> {
         found(&Config::from_yaml(yaml).unwrap())
+    }
+
+    #[rstest]
+    #[case::assigned(
+        r#"[{"source":"header","field":"user-agent","pattern":"qa/*","tag":"litellm:budget:qa"}]"#,
+        true
+    )]
+    #[case::removed("[]", false)]
+    fn stored_pattern_budgets_leave_inference_to_python(#[case] rules: &str, #[case] active: bool) {
+        use litellm_config::db::settings::{SettingsRows, overlay};
+
+        let rows: SettingsRows = serde_json::from_str(&format!(
+            r#"{{"general_settings":{{"request_pattern_tag_mappings":{rules}}}}}"#
+        ))
+        .unwrap();
+        let document = serde_yaml_ng::from_str("general_settings: {}\n").unwrap();
+        let config = Config::from_value(overlay(document, &rows).document).unwrap();
+        assert_eq!(
+            found(&config),
+            if active {
+                vec!["general_settings.request_pattern_tag_mappings".to_owned()]
+            } else {
+                Vec::new()
+            }
+        );
     }
 
     #[rstest]
