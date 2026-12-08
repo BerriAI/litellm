@@ -32,8 +32,10 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import XecGuardGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.utils import Usage
 
 
@@ -519,7 +521,13 @@ _NATIVE_MESSAGES_STREAM_EVENTS = (
 )
 
 
-def _armed_native_messages_stream(test_name: str, request_data: Dict[str, Any], events: List[Any]):
+def _armed_native_messages_stream(
+    test_name: str,
+    request_data: Dict[str, Any],
+    events: List[Any],
+    *,
+    upstream_events: tuple[dict[str, object], ...] = _NATIVE_MESSAGES_STREAM_EVENTS,
+):
     """The proxy-side setup for a native /v1/messages stream with post_call
     guardrails active: a real BaseAnthropicMessagesStreamingIterator whose
     logging_obj carries the deferred-dispatch callback the proxy arms in
@@ -551,7 +559,7 @@ def _armed_native_messages_stream(test_name: str, request_data: Dict[str, Any], 
     iterator = BaseAnthropicMessagesStreamingIterator(litellm_logging_obj=logging_obj, request_body={})
 
     async def _upstream():
-        for event in _NATIVE_MESSAGES_STREAM_EVENTS:
+        for event in upstream_events:
             yield event
 
     return logging_obj, iterator.async_sse_wrapper(_upstream())
@@ -1161,6 +1169,87 @@ async def test_native_messages_stream_keeps_spend_without_metering_bedrock_api_e
     assert failure.value.status_code == status
     assert logging_obj.model_call_details["response_cost"] > 0
     assert billed_stream_failure_usage(logging_obj.model_call_details) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scanner_timeout", (True, False), ids=("scanner-timeout", "policy-denial"))
+async def test_xecguard_native_messages_meters_policy_denial_only(
+    proxy_logging, make_user_api_key_auth, monkeypatch, scanner_timeout: bool
+) -> None:
+    def scan(request: httpx.Request) -> httpx.Response:
+        if scanner_timeout:
+            raise httpx.ReadTimeout("scanner timed out", request=request)
+        return httpx.Response(200, json={"decision": "UNSAFE"})
+
+    guardrail: Final = XecGuardGuardrail(
+        guardrail_name="xecguard-output",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+        api_key="unit",
+        block_on_error=True,
+    )
+    pipeline: Final = GuardrailPipeline(
+        mode="post_call", steps=[PipelineStep(guardrail="xecguard-output", on_fail="block")]
+    )
+    request_data: Final = {"metadata": {"_guardrail_pipelines": [("xecguard-policy", pipeline)]}, "stream": True}
+    logging_obj, stream = _armed_native_messages_stream(
+        "xecguard-scan",
+        request_data,
+        [],
+        upstream_events=(
+            *_NATIVE_MESSAGES_STREAM_EVENTS[:-1],
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+            _NATIVE_MESSAGES_STREAM_EVENTS[-1],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(scan)) as client:
+        guardrail.async_handler = AsyncHTTPHandler(client=client)
+        with pytest.raises(HTTPException) as failure:
+            async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+                response=stream,
+                user_api_key_dict=make_user_api_key_auth(request_route="/v1/messages"),
+                request_data=request_data,
+            ):
+                pass
+
+    assert failure.value.status_code == 400
+    assert failure.value.detail["guardrail_name"] == "xecguard-output"
+    expected_error: Final = "XecGuard API unreachable" if scanner_timeout else "Blocked by XecGuard"
+    assert failure.value.detail["error"].startswith(expected_error)
+    assert logging_obj.model_call_details["response_cost"] > 0
+    assert (billed_stream_failure_usage(logging_obj.model_call_details) is None) is scanner_timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_content", (False, True), ids=("scanner-error", "policy-denial"))
+async def test_native_messages_meters_typed_guardrail_errors_only_with_a_policy_verdict(
+    proxy_logging, make_user_api_key_auth, monkeypatch, blocked_content: bool
+) -> None:
+    error: Final = GuardrailRaisedException(guardrail_name="output-scanner", blocked_content=blocked_content)
+
+    class _TypedGuardrail(CustomGuardrail):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+        ) -> AsyncGenerator[object, None]:
+            async for _ in response:
+                raise error
+                yield  # pragma: no cover
+
+    request_data: Final = {"metadata": {}, "stream": True}
+    logging_obj, stream = _armed_native_messages_stream("typed-guardrail-error", request_data, [])
+    guardrail: Final = _TypedGuardrail(
+        guardrail_name="output-scanner", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    with pytest.raises(GuardrailRaisedException) as failure:
+        await _drain_stream_chain(
+            proxy_logging, make_user_api_key_auth(request_route="/v1/messages"), stream, request_data
+        )
+
+    assert failure.value is error
+    assert logging_obj.model_call_details["response_cost"] > 0
+    assert (billed_stream_failure_usage(logging_obj.model_call_details) is not None) is blocked_content
 
 
 @pytest.mark.parametrize("field", ("stream_guardrail_refused", "stream_success_refused"))

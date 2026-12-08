@@ -3581,7 +3581,8 @@ class ProxyLogging:
 
     @staticmethod
     def _mark_stream_guardrail_refusal(error: Exception, *, known_guardrail: bool = True) -> None:
-        if is_guardrail_provider_error(error):
+        typed_scanner_error: Final = isinstance(error, GuardrailRaisedException) and not error.blocked_content
+        if typed_scanner_error or is_guardrail_provider_error(error):
             return
         policy_error: Final = isinstance(error, ProxyException) and error.openai_code == "content_policy_violation"
         typed_refusal: Final = isinstance(error, (BlockedPiiEntityError, GuardrailRaisedException))

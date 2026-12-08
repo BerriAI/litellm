@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 _GUARDRAIL_PROVIDER_ERROR_ATTR: Final = "_litellm_guardrail_provider_error"
 
 
-def guardrail_provider_http_error(status_code: int, detail: str) -> "HTTPException":
+def guardrail_provider_http_error(status_code: int, detail: object) -> "HTTPException":
     from fastapi.exceptions import HTTPException
 
     error: Final = HTTPException(status_code=status_code, detail=detail)
