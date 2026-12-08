@@ -8,6 +8,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from litellm.proxy.antigravity import CodeAssistHost
 from litellm.proxy.client.cli.commands import antigravity_forwarder as forwarder
 
 
@@ -24,6 +25,7 @@ def _exchange(raw, client, key):
         endpoint="https://gateway.example.test/antigravity/code-assist",
         client=client,
         key=key,
+        upstream_host=CodeAssistHost.DAILY,
     )
     forwarder._RelayHandler(relay_socket, ("127.0.0.1", 22222), server)
     return output.getvalue()
@@ -43,15 +45,20 @@ def test_forwarder_adds_key_only_upstream_and_preserves_google_header_and_sse():
     raw = (
         "POST /local-route/v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\n"
         f"Host: 127.0.0.1:12345\r\nAuthorization: {authorization}\r\n"
-        "Content-Length: 2\r\nX-Unapproved: example\r\n\r\n{}"
+        "Content-Length: 2\r\nX-Unapproved: example\r\n"
+        "X-Litellm-Code-Assist-Upstream: cloudcode-pa.googleapis.com\r\n\r\n{}"
     ).encode()
     with httpx.Client(transport=httpx.MockTransport(gateway)) as client:
         head, body = _exchange(raw, client, key).split(b"\r\n\r\n", 1)
 
     (request,) = requests
-    assert str(request.url) == "https://gateway.example.test/antigravity/code-assist/v1internal:streamGenerateContent?alt=sse"
+    assert (
+        str(request.url)
+        == "https://gateway.example.test/antigravity/code-assist/v1internal:streamGenerateContent?alt=sse"
+    )
     assert request.headers["x-litellm-api-key"] == key
     assert request.headers["authorization"] == authorization
+    assert request.headers["x-litellm-code-assist-upstream"] == "daily-cloudcode-pa.googleapis.com"
     assert "x-unapproved" not in request.headers
     assert request.content == b"{}"
     assert b"Set-Cookie" not in head
@@ -102,7 +109,9 @@ def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context():
         patch.object(forwarder.ThreadingHTTPServer, "serve_forever", wait_until_stopped),
         patch.object(forwarder.ThreadingHTTPServer, "shutdown", stop),
         patch.object(forwarder.ThreadingHTTPServer, "server_close", close_socket),
-        forwarder.subscription_forwarder("https://gateway.example.test", uuid4().hex, None) as endpoint,
+        forwarder.subscription_forwarder(
+            "https://gateway.example.test", uuid4().hex, None, upstream_host=CodeAssistHost.DAILY
+        ) as endpoint,
     ):
         parts = urlsplit(endpoint)
         assert address == [("127.0.0.1", 0)]

@@ -11,6 +11,8 @@ from typing import Final
 import click
 import httpx
 
+from litellm.proxy.antigravity import CODE_ASSIST_UPSTREAM_HEADER, CodeAssistHost
+
 _MAX_BODY: Final = 16 * 1024 * 1024
 _POST_PATH: Final = re.compile(r"/v1internal:[a-zA-Z]+(?:\?alt=sse)?")
 _GET_PATH: Final = re.compile(r"/v1internal/operations/[a-zA-Z0-9_-]{1,256}")
@@ -20,10 +22,11 @@ _MAX_CONNECTIONS: Final = 8
 
 
 class _Forwarder(ThreadingHTTPServer):
-    def __init__(self, endpoint: str, key: str, client: httpx.Client) -> None:
+    def __init__(self, endpoint: str, key: str, client: httpx.Client, upstream_host: CodeAssistHost) -> None:
         self.endpoint: Final = endpoint
         self.key: Final = key
         self.client: Final = client
+        self.upstream_host: Final = upstream_host
         self.prefix: Final = "/" + secrets.token_urlsafe(24)
         self.slots: Final = BoundedSemaphore(_MAX_CONNECTIONS)
         super().__init__(("127.0.0.1", 0), _RelayHandler)
@@ -102,7 +105,11 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 self.server.client.build_request(
                     self.command,
                     self.server.endpoint + path,
-                    headers={**headers, "x-litellm-api-key": self.server.key},
+                    headers={
+                        **headers,
+                        "x-litellm-api-key": self.server.key,
+                        CODE_ASSIST_UPSTREAM_HEADER: self.server.upstream_host.value,
+                    },
                     content=body,
                 ),
                 stream=True,
@@ -128,7 +135,9 @@ class _RelayHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def subscription_forwarder(endpoint: str, key: str, ca: str | None) -> Generator[str, None, None]:
+def subscription_forwarder(
+    endpoint: str, key: str, ca: str | None, *, upstream_host: CodeAssistHost
+) -> Generator[str, None, None]:
     try:
         trust: Final = ssl.create_default_context(cafile=ca)
     except OSError:
@@ -137,7 +146,7 @@ def subscription_forwarder(endpoint: str, key: str, ca: str | None) -> Generator
         httpx.Client(
             verify=trust, trust_env=False, follow_redirects=False, timeout=httpx.Timeout(120, connect=5)
         ) as client,
-        _Forwarder(endpoint, key, client) as server,
+        _Forwarder(endpoint, key, client, upstream_host) as server,
     ):
         worker: Final = Thread(target=server.serve_forever, daemon=True)
         worker.start()

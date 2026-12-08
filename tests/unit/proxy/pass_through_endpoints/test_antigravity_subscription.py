@@ -63,7 +63,7 @@ async def test_code_assist_relays_google_wire_format_and_logs_subscription_usage
     monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], stream: bool, use_daily: bool, httpx_transport: None
 ) -> None:
     if use_daily:
-        monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_use_daily_upstream": True})
+        credentials["x-litellm-code-assist-upstream"] = "daily-cloudcode-pa.googleapis.com"
     logger: Final = _UsageLogger()
     monkeypatch.setattr(litellm, "_async_success_callback", [logger])
     monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", False)
@@ -95,6 +95,7 @@ async def test_code_assist_relays_google_wire_format_and_logs_subscription_usage
         assert json.loads(request.content) == payload
         assert request.headers["authorization"] == credentials["Authorization"]
         assert "x-litellm-api-key" not in request.headers
+        assert "x-litellm-code-assist-upstream" not in request.headers
     assert logger.events == [("gemini-2.5-flash", 0.0, 7)]
 
 
@@ -108,6 +109,27 @@ def test_code_assist_requires_a_litellm_key_separate_from_google_authorization(
         )
     assert result.status_code == 401
     assert not google.called
+
+
+@pytest.mark.parametrize(
+    "upstreams",
+    [
+        ["https://untrusted.example.test"],
+        ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"],
+    ],
+)
+def test_code_assist_rejects_invalid_upstream_selection(
+    credentials: dict[str, str], upstreams: list[str], httpx_transport: None
+) -> None:
+    with respx.mock as upstream:
+        result: Final = TestClient(proxy_server.app).post(
+            _PROXY + "loadCodeAssist",
+            headers=[*credentials.items(), *(("x-litellm-code-assist-upstream", host) for host in upstreams)],
+            json={},
+        )
+    assert result.status_code == 400, result.text
+    assert "Invalid Google Code Assist upstream." in result.text
+    assert not upstream.calls
 
 
 @pytest.mark.parametrize(

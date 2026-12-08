@@ -71,7 +71,7 @@ def save_antigravity_subscription_profile(gateway: str) -> None:
     ca: Final = os.environ.get("AGY_CA_CERT")
     trust: Final = f"export AGY_CA_CERT={shlex.quote(str(Path(ca).absolute()))}\n" if ca else ""
     _save_profile(
-        "unset CLOUD_CODE_URL AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS "
+        "unset AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS "
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL AGY_LLM_GATEWAY_CA_CERT\n"
         f"{trust}_LITELLM_AGY_SUBSCRIPTION_URL={shlex.quote(gateway)}\n_LITELLM_AGY_LITE={lite}\n"
     )

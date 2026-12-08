@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.llms.vertex_ai.common_utils import get_vertex_model_id_from_url
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
+from litellm.proxy.antigravity import CodeAssistHost
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     register_passthrough_batch,
     unified_batch_object_id,
@@ -40,13 +41,11 @@ else:
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
-CODE_ASSIST_HOST: Final = "cloudcode-pa.googleapis.com"
-DAILY_CODE_ASSIST_HOST: Final = "daily-cloudcode-pa.googleapis.com"
 
 
 def is_code_assist_generation(url: str) -> bool:
     parsed: Final = urlsplit(url)
-    return parsed.hostname in (CODE_ASSIST_HOST, DAILY_CODE_ASSIST_HOST) and parsed.path in (
+    return parsed.hostname in (CodeAssistHost.STANDARD.value, CodeAssistHost.DAILY.value) and parsed.path in (
         "/v1internal:generateContent",
         "/v1internal:streamGenerateContent",
     )

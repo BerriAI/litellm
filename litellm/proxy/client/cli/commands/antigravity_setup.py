@@ -9,6 +9,8 @@ from urllib.parse import urlparse
 import click
 import requests
 
+from litellm.proxy.antigravity import CodeAssistHost
+
 from ..presentation import interactive_terminal, select, show_next
 from .antigravity_forwarder import subscription_forwarder
 from .antigravity_profile import save_antigravity_profile, save_antigravity_subscription_profile
@@ -106,6 +108,7 @@ def launch_antigravity_subscription(url: str, key: str, args: tuple[str, ...], *
     endpoint: Final = _https_gateway(url) + "/antigravity/code-assist"
     if not key or len(key) > 8192 or any(not 32 < ord(char) < 127 for char in key):
         raise click.UsageError("LiteLLM requires a valid user credential.")
+    upstream_host: Final = _subscription_upstream(os.environ.get("CLOUD_CODE_URL"))
     _check_subscription_status(endpoint)
     if save_setup:
         save_antigravity_subscription_profile(url)
@@ -119,8 +122,19 @@ def launch_antigravity_subscription(url: str, key: str, args: tuple[str, ...], *
         for name, value in os.environ.items()
         if not name.startswith("AGY_LLM_GATEWAY_") and name != "LITELLM_PROXY_API_KEY"
     }
-    with subscription_forwarder(endpoint, key, os.environ.get("AGY_CA_CERT")) as local_endpoint:
+    with subscription_forwarder(
+        endpoint, key, os.environ.get("AGY_CA_CERT"), upstream_host=upstream_host
+    ) as local_endpoint:
         _run_agy(args, {**env, "CLOUD_CODE_URL": local_endpoint})
+
+
+def _subscription_upstream(url: str | None) -> CodeAssistHost:
+    if not url:
+        return CodeAssistHost.DAILY
+    for host in CodeAssistHost:
+        if url.rstrip("/") == f"https://{host.value}":
+            return host
+    raise click.UsageError("CLOUD_CODE_URL must point to a supported Google Code Assist host.")
 
 
 def _check_subscription_status(endpoint: str) -> None:

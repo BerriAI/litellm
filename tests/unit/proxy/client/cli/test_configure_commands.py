@@ -620,12 +620,23 @@ class TestConfigureAgents:
 
 
 @responses.activate
+@pytest.mark.parametrize(
+    ("code_url", "upstream_host"),
+    [
+        (None, "daily-cloudcode-pa.googleapis.com"),
+        ("https://cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"),
+    ],
+)
 def test_configure_antigravity_subscription_saves_route_without_gateway_credentials(
-    runner, monkeypatch, tmp_path, secret_vault_factory
+    runner, monkeypatch, tmp_path, secret_vault_factory, code_url, upstream_host
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SHELL", "/bin/bash")
     monkeypatch.setenv("AGY_LLM_GATEWAY_URL", "https://payg.example.test")
+    if code_url is None:
+        monkeypatch.delenv("CLOUD_CODE_URL", raising=False)
+    else:
+        monkeypatch.setenv("CLOUD_CODE_URL", code_url)
     subscription = "https://subscription.example.test"
     endpoint = f"{subscription}/antigravity/code-assist"
     responses.get(f"{endpoint}/status", status=204)
@@ -652,7 +663,8 @@ def test_configure_antigravity_subscription_saves_route_without_gateway_credenti
     assert profile.stat().st_mode & 0o777 == 0o600
     assert f"_LITELLM_AGY_SUBSCRIPTION_URL={subscription}\n" in profile.read_text()
     assert key not in profile.read_text() + result.output
-    forward.assert_called_once_with(endpoint, key, None)
+    assert "unset CLOUD_CODE_URL" not in profile.read_text()
+    forward.assert_called_once_with(endpoint, key, None, upstream_host=upstream_host)
     assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == local_url
     assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
 
