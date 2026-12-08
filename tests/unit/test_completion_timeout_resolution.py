@@ -11,7 +11,11 @@ from openai import Timeout as SDKTimeout
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
 
 import litellm
-from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT_SECONDS
+from litellm.constants import (
+    COMPLETION_HTTP_FALLBACK_SECONDS,
+    DEFAULT_A2A_AGENT_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
@@ -175,7 +179,7 @@ def test_a2a_agent_called_as_a_model_keeps_a_configured_timeout(
     )
 
 
-def test_a2a_chat_completion_stream_reads_with_the_agent_timeout_when_none_is_configured(
+def test_a2a_chat_completion_stream_waits_the_agent_timeout_only_between_reads_when_none_is_configured(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "request_timeout", DEFAULT_REQUEST_TIMEOUT_SECONDS)
@@ -183,7 +187,7 @@ def test_a2a_chat_completion_stream_reads_with_the_agent_timeout_when_none_is_co
     request_timeouts: Final[list[object]] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
-        request_timeouts.append(request.extensions["timeout"]["read"])
+        request_timeouts.append(request.extensions["timeout"])
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -199,7 +203,14 @@ def test_a2a_chat_completion_stream_reads_with_the_agent_timeout_when_none_is_co
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
     )
     list(stream)
-    assert request_timeouts == [DEFAULT_A2A_AGENT_TIMEOUT]
+    assert request_timeouts == [
+        {
+            "connect": COMPLETION_HTTP_FALLBACK_SECONDS,
+            "read": DEFAULT_A2A_AGENT_TIMEOUT,
+            "write": COMPLETION_HTTP_FALLBACK_SECONDS,
+            "pool": COMPLETION_HTTP_FALLBACK_SECONDS,
+        }
+    ]
 
 
 def test_httpx_timeout_coerced_for_provider_without_httpx_timeout_support():
