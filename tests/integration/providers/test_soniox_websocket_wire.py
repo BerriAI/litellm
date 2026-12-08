@@ -641,7 +641,7 @@ async def test_soniox_applies_deployment_and_frame_policy(tmp_path: Path) -> Non
                     await expiring.wait_closed()
                     assert (expiring.close_code, expiring.close_reason) == (
                         1008,
-                        "Virtual key expired before Soniox setup",
+                        "Credential expired before Soniox setup",
                     )
                 active_key: Final = scenario.key(models=[MODEL], duration="3s")
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {active_key}"}) as active:
