@@ -912,14 +912,18 @@ async def create_file(
         }
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        if target_model_names_list:
+            data["target_model_names"] = list(target_model_names_list)
+        if model_param:
+            data["model"] = model_param
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
-        data.pop("purpose", None)
-        data.pop("file", None)
+        for hook_key in ("purpose", "file", "target_model_names", "model"):
+            data.pop(hook_key, None)
 
         # /v1/files stores its proxy metadata under litellm_metadata, not metadata
         request_metadata: Final = data.get("metadata") or data.get("litellm_metadata") or EMPTY_MAPPING
