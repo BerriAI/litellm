@@ -142,6 +142,7 @@ from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy modul
     canonicalize_url_identity,
     get_byok_www_authenticate,
     needs_cimd_discovery,
+    oauth_client_registration_matches,
     redact_mcp_resource_url,
 )
 from litellm.proxy.mcp_server.outbound_credentials import (
@@ -3162,6 +3163,16 @@ class MCPServerManager:
     def stage_config_server_for_dcr_hydration(self, server: MCPServer) -> MCPServer:
         return server.model_copy(deep=True, update=self._config_oauth_clients.get(server.server_id))
 
+    def publish_config_server_dcr_client(self, live: MCPServer, staged: MCPServer) -> MCPServer:
+        same_issuer: Final = (staged.issuer or live.issuer) == live.issuer
+        same_endpoint: Final = (staged.effective_token_url or live.effective_token_url) == live.effective_token_url
+        same_registration: Final = oauth_client_registration_matches(
+            staged.dcr_issuer, staged.dcr_server_url, live.issuer, live.url
+        )
+        if not (same_issuer and same_endpoint and same_registration):
+            return self.stage_config_server_for_dcr_hydration(live)
+        return live.model_copy(update=staged.model_dump(include=set(CONFIG_OAUTH_CLIENT_FIELDS)))
+
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:
         """Overlay each config-declared server's persisted DCR client (from the server-scoped
         store) onto its in-memory object so token refresh authenticates after a restart. A
@@ -3170,8 +3181,9 @@ class MCPServerManager:
             hydrate_config_dcr_clients,
         )
 
+        candidates: Final = servers if servers is not None else self.config_mcp_servers.values()
         return await hydrate_config_dcr_clients(
-            servers if servers is not None else tuple(self.config_mcp_servers.values())
+            tuple(server for server in candidates if server.auth_type in UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES)
         )
 
     async def _register_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str):

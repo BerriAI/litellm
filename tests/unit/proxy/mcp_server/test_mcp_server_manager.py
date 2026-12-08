@@ -20507,7 +20507,11 @@ async def test_catalog_deferred_discovery_preserves_admitted_configuration(monke
 async def test_catalog_cancelled_config_hydration_preserves_published_credentials():
     manager: Final = MCPServerManager()
     server: Final = MCPServer(
-        server_id="config-hydration", name="config_hydration", transport=MCPTransport.http, client_id="previous-client"
+        server_id="config-hydration",
+        name="config_hydration",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        client_id="previous-client",
     )
     manager.config_mcp_servers = {server.server_id: server}
 
@@ -20696,9 +20700,10 @@ async def test_scheduled_catalog_retries_incomplete_hydration_at_the_same_revisi
     monkeypatch.setattr(manager, "hydrate_config_servers_dcr_clients", hydrate)
 
     await manager.reload_servers_from_database()
+    assert not manager.registry
     await manager.reload_servers_from_database(skip_unchanged=True)
     await manager.reload_servers_from_database(skip_unchanged=True)
-    assert read_rows.await_count == 2
+    read_rows.assert_awaited_once()
     assert hydrate.await_count == 2
 
 

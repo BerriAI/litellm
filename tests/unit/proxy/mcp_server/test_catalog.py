@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
 import pytest
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -50,9 +51,10 @@ OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["rotate", "delete", "yaml"])
+@pytest.mark.parametrize("change", ["rotate", "delete", "yaml", "read_failure", "issuer_changed", "endpoint_changed"])
 async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
-    monkeypatch: pytest.MonkeyPatch, change: Literal["rotate", "delete", "yaml"]
+    monkeypatch: pytest.MonkeyPatch,
+    change: Literal["rotate", "delete", "yaml", "read_failure", "issuer_changed", "endpoint_changed"],
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -96,13 +98,37 @@ async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
     assert before.client_id == ("explicit-client" if change == "yaml" else "original-client")
 
     revisions.return_value = SimpleNamespace(reload_revision=2)
-    oauth_clients.return_value = [SimpleNamespace(server_id="yaml", credentials=rotated)] if change == "rotate" else []
+    if change == "read_failure":
+        oauth_clients.side_effect = RuntimeError("OAuth store unavailable")
+        with pytest.raises(HTTPException, match="could not be refreshed") as unavailable:
+            await manager.catalog.resolve("yaml")
+        assert unavailable.value.status_code == 503
+        assert manager.config_mcp_servers["yaml"].client_id == "original-client"
+        oauth_clients.side_effect = None
+    if change in ("issuer_changed", "endpoint_changed"):
+        manager.config_mcp_servers["yaml"].issuer = "https://issuer.example"
+
+        async def rotate_during_discovery(**_kwargs: object) -> list[SimpleNamespace]:
+            live: Final = manager.config_mcp_servers["yaml"]
+            if change == "issuer_changed":
+                live.issuer = "https://other-issuer.example"
+            else:
+                live.token_url = "https://other-issuer.example/token"
+            return [SimpleNamespace(server_id="yaml", credentials={**rotated, "dcr_issuer": "https://issuer.example"})]
+
+        oauth_clients.side_effect = rotate_during_discovery
+    oauth_clients.return_value = (
+        [SimpleNamespace(server_id="yaml", credentials=rotated)] if change in ("rotate", "read_failure") else []
+    )
     after: Final = await manager.catalog.resolve("yaml")
     assert after is not None
     assert (after.client_id, after.client_secret, after.token_endpoint_auth_method, after.dcr_server_url) == {
         "rotate": ("rotated-client", "rotated-value", "client_secret_post", "https://upstream.example/mcp"),
         "delete": (None, None, None, None),
         "yaml": ("explicit-client", "explicit-value", None, None),
+        "read_failure": ("rotated-client", "rotated-value", "client_secret_post", "https://upstream.example/mcp"),
+        "issuer_changed": (None, None, None, None),
+        "endpoint_changed": (None, None, None, None),
     }[change]
 
 

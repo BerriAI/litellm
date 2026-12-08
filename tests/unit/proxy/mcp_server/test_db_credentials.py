@@ -1778,6 +1778,16 @@ async def _run_refresh(monkeypatch, server, response_body=None):
 
 
 @pytest.mark.asyncio
+async def test_refresh_user_oauth_token_does_not_contact_a_different_issuer(monkeypatch):
+    result, captured = await _run_refresh(
+        monkeypatch,
+        _refresh_server(issuer="https://new-idp.example", dcr_issuer="https://old-idp.example"),
+    )
+    assert result is None
+    assert captured == {}
+
+
+@pytest.mark.asyncio
 async def test_refresh_user_oauth_token_sends_upstream_resource_when_set(monkeypatch):
     """The server-side silent refresh must carry the same RFC 8707 resource the authorize and initial
     token legs sent; a strict authorization server rejects a refresh whose resource is absent with
@@ -1866,7 +1876,7 @@ async def test_refresh_user_oauth_token_uses_client_secret_basic(monkeypatch):
     sends HTTP Basic and keeps the secret out of the body."""
     import litellm.proxy.mcp_server.db as db_mod
 
-    server = MagicMock(oauth_identity_binding=None)
+    server = MagicMock(oauth_identity_binding=None, dcr_issuer=None, dcr_server_url=None)
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"
@@ -1905,7 +1915,7 @@ async def test_refresh_user_oauth_token_defaults_to_client_secret_post(monkeypat
     the body (client_secret_post) and sends no Authorization header."""
     import litellm.proxy.mcp_server.db as db_mod
 
-    server = MagicMock(oauth_identity_binding=None)
+    server = MagicMock(oauth_identity_binding=None, dcr_issuer=None, dcr_server_url=None)
     server.token_url = "https://idp.example.com/oauth2/token"
     server.server_id = "srv"
     server.client_id = "cid"

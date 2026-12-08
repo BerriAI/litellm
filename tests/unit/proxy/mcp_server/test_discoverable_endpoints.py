@@ -10204,7 +10204,7 @@ async def test_hydrate_config_server_applies_stored_dcr_client(monkeypatch, lega
 @pytest.mark.asyncio
 async def test_hydrate_config_servers_reads_across_chunk_boundaries(monkeypatch):
     import litellm.proxy.common_utils.encrypt_decrypt_utils as enc
-    from litellm.proxy._types import MCPTransport
+    from litellm.proxy._types import MCPAuth, MCPTransport
     from litellm.proxy.mcp_server.db import encrypt_credentials
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
     from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
@@ -10213,7 +10213,9 @@ async def test_hydrate_config_servers_reads_across_chunk_boundaries(monkeypatch)
     salt: Final = "salt-hydrate-key"
     monkeypatch.setattr(enc, "get_salt_key", lambda: salt)
     ids: Final = tuple(f"yaml_{i}" for i in range(IN_LIST_CHUNK_SIZE + 1))
-    servers: Final = tuple(MCPServer(server_id=name, name=name, transport=MCPTransport.http) for name in ids)
+    servers: Final = tuple(
+        MCPServer(server_id=name, name=name, transport=MCPTransport.http, auth_type=MCPAuth.oauth2) for name in ids
+    )
     store: Final = _ConfigOAuthClientStore(
         {
             ids[0]: encrypt_credentials({"client_id": "first-client"}, encryption_key=salt),
@@ -10231,11 +10233,14 @@ async def test_hydrate_config_servers_reads_across_chunk_boundaries(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_hydrate_config_servers_continues_when_oauth_client_batch_read_fails():
-    from litellm.proxy._types import MCPTransport
+    from litellm.proxy._types import MCPAuth, MCPTransport
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    servers: Final = tuple(MCPServer(server_id=name, name=name, transport=MCPTransport.http) for name in ("one", "two"))
+    servers: Final = tuple(
+        MCPServer(server_id=name, name=name, transport=MCPTransport.http, auth_type=MCPAuth.oauth2)
+        for name in ("one", "two")
+    )
     store: Final = _ConfigOAuthClientStore({}, unavailable=True)
     prisma: Final = SimpleNamespace(writer_db=SimpleNamespace(litellm_mcpserveroauthclient=store))
 

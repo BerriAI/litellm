@@ -13,6 +13,8 @@ from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     OAuthToken,
 )
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 class _Server:
@@ -81,6 +83,25 @@ def _refresher(server=None, body=None, *, post_sink=None, persist_sink=None, clo
         _recording_persist(persist_sink if persist_sink is not None else []),
         clock=clock,
     )
+
+
+@pytest.mark.asyncio
+async def test_refresh_does_not_contact_an_issuer_that_did_not_register_the_client():
+    server: Final = MCPServer(
+        server_id="srv",
+        name="srv",
+        transport=MCPTransport.http,
+        issuer="https://new-idp.example",
+        token_url="https://new-idp.example/token",
+        dcr_issuer="https://old-idp.example",
+        client_id="client",
+        client_secret="secret-value",
+    )
+    posted: Final = []
+    refresher: Final = _refresher(server, post_sink=posted)
+    result: Final = await refresher.refresh("alice", "srv", OAuthToken(access_token="old", refresh_token="old-rt"))
+    assert isinstance(result, Error)
+    assert posted == []
 
 
 @pytest.mark.asyncio

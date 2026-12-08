@@ -64,6 +64,10 @@ class CatalogSnapshot:
     routing: MutableMapping[str, str]
 
 
+class _ConfigOAuthHydrationUnavailable(RuntimeError):
+    pass
+
+
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
     return (
         {"additional_auth_secrets_digest": profile_secrets_digest(server.additional_auth)}
@@ -301,7 +305,10 @@ class CatalogSnapshots:
             if skip_unchanged and self._can_skip_scheduled_reload(revision):
                 self.manager.clear_initialize_instructions()
                 return
-            await self._publish_refresh(revision)
+            try:
+                await self._publish_refresh(revision)
+            except _ConfigOAuthHydrationUnavailable:
+                return
 
     def _can_skip_scheduled_reload(self, revision: int | None) -> bool:
         from litellm.proxy.mcp_server.mcp_server_manager import oauth_endpoints_unresolved
@@ -336,7 +343,6 @@ class CatalogSnapshots:
             self._operation.reset(token)
 
     async def _reload_and_publish(self, *, reuse_unchanged: bool) -> bool:
-        from litellm.proxy.mcp_server.mcp_server_manager import CONFIG_OAUTH_CLIENT_FIELDS
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
         from litellm.proxy.mcp_server.utils import normalize_server_name
 
@@ -353,7 +359,8 @@ class CatalogSnapshots:
         staged_config: Final = MappingProxyType(
             {key: self.manager.stage_config_server_for_dcr_hydration(value) for key, value in previous_config.items()}
         )
-        hydrated: Final = await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values()))
+        if await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values())) is False:
+            raise _ConfigOAuthHydrationUnavailable("Could not hydrate configured MCP OAuth clients")
         initial_routing: Final = MappingProxyType(dict(self.manager.published_tool_routes))
         staged_routing: Final = dict(initial_routing)
         closed: Final = asyncio.Event()
@@ -415,7 +422,7 @@ class CatalogSnapshots:
                     }
                 )
                 self.manager.config_mcp_servers = {
-                    key: value.model_copy(update=staged_config[key].model_dump(include=set(CONFIG_OAUTH_CLIENT_FIELDS)))
+                    key: self.manager.publish_config_server_dcr_client(value, staged_config[key])
                     if config_identities.get(key) == _configuration_identity(value)
                     else value
                     for key, value in self.manager.config_mcp_servers.items()
@@ -431,7 +438,7 @@ class CatalogSnapshots:
                     | concurrent_tools
                 )
                 self.manager.published_tool_routes = live_routes | retained_staged_routes | concurrent_routes
-                return hydrated and registered_all
+                return registered_all
         finally:
             closed.set()
             self._staged_routing.reset(routing_token)
