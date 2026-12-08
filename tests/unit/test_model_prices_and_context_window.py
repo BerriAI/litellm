@@ -44,7 +44,6 @@ def prices() -> dict:
         ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
         ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
         ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
-        ("azure_ai/FW-Kimi-K3.1-Pro", "azure_ai", "chat"),
         ("mistral/zai-glm-5-4", "mistral", "chat"),
         ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
     ),
