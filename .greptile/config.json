@@ -5,6 +5,7 @@
   "statusCheck": false,
   "statusCommentsEnabled": false,
   "fixWithAI": false,
+  "ignorePatterns": "greptile.json\n",
   "confidenceScoreSection": {
     "included": true,
     "collapsible": false,
@@ -75,11 +76,7 @@
         ".github/workflows/**",
         "litellm/**/migrations/**",
         "litellm/**/schema.prisma",
-        "litellm/schema.prisma",
-        ".greptile",
-        "greptile.json",
-        "**/.greptile/**",
-        "**/greptile.json"
+        "litellm/schema.prisma"
       ]
     }
   }
