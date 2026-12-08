@@ -46,6 +46,7 @@ const EDIT_SKILL_SOURCES = ["metadata", "upload", "replace"] as const;
 const SUBMISSION_SOURCES = ["metadata", "upload"] as const;
 const NEW_SKILL_SOURCES = ["upload", "register"] as const;
 const URL_SKILL_SOURCES = ["register", "import"] as const;
+const GIT_HOST_OPTIONS = ["gitlab", "github"] as const;
 
 const ADVANCED_FIELDS = [
   "authorName",
@@ -239,7 +240,7 @@ function SkillSourceFields({
               aria-label={t("skills.addForm.neutralLabels.gitHost")}
               className="gap-3"
             >
-              {(["gitlab", "github"] as const).map((option) => (
+              {GIT_HOST_OPTIONS.map((option) => (
                 <label key={option} className="flex items-center gap-2 text-sm">
                   <RadioGroupItem value={option} />
                   {t(`skills.addForm.gitHosts.${option}`)}

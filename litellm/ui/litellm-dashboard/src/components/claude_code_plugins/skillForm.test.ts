@@ -241,7 +241,8 @@ describe("skill form validation", () => {
       repositoryToken: ` ${token} `,
     };
     const payload = buildSkillImport(skillFormSchema().parse(draft));
-    expect(payload).toMatchObject({ url, ref: "main", path: "skills/review", access_token: token });
+    const imported = { url, ref: "main", path: "skills/review", access_token: token };
+    expect(payload).toMatchObject(imported);
     expect(payload?.url).not.toContain(token);
     expect(JSON.stringify({ ...payload, access_token: undefined })).not.toContain(token);
     expect(importHostChoice(url)).toBe("gitlab");
