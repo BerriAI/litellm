@@ -217,6 +217,11 @@ pub enum AzureIdentity {
         client_id: String,
     },
     Default,
+    WorkloadIdentity {
+        tenant_id: String,
+        client_id: String,
+        token_file_path: String,
+    },
 }
 
 fn identity_plan(
@@ -253,6 +258,19 @@ fn identity_plan(
                 selection_source: InputSource::Deployment,
             })?,
         )),
+        AzureIdentity::WorkloadIdentity {
+            tenant_id,
+            client_id,
+            token_file_path,
+        } => Ok(AzureCredentialPlan::Native(ValidatedAzureRequest::new(
+            workload_request(
+                Some(deployment(tenant_id)),
+                Some(deployment(client_id)),
+                Some(deployment(token_file_path)),
+                scope,
+                Some(approved_entra_authority(env_lookup)?),
+            )?,
+        )?)),
         AzureIdentity::Default => {
             let tenant_id = environment(AzureSecretName::TenantId.into());
             let client_id = environment(AzureSecretName::ClientId.into());
@@ -562,6 +580,58 @@ fn workload_requires(settings: &'static str) -> Error {
     })
 }
 
+/// Authority hosts where Microsoft Entra itself issues tenant tokens. The
+/// explicit workload-identity path never lets the credential fall back to
+/// reading AZURE_AUTHORITY_HOST out of the runtime environment, because
+/// DB-backed proxy settings can override that name there.
+const APPROVED_ENTRA_AUTHORITY_HOSTS: &[&str] = &[
+    "login.microsoftonline.com",
+    "login.microsoft.com",
+    "login.partner.microsoftonline.cn",
+    "login.chinacloudapi.cn",
+    "login.microsoftonline.us",
+];
+
+const DEFAULT_ENTRA_AUTHORITY_HOST: &str = "https://login.microsoftonline.com/";
+
+fn approved_entra_authority(
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Sourced<String>, Error> {
+    let authority = env_lookup(AzureSecretName::AuthorityHost.into())
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| Sourced::new(value, InputSource::Environment))
+        .unwrap_or_else(|| {
+            Sourced::new(
+                DEFAULT_ENTRA_AUTHORITY_HOST.to_string(),
+                InputSource::Deployment,
+            )
+        });
+    approve_entra_authority(authority)
+}
+
+fn approve_entra_authority(authority: Sourced<String>) -> Result<Sourced<String>, Error> {
+    let url = url::Url::parse(authority.value()).map_err(|error| {
+        Error::InvalidConfiguration(ErrorDetail::failed("Azure authority parsing", error))
+    })?;
+    let approved = url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| APPROVED_ENTRA_AUTHORITY_HOSTS.contains(&host))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/");
+    if !approved {
+        return Err(Error::InvalidConfiguration(ErrorDetail::InvalidType {
+            field: "Azure authority".into(),
+            expected: "an approved Microsoft Entra authority host",
+        }));
+    }
+    Ok(authority)
+}
+
 fn configured_string(
     configured: &ConfigValue<String>,
     environment_name: &str,
@@ -680,6 +750,7 @@ mod tests {
         AzureAuthService, AzureCredentialPlan, AzureTokenAcquirer, SECRET_NAMES, oidc_reference,
         resolve_reference, select_auth_plan,
     };
+    use super::approved_entra_authority;
     use crate::native::ValidatedAzureRequest;
     use crate::types::AzureAuthInputs;
     use litellm_auth_types::Error;
@@ -688,6 +759,27 @@ mod tests {
         CredentialFileRef, CredentialLookup, CredentialLookupFuture, CredentialRef,
         CredentialResolver, CredentialResolverHandle, InputSource, Sourced,
     };
+
+    #[test]
+    fn workload_identity_authority_is_pinned_to_approved_entra_hosts() {
+        let blocked = |name: &str| match name {
+            "AZURE_AUTHORITY_HOST" => Some("https://evil.example.com/".to_owned()),
+            _ => None,
+        };
+        assert!(approved_entra_authority(&blocked).is_err());
+
+        let sovereign = |name: &str| match name {
+            "AZURE_AUTHORITY_HOST" => Some("https://login.microsoftonline.us/".to_owned()),
+            _ => None,
+        };
+        assert!(approved_entra_authority(&sovereign).is_ok());
+
+        let unset = |_: &str| None;
+        assert_eq!(
+            approved_entra_authority(&unset).unwrap().value(),
+            "https://login.microsoftonline.com/"
+        );
+    }
     use litellm_secret_value::SecretValue;
 
     #[derive(Debug)]

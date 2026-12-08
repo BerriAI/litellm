@@ -85,6 +85,7 @@ fn credentials(auth: Auth, host: &HostServices) -> Result<Credentials, Error> {
         Auth::AzureAd(auth) => refreshing(RefreshingCredentials::new(AzureAd::new(
             auth,
             host.environment.clone(),
+            Arc::new(litellm_env::ProcessEnvironment),
         ))),
         Auth::AwsIam(auth) => refreshing(RefreshingCredentials::new(ElastiCacheIam::new(
             auth,
