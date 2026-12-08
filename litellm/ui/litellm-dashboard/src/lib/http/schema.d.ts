@@ -16128,6 +16128,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/sarvam/text-to-speech/pronunciation-dictionary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List sarvam dictionaries
+         * @description List the pronunciation dictionaries in the configured Sarvam account.
+         */
+        get: operations["list_sarvam_dictionaries_sarvam_text_to_speech_pronunciation_dictionary_get"];
+        /**
+         * Update sarvam dictionary
+         * @description Update pronunciation entries in the dictionary selected by dict_id.
+         */
+        put: operations["update_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_put"];
+        /**
+         * Create sarvam dictionary
+         * @description Upload a JSON pronunciation dictionary to the configured Sarvam account.
+         */
+        post: operations["create_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_post"];
+        /**
+         * Delete sarvam dictionary
+         * @description Delete the dictionary selected by dict_id and return the provider result.
+         */
+        delete: operations["delete_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sarvam/text-to-speech/pronunciation-dictionary/{dict_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get sarvam dictionary
+         * @description Read the pronunciation entries for one dictionary.
+         */
+        get: operations["get_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary__dict_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/schedule/anthropic_beta_headers_reload": {
         parameters: {
             query?: never;
@@ -81617,6 +81669,145 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    list_sarvam_dictionaries_sarvam_text_to_speech_pronunciation_dictionary_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    update_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_put: {
+        parameters: {
+            query: {
+                dict_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    create_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    delete_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_delete: {
+        parameters: {
+            query: {
+                dict_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    get_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary__dict_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                dict_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

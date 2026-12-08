@@ -59633,6 +59633,296 @@
       }
     }
   },
+  "sarvam_dictionaries": {
+    "components": {
+      "schemas": {
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/sarvam/text-to-speech/pronunciation-dictionary": {
+        "delete": {
+          "description": "Delete the dictionary selected by dict_id and return the provider result.",
+          "operationId": "delete_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_delete",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "dict_id",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Delete Sarvam Dictionary Sarvam Text To Speech Pronunciation Dictionary Delete",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Delete sarvam dictionary",
+          "tags": [
+            "sarvam_dictionaries"
+          ]
+        },
+        "get": {
+          "description": "List the pronunciation dictionaries in the configured Sarvam account.",
+          "operationId": "list_sarvam_dictionaries_sarvam_text_to_speech_pronunciation_dictionary_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response List Sarvam Dictionaries Sarvam Text To Speech Pronunciation Dictionary Get",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "List sarvam dictionaries",
+          "tags": [
+            "sarvam_dictionaries"
+          ]
+        },
+        "post": {
+          "description": "Upload a JSON pronunciation dictionary to the configured Sarvam account.",
+          "operationId": "create_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_post",
+          "requestBody": {
+            "content": {
+              "multipart/form-data": {
+                "encoding": {
+                  "file": {
+                    "contentType": "application/json"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "file": {
+                      "format": "binary",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Create Sarvam Dictionary Sarvam Text To Speech Pronunciation Dictionary Post",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Create sarvam dictionary",
+          "tags": [
+            "sarvam_dictionaries"
+          ]
+        },
+        "put": {
+          "description": "Update pronunciation entries in the dictionary selected by dict_id.",
+          "operationId": "update_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary_put",
+          "parameters": [
+            {
+              "in": "query",
+              "name": "dict_id",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "multipart/form-data": {
+                "encoding": {
+                  "file": {
+                    "contentType": "application/json"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "file": {
+                      "format": "binary",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "file"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Update Sarvam Dictionary Sarvam Text To Speech Pronunciation Dictionary Put",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Update sarvam dictionary",
+          "tags": [
+            "sarvam_dictionaries"
+          ]
+        }
+      },
+      "/sarvam/text-to-speech/pronunciation-dictionary/{dict_id}": {
+        "get": {
+          "description": "Read the pronunciation entries for one dictionary.",
+          "operationId": "get_sarvam_dictionary_sarvam_text_to_speech_pronunciation_dictionary__dict_id__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "dict_id",
+              "required": true,
+              "schema": {
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "title": "Dict Id",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Get Sarvam Dictionary Sarvam Text To Speech Pronunciation Dictionary  Dict Id  Get",
+                    "type": "object"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get sarvam dictionary",
+          "tags": [
+            "sarvam_dictionaries"
+          ]
+        }
+      }
+    }
+  },
   "scim": {
     "components": {
       "schemas": {

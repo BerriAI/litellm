@@ -154,6 +154,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/model-insights",),
     ),
     LazyFeature(
+        name="sarvam_dictionaries",
+        module_path="litellm.proxy.pass_through_endpoints.sarvam_dictionaries",
+        path_prefixes=("/sarvam/text-to-speech/pronunciation-dictionary",),
+    ),
+    LazyFeature(
         name="search_tools",
         module_path="litellm.proxy.search_endpoints.search_tool_management",
         path_prefixes=("/search_tools",),
