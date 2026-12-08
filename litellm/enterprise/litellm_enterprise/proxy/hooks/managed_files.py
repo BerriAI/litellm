@@ -596,6 +596,12 @@ class _WriterRoutedDatabase(Protocol):
     def writer(self) -> _ManagedResourceDatabase: ...
 
 
+@runtime_checkable
+class _DegradableWriterDatabase(Protocol):
+    @property
+    def writer_unavailable(self) -> bool: ...
+
+
 class _SchedulerWithJobLookup(Protocol):
     def get_job(self, job_id: str) -> object: ...
 
@@ -893,7 +899,8 @@ async def _find_file_row_just_created(
     where: Final = {"unified_file_id": unified_file_id}
     row: Final = await database.litellm_managedfiletable.find_first(where=where)
     writer: Final = _writer_database(database)
-    if row is not None or writer is database:
+    writer_is_down: Final = isinstance(database, _DegradableWriterDatabase) and database.writer_unavailable
+    if row is not None or writer is database or writer_is_down:
         return row
     return await writer.litellm_managedfiletable.find_first(where=where)
 
@@ -1292,7 +1299,12 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return LiteLLM_ManagedFileTable.model_validate(result)
 
         ## CHECK DB
-        db_object = await _find_file_row_just_created(self.prisma_client, file_id)
+        # A provider-format id's ownership check reads the replica only, so its row must come from there too.
+        db_object = await (
+            _find_file_row_just_created(self.prisma_client, file_id)
+            if _is_base64_encoded_unified_file_id(file_id)
+            else _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
+        )
 
         if db_object:
             return LiteLLM_ManagedFileTable.model_validate(db_object.model_dump())
@@ -1304,7 +1316,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     ) -> OpenAIFileObject:
         file_table: Final = _managed_file_table(self.prisma_client)
         ## get old value
-        initial_value = await file_table.find_first(where={"unified_file_id": file_id})
+        initial_value = await _find_file_row_just_created(self.prisma_client, file_id)
         if initial_value is None:
             raise Exception(f"LiteLLM Managed File object with id={file_id} not found")
         ## delete old value

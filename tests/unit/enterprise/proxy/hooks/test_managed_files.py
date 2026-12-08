@@ -2798,6 +2798,9 @@ class _LaggingReplicaManagedFileTable:
     async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int:
         return await self.writer.update_many(where, data)
 
+    async def delete(self, where: Mapping[str, object]) -> LiteLLM_ManagedFileTable | None:
+        return await self.writer.delete(where)
+
 
 class _LaggingReplicaPrismaClient:
     def __init__(self, replica: _InMemoryManagedFileTable, writer: _InMemoryManagedFileTable) -> None:
@@ -2808,16 +2811,22 @@ class _LaggingReplicaPrismaClient:
         self.writer_db: Final = _InMemoryManagedFilesDatabase(writer)
 
 
-class _ReplicaRoutedManagedFilesDatabase(_InMemoryManagedFilesDatabase):
+class _ReplicaRoutedManagedFilesDatabase:
     def __init__(self, replica: _InMemoryManagedFileTable, writer: _InMemoryManagedFileTable) -> None:
-        super().__init__(replica)
+        self.litellm_managedfiletable: Final = _LaggingReplicaManagedFileTable(replica, writer)
+        self.litellm_managedobjecttable: Final = _InMemoryManagedObjectTable()
         self.writer: Final = _InMemoryManagedFilesDatabase(writer)
+        self.writer_unavailable: bool = False
 
 
 class _ReplicaRoutedPrismaClient:
     def __init__(self, replica: _InMemoryManagedFileTable, writer: _InMemoryManagedFileTable) -> None:
         self.db: Final = _ReplicaRoutedManagedFilesDatabase(replica, writer)
         self.writer_db: Final = self.db.writer
+
+
+def _managed_files_behind_a_lagging_replica(prisma_client: _ReplicaRoutedPrismaClient) -> PROXY_LiteLLMManagedFiles:
+    return PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client)
 
 
 def _just_uploaded_batch_input_row() -> LiteLLM_ManagedFileTable:
@@ -2830,10 +2839,7 @@ def _just_uploaded_batch_input_row() -> LiteLLM_ManagedFileTable:
 @pytest.mark.asyncio
 async def test_batch_create_finds_a_just_uploaded_file_the_read_replica_has_not_replayed_yet():
     row: Final = _just_uploaded_batch_input_row()
-    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
-        DualCache(),
-        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row)),
-    )
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row)))
     data: Final = {"input_file_id": row.unified_file_id}
 
     await proxy_managed_files.async_pre_call_hook(
@@ -2847,13 +2853,49 @@ async def test_batch_create_finds_a_just_uploaded_file_the_read_replica_has_not_
 
 
 @pytest.mark.asyncio
+async def test_deleting_a_just_uploaded_file_removes_the_row_the_read_replica_has_not_replayed_yet():
+    row: Final = _just_uploaded_batch_input_row()
+    writer: Final = _InMemoryManagedFileTable(row)
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(
+        _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), writer)
+    )
+
+    deleted: Final = await proxy_managed_files.delete_unified_file_id(row.unified_file_id)
+
+    assert (deleted, writer.rows) == (row.file_object, {})
+
+
+@pytest.mark.asyncio
+async def test_a_missing_file_is_not_looked_up_on_a_primary_that_is_down():
+    row: Final = _just_uploaded_batch_input_row()
+    writer: Final = _InMemoryManagedFileTable(row)
+    prisma_client: Final = _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), writer)
+    prisma_client.db.writer_unavailable = True
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(prisma_client)
+
+    found: Final = await proxy_managed_files.get_unified_file_id(row.unified_file_id)
+
+    assert (found, writer.find_first_calls) == (None, [])
+
+
+@pytest.mark.asyncio
+async def test_a_provider_format_file_id_the_read_replica_lacks_is_not_read_from_the_primary():
+    row: Final = _marked_fallback_file_row().model_copy(update={"unified_file_id": TEAM_BUCKET_FILE_ID})
+    writer: Final = _InMemoryManagedFileTable(row)
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(
+        _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), writer)
+    )
+
+    found: Final = await proxy_managed_files.get_unified_file_id(TEAM_BUCKET_FILE_ID)
+
+    assert (found, writer.find_first_calls) == (None, [])
+
+
+@pytest.mark.asyncio
 async def test_batch_create_reads_a_replayed_file_from_the_read_replica_only():
     row: Final = _just_uploaded_batch_input_row()
     writer: Final = _InMemoryManagedFileTable(row)
-    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
-        DualCache(),
-        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(row), writer),
-    )
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(row), writer))
 
     await proxy_managed_files.async_pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(user_id="user-123", team_id="team-123"),
@@ -2868,10 +2910,7 @@ async def test_batch_create_reads_a_replayed_file_from_the_read_replica_only():
 @pytest.mark.asyncio
 async def test_batch_create_still_404s_for_a_file_neither_database_has():
     row: Final = _just_uploaded_batch_input_row()
-    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
-        DualCache(),
-        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable()),
-    )
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable()))
 
     with pytest.raises(HTTPException) as raised:
         await proxy_managed_files.async_pre_call_hook(
@@ -2887,10 +2926,7 @@ async def test_batch_create_still_404s_for_a_file_neither_database_has():
 @pytest.mark.asyncio
 async def test_batch_create_denies_another_users_file_found_only_on_the_writer():
     row: Final = _just_uploaded_batch_input_row()
-    proxy_managed_files: Final = PROXY_LiteLLMManagedFiles(
-        DualCache(),
-        prisma_client=_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row)),
-    )
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(_ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row)))
 
     with pytest.raises(HTTPException) as raised:
         await proxy_managed_files.async_pre_call_hook(
