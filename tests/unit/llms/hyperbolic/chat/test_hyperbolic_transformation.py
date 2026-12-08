@@ -192,3 +192,45 @@ def test_hyperbolic_current_model_is_priced_with_cheaper_cached_input(local_mode
 
 def test_hyperbolic_current_model_is_marked_as_supporting_tools(local_model_cost_map: None) -> None:
     assert litellm.supports_function_calling(model="hyperbolic/kimi-k3") is True
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    ["https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.xyz/v1"],
+)
+def test_hyperbolic_inferred_from_api_base_keeps_the_explicit_api_key(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "env-key")
+
+    _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base, api_key="caller-key")
+
+    assert (provider, dynamic_api_key) == ("hyperbolic", "caller-key")
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    ["https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.ai:443/inference/v1"],
+)
+def test_hyperbolic_env_api_key_is_attached_on_the_default_https_origin(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "env-key")
+
+    _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base)
+
+    assert (provider, dynamic_api_key) == ("hyperbolic", "env-key")
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    ["http://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.ai:8443/inference/v1"],
+)
+def test_hyperbolic_is_not_inferred_off_the_default_https_origin(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "env-key")
+
+    _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base)
+
+    assert (provider, dynamic_api_key) == (None, None)
