@@ -72,6 +72,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_summary
 from litellm.responses.litellm_completion_transformation.reasoning_items import decode_thinking_blocks
+from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.streaming_iterator import build_synthetic_response_events
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -764,7 +765,9 @@ class TestToolResultItemsReachTextsGuardrails:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("part_type", ["input_text", "output_text"])
-    async def test_text_only_parts_are_scanned_and_rewritten_part_by_part(self, part_type: str) -> None:
+    async def test_text_only_parts_are_scanned_and_rewritten_as_the_one_text_the_model_receives(
+        self, part_type: str
+    ) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         call_item, output_type = _TOOL_TURNS[0]
         parts: Final = [
@@ -776,14 +779,13 @@ class TestToolResultItemsReachTextsGuardrails:
             _tool_result_request(call_item, output_type, parts), guardrail
         )
 
-        assert guardrail.seen_texts == [["Weather?", "SECRET forecast: ", "sunny"]]
+        assert guardrail.seen_texts == [["Weather?", "SECRET forecast: sunny"]]
         assert result["input"][2]["output"] == [
-            {"type": part_type, "text": "SECRET forecast:  [GUARDRAILED]", "annotations": []},
-            {"type": part_type, "text": "sunny [GUARDRAILED]"},
+            {"type": part_type, "text": "SECRET forecast: sunny [GUARDRAILED]", "annotations": []},
         ]
 
     @pytest.mark.asyncio
-    async def test_a_pattern_ending_at_a_part_boundary_blocks_like_it_does_on_chat(self) -> None:
+    async def test_a_pattern_split_across_text_parts_blocks_like_the_joined_text_the_model_receives(self) -> None:
         access_key: Final = "AKIA" + "SYNTHETIC0000000"
         content_filter: Final = ContentFilterGuardrail(
             guardrail_name="secrets",
@@ -795,8 +797,8 @@ class TestToolResultItemsReachTextsGuardrails:
         )
         call_item, output_type = _TOOL_TURNS[0]
         parts: Final = [
-            {"type": "input_text", "text": f"key={access_key}"},
-            {"type": "input_text", "text": "region=us-east-1"},
+            {"type": "input_text", "text": f"key={access_key[:9]}"},
+            {"type": "input_text", "text": f"{access_key[9:]} region=us-east-1"},
         ]
 
         with pytest.raises(HTTPException) as blocked:
@@ -987,7 +989,7 @@ class TestToolResultItemsReachTextsGuardrails:
         [
             ("card 4111", "card 4111 [GUARDRAILED]"),
             (
-                [{"type": "input_text", "text": "card 4111"}],
+                [{"type": "input_text", "text": "card "}, {"type": "input_text", "text": "4111"}],
                 [{"type": "input_text", "text": "card 4111 [GUARDRAILED]"}],
             ),
             ({"note": "card 4111"}, '{"note": "card 4111"} [GUARDRAILED]'),
@@ -1016,7 +1018,7 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][-1]["output"] == rewritten_output
 
     @pytest.mark.asyncio
-    async def test_text_parts_between_file_images_are_rewritten_in_place(self) -> None:
+    async def test_text_parts_between_file_images_are_rewritten_as_one_text_beside_the_images(self) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         call_item, output_type = _TOOL_TURNS[0]
         logo_part: Final = {"type": "input_image", "file_id": "file-logo"}
@@ -1032,12 +1034,11 @@ class TestToolResultItemsReachTextsGuardrails:
             _tool_result_request(call_item, output_type, parts), guardrail
         )
 
-        assert guardrail.seen_texts == [["Weather?", "SECRET forecast: ", "sunny"]]
+        assert guardrail.seen_texts == [["Weather?", "SECRET forecast: sunny"]]
         assert result["input"][2]["output"] == [
             logo_part,
-            {"type": "input_text", "text": "SECRET forecast:  [GUARDRAILED]"},
+            {"type": "input_text", "text": "SECRET forecast: sunny [GUARDRAILED]"},
             image_part,
-            {"type": "input_text", "text": "sunny [GUARDRAILED]"},
         ]
 
     @pytest.mark.asyncio
@@ -1100,7 +1101,7 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][3]["output"] == "SECRET forecast [GUARDRAILED]"
 
     @pytest.mark.asyncio
-    async def test_multi_part_outputs_sharing_a_call_id_each_keep_their_own_text_in_structured_messages(
+    async def test_multi_part_outputs_sharing_a_call_id_each_keep_their_own_joined_text_in_structured_messages(
         self,
     ) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
@@ -1120,15 +1121,9 @@ class TestToolResultItemsReachTextsGuardrails:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == [["Weather?", "first ", "output", "second ", "output"]]
-        assert guardrail.seen_message_contents[0][2:] == [
-            [{"type": "text", "text": "first "}, {"type": "text", "text": "output"}],
-            [{"type": "text", "text": "second "}, {"type": "text", "text": "output"}],
-        ]
-        assert [part["text"] for part in result["input"][3]["output"]] == [
-            "second  [GUARDRAILED]",
-            "output [GUARDRAILED]",
-        ]
+        assert guardrail.seen_texts == [["Weather?", "first output", "second output"]]
+        assert guardrail.seen_message_contents[0][2:] == ["first output", "second output"]
+        assert [part["text"] for part in result["input"][3]["output"]] == ["second output [GUARDRAILED]"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1144,7 +1139,7 @@ class TestToolResultItemsReachTextsGuardrails:
         ],
         ids=["empty_string", "null", "file_id_screenshot"],
     )
-    async def test_multi_part_output_sharing_a_call_id_with_a_textless_output_lists_its_parts_in_structured_messages(
+    async def test_multi_part_output_sharing_a_call_id_with_a_textless_output_keeps_its_joined_text_in_structured_messages(
         self, textless_output: dict[str, object]
     ) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
@@ -1158,10 +1153,8 @@ class TestToolResultItemsReachTextsGuardrails:
 
         await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == [["Weather?", "first ", "output"]]
-        assert guardrail.seen_message_contents[0][2:] == [
-            [{"type": "text", "text": "first "}, {"type": "text", "text": "output"}],
-        ]
+        assert guardrail.seen_texts == [["Weather?", "first output"]]
+        assert guardrail.seen_message_contents[0][2:] == ["first output"]
 
     @pytest.mark.asyncio
     async def test_tool_result_item_is_scanned_like_function_call_output(self) -> None:
@@ -1220,7 +1213,7 @@ class TestToolResultItemsReachTextsGuardrails:
             pytest.param([{"type": "input_text", "text": "SECRET forecast"}], ["SECRET forecast"], id="one_part"),
             pytest.param(
                 [{"type": "input_text", "text": "SECRET "}, {"type": "output_text", "text": "forecast"}],
-                ["SECRET ", "forecast"],
+                ["SECRET forecast"],
                 id="parts",
             ),
             pytest.param(
@@ -1334,6 +1327,87 @@ class TestToolResultItemsReachTextsGuardrails:
         assert guardrail.seen_texts == [["Weather?", "card 4111"]]
         assert result["input"][2]["output"] == "real forecast"
         assert result["input"][3]["content"] == "card 4111 [GUARDRAILED]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored_call_ids", "scanned"),
+        [(("call_other",), True), (("call_1",), False), ((), True)],
+        ids=["history_lacks_the_call", "history_holds_the_call", "no_stored_history"],
+    )
+    async def test_skip_tool_message_scans_a_follow_up_tool_output_only_when_the_replayed_history_lacks_its_call(
+        self, monkeypatch: pytest.MonkeyPatch, stored_call_ids: tuple[str, ...], scanned: bool
+    ) -> None:
+        async def stored_history(previous_response_id: str, **_: object) -> dict[str, object]:
+            return {
+                "litellm_session_id": None,
+                "messages": [
+                    message
+                    for call_id in stored_call_ids
+                    for message in (
+                        {"role": "user", "content": "Weather?"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                    )
+                ],
+            }
+
+        monkeypatch.setattr(
+            ResponsesSessionHandler,
+            "get_chat_completion_message_history_for_previous_response_id",
+            staticmethod(stored_history),
+        )
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+        request: Final = {
+            "model": "gpt-5.4-mini",
+            "previous_response_id": "resp_stored",
+            "input": [{"type": "function_call_output", "call_id": "call_1", "output": "card 4111"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        assert guardrail.seen_texts == ([["card 4111"]] if scanned else [])
+        assert result["input"][0]["output"] == ("card 4111 [GUARDRAILED]" if scanned else "card 4111")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("skip_tool", [False, True], ids=["tool_results_scanned", "tool_results_skipped"])
+    async def test_bedrock_latest_user_scan_reads_a_tool_output_the_model_receives_as_the_latest_user_turn(
+        self, skip_tool: bool
+    ) -> None:
+        sent_texts: Final[list[list[str]]] = []
+
+        def bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
+            texts: Final = _bedrock_block_texts(request)
+            sent_texts.append(texts)
+            outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
+            return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": outputs})
+
+        guardrail: Final = _bedrock_guardrail(
+            "bedrock-pre", bedrock_masking_emails, experimental_use_latest_role_message_only=True
+        )
+        guardrail.skip_tool_message_in_guardrail = skip_tool
+        request: Final = {
+            "model": "gpt-5.4-mini",
+            "input": [
+                {"role": "user", "content": "Look up the order."},
+                {"type": "function_call_output", "call_id": "call_unknown", "output": "Email jane@example.com now."},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        assert sent_texts == [["Email jane@example.com now."]]
+        assert result["input"][0]["content"] == "Look up the order."
+        assert result["input"][1]["output"] == "Email {EMAIL} now."
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("call_item", "output_type"), _TOOL_TURNS, ids=["function", "custom"])

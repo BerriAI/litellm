@@ -947,7 +947,7 @@ def _with_unanswering_tool_outputs_as_user_turns(
     run: Iterable[_MessageT], answerable_call_ids: frozenset[str]
 ) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
     return tuple(
-        _tool_output_as_user_turn(message) if _answers_no_call(message, answerable_call_ids) else message
+        tool_output_as_user_turn(message) if _answers_no_call(message, answerable_call_ids) else message
         for message in run
     )
 
@@ -1007,7 +1007,7 @@ def _as_user_content_part(part: object) -> object:
             return part
 
 
-def _tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage:
+def tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage:
     tool_content: Final = message_field(tool_message, "content") or ""
     content: Final = cast(  # cast-ok: tool references are now text, and a tool message's other parts are user content
         OpenAIMessageContent,
@@ -2660,6 +2660,25 @@ class LiteLLMCompletionResponsesConfig:
                 assistant_message.tool_calls = []
             if isinstance(assistant_message.tool_calls, list):
                 assistant_message.tool_calls.append(tool_call_chunk)
+
+    @staticmethod
+    def indexes_of_input_tool_outputs_sent_as_user_turns(
+        stored_messages: Sequence[SessionMessage], input_messages: Sequence[AllMessageValues], route: CompletionRoute
+    ) -> frozenset[int]:
+        """The input messages a follow-up on a stored response sends as user turns, once the stored history the
+        route replays is in front of them."""
+        replayed: Final = (
+            LiteLLMCompletionResponsesConfig._without_tool_search_uses_off_anthropic(stored_messages, route)
+            if any(_holds_stored_tool_search(message) for message in stored_messages)
+            else tuple(stored_messages)
+        )
+        combined: Final = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
+            messages=(*replayed, *input_messages)
+        )
+        start: Final = len(combined) - len(input_messages)
+        return frozenset(
+            index - start for index in indexes_of_tool_outputs_sent_as_user_turns(combined) if index >= start
+        )
 
     @staticmethod
     def _ensure_tool_results_have_corresponding_tool_calls(
