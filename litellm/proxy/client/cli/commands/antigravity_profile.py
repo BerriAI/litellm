@@ -48,11 +48,19 @@ function agy {{
         stream.write(hook)
 
 
-def save_antigravity_profile(login_url: str, gateway: str, model: str) -> None:
+def _quoted_lite_command() -> str:
     companion: Final = Path(sys.executable).with_name("lite")
-    lite: Final = shlex.quote(str(companion) if companion.is_file() else shutil.which("lite") or "lite")
+    return shlex.quote(str(companion) if companion.is_file() else shutil.which("lite") or "lite")
+
+
+def _export_ca(name: str, path: str | None) -> str:
+    return f"export {name}={shlex.quote(str(Path(path).absolute()))}\n" if path else ""
+
+
+def save_antigravity_profile(login_url: str, gateway: str, model: str) -> None:
+    lite: Final = _quoted_lite_command()
     ca: Final = os.environ.get("AGY_LLM_GATEWAY_CA_CERT")
-    trust: Final = f"export AGY_LLM_GATEWAY_CA_CERT={shlex.quote(str(Path(ca).absolute()))}\n" if ca else ""
+    trust: Final = _export_ca("AGY_LLM_GATEWAY_CA_CERT", ca)
     auth_trust: Final = 'REQUESTS_CA_BUNDLE="${REQUESTS_CA_BUNDLE:-$AGY_LLM_GATEWAY_CA_CERT}" ' if ca else ""
     config: Final = (
         f"unset CLOUD_CODE_URL\n{trust}AGY_LLM_GATEWAY_API_KEY=$({auth_trust}{lite} "
@@ -67,10 +75,8 @@ def save_antigravity_profile(login_url: str, gateway: str, model: str) -> None:
 
 
 def save_antigravity_subscription_profile(gateway: str) -> None:
-    companion: Final = Path(sys.executable).with_name("lite")
-    lite: Final = shlex.quote(str(companion) if companion.is_file() else shutil.which("lite") or "lite")
-    ca: Final = os.environ.get("AGY_CA_CERT")
-    trust: Final = f"export AGY_CA_CERT={shlex.quote(str(Path(ca).absolute()))}\n" if ca else ""
+    lite: Final = _quoted_lite_command()
+    trust: Final = _export_ca("AGY_CA_CERT", os.environ.get("AGY_CA_CERT"))
     _save_profile(
         "unset AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS "
         "AGY_LLM_GATEWAY_WIRE_PROTOCOL AGY_LLM_GATEWAY_CA_CERT\n"

@@ -11,7 +11,7 @@ import { formatBudgetResetTime } from "@/utils/budgetUtils";
 import { localTimestampParts } from "@/i18n/formats";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { mapEmptyStringToNull } from "@/utils/keyUpdateUtils";
-import { canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
+import { canEditKeySettings, canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
 import { ArrowLeft, SearchX } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -522,6 +522,7 @@ export default function KeyInfoView({
     t("keyDetail.keyInfoView.timestamp", localTimestampParts(timestamp, locale.language));
 
   const canModifyKey = canModifyVirtualKey(currentKeyData, teamsData, userID, userRole);
+  const canEditSettings = canEditKeySettings(currentKeyData, teamsData, userID, userRole);
 
   const isKeyAdmin =
     isProxyAdminRole(userRole || "") ||
@@ -849,7 +850,7 @@ export default function KeyInfoView({
               <Card className="block p-6">
                 <div className="flex justify-between items-center mb-4">
                   <h3 className="text-lg font-medium">{t("keyDetail.keyInfoView.settings.title")}</h3>
-                  {!isEditing && canModifyKey && (
+                  {!isEditing && canEditSettings && (
                     <Button variant="outline" onClick={() => setIsEditing(true)}>
                       {t("keyDetail.keyInfoView.settings.edit")}
                     </Button>
