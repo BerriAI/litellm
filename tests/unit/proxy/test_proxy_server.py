@@ -177,7 +177,10 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             assert state == {"tracing_receiver": None, "database": None}
             request: Final = asyncio.create_task(client.post(
                 "/admin/mcp",
-                headers={"Authorization": "Bearer admin", "Accept": "application/json, text/event-stream"},
+                headers={
+                    "Authorization": f"Bearer {os.environ['LITELLM_MASTER_KEY']}",
+                    "Accept": "application/json, text/event-stream",
+                },
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_teams"}},
             ))
             await asyncio.wait_for(started.wait(), timeout=5)
@@ -4818,3 +4821,21 @@ def _rust_db_settings_drift_message(name: str, live: frozenset[str], pinned: fro
 def test_rust_gateway_copy_of_db_settings_keys_matches_python(name: str, live: frozenset[str], table: str) -> None:
     pinned: Final = frozenset(json.loads(_RUST_DB_SETTINGS_FIXTURE.read_text())["tables"][table])
     assert live == pinned, _rust_db_settings_drift_message(name, live, pinned)
+
+
+def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    key: Final = "agentcore_caller_token_runtime_arns"
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {key: [arn]}})
+    assert config.agentcore_caller_token_runtime_arns == {arn}
+    with pytest.raises(HTTPException, match="YAML"):
+        config.reject_config_owned_writes(section_name="general_settings", changed_keys={key: []})
+    config.settings.apply_db_row("general_settings", {key: [arn + "other"]})
+    assert config.agentcore_caller_token_runtime_arns == {arn}
+    config._load_yaml_settings_stores({})
+    assert not config.agentcore_caller_token_runtime_arns

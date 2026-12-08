@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
 import pytest
@@ -27,7 +27,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
-from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
+from litellm.constants import BATCH_ENQUEUED_TOKEN_TTL_SECONDS, REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 from litellm.integrations.custom_logger_v2.call import CallContext, CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -45,6 +45,12 @@ from litellm.proxy.common_request_processing import (
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks import parallel_request_limiter_v3
+from litellm.proxy.hooks.batch_enqueued_tokens import (
+    BatchEnqueuedTokenOverLimit,
+    BatchEnqueuedTokenReservation,
+    BatchEnqueuedTokenScope,
+    BatchEnqueuedTokenStore,
+)
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     PROXY_MaxParallelRequestsHandler_v3,
@@ -1527,8 +1533,6 @@ _RECORD: Final = TypeAdapter(dict[str, object])
 
 
 def _enqueued_probe(batch_ids: Sequence[str]) -> Callable[[Side], Awaitable[object]]:
-    from litellm.proxy.hooks.batch_enqueued_tokens import BatchEnqueuedTokenScope
-
     scopes: Final = (
         BatchEnqueuedTokenScope(key="api_key", value=_KEY, limit=1),
         BatchEnqueuedTokenScope(key="team", value=_TEAM_ENQUEUED, limit=1),
@@ -1544,7 +1548,9 @@ def _enqueued_probe(batch_ids: Sequence[str]) -> Callable[[Side], Awaitable[obje
         for batch_id in batch_ids:
             raw = remote.get(f"batch_enqueued_token_reservation:{batch_id}")
             record = {} if not raw else _RECORD.validate_json(str(raw))
-            parsed = {name: value for name, value in record.items() if name != "reserved_at_monotonic"}
+            parsed = {
+                name: value for name, value in record.items() if name not in ("reserved_at_monotonic", "reservation_id")
+            }
             records.append((parsed, _ttl_bucket(remote.pttl(f"batch_enqueued_token_reservation:{batch_id}"))))
         keys = sorted(str(key) for key in remote.scan_iter("batch_enqueued_tokens:*"))
         return counters, records, [(key, remote.get(key), _ttl_bucket(remote.pttl(key))) for key in keys]
@@ -1602,6 +1608,128 @@ async def test_batch_enqueued_tokens_are_reserved_saved_and_refunded_like_python
     assert observed[0] is None
     assert (observed[2] is not None) == (end != "proxy_failure")
     assert observed[2] is None or "enqueued token limit" in str(observed[2])
+
+
+def _enqueued_store(side: Side, clock: Clock, engine: Literal["python", "rust"]) -> BatchEnqueuedTokenStore:
+    if engine == "rust":
+        return side.limiter.batch_enqueued_token_store
+    return BatchEnqueuedTokenStore(
+        internal_usage_cache=side.limiter.internal_usage_cache, clock=lambda: clock.now().timestamp()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_each_pool_and_team_allocation_reservation_expires_on_its_own_however_busy_the_scope_stays(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 1)
+    later: Final = await store.reserve(500, (scope,))
+    assert isinstance(later, BatchEnqueuedTokenReservation)
+    await store.refund(later)
+    assert await store.reserve(1224, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+
+    clock.advance(2)
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_refunding_a_pool_reservation_twice_leaves_another_live_reservation_counted(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    refunded: Final = await store.reserve(500, (scope,))
+    assert isinstance(refunded, BatchEnqueuedTokenReservation)
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+    await store.refund(refunded)
+    await store.refund(refunded)
+
+    assert await store.reserve(1000, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_refunding_a_pool_reservation_after_it_expired_frees_nothing_a_live_one_holds(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    expired: Final = await store.reserve(1224, (scope,))
+    assert isinstance(expired, BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 1)
+    assert isinstance(await store.reserve(300, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(2)
+    assert await store.reserve(1701, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=300)
+    assert isinstance(await store.reserve(1500, (scope,)), BatchEnqueuedTokenReservation)
+    await store.refund(expired)
+
+    assert await store.reserve(201, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1800)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_a_pool_keeps_counting_its_open_reservations_when_redis_evicts_its_running_total(
+    engine: Literal["python", "rust"],
+) -> None:
+    if shutil.which("redis-server") is None:
+        _GOLDEN.skip_case()
+        pytest.skip("redis-server is not installed")
+    with _redis_server() as port:
+        clock: Final = _clock(port)
+        side: Final = _side(clock, port=port)
+        store: Final = _enqueued_store(side, clock, engine)
+        scope: Final = BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000)
+        remote: Final = side.remote
+        assert remote is not None
+
+        assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+        totals: Final = list(remote.scan_iter("batch_enqueued_reserved_tokens:*"))
+        assert len(totals) == 1
+        remote.delete(*totals)
+
+        assert await store.reserve(1000, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+        assert isinstance(await store.reserve(776, (scope,)), BatchEnqueuedTokenReservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("api_key", "team"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_key_and_team_reservations_keep_the_one_counter_older_pods_charge_and_refund(
+    engine: Literal["python", "rust"], key: Literal["api_key", "team"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    side: Final = _side(clock, port=backend)
+    store: Final = _enqueued_store(side, clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="shared", limit=2000)
+
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS + 1)
+    assert isinstance(await store.reserve(500, (scope,)), BatchEnqueuedTokenReservation)
+    assert await store.reserve(500, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1724)
+
+    remote: Final = side.remote
+    if remote is None:
+        return
+    counter: Final = f"batch_enqueued_tokens:{key}:shared"
+    assert remote.get(counter) == "1724"
+    assert not list(remote.scan_iter("batch_enqueued_reservations:*"))
+    remote.expire(counter, 60)
+    assert isinstance(await store.reserve(1, (scope,)), BatchEnqueuedTokenReservation)
+    assert remote.ttl(counter) > BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 60
 
 
 _PASS_THROUGH: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "decide on this case please"}]}

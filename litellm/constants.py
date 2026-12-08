@@ -1,5 +1,6 @@
 import os
 import sys
+from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
@@ -388,6 +389,17 @@ MAX_TOKEN_TRIMMING_ATTEMPTS: Final = get_env_int(
 )  # Maximum number of attempts to trim the message
 
 RUNWAYML_DEFAULT_API_VERSION: Final = str(os.getenv("RUNWAYML_DEFAULT_API_VERSION", "2024-11-06"))
+RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
+RUNWAYML_IMAGE_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
+    {
+        "1024x1024": "1024:1024",
+        "1792x1024": "1792:1024",
+        "1024x1792": "1024:1792",
+        "1920x1080": "1920:1080",
+        "1080x1920": "1080:1920",
+    }
+)
+RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM: Final = "runwayml_rendered_ratio"
 RUNWAYML_POLLING_TIMEOUT = get_env_int("RUNWAYML_POLLING_TIMEOUT", 600)  # 10 minutes default for image generation
 
 ########## Networking constants ##############################################################
@@ -446,6 +458,7 @@ WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
 
 DEEPGRAM_DEFAULT_API_BASE: Final = "https://api.deepgram.com/v1"
 NADIR_DEFAULT_API_BASE: Final = "https://api.getnadir.com/v1"
+ZOOM_AI_DEFAULT_API_BASE: Final = "https://api.zoom.us/v2/aiservices"
 DEEPGRAM_LISTEN_DEFAULT_MODEL: Final = "nova-3"
 DEEPGRAM_SPEAK_DEFAULT_MODEL: Final = "aura-asteria-en"
 
@@ -461,6 +474,7 @@ MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS: Final = 5.0
 REALTIME_SESSION_SUCCESS_LOGGED_KEY: Final = "realtime_session_success_logged"
 REALTIME_METERED_USAGE_KEY: Final = "realtime_metered_usage"
 REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY: Final = "realtime_transcription_addon_models"
+TRANSCRIPTION_ADDON_PRICING_MODELS_KEY: Final = "transcription_addon_pricing_models"
 FAILED_PROMPT_TOKEN_ESTIMATE_KEY: Final = "failed_prompt_token_estimate"
 OPENAI_LIVE_SESSION_START_TIMEOUT_SECONDS: Final = 30
 OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS: Final = 5
@@ -734,8 +748,10 @@ VLLM_FINISH_CHOICE_FIELDS: Final = ("stop_reason",)
 STREAM_FINISH_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, "provider_specific_fields")
 STREAM_CHUNK_CHOICE_FIELDS: Final = ("token_ids",)
 PROVIDER_FINISH_REASONS_HIDDEN_PARAM: Final = "provider_finish_reasons"
+LITELLM_MODEL_PREFIX_HIDDEN_PARAM: Final = "litellm_model_prefix"
 VLLM_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, *STREAM_CHUNK_CHOICE_FIELDS)
 VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
+STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 ### SPEND TRACKING ###
@@ -1183,6 +1199,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "https://api.reka.ai/v1",
     "https://inference.runanywhere.ai/v1",
     "https://api-ap-southeast-1.modelarts-maas.com/openai/v1",
+    "https://api.lyceum.technology/openai/v1",
     "https://gigachat.devices.sberbank.ru/api/v1",
     "https://api.openinfer.ai/v1",
     "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
@@ -1275,6 +1292,7 @@ openai_compatible_providers: Final[list[str]] = [
     "streamlake",
     "wally",
     "huawei_maas",
+    "lyceum",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
@@ -1783,6 +1801,7 @@ ROUTE_CALL_TYPE_METADATA_KEY: Final = "route_call_type"
 RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
+UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
@@ -2134,6 +2153,7 @@ LENGTH_OF_LITELLM_GENERATED_KEY: Final = get_env_int("LENGTH_OF_LITELLM_GENERATE
 MINIMUM_CUSTOM_KEY_LENGTH: Final = get_env_int("MINIMUM_CUSTOM_KEY_LENGTH", 16)
 SECRET_MANAGER_REFRESH_INTERVAL: Final = get_env_int("SECRET_MANAGER_REFRESH_INTERVAL", 86400)
 OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS: Final = frozenset({"openai", "azure"})
+GEMINI_FILE_INSPECTION_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
@@ -2505,8 +2525,18 @@ PTU_LAPSED_ALERT_LIMIT: Final[int] = 10
 SPEND_CAPTURE_RATE_CHECK_JOB_ID: Final[str] = "spend_capture_rate_check_job"
 SPEND_CAPTURE_RATE_CHECK_LOCK_TTL_SECONDS: Final[int] = 900
 SPEND_CAPTURE_RATE_MAX_RANGE_DAYS: Final[int] = 180
+SPEND_CAPTURE_RATE_MAX_SETTLE_DAYS: Final[int] = 30
 SPEND_CAPTURE_RATE_DOCS_URL: Final[str] = "https://docs.litellm.ai/docs/proxy/spend_capture_rate"
-OPENAI_ORGANIZATION_COSTS_URL: Final[str] = "https://api.openai.com/v1/organization/costs"
+OPENAI_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.openai.com/v1"
+AZURE_COST_MANAGEMENT_DEFAULT_ENDPOINT: Final[str] = "https://management.azure.com"
+AZURE_COST_MANAGEMENT_API_VERSION: Final[str] = "2025-03-01"
+AZURE_COST_MANAGEMENT_MAX_DAILY_QUERY_DAYS: Final[int] = 31
+GCP_BILLING_BIGQUERY_DEFAULT_ENDPOINT: Final[str] = "https://bigquery.googleapis.com"
+GCP_BILLING_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Vertex AI",)
+GCP_BILLING_QUERY_TIMEOUT_MS: Final[int] = 25_000
+AWS_COST_EXPLORER_DEFAULT_ENDPOINT: Final[str] = "https://ce.us-east-1.amazonaws.com"
+AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
+BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
 PROVIDER_BILLING_TIMEOUT_SECONDS: Final[float] = 30.0
@@ -2523,9 +2553,13 @@ PTU_PRUNE_SKEW_GRACE_SECONDS: Final[int] = 300
 BATCH_ENQUEUED_TOKEN_TTL_SECONDS: Final[int] = 8 * 24 * 60 * 60
 
 # Key/team metadata field that opts batches into enqueued-token limiting, and its
-# per-model project counterpart. Only proxy admins may write them. A key or team limit
-# replaces the standard batch rate-limit checks. A project limit on the model the batch
-# routes to replaces the per-minute checks, and daily caps still apply.
+# per-model counterpart accepted in team and project metadata. Only proxy admins may
+# write them. A key or team limit replaces the standard batch rate-limit checks, and a
+# team per-model limit only caps the team's batches. A project per-model limit on
+# every model the batch runs replaces the per-minute checks, and daily caps still apply.
+# The same batch_enqueued_token_limit name in a model_list entry's model_info sets the
+# model group's pool, shared by every caller. It replaces no check, and the team and
+# project per-model limits on that group may not add up past it.
 BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY: Final = "batch_enqueued_token_limit"
 MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY: Final = "model_batch_enqueued_token_limit"
 MAX_BATCH_FILE_RECORDS_KEY: Final = "max_batch_file_records"

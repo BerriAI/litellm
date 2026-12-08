@@ -1,6 +1,8 @@
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ThemeProvider, useTheme } from "next-themes";
+import { useQueryState } from "nuqs";
+import { NuqsAdapter } from "nuqs/adapters/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../tests/test-utils";
 import { EmbeddedLens } from "./EmbeddedLens";
@@ -38,12 +40,107 @@ afterEach(() => {
 const render = (key = accessToken, headerName = "Authorization") =>
   renderWithProviders(<EmbeddedLens accessToken={key} headerName={headerName} />);
 
+const renderWithBrowserUrl = (children?: React.ReactNode) =>
+  renderWithProviders(
+    <NuqsAdapter>
+      {children}
+      <EmbeddedLens accessToken={accessToken} headerName="Authorization" />
+    </NuqsAdapter>,
+  );
+
 it("marks the connected frame for bearer auth without adding to the dashboard query", async () => {
   ready();
   render();
   const iframe = await screen.findByTitle("Lens");
   expect(iframe).toHaveAttribute("src", `${window.location.origin}/lens/ui/?tab=traces`);
   expect(iframe).toHaveAttribute("data-lens-auth", "bearer-v1");
+});
+
+it.each([
+  ["opportunities", "skill_date=2024-04-03"],
+  ["insights", "start=2024-04-03&end=2024-04-09"],
+])("restores the selected %s scope and date when reopening the gateway", async (tab, dates) => {
+  function DashboardTab() {
+    const [selectedTab] = useQueryState("tab");
+    return <output>{selectedTab}</output>;
+  }
+  window.history.replaceState(null, "", "/ui/lens/?tab=traces&span=old&host_setting=kept#workspace");
+  ready();
+  const first = renderWithBrowserUrl(<DashboardTab />);
+  const frame = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(screen.getByRole("status")).toHaveTextContent("traces");
+  const child = frame.contentWindow!;
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: child,
+        origin: window.location.origin,
+        data: {
+          channel: "litellm-lens:v1",
+          type: "location",
+          search: `tab=${tab}&company_scope=team%3ADesign&${dates}&trace=example-run&frame_only=private`,
+        },
+      }),
+    );
+  });
+  const expectedLocation = {
+    tab,
+    host_setting: "kept",
+    company_scope: "team:Design",
+    ...Object.fromEntries(new URLSearchParams(dates)),
+    trace: "example-run",
+  };
+  expect(screen.getByRole("status")).toHaveTextContent(tab);
+  await waitFor(() =>
+    expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual(expectedLocation),
+  );
+  expect(window.location.hash).toBe("#workspace");
+  first.unmount();
+  ready();
+  renderWithBrowserUrl();
+  const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(new URL(reopened.src).search).toBe(window.location.search);
+});
+
+it("reopens a silent bearer frame and clears its recovery message after the new frame responds", async () => {
+  vi.useFakeTimers();
+  try {
+    ready();
+    renderWithBrowserUrl();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const original = screen.getByTitle<HTMLIFrameElement>("Lens");
+    act(() =>
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: { channel: "litellm-lens:v1", type: "location", search: "tab=work&company_scope=team%3ADesign" },
+          source: original.contentWindow,
+          origin: window.location.origin,
+        }),
+      ),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    ready();
+    fireEvent.click(screen.getByRole("button", { name: "Reload Lens" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const replacement = screen.getByTitle<HTMLIFrameElement>("Lens");
+    expect(replacement).not.toBe(original);
+    const restored = new URL(replacement.src);
+    expect(restored.origin + restored.pathname).toBe(`${window.location.origin}/lens/ui/`);
+    expect(Object.fromEntries(restored.searchParams)).toEqual({ tab: "work", company_scope: "team:Design" });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: { channel: "litellm-lens:v1", type: "auth-ready" },
+          source: replacement.contentWindow,
+          origin: window.location.origin,
+        }),
+      );
+    });
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(screen.queryByRole("button", { name: "Reload Lens" })).not.toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("checks the public capability before service status using the supplied dashboard bearer", async () => {
@@ -99,7 +196,12 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       tabs: [
         { value: "traces", label: "Traces" },
         { value: "findings", label: "Findings", group: "Monitor", badge: "9+", badgeLabel: "12 unread findings" },
-        { value: "alerts", label: "Alerts", group: "Monitor" },
+        {
+          value: "alerts",
+          label: "Alerts",
+          group: "Monitor",
+          disabledReason: "Set up your models to start using Lens",
+        },
         { value: "datasets", label: "Datasets", group: "Improve" },
       ],
       currentAgent: "support_agent",
@@ -136,6 +238,14 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
     expect(sidebar.getByRole("button", { name: "Findings" })).toHaveAccessibleDescription("12 unread findings");
     expect(within(sidebar.getByRole("button", { name: "Findings" })).getByText("9+")).toBeVisible();
     expect(within(sidebar.getByRole("button", { name: "Alerts" })).queryByText("9+")).not.toBeInTheDocument();
+    const locked = sidebar.getByRole("button", { name: "Alerts" });
+    expect(locked).toHaveAttribute("aria-disabled", "true");
+    expect(locked).toHaveAccessibleDescription("Set up your models to start using Lens");
+    await user.click(locked);
+    expect(postMessage).not.toHaveBeenCalledWith(
+      expect.objectContaining({ command: { type: "tab", value: "alerts" } }),
+      window.location.origin,
+    );
     expect(sidebar.getByRole("link", { name: "Lens documentation" })).toBeVisible();
     await user.click(sidebar.getByRole("button", { name: "Findings" }));
     expect(postMessage).toHaveBeenLastCalledWith(
@@ -234,13 +344,44 @@ it("shows a connection problem rather than installation or upgrade for a configu
   expect(screen.queryByRole("link", { name: "Open Lens" })).not.toBeInTheDocument();
 });
 
-it.each([401, 403, 404, 503])("does not mistake a failed connection check (%s) for missing setup", async (status) => {
+it.each([
+  [401, "Your session has expired"],
+  [403, "Lens access is restricted"],
+  [404, "Could not connect to Lens"],
+  [503, "Could not connect to Lens"],
+] as const)("explains a failed connection check (%s)", async (status, title) => {
   network
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(Response.json({ detail: "Unavailable" }, { status }));
   render();
-  expect(await screen.findByRole("heading", { name: "Could not connect to Lens" })).toBeVisible();
+  expect(await screen.findByRole("heading", { name: title })).toBeVisible();
   expect(screen.queryByRole("link", { name: "Set up Lens" })).not.toBeInTheDocument();
+});
+
+it("recovers from an interrupted connection check without a manual reload", async () => {
+  network.mockResolvedValueOnce(ui()).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  ready();
+  render();
+  expect(await screen.findByRole("heading", { name: "Could not connect to Lens" })).toBeVisible();
+  expect(await screen.findByTitle("Lens", {}, { timeout: 4000 })).toBeVisible();
+});
+
+it("reconnects after a longer service restart and stops probing once the frame opens", async () => {
+  vi.useFakeTimers();
+  try {
+    for (let i = 0; i < 4; i++) network.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    ready();
+    render();
+    await act(() => vi.advanceTimersByTimeAsync(12_000));
+    expect(screen.getByText(/check again automatically/)).toBeVisible();
+    expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(120_000));
+    expect(network).toHaveBeenCalledTimes(6);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(["UI probe", "service check"])("can retry a failed %s without reloading the dashboard", async (step) => {
@@ -275,12 +416,16 @@ it("sends the access key only to the ready iframe and leaves browser credentials
   send(window, window.location.origin);
   send(child, "https://other.example.test");
   send(child, window.location.origin, "other-channel");
-  expect(postMessage).not.toHaveBeenCalled();
+  const credentialMessages = () =>
+    postMessage.mock.calls.filter(([message]) => JSON.stringify(message).includes(bridgeKey));
+  expect(credentialMessages()).toEqual([]);
   send(child, window.location.origin);
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith(
-    { channel: "litellm-lens:v1", command: { type: "auth", accessToken: bridgeKey, headerName: "X-Gateway-Key" } },
-    window.location.origin,
-  );
+  expect(credentialMessages()).toEqual([
+    [
+      { channel: "litellm-lens:v1", command: { type: "auth", accessToken: bridgeKey, headerName: "X-Gateway-Key" } },
+      window.location.origin,
+    ],
+  ]);
   const frameUrl = new URL(iframe.src);
   expect(frameUrl.search).toBe(window.location.search);
   expect(frameUrl.searchParams.getAll("gateway-auth")).toEqual(["cookie", "other"]);

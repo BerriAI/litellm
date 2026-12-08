@@ -21,6 +21,7 @@ from litellm.anthropic_beta_gated_fields import active_beta_values, log_beta_gat
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import (
     BEDROCK_MIN_THINKING_BUDGET_TOKENS,
+    DEFAULT_MAX_RECURSE_DEPTH,
     DROP_UNSUPPORTED_PARAMS_HINT,
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
@@ -94,6 +95,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_supports_tool_search,
     deployment_model_info,
     requests_output_config_format,
+    resolve_bedrock_service_tier,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
@@ -154,6 +156,7 @@ from ..common_utils import (
     bedrock_capability_model,
     bedrock_converse_supports_parallel_tool_use_config,
     bedrock_model_accepts_cache_points,
+    bedrock_model_accepts_tool_cache_points,
     bedrock_model_known_to_accept_cache_points,
     bedrock_reasoning_effort_disabled,
     bedrock_rejects_stop_sequences,
@@ -166,10 +169,20 @@ from ..common_utils import (
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
+UNRESOLVED_ARN_BASE_MODEL_EXAMPLE: Final = "us.anthropic.claude-fable-5-2"
+UNRESOLVED_ARN_BASE_MODEL_TARGET: Final = (
+    "the model the profile points at, either as its Bedrock model ID "
+    f"(for example `{UNRESOLVED_ARN_BASE_MODEL_EXAMPLE}`) or as the ARN of the system inference profile or "
+    "foundation model the profile was created from"
+)
+UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE: Final = (
+    "On a direct SDK call, pass that value as the `base_model` argument instead."
+)
 ADAPTIVE_THINKING_ON_UNRESOLVED_ARN_WARNING: Final = (
     "Sending adaptive `thinking` as a fixed thinking budget for model=%s: an application inference profile ARN "
-    "does not name its model, so LiteLLM cannot tell whether it supports adaptive thinking. Set `base_model` on "
-    "the deployment (for example `us.anthropic.claude-opus-4-8`) to send adaptive thinking as requested."
+    "does not name its model, so LiteLLM cannot tell whether it supports adaptive thinking. Set "
+    f"`model_info.base_model` on the deployment to {UNRESOLVED_ARN_BASE_MODEL_TARGET}. "
+    f"{UNRESOLVED_ARN_SDK_BASE_MODEL_ADVICE} LiteLLM then sends adaptive thinking as requested."
 )
 
 # Computer use tool prefixes supported by Bedrock
@@ -194,6 +207,13 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
+_SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
+_SCHEMA_LIST_KEYS: Final = frozenset({"enum", "examples"})
+_SCHEMA_VALUE_KEYS: Final = frozenset({"const", "default"})
+_SCHEMA_NAME_MAP_KEYS: Final = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+_JSON_LIST: Final = TypeAdapter(list[object])
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -239,8 +259,6 @@ def _tools_the_model_accepts(
 
 _OUTPUT_CONFIG_BLOCK: Final = TypeAdapter(OutputConfigBlock)
 _DEEPSEEK_THINKING_REASON: Final = "DeepSeek on Bedrock reasons natively and takes no thinking field."
-BEDROCK_SERVICE_TIERS: Final = ("default", "flex", "priority", "reserved")
-_BEDROCK_SERVICE_TIER_ALIASES: Final = types.MappingProxyType({"standard": "default", "standard_only": "default"})
 _DEEPSEEK_R1_EFFORT_REASON: Final = "DeepSeek R1 on Bedrock always reasons and rejects reasoning_effort."
 _OUTPUT_CONFIG_NORMALIZED: Final = "_output_config_normalized"
 
@@ -296,6 +314,63 @@ def _bad_request(message: str) -> litellm.exceptions.BadRequestError:
     return litellm.exceptions.BadRequestError(message=message, model="bedrock", llm_provider="bedrock")
 
 
+def _params_without_exceptions(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = _JSON_OBJECT.validate_python(
+        filter_exceptions_from_params({k: v for k, v in optional_params.items() if k not in _SCHEMA_PARAMS})
+    )
+    schema_params: Final = _JSON_OBJECT.validate_python(
+        _without_null_schema_keywords(
+            filter_exceptions_from_params(
+                {k: v for k, v in optional_params.items() if k in _SCHEMA_PARAMS}, keep_none=True
+            ),
+            DEFAULT_MAX_RECURSE_DEPTH,
+        )
+    )
+    return {**params, **schema_params}
+
+
+def _without_null_schema_keywords(value: object, depth: int) -> object:
+    if depth <= 0:
+        return value
+    if isinstance(value, Mapping):
+        return dict(_schema_entries(_JSON_OBJECT.validate_python(value), depth - 1))
+    if isinstance(value, list):
+        return [
+            _without_null_schema_keywords(item, depth - 1)
+            for item in _JSON_LIST.validate_python(value)
+            if item is not None
+        ]
+    return value
+
+
+def _schema_entries(schema: Mapping[str, object], depth: int) -> Iterator[tuple[str, object]]:
+    admits_null: Final = _admits_null(schema)
+    for key, value in schema.items():
+        if value is not None:
+            yield key, _schema_entry(key, value, admits_null, depth)
+        elif key in _SCHEMA_VALUE_KEYS and admits_null:
+            yield key, None
+
+
+def _schema_entry(key: str, value: object, admits_null: bool, depth: int) -> object:
+    if key in _SCHEMA_VALUE_KEYS:
+        return value
+    if key in _SCHEMA_LIST_KEYS and isinstance(value, list):
+        return [item for item in _JSON_LIST.validate_python(value) if item is not None or admits_null]
+    if key in _SCHEMA_NAME_MAP_KEYS and isinstance(value, Mapping):
+        return {
+            name: _without_null_schema_keywords(sub, depth)
+            for name, sub in _JSON_OBJECT.validate_python(value).items()
+            if sub is not None
+        }
+    return _without_null_schema_keywords(value, depth)
+
+
+def _admits_null(schema: Mapping[str, object]) -> bool:
+    declared: Final = schema.get("type")
+    return declared is None or declared == "null" or (isinstance(declared, list) and "null" in declared)
+
+
 def _tools_field(value: object) -> list[Mapping[str, object]]:
     if value is None:
         return []
@@ -303,11 +378,6 @@ def _tools_field(value: object) -> list[Mapping[str, object]]:
         return list(_TOOLS_AS_SENT.validate_python(value))
     except ValidationError:
         raise _bad_request(f"tools must be a list of JSON objects, got {type(value).__name__}") from None
-
-
-def bedrock_service_tier_name(requested_tier: str) -> str:
-    tier: Final = requested_tier.lower()
-    return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
 def _has_native_text_format(output_config: object) -> bool:
@@ -898,7 +968,7 @@ class AmazonConverseConfig(BaseConfig):
         }
 
     def _handle_reasoning_effort_parameter(
-        self, model: str, reasoning_effort: str, optional_params: dict[str, object]
+        self, model: str, reasoning_effort: str, optional_params: dict[str, object], drop_params: bool = False
     ) -> None:
         """
         Handle the reasoning_effort parameter based on the model type.
@@ -924,15 +994,17 @@ class AmazonConverseConfig(BaseConfig):
                 model=model,
                 custom_llm_provider="bedrock",
                 llm_provider="bedrock_converse",
+                drop_params=drop_params,
             )
-            if mapped_thinking is None or mapped_thinking.get("type") == "disabled":
+            if mapped_thinking is None or mapped_thinking.get("type") in ("disabled", "between_tools"):
                 optional_params.pop("thinking", None)
                 optional_params.pop("output_config", None)
             if mapped_thinking is not None:
                 optional_params["thinking"] = mapped_thinking
-                if mapped_thinking.get("type") != "disabled" and AnthropicConfig.is_adaptive_thinking_model(
-                    model, "bedrock"
-                ):
+                if mapped_thinking.get("type") not in (
+                    "disabled",
+                    "between_tools",
+                ) and AnthropicConfig.is_adaptive_thinking_model(model, "bedrock"):
                     mapped_effort = REASONING_EFFORT_TO_OUTPUT_CONFIG_EFFORT.get(reasoning_effort)
                     if mapped_effort is None:
                         AnthropicConfig.raise_invalid_reasoning_effort(
@@ -1588,7 +1660,7 @@ class AmazonConverseConfig(BaseConfig):
                 verbose_logger.warning(DROP_DISABLED_REASONING_EFFORT_WARNING, "reasoning_effort", value, model)
             elif param == "reasoning_effort" and isinstance(value, str):
                 self._handle_reasoning_effort_parameter(
-                    model=model, reasoning_effort=value, optional_params=optional_params
+                    model=model, reasoning_effort=value, optional_params=optional_params, drop_params=drop_params
                 )
             elif param == "output_config" and isinstance(value, dict):
                 mapped_output_config = dict(value)
@@ -1599,12 +1671,15 @@ class AmazonConverseConfig(BaseConfig):
             if param == "requestMetadata":
                 self._map_request_metadata_param(value, optional_params, drop_params)
             if param == "service_tier":
-                self._map_service_tier_param(
+                match resolve_bedrock_service_tier(
                     REQUEST_PARAMS.validate_python(request_params)["service_tier"],
-                    optional_params,
                     model,
                     drop_params,
-                )
+                ):
+                    case str(tier):
+                        optional_params["serviceTier"] = {"type": tier}  # rebind-ok: out-param store like siblings
+                    case None:
+                        pass
 
             if param == "web_search_options" and isinstance(value, dict):
                 # Note: we use `isinstance(value, dict)` instead of `value and isinstance(value, dict)`
@@ -1657,27 +1732,6 @@ class AmazonConverseConfig(BaseConfig):
         # before the final _filter_context_management_for_bedrock_converse step.
         if mapped is not None:
             optional_params["context_management"] = mapped
-
-    def _map_service_tier_param(
-        self, value: object, optional_params: dict[str, object], model: str, drop_params: bool
-    ) -> None:
-        tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
-        if value is None or tier == "auto":
-            return
-        if tier in BEDROCK_SERVICE_TIERS:
-            optional_params["serviceTier"] = {"type": tier}
-            return
-        if not (litellm.drop_params or drop_params):
-            raise litellm.utils.UnsupportedParamsError(
-                message=(
-                    f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
-                    f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}"
-                ),
-                status_code=400,
-            )
-        verbose_logger.warning(
-            "Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model
-        )
 
     def _translate_response_format_param(
         self,
@@ -2284,7 +2338,7 @@ class AmazonConverseConfig(BaseConfig):
         anthropic_output_config_already_normalized = optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, False) is True
         # Filter out exception objects before deepcopy to prevent deepcopy failures
         # Exceptions should not be stored in optional_params (this is a defensive fix)
-        cleaned_params: Final = _JSON_VALUE.validate_python(filter_exceptions_from_params(optional_params))
+        cleaned_params: Final = _JSON_VALUE.validate_python(_params_without_exceptions(optional_params))
         inference_params = safe_deep_copy(cleaned_params)
         supported_converse_params: Final = list(AmazonConverseConfig.__annotations__.keys()) + ["top_k"]
         supported_tool_call_params: Final = ["tools", "tool_choice"]
@@ -2630,7 +2684,7 @@ class AmazonConverseConfig(BaseConfig):
                     "has no thinking_blocks. The model won't use extended thinking for this turn."
                 )
 
-        AnthropicModelInfo.maybe_drop_disabled_thinking(
+        AnthropicModelInfo.map_disabled_thinking(
             model=model,
             optional_params=optional_params,
             custom_llm_provider="bedrock",
@@ -2672,7 +2726,7 @@ class AmazonConverseConfig(BaseConfig):
         if (
             cache_injection_points
             and len(bedrock_tools) > 0
-            and bedrock_model_accepts_cache_points(model, deployment_model, model_info)
+            and bedrock_model_accepts_tool_cache_points(model, deployment_model, model_info)
         ):
             for point in cache_injection_points:
                 if point.get("location") == "tool_config":

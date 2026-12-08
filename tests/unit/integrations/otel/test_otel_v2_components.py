@@ -57,6 +57,7 @@ from opentelemetry.trace.propagation.tracecontext import (  # noqa: E402
 import litellm  # noqa: E402
 from tests.unit.integrations.conftest import TlsSink  # noqa: E402
 from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
+from litellm.integrations.otel.plumbing import metric_reader  # noqa: E402  # optional SDK checked above
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.otlp_json import OTLPJsonSpanExporter  # noqa: E402  # optional SDK checked above
 from litellm.integrations.otel.model.config import OpenTelemetryV2Config  # noqa: E402
@@ -1065,6 +1066,54 @@ def test_otlp_metric_exporter_uses_cumulative_histogram_temporality():
     assert temporality[Histogram] is AggregationTemporality.CUMULATIVE
 
 
+def test_unset_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("OTEL_METRIC_EXPORT_INTERVAL", raising=False)
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_empty_metric_export_interval_keeps_5s_without_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "")
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+def test_metric_export_interval_honours_otel_metric_export_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "60000")
+    assert metric_reader.resolve_metric_export_interval_millis() == 60000
+
+
+@pytest.mark.parametrize("raw", ["abc", "0", "-5", "nan", "inf", "-inf", "30", "999"])
+def test_bad_or_sub_second_metric_export_interval_keeps_5s_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", raw)
+    with caplog.at_level("WARNING"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 5000
+    assert [
+        r.levelname for r in caplog.records if f"OTEL_METRIC_EXPORT_INTERVAL={raw!r}" in r.getMessage()
+    ] == ["WARNING"]
+
+
+def test_metric_export_interval_of_a_second_or_more_logs_no_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("OTEL_METRIC_EXPORT_INTERVAL", "1000")
+    with caplog.at_level("INFO"):
+        interval: Final = metric_reader.resolve_metric_export_interval_millis()
+    assert interval == 1000
+    assert [r.levelname for r in caplog.records if "OTEL_METRIC_EXPORT_INTERVAL" in r.getMessage()] == ["INFO"]
+
+
 def test_otlp_logs_endpoint_normalization():
     norm = providers._otlp_logs_endpoint
     # A base endpoint gets the signal path appended (the common OTLP env shape).
@@ -1288,8 +1337,8 @@ def test_error_details_stamped_as_span_attributes_for_labels_ingest():
     attributes so backends that flatten attrs into label indexes (Elastic APM
     ``labels.*``, Datadog span tags) render them. The exception event with the
     full untruncated message stays alongside."""
-    from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
     from litellm.integrations.otel.emitter import SpanEmitter
+    from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteLLMError
 
     cfg = OpenTelemetryV2Config(exporter="in_memory")
     provider, exporter = providers.in_memory_provider(cfg)

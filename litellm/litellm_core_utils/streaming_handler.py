@@ -35,14 +35,18 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     PROVIDER_FINISH_REASONS_HIDDEN_PARAM,
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
+    STREAM_USAGE_METRICS_FIELD,
     VLLM_FINISH_CHOICE_FIELDS,
 )
+from litellm.cost.shared.guardrail_cost import object_items
 from litellm.integrations.agent_tracing import is_agent_tracing_active
-from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.core_helpers import (
+    PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
     FinishEvidence,
     as_str_mapping,
@@ -65,7 +69,6 @@ from litellm.litellm_core_utils.hidden_params import (
     set_hidden_param,
     stored_attribute,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
@@ -73,6 +76,7 @@ from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, dro
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
@@ -179,6 +183,15 @@ def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming
     served_tier: Final = complete_streaming_response.model_dump().get("service_tier")
     if isinstance(served_tier, str) and served_tier:
         setattr(response, "service_tier", served_tier)  # noqa: B010  # pydantic extra, not a declared field
+
+
+_USAGE_CHUNK_FIELDS: Final = frozenset({"usage", STREAM_USAGE_METRICS_FIELD})
+
+
+def _stamp_streamed_metrics(response: ModelResponseStream, complete_streaming_response: object) -> None:
+    metrics: Final = getattr(complete_streaming_response, STREAM_USAGE_METRICS_FIELD, None)
+    if metrics is not None:
+        setattr(response, STREAM_USAGE_METRICS_FIELD, metrics)
 
 
 def _apply_provider_fields(response: ModelResponseStream, fields: Mapping[str, object]) -> None:
@@ -513,6 +526,10 @@ class _IdentifiedChunkLike(Protocol):
     id: str
 
 
+class _ModelNamedChunkLike(Protocol):
+    model: str | None
+
+
 class _Decodable(Protocol):
     def decode(self, encoding: str, /) -> str: ...
 
@@ -630,6 +647,7 @@ class CustomStreamWrapper:
         is_mock: bool = False,
         response_cost: float | None = None,
         stored_finish_reason_indices: frozenset[int] = frozenset(),
+        recorded_model_prefix: str = "",
     ):
         self.model = model
         self.stored_finish_reason_indices: Final = stored_finish_reason_indices
@@ -696,6 +714,7 @@ class CustomStreamWrapper:
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
 
         self._response_headers = _response_headers
+        self._response_cost_pending = False
         self.response_id: str | None = None
         self._ollama_response_ids = OllamaResponseIdNormalizer()
         self.received_model_id: str | None = None
@@ -720,10 +739,13 @@ class CustomStreamWrapper:
 
         _cached_logging_provider: Final = self.logging_obj.model_call_details.get("custom_llm_provider", None)
         self._cached_logging_llm_provider: str | None = _cached_logging_provider
-        _effective_model = model or ""
-        if custom_llm_provider == "openai" and custom_llm_provider != _cached_logging_provider:
-            _effective_model = f"{_cached_logging_provider}/{_effective_model}"
-        self._cached_model_name: str = _effective_model
+        added_model_prefix: Final = (
+            f"{_cached_logging_provider}/"
+            if custom_llm_provider == "openai" and custom_llm_provider != _cached_logging_provider
+            else ""
+        )
+        self._cached_model_prefix: Final = added_model_prefix or recorded_model_prefix
+        self._cached_model_name: str = added_model_prefix + (model or "")
 
         # Snapshot assumes self._hidden_params is populated from litellm_params
         # at init and never mutated during the stream. If that ever changes,
@@ -1148,7 +1170,6 @@ class CustomStreamWrapper:
             is_finished = False
             finish_reason = None
             logprobs = None
-            usage = None
             if str_line and str_line.choices and len(str_line.choices) > 0:
                 if str_line.choices[0].delta is not None and str_line.choices[0].delta.content is not None:
                     text = str_line.choices[0].delta.content
@@ -1170,7 +1191,21 @@ class CustomStreamWrapper:
                 else:
                     logprobs = None
 
-            usage = getattr(str_line, "usage", None)
+            usage: Final[object] = getattr(str_line, "usage", None)
+            copilot_usage: Final[object] = (
+                getattr(str_line, "copilot_usage", None)
+                if "github_copilot" in (self._cached_logging_llm_provider, self.custom_llm_provider)
+                and isinstance(str_line, BaseModel)
+                else None
+            )
+            payload: Final[dict[str, object] | None] = (
+                usage.model_dump(exclude_unset=True)
+                if copilot_usage is not None and isinstance(usage, BaseModel)
+                else None
+            )
+            normalized_usage: Final = (
+                chat_usage_with_copilot_cache(payload, copilot_usage) if payload is not None else None
+            )
 
             return {
                 "text": text,
@@ -1178,7 +1213,8 @@ class CustomStreamWrapper:
                 "finish_reason": finish_reason,
                 "logprobs": logprobs,
                 "original_chunk": str_line,
-                "usage": usage,
+                "usage": normalized_usage if normalized_usage is not payload else usage,
+                "copilot_usage_normalized": normalized_usage is not payload,
                 "chunk_choice_fields": _non_null_upstream_choice_fields(str_line, STREAM_CHUNK_CHOICE_FIELDS),
             }
         except Exception as e:
@@ -1291,6 +1327,11 @@ class CustomStreamWrapper:
     ) -> ModelResponseStream:
         _model: Final = self._served_openrouter_model() or self._cached_model_name
         _logging_obj_llm_provider: Final = self._cached_logging_llm_provider
+        recorded_model_prefix: Final = (
+            {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: self._cached_model_prefix}
+            if self._cached_model_prefix and _model == self._cached_model_name
+            else {}
+        )
 
         if chunk is not None:
             chunk.pop("model", None)
@@ -1324,12 +1365,14 @@ class CustomStreamWrapper:
                 **hidden_params,
                 "custom_llm_provider": _logging_obj_llm_provider,
                 "created_at": time.time(),
+                **recorded_model_prefix,
                 **self._base_hidden_params,
             }
         else:
             model_response.hidden_params = {
                 "custom_llm_provider": _logging_obj_llm_provider,
                 "created_at": time.time(),
+                **recorded_model_prefix,
                 **self._base_hidden_params,
             }
 
@@ -2083,7 +2126,11 @@ class CustomStreamWrapper:
                 LlmProviders.AZURE.value,
                 LlmProviders.AZURE_AI.value,
             ]:
-                upstream_model: Final = getattr(chunk, "model", None) if isinstance(chunk, BaseModel) else None
+                upstream_model: Final = (
+                    chunk.model
+                    if isinstance(chunk, BaseModel) and has_attributes(chunk, _ModelNamedChunkLike, "model")
+                    else None
+                )
                 if upstream_model is not None:
                     self.model = upstream_model
             response_obj = self.handle_openai_chat_completion_chunk(chunk)
@@ -2230,6 +2277,8 @@ class CustomStreamWrapper:
                 else:
                     if not self.sent_first_chunk and isinstance(original_chunk, BaseModel):
                         self._hold_attributes_before_first_choice(original_chunk)
+                    if (upstream_metrics := stored_attribute(original_chunk, STREAM_USAGE_METRICS_FIELD)) is not None:
+                        set_extra_attribute(model_response, STREAM_USAGE_METRICS_FIELD, upstream_metrics)
                     if self.send_stream_usage is True:
                         model_response.choices = []
                         if not self.proxy_drops_choiceless_chunks:
@@ -2246,7 +2295,9 @@ class CustomStreamWrapper:
 
                 self.tool_call = True
 
-            chunk_usage: Final = getattr(chunk, "usage", None)
+            chunk_usage: Final = (
+                None if response_obj.get("copilot_usage_normalized") is True else getattr(chunk, "usage", None)
+            )
             if isinstance(chunk_usage, Usage):
                 model_response.usage = chunk_usage
                 if self.custom_llm_provider == LlmProviders.BEDROCK.value:
@@ -2714,6 +2765,43 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True and not self.send_stream_usage:
             self._set_final_chunk_usage(chunk)
 
+    def defer_response_cost_to_stream_end(self) -> None:
+        self._response_cost_pending = True
+
+    def _final_response_cost_needs_pricing(
+        self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> bool:
+        if not self._response_cost_pending:
+            return False
+        self._response_cost_pending = False
+        built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
+        if built_cost is not None:
+            self._hidden_params["response_cost"] = built_cost
+            return False
+        return (
+            not isinstance(complete_streaming_response, ModelResponse)
+            or self.logging_obj.model_call_details.get("custom_llm_provider")
+            in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS
+        )
+
+    def _record_final_response_cost(
+        self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> None:
+        if self._final_response_cost_needs_pricing(complete_streaming_response):
+            self._hidden_params["response_cost"] = self.logging_obj.response_cost_calculator(
+                result=complete_streaming_response
+            )
+
+    async def _async_record_final_response_cost(
+        self, complete_streaming_response: ModelResponse | TextCompletionResponse | ModelResponseStream
+    ) -> None:
+        if not self._final_response_cost_needs_pricing(complete_streaming_response):
+            return
+        with anyio.CancelScope(shield=True):
+            self._hidden_params["response_cost"] = await asyncify(self.logging_obj.response_cost_calculator)(
+                result=complete_streaming_response
+            )
+
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
@@ -2776,10 +2864,9 @@ class CustomStreamWrapper:
                             )
                             response_hidden_params_for_usage["usage"] = usage_to_preserve
 
-                        obj_dict = response.model_dump()
-
-                        if "usage" in obj_dict:
-                            del obj_dict["usage"]
+                        obj_dict = {
+                            key: value for key, value in response.model_dump().items() if key not in _USAGE_CHUNK_FIELDS
+                        }
 
                         response_hidden_params_for_model = cast(  # cast-ok: preserve dynamic mapping behavior
                             Mapping[str, object], getattr(response, HIDDEN_PARAMS_ATTR)
@@ -2826,7 +2913,9 @@ class CustomStreamWrapper:
                         getattr(complete_streaming_response, "usage"),
                     )
                     _stamp_served_service_tier(response, complete_streaming_response)
+                    _stamp_streamed_metrics(response, complete_streaming_response)
                     _stamp_usage_cost(response, complete_streaming_response)
+                    self._record_final_response_cost(complete_streaming_response)
                     try:
                         _cache_copy = complete_streaming_response.model_copy(deep=True)
                         _log_copy = complete_streaming_response.model_copy(deep=True)
@@ -3018,19 +3107,21 @@ class CustomStreamWrapper:
         except (StopAsyncIteration, StopIteration):
             if self._should_fail_on_clean_eof():
                 await self.aclose()
-                self._log_stream_failure_and_raise(self._stream_eof_error())
+                await self._log_stream_failure_and_raise(self._stream_eof_error())
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except httpx.TimeoutException as e:  # if httpx read timeout error occues
             traceback_exception = traceback.format_exc()
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
-            self._dispatch_stream_failure(e, traceback_exception)
-            await self.aclose()
+            try:
+                await self._dispatch_stream_failure(e, traceback_exception)
+            finally:
+                await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self.received_finish_reason is None:
                 await self.aclose()
-                self._log_stream_failure_and_raise(e)
+                await self._log_stream_failure_and_raise(e)
             verbose_logger.warning(
                 "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
                 self.custom_llm_provider,
@@ -3041,7 +3132,7 @@ class CustomStreamWrapper:
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
-            self._log_stream_failure_and_raise(e)
+            await self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         from litellm.responses.streaming_iterator import spawn_logging_task
@@ -3060,7 +3151,9 @@ class CustomStreamWrapper:
                     getattr(complete_streaming_response, "usage"),
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
+                _stamp_streamed_metrics(response, complete_streaming_response)
                 _stamp_usage_cost(response, complete_streaming_response)
+                await self._async_record_final_response_cost(complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
@@ -3103,20 +3196,22 @@ class CustomStreamWrapper:
                     complete_streaming_response,
                     cache_hit,
                 )
-            else:
+            elif self.logging_obj.claim_stream_success():
                 # prefer_async_handlers routes CustomLogger to async_success_handler
                 # when consumers use ``async for`` on sync-SDK streams. Legacy string
                 # callbacks still run via executor.submit inside dispatch_success_handlers.
-                spawn_logging_task(
-                    asyncio.get_running_loop(),
-                    self.logging_obj.dispatch_success_handlers(
-                        complete_streaming_response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
-                    ),
-                    task_name="Chat completions stream success log",
+                self.logging_obj.track_stream_success_log(
+                    spawn_logging_task(
+                        asyncio.get_running_loop(),
+                        self.logging_obj.dispatch_success_handlers(
+                            complete_streaming_response,
+                            cache_hit=cache_hit,
+                            start_time=None,
+                            end_time=None,
+                            prefer_async_handlers=True,
+                        ),
+                        task_name="Chat completions stream success log",
+                    )
                 )
 
             await self.aclose()
@@ -3136,16 +3231,21 @@ class CustomStreamWrapper:
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
 
-    def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
+    async def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         surfaced_error: Final = self._surfaced_error(e)
-        self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
+        await self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
         self._handle_stream_fallback_error(surfaced_error)
 
-    def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
-        self._record_partial_usage_for_failure()
-        self._failure_logging = asyncio.create_task(
-            self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
-        )
+    async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        try:
+            if litellm.disable_token_counter is True and self.chunks:
+                await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
+            else:
+                self._record_partial_usage_for_failure()
+        finally:
+            self._failure_logging = asyncio.create_task(
+                self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
+            )
 
     @property
     def has_dispatched_failure_logging(self) -> bool:
@@ -3179,6 +3279,27 @@ class CustomStreamWrapper:
         backfill_missing_cache_usage_fields(usage)
         return partial
 
+    def _zero_partial_response(self) -> ModelResponse | None:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import stamp_streaming_usage_cost
+
+        partial: Final = ModelResponse(
+            model=self._served_openrouter_model() or self.model,
+            choices=[],
+            usage=Usage(
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                completion_tokens_details=CompletionTokensDetailsWrapper(reasoning_tokens=0, text_tokens=0),
+            ),
+            hidden_params=dict(get_hidden_params(self.chunks[0]) or {}),
+        )
+        usage: Final[object] = getattr(partial, "usage", None)
+        if not isinstance(usage, Usage):
+            return None
+        stamp_streaming_usage_cost(usage, partial, self.logging_obj)
+        backfill_missing_cache_usage_fields(usage)
+        return partial
+
     def _record_partial_usage_for_failure(self) -> None:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
@@ -3188,10 +3309,17 @@ class CustomStreamWrapper:
         moves it into terminal failure usage before opening the next attempt,
         so a recovered attempt logs its own usage.
         """
-        if self.logging_obj is None:
+        if self.logging_obj is None or not self.chunks:
             return
         try:
-            partial_response: Final = self.partial_response()
+            from litellm.litellm_core_utils.streaming_chunk_builder_utils import should_skip_partial_stream_rebuild
+
+            partial_response: Final = (
+                self._zero_partial_response()
+                if self._earlier_rounds_spend is None
+                and should_skip_partial_stream_rebuild(self.chunks, self.logging_obj)
+                else self.partial_response()
+            )
             if partial_response is None:
                 return
             usage: Final[object] = getattr(partial_response, "usage", None)
@@ -3240,7 +3368,7 @@ class CustomStreamWrapper:
         self.chunks.append(chunk.model_copy())
         dumped_chunk: Final = MappingProxyType[str, object](chunk.model_dump())
         usage_free_chunk: Final = self.model_response_creator(
-            chunk={key: value for key, value in dumped_chunk.items() if key != "usage"},
+            chunk={key: value for key, value in dumped_chunk.items() if key not in _USAGE_CHUNK_FIELDS},
             hidden_params=cast(  # cast-ok: preserve mapping operations on dynamic storage
                 Mapping[str, object], getattr(chunk, HIDDEN_PARAMS_ATTR)
             ),

@@ -251,6 +251,33 @@ def test_azure_provider_fields_include_entra_id():
     assert fields_by_key["client_secret"]["required"] is False
 
 
+def test_foundry_provider_exposes_optional_entra_credentials() -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    response: Final = TestClient(app).get("/public/providers/fields")
+    assert response.status_code == 200
+    foundry: Final = next(p for p in response.json() if p["provider"] == "Azure_AI_Studio")
+    fields: Final = {field["key"]: field for field in foundry["credential_fields"]}
+    assert {
+        key: (fields[key]["required"], fields[key]["field_type"])
+        for key in (
+            "api_base",
+            "api_key",
+            "azure_ad_token",
+            "tenant_id",
+            "client_id",
+            "client_secret",
+        )
+    } == {
+        "api_base": (True, "text"),
+        "api_key": (False, "password"),
+        "azure_ad_token": (False, "password"),
+        "tenant_id": (False, "text"),
+        "client_id": (False, "text"),
+        "client_secret": (False, "password"),
+    }
+
+
 def test_anthropic_provider_fields_support_byok():
     """
     The Anthropic provider form must allow BYOK:
@@ -1304,6 +1331,18 @@ def test_get_supported_endpoints_lists_streamlake_on_chat_messages_and_responses
     }
     assert {"chat_completions", "messages", "responses"} <= streamlake_endpoints
     assert "embeddings" not in streamlake_endpoints
+
+
+def test_get_supported_endpoints_lists_seltz_search(reset_endpoints_cache: None) -> None:
+    app: Final = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response: Final = client.get("/public/endpoints")
+    assert response.status_code == 200, response.text
+
+    search: Final = next(endpoint for endpoint in response.json()["endpoints"] if endpoint["key"] == "search")
+    assert search["endpoint"] == "/search"
+    assert {"slug": "seltz", "display_name": "Seltz"} in search["providers"]
 
 
 def test_get_supported_endpoints_lists_webiq_search(reset_endpoints_cache: None) -> None:

@@ -151,6 +151,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     capability_limit_violation,
     carries_complexity_router_settings,
     classify_strategy_router_model,
+    complexity_router_default_model_violation,
     count_capability_routers,
     gated_capabilities_of,
     is_complexity_router_model,
@@ -460,9 +461,13 @@ def _self_routing_violation(
     return None
 
 
+_COMPLEXITY_ROUTER_DEFAULT_SOURCES: Final = frozenset({"complexity_router_config", "complexity_router_default_model"})
+
+
 def _strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> str | None:
     """Reject writes that would corrupt a strategy router's pseudo-model.
 
@@ -484,11 +489,10 @@ def _strategy_router_write_violation(
     switchyard_violation: Final = validate_switchyard_config_write(incoming_params.switchyard_router_config)
     if switchyard_violation is not None:
         return switchyard_violation
+    carries_config: Final = incoming_params.complexity_router_config is not None
     config_violation: Final = validate_complexity_router_config_write(
         complexity_router_config=(
-            _effective_complexity_router_config(incoming_params, existing_params)
-            if incoming_params.complexity_router_config is not None
-            else None
+            _effective_complexity_router_config(incoming_params, existing_params) if carries_config else None
         )
     )
     if config_violation is not None:
@@ -507,9 +511,39 @@ def _strategy_router_write_violation(
         placement_violation: Final = validate_complexity_router_config_placement(incoming_params.model_extra)
         if placement_violation is not None:
             return placement_violation
-    return validate_strategy_router_model_write(
+    model_violation: Final = validate_strategy_router_model_write(
         model=effective_model if isinstance(effective_model, str) else "",
         present_fields=present_fields,
+    )
+    if model_violation is not None or not isinstance(effective_model, str):
+        return model_violation
+    if classify_strategy_router_model(effective_model) != "complexity":
+        return None
+    clears_default: Final = bool(removed_fields & _COMPLEXITY_ROUTER_DEFAULT_SOURCES)
+    if not carries_config and not clears_default and incoming_params.complexity_router_default_model is None:
+        return None
+    stored_default_model: Final = _decrypted_stored_default_model(existing_params)
+    default_model: Final = (
+        incoming_params.complexity_router_default_model
+        if incoming_params.complexity_router_default_model is not None
+        else stored_default_model
+    )
+    default_violation: Final = complexity_router_default_model_violation(
+        _effective_complexity_router_config(incoming_params, existing_params), default_model
+    )
+    if default_violation is None:
+        return None
+    return f"{default_violation}. The router could not load this deployment, so the write is rejected instead."
+
+
+def _decrypted_stored_default_model(existing_params: GenericLiteLLMParams | None) -> str | None:
+    if existing_params is None or existing_params.complexity_router_default_model is None:
+        return None
+    return decrypt_value_helper(
+        value=existing_params.complexity_router_default_model,
+        key="complexity_router_default_model",
+        exception_type="debug",
+        return_original_value=True,
     )
 
 
@@ -517,9 +551,12 @@ def _raise_on_strategy_router_write_violation(
     incoming_params: GenericLiteLLMParams | None,
     existing_params: GenericLiteLLMParams | None,
     model_name: str | None = None,
+    removed_fields: frozenset[str] = frozenset(),
 ) -> None:
     violation: Final = _self_routing_violation(model_name, incoming_params, existing_params) or (
-        _strategy_router_write_violation(incoming_params=incoming_params, existing_params=existing_params)
+        _strategy_router_write_violation(
+            incoming_params=incoming_params, existing_params=existing_params, removed_fields=removed_fields
+        )
     )
     if violation is None:
         return
@@ -2038,6 +2075,7 @@ async def patch_model(
             incoming_params=incoming_params,
             existing_params=remaining_params,
             model_name=patch_data.model_name or db_model.model_name,
+            removed_fields=frozenset(removals),
         )
 
         written_team_id: Final = (

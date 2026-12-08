@@ -14,7 +14,7 @@ use crate::{
     Call, FailureReport, RouterStateSnapshot,
     config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy},
-    fallback::{FallbackKeys, FallbackTarget, Fallbacks},
+    fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
@@ -25,6 +25,7 @@ use crate::{
     mock::MockFailure,
     model_info::provider_model_id,
     outcome::{OutcomeCallbacks, OutcomeWrite},
+    pre_call_checks::Settled,
     precall::{PreCallFacts, named_model},
     prerouting::{PreRoute, PreRouted},
     registry::{Deployment, ResolveKind, ResolveScope},
@@ -184,6 +185,7 @@ fn unattempted_chain(
     served: (Option<&str>, Option<&str>),
 ) -> bool {
     let Level {
+        snapshot,
         request,
         target,
         at,
@@ -192,16 +194,7 @@ fn unattempted_chain(
     } = level;
     let attempted = &chain.attempted;
     let (routed, served_as) = served;
-    let mut lookup: Vec<&str> = Vec::new();
-    for group in routed
-        .into_iter()
-        .chain(served_as)
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
+    let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
     list.lookup_groups(&lookup, lists.keys)
         .is_some_and(|targets| {
             at.level == 0
@@ -235,17 +228,7 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
     }
     let lists = Lists::of(snapshot, request);
     let failed = target.routed.as_deref().unwrap_or(&target.group);
-    let mut lookup: Vec<&str> = Vec::new();
-    for group in target
-        .routed
-        .as_deref()
-        .into_iter()
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
+    let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
     lists
         .context_window
         .and_then(|list| list.lookup_groups(&lookup, lists.keys))
@@ -423,30 +406,28 @@ fn blocked_by_guardrail(error: &Error) -> bool {
 /// `fallback_lookup_groups`: the group a pre-routing hook selected, the group being served, then
 /// the group the request was for.
 fn fallback_lookup<'a>(
+    snapshot: &'a RouterStateSnapshot,
     routed: Option<&'a str>,
     served_as: Option<&'a str>,
     target: &'a Target,
     request: &'a RouterRequest,
 ) -> Vec<&'a str> {
-    let mut lookup: Vec<&str> = routed.into_iter().collect();
-    for group in served_as
-        .into_iter()
-        .chain([target.group.as_str(), request.model.as_str()])
-    {
-        if !lookup.contains(&group) {
-            lookup.push(group);
-        }
-    }
-    lookup
+    fallback_lookup_groups(
+        routed
+            .into_iter()
+            .chain(served_as)
+            .chain([target.group.as_str(), request.model.as_str()]),
+        (!request.specific_deployment).then_some(&snapshot.registry),
+    )
 }
 
-/// The host refused an attempt, the dynamic queue did, or a follow-up names a response no provider
-/// holds, somewhere in the walk: the request ends with that error, whichever level or fallback hop
-/// raised it.
+/// The host refused an attempt, the dynamic queue did, or the request is invalid as sent,
+/// somewhere in the walk: the request ends with that error, whichever level or fallback hop raised
+/// it.
 fn ends_call(error: &Error) -> bool {
     matches!(error, Error::Refused(_))
         || retried_failure(error)
-            .is_some_and(|failure| failure.queue_rejected() || failure.is_unknown_follow_up())
+            .is_some_and(|failure| failure.queue_rejected() || failure.invalid_as_sent())
 }
 
 fn may_have_created(error: &Error) -> bool {
@@ -912,8 +893,9 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// `async_function_with_fallbacks_common_utils` raises before looking for any fallback:
-    /// fallbacks are off, the error is a guardrail's or an unresolvable follow-up's, a bad request
-    /// without `fallback_on_unsupported_params`, or no fallback serves the error at all.
+    /// fallbacks are off, the error is a guardrail's or the request is invalid as sent (an unknown
+    /// follow-up, a Responses message without a role), a bad request without
+    /// `fallback_on_unsupported_params`, or no fallback serves the error at all.
     fn raises_without_fallback(
         &self,
         snapshot: &RouterStateSnapshot,
@@ -930,7 +912,7 @@ impl<H: RouterHost> Call<'_, H> {
             failure.kind == FailureKind::GuardrailIntervention
                 || failure.create_may_exist
                 || failure.queue_rejected()
-                || failure.is_unknown_follow_up()
+                || failure.invalid_as_sent()
                 || (!snapshot.settings.fallback_on_unsupported_params
                     && is_bad_request_without_fallback(&failure))
         })
@@ -956,7 +938,7 @@ impl<H: RouterHost> Call<'_, H> {
         let failure = retried_failure(error);
         let is_a = |name: &str| failure.as_ref().is_some_and(|f| f.is_a(name));
         let lists = Lists::of(snapshot, request);
-        let lookup = fallback_lookup(routed, served_as, target, request);
+        let lookup = fallback_lookup(snapshot, routed, served_as, target, request);
         // `order_model_group`: the pre-routing selection's order levels, else the level's own.
         let order_group = routed.unwrap_or(target.group.as_str());
         let chain = |list: &Fallbacks| {
@@ -1166,6 +1148,7 @@ impl<H: RouterHost> Call<'_, H> {
                 _ => 0,
             };
             let lookup = fallback_lookup(
+                snapshot,
                 failed.routed.as_deref(),
                 failed.served_as.as_deref(),
                 target,
@@ -1503,10 +1486,12 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(output) => {
                 if !output.deferred {
                     checks
-                        .log_success_event(
+                        .settle(
                             self.host.cache(),
-                            &deployment,
-                            output.total_tokens,
+                            Settled::LoggedUsage {
+                                deployment: &deployment,
+                                total_tokens: output.total_tokens,
+                            },
                             self.core.clock.now(),
                         )
                         .await;
@@ -1857,6 +1842,20 @@ impl<H: RouterHost> Call<'_, H> {
             kind: failure.kind,
             status: failure.status,
         });
+        if failure.billed_response_tokens > 0 {
+            self.core
+                .config
+                .pre_call_checks
+                .settle(
+                    self.host.cache(),
+                    Settled::LoggedUsage {
+                        deployment,
+                        total_tokens: u64::from(failure.billed_response_tokens),
+                    },
+                    self.core.clock.now(),
+                )
+                .await;
+        }
         let recorded = request.outcome_callbacks.record(
             OutcomeWrite::Failure,
             self.attempt_failure(snapshot, request, candidates, deployment, failure),

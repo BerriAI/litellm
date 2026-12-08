@@ -480,7 +480,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             quality: Final = request_body.get("quality", None)
 
             # Use LiteLLM's default image cost calculator
-            from litellm.cost_calculator import default_image_cost_calculator
+            from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
             cost: Final = default_image_cost_calculator(
                 model=model,
@@ -516,7 +516,7 @@ class OpenAIPassthroughLoggingHandler(BasePassthroughLoggingHandler):
             size: Final = request_body.get("size", "1024x1024")
 
             # Use LiteLLM's default image cost calculator
-            from litellm.cost_calculator import default_image_cost_calculator
+            from litellm.cost.shared.image_pricing import default_image_cost_calculator
 
             cost: Final = default_image_cost_calculator(
                 model=model,
