@@ -359,7 +359,7 @@ def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
 def test_google_model_labels_keep_63_multibyte_characters_past_128_bytes(
     surface: LabelSource, monkeypatch: pytest.MonkeyPatch
 ):
-    """Gemini on Vertex accepted a 150-byte label key and value, live on 2026-12-08"""
+    """Gemini generateContent and text-embedding-005 on Vertex accepted a 189-byte label, live on 2026-12-08"""
     monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
     params: Final = metadata(user_api_key_alias="部署" * 40, spend_logs_metadata={"部署" * 40: "営業" * 40})
 
@@ -472,3 +472,14 @@ def test_claude_labels_param_and_caller_header_each_win_over_requester_metadata(
     assert decoded_labels(claude_headers(params, {"labels": {"team": "from-param"}}, caller_header)) == {
         "team": "from-header"
     }
+
+
+@pytest.mark.parametrize("setting", [None, FIELDS])
+def test_claude_caller_labels_and_header_pass_through_verbatim_past_128_bytes(
+    setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    long_label: Final = {"部署" * 40: "営業" * 40}
+
+    assert claude_labels(metadata(), {"labels": long_label}) == long_label
+    assert decoded_labels(claude_headers(metadata(), {}, {"X-Vertex-AI-Labels": encoded(long_label)})) == long_label
