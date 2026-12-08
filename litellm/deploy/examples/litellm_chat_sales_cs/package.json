@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "test": "node --experimental-strip-types --test",
     "typecheck": "tsc --noEmit",
     "build": "vite build"
   },

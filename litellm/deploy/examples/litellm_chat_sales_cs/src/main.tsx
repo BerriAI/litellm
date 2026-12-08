@@ -7,6 +7,7 @@ import { ChatHome, ChatPicker, Composer } from "./Composer";
 import { ChatMessages, type SalesMessage } from "./ChatMessages";
 import { ChatSearch, ConversationList, type Conversation } from "./ConversationList";
 import { tiers, type Agent } from "./catalog";
+import { titleFromFirstMessage, visibleChatTitle } from "./chat-title";
 import "./styles.css";
 
 type Thread = Conversation & { messages: SalesMessage[] };
@@ -82,7 +83,7 @@ function Session({ thread, launch, defaultAgent, open, fork, error, sidebar, sea
     <header className="topbar">
       {sidebar && <button className="icon" aria-label="Open sidebar" onClick={sidebar}><PanelLeftOpen size={20} /></button>}
       <ChatPicker toolbar model={choice.model} modelLabel={choice.label} selectModel={(model, label) => setChoice({ model, label })} agent={agent} selectAgent={setAgent} />
-      {thread && <span className="breadcrumb" title={thread.title}>{project ? `${project} · ` : ""}{thread.title}</span>}
+      {thread && <span className="breadcrumb" title={visibleChatTitle(thread.title)}>{project ? `${project} · ` : ""}{visibleChatTitle(thread.title)}</span>}
       <div className="topbar-actions">
         <button type="button" className="search-trigger" aria-label="Find chats" onClick={search}><Search size={16} /><span>Search</span><kbd>⌘ K</kbd></button>
         {thread && <button className="icon" aria-label={copied ? "Link copied" : "Copy local chat link"} title={copied ? "Link copied" : "Copy local chat link"} onClick={() => {
@@ -156,9 +157,7 @@ function App() {
   }, []);
   async function open(text: string, settings: Launch) {
     const token = ++navigation.current;
-    const normalized = text.trim().replace(/\s+/g, " ");
-    const prefix = normalized.slice(0, 64);
-    const title = normalized.length <= 65 ? normalized : `${prefix.replace(/\s+\S*$/, "") || prefix}…`;
+    const title = titleFromFirstMessage(text);
     const created = await api<Conversation>("/conversations", "POST", { title });
     await api(`/sales/details/${created.id}`, "PUT", { project: null });
     if (token === navigation.current) activate({ ...created, messages: [] }, settings);
