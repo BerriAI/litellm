@@ -2,6 +2,7 @@ import ast
 import asyncio
 import copy
 import json
+import logging
 import posixpath
 import re
 import sys
@@ -202,6 +203,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    ConfiguredWebSocketSession,
     DeploymentPricingResolver,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -3600,6 +3602,7 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
+    configured_session: ConfiguredWebSocketSession | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3621,6 +3624,7 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
+        configured_session: Sends a credential-bearing setup frame and measures usage without retaining transcript frames
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
@@ -3637,6 +3641,8 @@ async def websocket_passthrough_request(
 
     def observe_delivered_frame(frame: str | bytes) -> None:
         nonlocal forwarded_live_audio
+        if configured_session is not None:
+            configured_session.sent(frame)
         if is_vertex_live:
             forwarded_live_audio = combined_live_audio(  # rebind-ok: accumulate each delivered frame once
                 forwarded_live_audio, live_audio_of_client_frame(frame)
@@ -3866,7 +3872,12 @@ async def websocket_passthrough_request(
         async with connect(
             target,
             additional_headers=upstream_headers,
+            logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING)
+            if configured_session is not None
+            else None,
         ) as upstream_ws:
+            if configured_session is not None:
+                await upstream_ws.send(configured_session.initial_message.get_secret_value())
             verbose_proxy_logger.info(
                 "WebSocket passthrough (%s): Upstream connection established successfully", endpoint
             )
@@ -4028,7 +4039,10 @@ async def websocket_passthrough_request(
                         pass
 
             async def relay_upstream_frame(upstream_message: str | bytes) -> None:
-                record_upstream_frame(upstream_message)
+                if configured_session is None:
+                    record_upstream_frame(upstream_message)
+                else:
+                    configured_session.received(upstream_message)
                 if not _client_socket_is_open(websocket):
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                         await upstream_ws.close()
@@ -4085,6 +4099,10 @@ async def websocket_passthrough_request(
                 except asyncio.CancelledError:
                     pass
 
+            if configured_session is not None:
+                _log_session_usage(logging_obj, configured_session.usage())
+                log_turn(None, _every_frame)
+
             # Check for exceptions in completed tasks
             for task in done:
                 exception = task.exception()
@@ -4103,7 +4121,7 @@ async def websocket_passthrough_request(
             if is_vertex_live:
                 kwargs[FORWARDED_LIVE_AUDIO_KWARG] = forwarded_live_audio
 
-            if _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger):
+            if configured_session is None and _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger):
                 lanes_in_flight: Final = (
                     () if upstream_frame_kind is None else _lanes_in_flight(upstream_frame_kind, websocket_messages)
                 )

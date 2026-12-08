@@ -8,6 +8,7 @@ Use litellm with Anthropic SDK, Vertex AI SDK, Cohere SDK, etc.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import inspect
@@ -26,7 +27,7 @@ from urllib.parse import quote, unquote
 
 import httpx
 import openai
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
@@ -105,6 +106,13 @@ from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.common_utils import is_openai_agents_api_path, openai_api_resource
 from litellm.llms.openai.workload_identity import get_workload_identity_bearer_token_for_api_base
 from litellm.llms.oss_decision import OssDecisionProvider, oss_connection, validate_oss_request
+from litellm.llms.soniox.common_utils import get_soniox_api_key
+from litellm.llms.soniox.realtime.passthrough import (
+    SONIOX_REALTIME_REGISTRY_KEY,
+    SonioxPassthroughSession,
+    soniox_realtime_second_rate,
+)
+from litellm.llms.soniox.realtime.transformation import build_soniox_realtime_url
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_LABELS_HEADER,
     VERTEX_REQUEST_LABELS_MAX,
@@ -221,6 +229,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY,
     LITELLM_PASS_THROUGH_DEPLOYMENT_PRICING_STATE_KEY,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
+    ConfiguredWebSocketSession,
     DeploymentPricingResolver,
     WebSocketSessionMeter,
 )
@@ -4281,6 +4290,8 @@ class _WebsocketRelay(Protocol):
         client_frame_model_gate: WebsocketFrameModelGate | None = None,
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
+        model: str | None = None,
+        configured_session: ConfiguredWebSocketSession | None = None,
     ) -> None: ...
 
 
@@ -4581,6 +4592,64 @@ async def deepgram_speak_websocket_route(
         endpoint=websocket.url.path,
         accept_websocket=False,
         meter=DeepgramSpeakMeter(target, character_rate),
+    )
+
+
+async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
+    return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY)
+
+
+async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: float) -> SonioxPassthroughSession | None:
+    try:
+        async with asyncio.timeout(10):
+            message: Final[Mapping[str, object]] = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return None
+        config: Final = message.get("text")
+        if not isinstance(config, str):
+            raise ValueError("Expected a Soniox configuration text frame")
+        return SonioxPassthroughSession(config, api_key, rate)
+    except (ValueError, TimeoutError, RecursionError):
+        await websocket.close(code=1008, reason="Expected a Soniox stt-rt-v5 configuration frame")
+        return None
+    except WebSocketDisconnect:
+        return None
+
+
+@router.websocket("/soniox")
+async def soniox_websocket_route(
+    websocket: WebSocket,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
+    relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
+) -> None:
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
+    try:
+        api_key: Final = get_soniox_api_key()
+        rate: Final = soniox_realtime_second_rate()
+        if not api_key or rate is None:
+            await websocket.close(code=1011, reason="Soniox realtime credentials or pricing unavailable")
+            return
+        target: Final = build_soniox_realtime_url(get_secret_str("SONIOX_REALTIME_API_BASE"))
+        await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+        session = await _prepare_soniox_session(websocket, api_key, rate)  # rebind-ok: setup completed
+        if session is None:
+            return
+    finally:
+        if session is None:
+            await release_or_invalidate_budget_reservation(budget_reservation=user_api_key_dict.budget_reservation)
+
+    await relay(
+        websocket=websocket,
+        target=target,
+        custom_headers={},
+        user_api_key_dict=user_api_key_dict,
+        forward_headers=False,
+        endpoint=websocket.url.path,
+        accept_websocket=False,
+        model=SONIOX_REALTIME_REGISTRY_KEY,
+        configured_session=session,
     )
 
 
