@@ -302,36 +302,53 @@ def _through_a_retrying_router(replies: tuple[httpx.Response, ...], retries: _Re
     return _RouterOutcome(upstream_calls=len(calls), status_code=raised.value.status_code)
 
 
-@pytest.mark.parametrize(
-    ("reply", "status_code"),
-    (
-        pytest.param(
-            {"candidates": [{"finishReason": "IMAGE_RECITATION", "content": {"role": "model"}}]}, 400, id="refused"
-        ),
-        pytest.param(
-            {"candidates": [{"finishReason": "NO_IMAGE", "content": {"parts": [{"text": "no"}]}}]}, 422, id="no-image"
-        ),
-    ),
+_REFUSED: Final = httpx.Response(
+    200, json={"candidates": [{"finishReason": "IMAGE_RECITATION", "content": {"role": "model"}}]}
 )
+_TEXT_ONLY: Final = httpx.Response(
+    200, json={"candidates": [{"finishReason": "NO_IMAGE", "content": {"parts": [{"text": "no"}]}}]}
+)
+_NUM_RETRIES: Final = _RetrySettings(num_retries=2)
+_DEFAULT_RETRIES: Final = _RetrySettings(retry_policy=RetryPolicy(DefaultRetries=2))
+
+
 @pytest.mark.parametrize(
-    "retries",
+    ("without_an_image", "status_code", "retries"),
     (
-        pytest.param(_RetrySettings(num_retries=2), id="num_retries"),
-        pytest.param(_RetrySettings(retry_policy=RetryPolicy(DefaultRetries=2)), id="default-retries-policy"),
+        pytest.param(_REFUSED, 400, _NUM_RETRIES, id="refused-num-retries"),
+        pytest.param(_REFUSED, 400, _DEFAULT_RETRIES, id="refused-default-retries"),
+        pytest.param(_TEXT_ONLY, 422, _NUM_RETRIES, id="text-only-num-retries"),
+        pytest.param(_TEXT_ONLY, 422, _DEFAULT_RETRIES, id="text-only-default-retries"),
         pytest.param(
-            _RetrySettings(retry_policy=RetryPolicy(ContentPolicyViolationErrorRetries=2, DefaultRetries=2)),
-            id="content-policy-retries-policy",
+            _TEXT_ONLY,
+            422,
+            _RetrySettings(
+                retry_policy=RetryPolicy(ContentPolicyViolationErrorRetries=2, BadRequestErrorRetries=2, DefaultRetries=2)
+            ),
+            id="text-only-other-errors-retried",
         ),
     ),
 )
 def test_router_does_not_retry_an_answer_without_an_image(
-    reply: Mapping[str, object], status_code: int, retries: _RetrySettings
+    without_an_image: httpx.Response, status_code: int, retries: _RetrySettings
 ):
-    without_an_image: Final = httpx.Response(200, json=reply)
-
     assert _through_a_retrying_router((without_an_image,), retries) == _RouterOutcome(1, status_code)
     assert _through_a_retrying_router((_GEMINI_UNAVAILABLE,), retries) == _RouterOutcome(3, 503)
     assert _through_a_retrying_router((_GEMINI_UNAVAILABLE, without_an_image), retries) == _RouterOutcome(2, status_code)
+
+
+@pytest.mark.parametrize(
+    "retry_policy",
+    (
+        pytest.param(RetryPolicy(ContentPolicyViolationErrorRetries=2, DefaultRetries=2), id="content-policy-retries"),
+        pytest.param(RetryPolicy(BadRequestErrorRetries=2, DefaultRetries=2), id="bad-request-retries"),
+    ),
+)
+def test_router_retries_a_refusal_when_the_policy_sets_retries_for_its_error(retry_policy: RetryPolicy):
+    retries: Final = _RetrySettings(retry_policy=retry_policy)
+
+    assert _through_a_retrying_router((_REFUSED,), retries) == _RouterOutcome(3, 400)
+    assert _through_a_retrying_router((_GEMINI_UNAVAILABLE, _REFUSED), retries) == _RouterOutcome(3, 400)
 
 
 @pytest.mark.parametrize(

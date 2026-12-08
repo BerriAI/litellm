@@ -138,6 +138,7 @@ ignored_function_names = [
     "_names_route_model",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
     "_declared_base_model",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
     "_is_sse_comment_frame",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_image_answer_ends_retries",  # Tested through the Gemini image refusal retry tests in test_empty_image_response.py
     "_is_keepalive_frame",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
     "_stands_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
     "_message_start_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py

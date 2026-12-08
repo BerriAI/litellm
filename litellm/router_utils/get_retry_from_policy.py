@@ -49,6 +49,14 @@ def resolve_retry_policy(
     return selected
 
 
+def retries_named_for(exception: Exception, policy: RetryPolicy) -> int | None:
+    by_class: Final = (
+        _RETRIES_BY_EXCEPTION_TYPE[cls](policy) for cls in type(exception).__mro__ if cls in _RETRIES_BY_EXCEPTION_TYPE
+    )
+    configured: Final = chain((_retries_for_a_404_answer(exception, policy),), by_class)
+    return next((retries for retries in configured if retries is not None), None)
+
+
 def get_num_retries_from_retry_policy(
     exception: Exception,
     retry_policy: RetryPolicy | Mapping[str, int | None] | None = None,
@@ -59,11 +67,8 @@ def get_num_retries_from_retry_policy(
     policy: Final = resolve_retry_policy(retry_policy, model_group, model_group_retry_policy)
     if policy is None:
         return None
-    by_class: Final = (
-        _RETRIES_BY_EXCEPTION_TYPE[cls](policy) for cls in type(exception).__mro__ if cls in _RETRIES_BY_EXCEPTION_TYPE
-    )
-    configured: Final = chain((_retries_for_a_404_answer(exception, policy),), by_class)
-    return next((retries for retries in configured if retries is not None), policy.DefaultRetries)
+    named: Final = retries_named_for(exception, policy)
+    return policy.DefaultRetries if named is None else named
 
 
 def reset_retry_policy() -> RetryPolicy:

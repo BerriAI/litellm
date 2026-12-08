@@ -281,7 +281,7 @@ from litellm.router_utils.fallback_event_handlers import (
 from litellm.router_utils.get_retry_from_policy import (
     get_num_retries_from_retry_policy as _get_num_retries_from_retry_policy,
 )
-from litellm.router_utils.get_retry_from_policy import resolve_retry_policy
+from litellm.router_utils.get_retry_from_policy import resolve_retry_policy, retries_named_for
 from litellm.router_utils.handle_error import (
     async_raise_no_deployment_exception,
     send_llm_exception_alert,
@@ -647,6 +647,12 @@ def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, obj
 
 def _as_retry_skipped_deployment_ids(value: object) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str)) if isinstance(value, tuple) else ()
+
+
+def _image_answer_ends_retries(error: Exception, retry_policy: RetryPolicy | None) -> bool:
+    return isinstance(error, IMAGE_ANSWER_ERRORS) and (
+        retry_policy is None or retries_named_for(error, retry_policy) is None
+    )
 
 
 def _search_tool_support(deployment: DeploymentTypedDict) -> bool | None:
@@ -8739,7 +8745,18 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e) or isinstance(e, (UnresolvablePreviousResponseError, *IMAGE_ANSWER_ERRORS)):
+            if is_guardrail_intervention(e) or isinstance(e, UnresolvablePreviousResponseError):
+                raise
+            retry_policy_for_group: Final = (
+                resolve_retry_policy(
+                    self.retry_policy,
+                    model_group or _metadata.get("model_group") or kwargs.get("model"),
+                    model_group_retry_policy,
+                )
+                if request_num_retries != 0
+                else None
+            )
+            if _image_answer_ends_retries(e, retry_policy_for_group):
                 raise
             current_attempt = None
             original_exception = e
@@ -8769,17 +8786,9 @@ class Router:
             # Check retry policy FIRST, before should_retry_this_error
             # This allows retry policies to override the healthy deployments check
             _retry_policy_applies = False
-            if request_num_retries != 0 and (self.retry_policy is not None or model_group_retry_policy is not None):
-                # get num_retries from retry policy
-                # Use the model_group captured at the start of the function, or get it from metadata
-                # kwargs.get("model") at this point is the deployment model, not the model_group
-                _model_group_for_retry_policy = model_group or _metadata.get("model_group") or kwargs.get("model")
-                # Use per-request model_group_retry_policy if provided, otherwise use self
+            if retry_policy_for_group is not None:
                 _retry_policy_retries: Final = _get_num_retries_from_retry_policy(
-                    exception=original_exception,
-                    model_group=_model_group_for_retry_policy,
-                    model_group_retry_policy=model_group_retry_policy,
-                    retry_policy=self.retry_policy,
+                    exception=original_exception, retry_policy=retry_policy_for_group
                 )
                 if _retry_policy_retries is not None:
                     num_retries = _retry_policy_retries
@@ -8848,7 +8857,7 @@ class Router:
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.
                     original_exception = e
-                    if isinstance(e, IMAGE_ANSWER_ERRORS):
+                    if _image_answer_ends_retries(e, retry_policy_for_group):
                         break
 
                     ## LOGGING
