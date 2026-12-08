@@ -90,6 +90,8 @@ pub fn runtime_handle() -> PyResult<Handle> {
     Ok(runtime()?.handle().clone())
 }
 
+const DELIVERY_BATCH: usize = 256;
+
 type Conversion = Box<dyn FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send>;
 type Settled = (Py<PyAny>, PyResult<Py<PyAny>>);
 
@@ -98,6 +100,12 @@ struct Delivery {
     event_loop: Py<PyAny>,
     awaiter: Py<PyAny>,
     result: Conversion,
+}
+
+fn is_done(awaiter: &Bound<'_, PyAny>) -> PyResult<bool> {
+    awaiter
+        .call_method0(pyo3::intern!(awaiter.py(), "done"))?
+        .is_truthy()
 }
 
 /// Settles every awaiter of one event loop inside a single loop callback.
@@ -113,17 +121,13 @@ fn settle_on_loop(
             .into_iter()
             .for_each(|(awaiter, result)| {
                 let awaiter = awaiter.into_bound(py);
-                let outcome = awaiter
-                    .call_method0(pyo3::intern!(py, "done"))
-                    .and_then(|done| done.is_truthy())
-                    .and_then(|done| {
-                        if done {
-                            Ok(())
-                        } else {
-                            settle(awaiter.clone(), result.map(|value| value.into_bound(py)))
-                                .map(drop)
-                        }
-                    });
+                let outcome = is_done(&awaiter).and_then(|done| {
+                    if done {
+                        Ok(())
+                    } else {
+                        settle(awaiter.clone(), result.map(|value| value.into_bound(py))).map(drop)
+                    }
+                });
                 if let Err(error) = outcome {
                     error.write_unraisable(py, Some(&awaiter));
                 }
@@ -143,6 +147,9 @@ fn deliver_batch(py: Python<'_>, batch: Vec<Delivery>) {
         result,
     } in batch
     {
+        if is_done(awaiter.bind(py)).unwrap_or(false) {
+            continue;
+        }
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| result(py)))
             .map_err(panic_to_pyerr)
             .flatten();
@@ -162,15 +169,14 @@ fn deliver_batch(py: Python<'_>, batch: Vec<Delivery>) {
 /// The queue of finished futures. One task drains it, so results that finish while the
 /// interpreter is busy reach Python together instead of each paying for its own blocking
 /// thread, interpreter attachment and loop wakeup.
-#[expect(clippy::disallowed_methods, reason = "this is the gated door")]
 fn deliveries() -> PyResult<&'static UnboundedSender<Delivery>> {
     static DELIVERIES: OnceLock<UnboundedSender<Delivery>> = OnceLock::new();
     let runtime = runtime()?;
     Ok(DELIVERIES.get_or_init(|| {
         let (sender, mut finished) = unbounded_channel::<Delivery>();
-        runtime.spawn(async move {
+        litellm_call_scope::spawn_detached_on(runtime.handle(), async move {
             let mut batch = Vec::new();
-            while finished.recv_many(&mut batch, usize::MAX).await > 0 {
+            while finished.recv_many(&mut batch, DELIVERY_BATCH).await > 0 {
                 let batch = std::mem::take(&mut batch);
                 let _ = tokio::task::spawn_blocking(move || {
                     Python::attach(|py| deliver_batch(py, batch));
@@ -184,7 +190,6 @@ fn deliveries() -> PyResult<&'static UnboundedSender<Delivery>> {
 
 /// Runs `future` on the Rust runtime and returns the asyncio future its result settles.
 /// Cancelling that asyncio future drops `future`.
-#[expect(clippy::disallowed_methods, reason = "this is the gated door")]
 fn future_into_py<F, T>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
@@ -216,19 +221,22 @@ where
         )?,),
     )?;
     let delivery = (event_loop.unbind(), awaiter.clone().unbind());
-    runtime()?.spawn(pyo3_async_runtimes::tokio::scope(locals, async move {
-        let result = tokio::select! {
-            biased;
-            _ = cancelled => return,
-            result = catch_future_panic(future) => result.flatten(),
-        };
-        let (event_loop, awaiter) = delivery;
-        let _ = deliveries.send(Delivery {
-            event_loop,
-            awaiter,
-            result: Box::new(move |py| result.and_then(|value| value.into_py_any(py))),
-        });
-    }));
+    litellm_call_scope::spawn_detached_on(
+        runtime()?.handle(),
+        pyo3_async_runtimes::tokio::scope(locals, async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancelled => return,
+                result = catch_future_panic(future) => result.flatten(),
+            };
+            let (event_loop, awaiter) = delivery;
+            let _ = deliveries.send(Delivery {
+                event_loop,
+                awaiter,
+                result: Box::new(move |py| result.and_then(|value| value.into_py_any(py))),
+            });
+        }),
+    );
     Ok(awaiter)
 }
 

@@ -4522,6 +4522,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "litellm-call-scope",
  "litellm-coroutine",
  "litellm-error",
  "litellm-host",
