@@ -319,7 +319,7 @@ mod tests {
     /// organization, the budget and its duration, the limits, the member permissions and the access groups, as
     /// `row_to_json` reads them less their two times, and the access groups after the second
     const PYTHON_BARE_TEAM: &str = concat!(
-        r#"{"access_group_ids":[],"admins":[],"allow_team_guardrail_config":false,"blocked":false,"budget_d"#,
+        r#"{"access_group_ids":[],"admins":[],"allow_team_guardrail_config":false,"allowed_ai_tools":[],"blocked":false,"budget_d"#,
         r#"uration":null,"budget_limits":null,"budget_reset_at":null,"default_team_member_models":[],"max_b"#,
         r#"udget":null,"max_parallel_requests":null,"members":[],"members_with_roles":[],"metadata":{},"mod"#,
         r#"el_id":null,"model_max_budget":{},"model_spend":{},"models":[],"object_permission_id":null,"orga"#,
@@ -328,7 +328,7 @@ mod tests {
         r#"t":null}"#,
     );
     const PYTHON_DEFAULTS_TEAM: &str = concat!(
-        r#"{"access_group_ids":["wanted"],"admins":[],"allow_team_guardrail_config":false,"blocked":false,""#,
+        r#"{"access_group_ids":["wanted"],"admins":[],"allow_team_guardrail_config":false,"allowed_ai_tools":[],"blocked":false,""#,
         r#"budget_duration":"30d","budget_limits":null,"budget_reset_at":"2026-12-01T00:00:00","default_tea"#,
         r#"m_member_models":[],"max_budget":10,"max_parallel_requests":null,"members":[],"members_with_role"#,
         r#"s":[],"metadata":{},"model_id":null,"model_max_budget":{},"model_spend":{},"models":[],"object_p"#,

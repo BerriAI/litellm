@@ -175,6 +175,7 @@ const consumedSourceKeys = (
     "mcp_tool_permissions",
     "allowed_skills",
     KEY_MAX_BUDGET_ALERT_EMAILS_KEY,
+    ...(values.allowed_ai_tools === undefined ? ["allowed_ai_tools"] : []),
     ...(values.disable_global_guardrails ? [] : ["disable_global_guardrails"]),
     ...(vectorStores ? ["allowed_vector_store_ids"] : []),
     ...(mcp ? ["allowed_mcp_servers_and_groups"] : []),

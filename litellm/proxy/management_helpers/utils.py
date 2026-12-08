@@ -670,7 +670,11 @@ async def add_new_member(
         _returned_team_membership: Final = await membership_table.upsert(
             where={"user_id_team_id": membership_key},
             data={
-                "create": {**membership_key, **budget_link, "allowed_ai_tools": list(allowed_ai_tools or ())},
+                "create": {
+                    **membership_key,
+                    **budget_link,
+                    **({"allowed_ai_tools": list(allowed_ai_tools)} if allowed_ai_tools is not None else {}),
+                },
                 "update": {},
             },
             include={"litellm_budget_table": True},

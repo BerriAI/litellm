@@ -206,6 +206,7 @@ def _make_team(team_id: str, *, admin_user_ids: List[str]) -> Any:
         policies=[],
         default_team_member_models=[],
         allow_team_guardrail_config=False,
+        allowed_ai_tools=[],
     )
 
 
