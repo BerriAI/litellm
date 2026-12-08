@@ -138,7 +138,7 @@ def token_cost(
         prompt_cost=prompt_cost,
         completion_cost=completion_cost,
         tool_cost=tool_cost,
-        additional_costs=additional_costs,
+        additional_costs=dict(additional_costs) if additional_costs is not None else None,
         custom_llm_provider=custom_llm_provider,
         pricing_provider=candidate_provider,
         model=pricing_model,

@@ -62,7 +62,12 @@ def _token_counts(request: CostRequest, model: str | None) -> ResponseTokenCount
             if len(request.prompt) > 0
             else 0
         ),
-        completion_tokens=token_counter(model=model, text=request.completion),
+        completion_tokens=token_counter(
+            model=model,
+            text=request.completion
+            if request.completion is None or isinstance(request.completion, str)
+            else list(request.completion),
+        ),
         cache_creation_input_tokens=None,
         cache_read_input_tokens=None,
     )
