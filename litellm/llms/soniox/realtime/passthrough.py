@@ -48,6 +48,8 @@ class SonioxPassthroughSession:
             raise ValueError(f"Soniox configuration must use {SONIOX_REALTIME_MODEL}")
         if fields.get("context") not in (None, {}) or fields.get("translation") is not None:
             raise ValueError("Soniox bills custom context and translation separately from stream time")
+        if fields.get("enable_agent_text_input", False) is not False:
+            raise ValueError("Soniox bills agent text separately from stream time")
         self.initial_message: Final = SecretStr(json.dumps({**fields, "api_key": api_key}))
         self.max_client_message_bytes: Final = max_client_message_bytes
         self.deadline: Final = deadline

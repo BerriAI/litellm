@@ -8057,6 +8057,32 @@ def test_configured_websocket_returns_the_handshake_error_without_following_redi
 
 
 @pytest.mark.asyncio
+async def test_configured_websocket_admission_uses_starlette_trace_header_precedence() -> None:
+    socket: Final = _client_websocket(_pending_receive)
+    headers: Final = Headers(raw=[(b"x-litellm-trace-id", b"first-trace"), (b"x-litellm-trace-id", b"second-trace")])
+    socket.headers = headers
+
+    async def no_session() -> None:
+        return None
+
+    with _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging:
+        await websocket_passthrough_request(
+            websocket=socket,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            model="soniox/stt-rt-v5",
+            accept_websocket=False,
+            prepare_session=no_session,
+        )
+
+    assert (
+        proxy_logging.pre_call_hook.await_args.kwargs["data"]["metadata"]["session_id"] == headers["x-litellm-trace-id"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_configured_websocket_closes_at_its_deadline_and_releases_its_slot() -> None:
     from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
 

@@ -3761,16 +3761,15 @@ async def websocket_passthrough_request(
         if isinstance(configured_key_header, str)
         else _CALLER_TAG_HEADERS
     )
+    request_headers: Final = websocket.headers if prepare_session is None else dict(websocket.headers)
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
         headers={
             name: value
-            for name, value in websocket.headers.items()
+            for name, value in request_headers.items()
             if prepare_session is None or name.lower() not in native_excluded_headers
-        }
-        if hasattr(websocket, "headers")
-        else {},
+        },
     )
     session_id: Final = get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
 

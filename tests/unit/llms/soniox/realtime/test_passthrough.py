@@ -76,8 +76,16 @@ def test_soniox_session_stops_metering_on_a_terminal_frame(frame: str, error: in
     (
         '{"model":"stt-rt-v5","context":{"terms":["example"]}}',
         '{"model":"stt-rt-v5","translation":{"type":"one_way","target_language":"es"}}',
+        '{"model":"stt-rt-v5","enable_agent_text_input":true}',
     ),
 )
 def test_soniox_session_rejects_separately_billed_options(setup: str) -> None:
     with pytest.raises(ValueError, match="separately from stream time"):
         SonioxPassthroughSession(setup, "<Soniox API key>", 0.001)
+
+
+def test_soniox_session_accepts_disabled_agent_text_input() -> None:
+    session: Final = SonioxPassthroughSession(
+        '{"model":"stt-rt-v5","enable_agent_text_input":false}', "<Soniox API key>", 0.001
+    )
+    assert '"enable_agent_text_input": false' in session.initial_message.get_secret_value()
