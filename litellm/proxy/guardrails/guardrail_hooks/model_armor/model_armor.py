@@ -74,6 +74,14 @@ from litellm.types.utils import (
 )
 
 GUARDRAIL_NAME: Final = "model_armor"
+_MESSAGES_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.completion.value,
+        CallTypes.acompletion.value,
+        CallTypes.anthropic_messages.value,
+        CallTypes.aanthropic_messages.value,
+    }
+)
 _RESPONSE_JSON: Final = TypeAdapter(object)
 _FILTER_RESULT_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
@@ -803,7 +811,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             await self._scan_request_files(messages=messages, data=data)
 
         prompt: Final = data["prompt"] if "prompt" in data and isinstance(data["prompt"], str) else None
-        content: Final = get_last_user_message(messages) if messages else prompt
+        user_message: Final = get_last_user_message(messages) if messages else None
+        scans_prompt: Final = bool(prompt) and (call_type not in _MESSAGES_CALL_TYPES or not user_message)
+        content: Final = prompt if scans_prompt else user_message
         if not content:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No user message or text prompt in data")
             return data
@@ -856,8 +866,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                         set_last_user_message,
                     )
 
-                    data["messages" if messages else "prompt"] = (
-                        set_last_user_message(messages, sanitized_content) if messages else sanitized_content
+                    data["prompt" if scans_prompt else "messages"] = (
+                        sanitized_content if scans_prompt else set_last_user_message(messages, sanitized_content)
                     )
 
         except ModelArmorAPIError as e:
@@ -901,7 +911,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             await self._scan_request_files(messages=messages, data=data)
 
         prompt: Final = data["prompt"] if "prompt" in data and isinstance(data["prompt"], str) else None
-        content: Final = get_last_user_message(messages) if messages else prompt
+        user_message: Final = get_last_user_message(messages) if messages else None
+        scans_prompt: Final = bool(prompt) and (call_type not in _MESSAGES_CALL_TYPES or not user_message)
+        content: Final = prompt if scans_prompt else user_message
         if not content:
             verbose_proxy_logger.warning("Model Armor: not running guardrail. No user message or text prompt in data")
             return data
@@ -947,8 +959,8 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                         set_last_user_message,
                     )
 
-                    data["messages" if messages else "prompt"] = (
-                        set_last_user_message(messages, sanitized_content) if messages else sanitized_content
+                    data["prompt" if scans_prompt else "messages"] = (
+                        sanitized_content if scans_prompt else set_last_user_message(messages, sanitized_content)
                     )
 
         except ModelArmorAPIError as e:
