@@ -1767,7 +1767,10 @@ class CustomStreamWrapper:
                 _keep_single_upstream_choice_extras(model_response, response_obj)
 
             if _is_delta_empty:
-                model_response.choices[0].delta = Delta(content=self._close_open_think_block())
+                model_response.choices[0].delta = Delta(
+                    content=self._close_open_think_block(),
+                    role="assistant" if self._claim_role_for_choice(model_response.choices[0].index) else None,
+                )
                 # get any function call arguments
                 model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
                     map_finish_reason(finish_reason=self.received_finish_reason), model_response.choices[0].index
