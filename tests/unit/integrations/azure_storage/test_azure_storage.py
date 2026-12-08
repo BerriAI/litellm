@@ -7,7 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Final
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -32,6 +32,10 @@ from litellm.types.utils import (
     StandardAuditLogPayload,
     StandardLoggingPayload,
 )
+
+
+if TYPE_CHECKING:
+    from azure.core.credentials import AccessTokenInfo
 
 
 @pytest.fixture
