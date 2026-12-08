@@ -6927,6 +6927,26 @@ _UNLISTED_MODEL: Final = "openai/house-thinker"
             "responses",
             id="openai_fine_tune_behind_gateway",
         ),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "azure/gpt-5.5"},
+            "responses",
+            id="openai_model_under_azures_name_as_base_model",
+        ),
+        pytest.param(
+            "openai/azure/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_azures_name"
+        ),
+        pytest.param(
+            "openai/openai.gpt-6-sol", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_bedrocks_name"
+        ),
+        pytest.param(
+            "openai/openrouter/openai/gpt-6.2-astra",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_under_a_routers_name",
+        ),
     ],
 )
 async def test_openai_thinking_follows_the_mode_its_deployment_pins(

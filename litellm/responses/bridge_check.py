@@ -157,21 +157,35 @@ def _catalog_candidates(name: str) -> tuple[str, ...]:
     return (f"ft:{parts[1]}", parts[1]) if parts[0].casefold() == "ft" and len(parts) > 1 else (bare,)
 
 
-def _catalog_providers(name: object) -> frozenset[object]:
-    """The providers the loaded catalog lists the name under, matched ignoring case as other catalog lookups
-    are. A key a concurrent catalog refresh just added has no row in this snapshot and lists nothing."""
+def _catalog_rows(name: object) -> tuple[Mapping[str, object], ...]:
+    """The loaded catalog's rows for the name, matched ignoring case as other catalog lookups are. A key a
+    concurrent catalog refresh just added has no row in this snapshot and yields nothing."""
     catalog: Final = GetModelCostMap.loaded_model_cost_map()
     candidates: Final = _catalog_candidates(name) if isinstance(name, str) else ()
     keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in candidates)
     rows: Final = (catalog.get(key) for key in keys if key is not None)
-    return frozenset(row.get("litellm_provider") for row in rows if row is not None) - {None}
+    return tuple(row for row in rows if row is not None)
 
 
-def _is_another_providers_catalog_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
-    """True when the loaded catalog lists the model, or the deployment's ``base_model``, under a provider other
-    than OpenAI and lists neither as OpenAI's own. A name the catalog does not know is not a match."""
-    providers: Final = _catalog_providers(model) | _catalog_providers((deployment_model_info or {}).get("base_model"))
-    return bool(providers) and LlmProviders.OPENAI.value not in providers
+def _is_another_providers_chat_only_row(row: Mapping[str, object]) -> bool:
+    """True for a catalog row of a provider other than OpenAI whose ``supported_endpoints`` are declared and
+    leave out ``/v1/responses``. OpenAI's models listed under Azure, Bedrock or a router either declare
+    ``/v1/responses`` or declare nothing, and are not a match."""
+    supported_endpoints: Final = row.get("supported_endpoints")
+    return (
+        row.get("litellm_provider") != LlmProviders.OPENAI.value
+        and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
+        and "/v1/responses" not in supported_endpoints
+    )
+
+
+def _is_another_providers_chat_only_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
+    """True when the loaded catalog lists the model, or the deployment's ``base_model``, and every row it lists
+    is another provider's with endpoints that leave out Responses. A name the catalog does not know is not a
+    match."""
+    rows: Final = _catalog_rows(model) + _catalog_rows((deployment_model_info or {}).get("base_model"))
+    return bool(rows) and all(_is_another_providers_chat_only_row(row) for row in rows)
 
 
 def openai_compatible_backend_is_pinned_to_chat(
@@ -184,12 +198,13 @@ def openai_compatible_backend_is_pinned_to_chat(
     its backend serves chat completions, so a route that only OpenAI's models need must leave it on chat.
 
     The deployment serves another provider's model when it targets a host other than OpenAI's and the catalog
-    lists its model, or its ``base_model``, under another provider. An OpenAI model reached through a gateway
-    host, and a custom name the catalog does not know, keep the route OpenAI's models need."""
+    lists its model, or its ``base_model``, under another provider with endpoints that leave out Responses. An
+    OpenAI model reached through a gateway host, under OpenAI's name or another provider's, and a custom name
+    the catalog does not know, keep the route OpenAI's models need."""
     return (
         "responses/" not in model
         and not _targets_openai_api(api_base)
-        and _is_another_providers_catalog_model(model, deployment_model_info)
+        and _is_another_providers_chat_only_model(model, deployment_model_info)
         and deployment_routing_mode(deployment_model_info, "openai") == "chat"
         and backend_serves_chat_completions(shared_model_info)
     )
