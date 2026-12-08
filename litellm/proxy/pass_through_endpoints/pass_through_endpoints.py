@@ -1610,9 +1610,19 @@ def _prepare_passthrough_client_body(
     return _PassthroughClientBody(scoped_body, eu_jev_body, dict(_json_object(scoped_body.get("metadata"))))
 
 
-def _reraised_unchanged(request: Request, exc: Exception) -> bool:
-    return isinstance(exc, ProxyException) or (
-        isinstance(exc, ProxyRateLimitError) and is_builtin_tripo_request(request)
+def _tripo_rate_limit_with_caller_headers(
+    request: Request, exc: Exception, caller_headers: Mapping[str, str]
+) -> ProxyRateLimitError | None:
+    if not isinstance(exc, ProxyRateLimitError) or not is_builtin_tripo_request(request):
+        return None
+    return ProxyRateLimitError(
+        detail=exc.detail,
+        headers=under_caller_headers(relayable_raised_headers(exc), caller_headers),
+        category=exc.category,
+        rate_limit_type=exc.rate_limit_type,
+        model=exc.model,
+        llm_provider=exc.llm_provider,
+        descriptor_key=exc.descriptor_key,
     )
 
 
@@ -2690,8 +2700,11 @@ async def pass_through_request(
 
         #########################################################
 
-        if _reraised_unchanged(request, e):
+        if isinstance(e, ProxyException):
             raise
+        tripo_rate_limit: Final = _tripo_rate_limit_with_caller_headers(request, e, custom_headers)
+        if tripo_rate_limit is not None:
+            raise tripo_rate_limit from e
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "message", str(getattr(e, "detail", str(e)))),

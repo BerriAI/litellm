@@ -404,6 +404,7 @@ async def test_tripo_route_keeps_proxy_rate_limit_for_the_tripo_body(
     assert body["message"].startswith("Rate limit exceeded for api_key: alias.")
     assert body["suggestion"] == "Retry after the limit resets"
     assert response.headers["retry-after"] == "60"
+    assert response.headers["x-litellm-call-id"]
     assert "error" not in body
 
 
