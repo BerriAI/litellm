@@ -33,6 +33,7 @@ def _encoded_state(state: Mapping[str, object]) -> str:
 
 
 _CANCELLED_PREFIX: Final = _encoded_state({"status": "cancelled"}).removesuffix('}"')
+_STATUS_PREFIX_END: Final = len(_CANCELLED_PREFIX) - 1
 
 _WRITE_UNLESS_CANCELLED_SCRIPT: Final = """
 if redis.call('EXISTS', KEYS[1]) == 0 then
@@ -47,7 +48,7 @@ return 1
 
 
 async def _stored_status_prefix(redis_cache: RedisCache, cache_key: str) -> str:
-    return await redis_cache.async_getrange(cache_key, 0, len(_CANCELLED_PREFIX) - 1)
+    return await redis_cache.async_getrange(cache_key, 0, _STATUS_PREFIX_END)
 
 
 def _json_document(value: object) -> str | bytes | bytearray:
@@ -323,7 +324,10 @@ class ResponsePollingHandler:
     async def is_cancelled_or_gone(self, polling_id: str) -> bool:
         if not self.redis_cache:
             return False
-        return await _stored_status_prefix(self.redis_cache, self.get_cache_key(polling_id)) in ("", _CANCELLED_PREFIX)
+        stored_status_prefix: Final = await self.redis_cache.async_getrange_uncounted(
+            self.get_cache_key(polling_id), 0, _STATUS_PREFIX_END
+        )
+        return stored_status_prefix in ("", _CANCELLED_PREFIX)
 
     async def cancel_polling(self, polling_id: str) -> bool:
         """

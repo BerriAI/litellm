@@ -887,6 +887,20 @@ async def test_circuit_breaker_covers_lua_script_execution():
 
 
 @pytest.mark.asyncio
+async def test_uncounted_getrange_skips_redis_while_the_breaker_is_open():
+    from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
+
+    cache: Final = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_closed_port(), socket_timeout=0.5)
+    for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
+        with pytest.raises(RedisConnectionError):
+            await cache.async_getrange("polling:1", 0, 11)
+
+    with patch.object(cache, "init_async_client", return_value=FakeRedis(server=FakeServer())):
+        with pytest.raises(RedisCircuitBreakerOpenError):
+            await cache.async_getrange_uncounted("polling:1", 0, 11)
+
+
+@pytest.mark.asyncio
 async def test_concurrent_success_is_not_cancelled_by_another_calls_failure():
     """One caller's failure must not discard a different caller's success.
 

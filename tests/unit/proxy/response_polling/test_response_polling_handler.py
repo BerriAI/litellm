@@ -17,18 +17,24 @@ following the OpenAI Response API format.
 import asyncio
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Dict, Final, NoReturn, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fakeredis import FakeServer
+from fakeredis.aioredis import FakeRedis
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoPermissionError, ResponseError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.base_cache import BaseCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 from litellm.exceptions import MalformedRequestFieldError, RateLimitError
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
@@ -38,6 +44,12 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 )
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+
+
+def _unused_local_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 class _RedisStandIn(BaseCache):
@@ -68,6 +80,9 @@ class _RedisStandIn(BaseCache):
 
     async def async_getrange(self, key: str, start: int, end: int) -> str:
         return self.stored.get(key, "")[start : end + 1]
+
+    async def async_getrange_uncounted(self, key: str, start: int, end: int) -> str:
+        return await self.async_getrange(key, start, end)
 
     async def async_set_existing_returning_previous(self, key: str, value: str, ttl: Optional[int]) -> Optional[str]:
         previous: Final = self.stored.get(key)
@@ -671,6 +686,31 @@ class TestResponsePollingHandler:
 
         assert await handler.is_cancelled_or_gone("litellm_poll_test") is expected
         assert await handler.is_cancelled_or_gone("litellm_poll_never_created") is True
+
+    @pytest.mark.asyncio
+    async def test_cancel_checks_through_a_redis_outage_do_not_block_the_next_state_write(self) -> None:
+        server: Final = FakeServer()
+        cache: Final = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_unused_local_port())
+        handler: Final = ResponsePollingHandler(redis_cache=cache)
+        cache_key: Final = handler.get_cache_key("litellm_poll_test")
+
+        with patch.object(cache, "init_async_client", return_value=FakeRedis(server=server)):
+            await cache.async_set_cache(
+                cache_key, json.dumps({"status": "in_progress", "id": "litellm_poll_test", "output": []})
+            )
+            server.connected = False
+            for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD + 1):
+                with pytest.raises(RedisConnectionError):
+                    await handler.is_cancelled_or_gone("litellm_poll_test")
+            server.connected = True
+
+            await handler.update_state(polling_id="litellm_poll_test", status="completed", output=[{"id": "item_1"}])
+
+            assert await handler.get_state("litellm_poll_test") == {
+                "status": "completed",
+                "id": "litellm_poll_test",
+                "output": [{"id": "item_1"}],
+            }
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("redis_type", (_RedisStandIn, _ScriptRefusingRedisStandIn))
