@@ -128,16 +128,28 @@ def test_lens_model_prefix_does_not_select_a_prompt_manager(monkeypatch: pytest.
     assert logger.get_custom_logger_for_prompt_management("lens/custom-model", {}) is None
 
 
-@pytest.mark.parametrize("metadata_field", ("metadata", "litellm_metadata"))
+@pytest.mark.parametrize("metadata_field", ("metadata", "litellm_metadata", "proxy_server_request"))
 def test_lens_exports_config_revision_attributes(metadata_field: str, requests_mock: requests_mock.Mocker) -> None:
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
     callback: Final = LensLogger("https://lens.example", "<API_KEY>")
     metadata: Final = {"lens.config.id": "agent-config/team/support", "lens.config.version": 2}
+    params: Final = (
+        {
+            metadata_field: {
+                "headers": {
+                    "x-litellm-lens-config-id": metadata["lens.config.id"],
+                    "x-litellm-lens-config-version": "2",
+                }
+            }
+        }
+        if metadata_field == "proxy_server_request"
+        else {metadata_field: metadata}
+    )
     with callback.tracer.start_as_current_span("configured completion") as span:
         callback.set_attributes(
             span,
             {
-                "litellm_params": {metadata_field: metadata},
+                "litellm_params": params,
                 "standard_logging_object": {"metadata": {}, "call_type": "completion"},
             },
             None,

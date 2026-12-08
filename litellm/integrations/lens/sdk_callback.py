@@ -69,6 +69,17 @@ class LensLogger(OpenTelemetry):
     def set_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object) -> None:
         super().set_attributes(span, kwargs, response_obj)  # pyright: ignore[reportUnknownMemberType]
         params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+        request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
+        headers: Final = as_str_mapping(request.get("headers")) or {}
+        header_version: Final = headers.get("x-litellm-lens-config-version")
+        version_from_header: Final = (
+            int(header_version)
+            if isinstance(header_version, str)
+            and 0 < len(header_version) <= 10
+            and header_version.isascii()
+            and header_version.isdecimal()
+            else None
+        )
         for field in ("litellm_metadata", "metadata"):
             metadata = as_str_mapping(params.get(field)) or {}
             config_id = metadata.get("lens.config.id")
@@ -81,7 +92,16 @@ class LensLogger(OpenTelemetry):
             ):
                 span.set_attribute("lens.config.id", config_id)
                 span.set_attribute("lens.config.version", version)
-                break
+                return
+        header_id: Final = headers.get("x-litellm-lens-config-id")
+        if (
+            isinstance(header_id, str)
+            and 0 < len(header_id) <= 1024
+            and version_from_header is not None
+            and 0 < version_from_header < 2**32
+        ):
+            span.set_attribute("lens.config.id", header_id)
+            span.set_attribute("lens.config.version", version_from_header)
 
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app
