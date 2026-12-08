@@ -2101,6 +2101,29 @@ def test_native_model_turn_with_calls_then_text_still_drops_earlier_waiting_call
     )
 
 
+def test_call_left_out_after_an_earlier_call_was_abandoned_still_gets_a_no_result_message() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "Rome"}}}]},
+        {"role": "user", "parts": [{"text": "Skip that one"}]},
+        {"role": "model", "parts": [{"text": "Okay."}]},
+        {"role": "user", "parts": [{"text": "Paris and London then"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"name": "lookup", "args": {"city": "London"}}},
+            ],
+        },
+        {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"city": "Paris"}}}]},
+    ]
+    skipped: Final = missing_tool_result_message("", "lookup")["content"]
+    assert _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents)) == (
+        ("Paris", '{"city": "Paris"}'),
+        ("London", skipped),
+    )
+
+
 def test_native_interleaved_text_between_function_calls_preserves_fifo_pairing() -> None:
     contents: Final = [
         {
@@ -3031,6 +3054,19 @@ _WAITING_FOR_THE_REST: Final = {"role": "model", "parts": [{"text": "Waiting for
             ({"role": "user", "parts": [{"text": "Still loading"}]}, _WAITING_FOR_THE_REST),
             (),
             id="every_reply_late",
+        ),
+        pytest.param(
+            ({"role": "user", "parts": [{"text": "Still loading"}]}, {"role": "model", "parts": []}),
+            (),
+            id="every_reply_late_after_an_empty_model_turn",
+        ),
+        pytest.param(
+            (
+                {"role": "user", "parts": [{"text": "Still loading"}]},
+                {"role": "model", "parts": [{"thoughtSignature": "c2ln"}]},
+            ),
+            (),
+            id="every_reply_late_after_a_model_turn_with_only_a_thought_signature",
         ),
     ],
 )
