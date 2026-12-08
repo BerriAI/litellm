@@ -467,6 +467,23 @@ def _unfiltered(tool: object) -> object:
     return tool if search is None else {key: value for key, value in search.items() if key != "filters"}
 
 
+def _is_web_search(tool: object) -> bool:
+    mapping: Final = as_str_mapping(tool)
+    tool_type: Final = mapping.get("type") if mapping is not None else None
+    return isinstance(tool_type, str) and tool_type.startswith("web_search")
+
+
+def _sends_web_search(responses_kwargs: Mapping[str, object]) -> bool:
+    return any(map(_is_web_search, as_object_list(responses_kwargs.get("tools")) or ()))
+
+
+def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[str, object]) -> object:
+    reasoning_params: Final = as_str_mapping(reasoning)
+    if reasoning_params is None or reasoning_params.get("effort") != "minimal":
+        return reasoning
+    return {**reasoning_params, "effort": "low"} if _sends_web_search(responses_kwargs) else reasoning
+
+
 def _sends_web_search_filters(responses_kwargs: Mapping[str, object]) -> bool:
     return any(_filtered_web_search(tool) is not None for tool in as_object_list(responses_kwargs.get("tools")) or ())
 
@@ -702,7 +719,7 @@ def _build_responses_kwargs(
         anthropic_request, deployment_effort
     )
     if target_reasoning is not None and not client_effort_dropped:
-        responses_kwargs["reasoning"] = target_reasoning
+        responses_kwargs["reasoning"] = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
 
     if stream:
         responses_kwargs["stream"] = True

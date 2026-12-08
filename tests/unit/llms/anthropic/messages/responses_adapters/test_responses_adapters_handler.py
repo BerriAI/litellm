@@ -36,7 +36,7 @@ from litellm.router import Router
 from litellm.utils import is_generalized_model_info
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS, converted_stream_requested
-from litellm.types.llms.anthropic import AnthropicOutputConfig
+from litellm.types.llms.anthropic import AllAnthropicToolsValues, AnthropicOutputConfig
 
 MESSAGES = [{"role": "user", "content": "hello"}]
 CLAUDE_CODE_USER_ID = json.dumps({"device_id": "d" * 64, "account_uuid": "", "session_id": "session-abc"})
@@ -470,6 +470,57 @@ def test_build_responses_kwargs_under_drop_params_keeps_a_listed_lower_tier_and_
         model, thinking
     )
     assert responses_kwargs.get("reasoning") == ({"effort": off_switch} if sends_off_switch else None)
+
+
+def _sent_reasoning(
+    model: str,
+    thinking: dict[str, object] | None,
+    output_config: AnthropicOutputConfig | None,
+    tools: list[AllAnthropicToolsValues | dict[str, object]] | None,
+) -> object:
+    return _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=f"openai/{model}",
+        thinking=thinking,
+        output_config=output_config,
+        tools=tools,
+        extra_kwargs={"custom_llm_provider": "openai"},
+    ).get("reasoning")
+
+
+@pytest.mark.parametrize(
+    "web_search",
+    [
+        {"type": "web_search_20250305", "name": "web_search"},
+        {"type": "web_search_20250305", "name": "web_search", "allowed_domains": ["openai.com"]},
+    ],
+    ids=["claude-code-web-search", "domain-filtered-web-search"],
+)
+@pytest.mark.parametrize(
+    "thinking, output_config",
+    [
+        pytest.param({"type": "disabled"}, None, id="thinking-disabled"),
+        pytest.param({"type": "between_tools"}, None, id="between_tools-first-turn"),
+        pytest.param(None, cast(AnthropicOutputConfig, {"effort": "minimal"}), id="bare-effort-minimal"),
+        pytest.param({"type": "adaptive"}, cast(AnthropicOutputConfig, {"effort": "minimal"}), id="adaptive-minimal"),
+    ],
+)
+@pytest.mark.parametrize("model", OFF_SWITCH_MODELS)
+def test_build_responses_kwargs_sends_low_instead_of_minimal_when_searching_the_web(
+    model: str,
+    thinking: dict[str, object] | None,
+    output_config: AnthropicOutputConfig | None,
+    web_search: dict[str, object],
+) -> None:
+    without_search: Final = _sent_reasoning(model, thinking, output_config, None)
+    expected: Final = (
+        {**without_search, "effort": "low"}
+        if isinstance(without_search, dict) and without_search.get("effort") == "minimal"
+        else without_search
+    )
+
+    assert _sent_reasoning(model, thinking, output_config, [web_search]) == expected
 
 
 @pytest.mark.parametrize("model", ["gpt-5.4-mini", "gpt-5.1", "gpt-6-luna", "gpt-bridge-unmapped"])
