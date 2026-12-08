@@ -1,5 +1,6 @@
 import datetime
 import json
+from typing import Final
 from unittest.mock import patch
 
 import httpx
@@ -130,8 +131,8 @@ def test_ovhcloud_embedding_token_count_that_is_not_an_integer_is_rejected(usage
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_ovhcloud_embedding_sends_dimensions_to_the_provider(respx_mock: respx.MockRouter):
-    route = respx_mock.post("https://ovhcloud.test/v1/embeddings").mock(
+def test_ovhcloud_embedding_sends_dimensions_to_the_provider(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://ovhcloud.test/v1/embeddings").mock(
         return_value=httpx.Response(
             200,
             json={
