@@ -3395,8 +3395,9 @@ async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_ev
 
     tools: Final = [{"function_declarations": [{"name": "get_weather", "parameters": {"type": "object"}}]}]
     unfilled_cache_bytes: Final = content_bytes([system, *turns_with(0)[:-2]]) + content_bytes(tools)
+    video_bytes: Final = len("image/png") + len(_SERVED_IMAGE)
     turns: Final = turns_with(
-        _VERTEX_CACHED_CONTENT_MAX_BYTES - unfilled_cache_bytes - copies * len(_SERVED_IMAGE) - spare_bytes
+        _VERTEX_CACHED_CONTENT_MAX_BYTES - unfilled_cache_bytes - copies * video_bytes - spare_bytes
     )
 
     (uncached, _, cache_name), calls = await _vertex_cache_check(
