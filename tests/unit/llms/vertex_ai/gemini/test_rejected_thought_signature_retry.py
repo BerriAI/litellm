@@ -187,17 +187,21 @@ async def test_placeholder_rejected_too_is_raised_after_the_second_post(is_async
 @pytest.mark.parametrize("is_async", [True, False])
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.asyncio
-async def test_signature_cut_short_in_storage_is_resent_once_with_the_placeholder(is_async: bool, stream: bool):
+async def test_only_the_signature_cut_short_in_storage_is_resent_with_the_placeholder(is_async: bool, stream: bool):
+    cut: Final = f"{VERTEX_MINTED[:8]}... (litellm_truncated skipped 4096 chars. ...) ...{VERTEX_MINTED[-8:]}"
+    history: Final = (
+        *HISTORY_WITH_FOREIGN_SIGNATURES[:1],
+        json.loads(json.dumps(HISTORY_WITH_FOREIGN_SIGNATURES[1]).replace(VERTEX_MINTED, cut)),
+        *HISTORY_WITH_FOREIGN_SIGNATURES[2:],
+    )
     sent: Final[list[dict[str, object]]] = []
     answer: Final = await _complete(
-        HISTORY_WITH_FOREIGN_SIGNATURES,
-        _replay((_rejected(UNDECODABLE_REJECTION), _answer(stream)), sent),
-        is_async,
-        stream,
+        history, _replay((_rejected(UNDECODABLE_REJECTION), _answer(stream)), sent), is_async, stream
     )
     assert answer == "Berlin is 12C."
     assert len(sent) == 2
-    assert _signatures_of(sent[1]) == [get_dummy_thought_signature()] * len(_signatures_of(sent[0]))
+    assert sorted(_signatures_of(sent[0])) == sorted([cut, VERTEX_MINTED_TEXT])
+    assert sorted(_signatures_of(sent[1])) == sorted([get_dummy_thought_signature(), VERTEX_MINTED_TEXT])
 
 
 @pytest.mark.parametrize("is_async", [True, False])

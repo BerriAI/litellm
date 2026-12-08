@@ -1,3 +1,5 @@
+import base64
+import binascii
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final, TypeVar
 
@@ -51,23 +53,55 @@ def _foreign_signatures(body: Mapping[str, object], placeholder: str) -> Iterato
             )
 
 
-def _part_with_placeholder(part: PartType, placeholder: str) -> PartType:
-    if not part.get("thoughtSignature"):
+def _decodes_as_bytes(signature: object) -> bool:
+    if not isinstance(signature, str):
+        return False
+    standard_alphabet: Final = signature.replace("-", "+").replace("_", "/")
+    try:
+        base64.b64decode(standard_alphabet + "=" * (-len(standard_alphabet) % 4), validate=True)
+    except binascii.Error:
+        return False
+    return True
+
+
+def _does_not_decode(signature: object) -> bool:
+    return not _decodes_as_bytes(signature)
+
+
+def _always(_signature: object) -> bool:
+    return True
+
+
+def _signature_swap(body: Mapping[str, object], placeholder: str) -> Callable[[object], bool] | None:
+    signatures: Final = tuple(_foreign_signatures(body, placeholder))
+    if not signatures:
+        return None
+    return _always if all(map(_decodes_as_bytes, signatures)) else _does_not_decode
+
+
+def _part_with_placeholder(part: PartType, placeholder: str, swaps: Callable[[object], bool]) -> PartType:
+    signature: Final = part.get("thoughtSignature")
+    if not signature or not swaps(signature):
         return part
     return {**part, "thoughtSignature": placeholder}
 
 
-def _content_with_placeholders(content: ContentType, placeholder: str) -> ContentType:
-    return {**content, "parts": [_part_with_placeholder(part, placeholder) for part in content["parts"]]}
+def _content_with_placeholders(content: ContentType, placeholder: str, swaps: Callable[[object], bool]) -> ContentType:
+    return {**content, "parts": [_part_with_placeholder(part, placeholder, swaps) for part in content["parts"]]}
 
 
 def with_placeholder_thought_signatures(body: RequestBody) -> RequestBody | None:
-    """Swaps every thought signature in the history for Google's documented skip-validator placeholder, or
-    returns ``None`` when the body carries nothing the backend could have rejected."""
+    """Swaps the thought signatures that no longer decode, which storage cut short, for Google's documented
+    skip-validator placeholder, or every one when all decode, since the other backend minted them. Returns
+    ``None`` when the body carries nothing the backend could have rejected."""
     placeholder: Final = get_dummy_thought_signature()
-    if next(_foreign_signatures(body, placeholder), None) is None:
+    swaps: Final = _signature_swap(body, placeholder)
+    if swaps is None:
         return None
-    return {**body, "contents": [_content_with_placeholders(content, placeholder) for content in body["contents"]]}
+    return {
+        **body,
+        "contents": [_content_with_placeholders(content, placeholder, swaps) for content in body["contents"]],
+    }
 
 
 def _resend_body(body: RequestBody, error: httpx.HTTPStatusError | BaseLLMException) -> RequestBody | None:
