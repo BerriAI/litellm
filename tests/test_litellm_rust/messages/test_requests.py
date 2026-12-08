@@ -204,6 +204,43 @@ async def test_a_native_messages_route_sends_deferred_tools_as_sent_under_passth
 
 
 @pytest.mark.asyncio
+async def test_a_positional_model_sends_deferred_tools_as_sent_under_passthrough(server: RecordingServer) -> None:
+    tools: Final = [{"name": "Lookup", "input_schema": {"type": "object"}, "defer_loading": True}]
+
+    await litellm.anthropic_messages(
+        16,
+        list(MESSAGES),
+        "anthropic/claude-test",
+        tools=tools,
+        model_info={"deferred_tools": "passthrough"},
+        api_key="test-key",
+        api_base=server.base_url,
+    )
+
+    body, _ = sent(server)
+    assert body["tools"] == tools
+
+
+@pytest.mark.asyncio
+async def test_a_positional_model_with_an_unusable_deferred_tools_setting_is_rejected_before_io(
+    server: RecordingServer,
+) -> None:
+    server.expected_requests = 0
+
+    with pytest.raises(litellm.BadRequestError, match="Provider anthropic takes /v1/messages natively"):
+        await litellm.anthropic_messages(
+            16,
+            list(MESSAGES),
+            "anthropic/claude-test",
+            model_info={"deferred_tools": "emulate"},
+            api_key="test-key",
+            api_base=server.base_url,
+        )
+
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
 async def test_optional_positional_body_parameters_reach_the_wire(server: RecordingServer) -> None:
     metadata: Final = {"user_id": "caller"}
     args: Final = (16, list(MESSAGES), "anthropic/claude-test", metadata, None, False, "Be brief", 0.25)

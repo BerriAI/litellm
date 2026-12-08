@@ -131,7 +131,7 @@ impl MessagesPythonHost {
             .transpose()?
             .flatten();
         let custom_llm_provider = string("custom_llm_provider")?;
-        let shaping = self.shaping(py, &model, custom_llm_provider.as_deref(), arguments)?;
+        let shaping = self.shaping(py, &model, custom_llm_provider.as_deref())?;
         let api_key = string("api_key")?;
         let api_base = string("api_base")?;
         let extra_headers = self.merged_headers(py, arguments)?;
@@ -185,7 +185,6 @@ impl MessagesPythonHost {
         py: Python<'_>,
         model: &str,
         custom_llm_provider: Option<&str>,
-        arguments: &Bound<'_, PyDict>,
     ) -> PyResult<MessagesShaping> {
         let module = py.import(ROUTE_HOST_MODULE)?;
         let capabilities: MessagesModelCapabilities = from_py(
@@ -193,8 +192,11 @@ impl MessagesPythonHost {
                 .getattr("anthropic_model_capabilities")?
                 .call1((model, custom_llm_provider))?,
         )?;
-        let settings: MessagesSettings =
-            from_py(&module.getattr("settings")?.call1((arguments,))?)?;
+        let settings: MessagesSettings = from_py(
+            &module
+                .getattr("settings")?
+                .call1((self.view.request(py)?,))?,
+        )?;
         Ok(MessagesShaping {
             capabilities,
             settings,
