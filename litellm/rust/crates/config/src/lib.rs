@@ -16,9 +16,9 @@ mod value;
 use serde::Deserialize;
 
 pub use auth::{
-    ClaimPath, JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap, JwtRoutingOverride,
-    LitellmRole, OneOrMany, RbacRole, RoleMapping, RolePermissions, RoutingPath, ScopeMapping,
-    UnregisteredJwtClientBehavior,
+    AgentIdentityProvider, ClaimPath, JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap,
+    JwtRoutingOverride, LitellmRole, OneOrMany, RbacRole, RoleMapping, RolePermissions,
+    RoutingPath, ScopeMapping, UnregisteredJwtClientBehavior,
 };
 pub use environment::{Environment, Flag};
 pub use error::Error;
