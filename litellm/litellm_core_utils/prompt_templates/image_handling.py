@@ -4,6 +4,7 @@ Helper functions to handle images passed in messages
 
 import asyncio
 import base64
+import math
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
@@ -122,7 +123,7 @@ def _cached_image(url: str, max_bytes: int | None) -> str | None:
     cached: Final[object] = in_memory_cache.get_cache(url)
     if not isinstance(cached, str):
         return None
-    if max_bytes is not None and _data_url_bytes(cached) > max_bytes:
+    if max_bytes is not None and _base64_bytes(cached.partition(",")[2]) > max_bytes:
         raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {max_bytes} bytes")
     return cached
 
@@ -186,7 +187,11 @@ def convert_url_to_base64(
     for attempt_timeout in _attempt_timeouts(timeout):
         try:
             response = safe_get(
-                client if max_bytes is None else _ImageBodyReader(client.client, max_bytes + 1),
+                (
+                    client
+                    if max_bytes is None
+                    else _ImageBodyReader(client.client, max_bytes + 1, _deadline_after(attempt_timeout))
+                ),
                 url,
                 timeout=attempt_timeout,
             )
@@ -346,10 +351,29 @@ def _refuse_compressed_body(response: Response) -> None:
         raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
 
 
+def _deadline_after(timeout: float | httpx.Timeout | None) -> float:
+    return math.inf if timeout is None or isinstance(timeout, httpx.Timeout) else time.monotonic() + timeout
+
+
+def _chunks_before(chunks: Iterable[bytes], deadline: float) -> Iterator[bytes]:
+    for chunk in chunks:
+        if time.monotonic() >= deadline:
+            raise litellm.ImageFetchError("Error: The media download did not finish within the request timeout")
+        yield chunk
+
+
+def _body_within(chunks: Iterable[bytes], max_bytes: int, deadline: float) -> bytes:
+    reading, counting = tee(_chunks_before(chunks, deadline))
+    read_so_far: Final = chain((0,), accumulate(map(len, counting)))
+    still_reading: Final = takewhile(lambda total: total < max_bytes, read_so_far)
+    return b"".join(chunk for _, chunk in zip(still_reading, reading))[:max_bytes]
+
+
 @dataclass(frozen=True, slots=True)
 class _ImageBodyReader:
     client: httpx.Client
     max_bytes: int
+    deadline: float
 
     def get(
         self,
@@ -368,7 +392,7 @@ class _ImageBodyReader:
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
             _refuse_compressed_body(response)
-            return _with_body_prefix(response, next(response.iter_bytes(self.max_bytes), b""))
+            return _with_body_prefix(response, _body_within(response.iter_bytes(), self.max_bytes, self.deadline))
 
 
 @dataclass(frozen=True, slots=True)

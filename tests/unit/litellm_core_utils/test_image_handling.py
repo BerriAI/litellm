@@ -823,6 +823,12 @@ async def _inline_remote_media(mode, messages, **kwargs):
     return await async_inline_remote_media(messages, **kwargs)
 
 
+async def _convert_url(mode, url, **kwargs):
+    if mode == "sync":
+        return convert_url_to_base64(url, **kwargs)
+    return await async_convert_url_to_base64(url, **kwargs)
+
+
 def _two_png_links(probe_server):
     served: Final = _Served(content_type="image/png", body=PNG_BODY)
     urls: Final = tuple(probe_server.serve(f"/{uuid.uuid4()}.png", served) for _ in range(2))
@@ -881,6 +887,29 @@ async def test_inline_remote_media_refuses_a_compressed_response_to_a_download_w
 
     with pytest.raises(litellm.ImageFetchError, match="uncompressed response"):
         await _inline_remote_media(mode, links, max_total_bytes=10 * len(PNG_BODY))
+
+
+def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(probe_server):
+    url: Final = probe_server.serve(
+        f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY, drip_every=0.05)
+    )
+    links: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+    started: Final = time.monotonic()
+
+    with pytest.raises(litellm.ImageFetchError, match="did not finish"):
+        inline_remote_media(links, max_total_bytes=10 * _INLINED_PNG_BYTES, timeout=0.5)
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_cached_image_is_held_to_the_same_byte_limit_as_its_download(probe_server, mode):
+    url: Final = probe_server.serve(f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY))
+    downloaded: Final = await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == downloaded
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _convert_url(mode, url, max_bytes=len(PNG_BODY) - 1)
+    assert len(probe_server.seen) == 1
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
