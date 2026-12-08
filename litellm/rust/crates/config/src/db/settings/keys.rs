@@ -137,6 +137,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "request_tag_mappings",
     "require_key_mcp_access_defined",
     "responses_websocket_session_limit_seconds",
+    "return_raw_model_name",
     "return_wildcard_routes",
     "scheduled_job_stagger",
     "search_tool_deny_by_default",

@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import litellm
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -13,8 +14,9 @@ from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     partial_responses_incomplete_event_on_disconnect,
 )
-from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper
+from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper, _extract_partial_responses_usage
 from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
+from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, rust_core
 from tests.unit.test_router.core.streaming_helpers import Event, ScriptedResponsesStream
 
@@ -249,6 +251,52 @@ def _core_falling_back(host: ScriptedHost) -> object:
     )
 
 
+@pytest.mark.parametrize(
+    ("reported_tokens", "buffered", "carried_tokens"),
+    ((None, False, None), (0, False, 0), (7, False, 7), (7, True, None)),
+)
+async def test_bridge_fallback_only_carries_relayed_reported_usage_with_counting_disabled(
+    monkeypatch: pytest.MonkeyPatch, reported_tokens: int | None, buffered: bool, carried_tokens: int | None
+) -> None:
+    from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+        LiteLLMCompletionStreamingIterator,
+    )
+
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": {"fixed_amount": 0.001}})
+    chat_stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response="hello there",
+        stream=True,
+        api_key="test-key",
+    )
+    bridge: Final = LiteLLMCompletionStreamingIterator(
+        model="gpt-4o-mini",
+        litellm_custom_stream_wrapper=chat_stream,
+        request_input="hello",
+        responses_api_request={},
+        custom_llm_provider="openai",
+    )
+    for _ in range(6):
+        await bridge.__anext__()
+    if reported_tokens is not None:
+        usage: Final = Usage(prompt_tokens=0, completion_tokens=reported_tokens, total_tokens=reported_tokens)
+        if buffered:
+            bridge.litellm_custom_stream_wrapper.chunks.append(ModelResponseStream(choices=[], usage=usage))
+        else:
+            bridge.collected_chat_completion_chunks.append({"model": "gpt-4o-mini", "choices": [], "usage": usage})
+    else:
+        def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+            raise AssertionError("stream_chunk_builder should not run without reported usage")
+
+        monkeypatch.setattr(litellm.main, "stream_chunk_builder", fail_builder)
+
+    recovered: Final = _extract_partial_responses_usage(bridge)
+
+    assert (None if recovered is None else recovered.output_tokens) == carried_tokens
+
+
 @pytest.mark.parametrize("fallback_input_tokens", [30, None])
 async def test_a_client_cut_after_a_fallback_bills_the_first_deployment_at_its_own_price(
     fallback_input_tokens: int | None,
@@ -312,6 +360,46 @@ async def test_a_fallback_that_fails_after_a_cut_leaves_no_breakdown_from_the_fi
             pass
 
     assert shared_logging.cost_breakdown is None
+
+
+class _CountsPartialBuilds(_PricedOnTheSharedLogging):
+    def __init__(self, error: MidStreamFallbackError, logging_obj: LiteLLMLoggingObj) -> None:
+        super().__init__((Event(_CREATED), Event(_TEXT_DELTA, delta="hel")), error, logging_obj, "resp_primary", 25)
+        self.partial_builds = 0
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        self.partial_builds += 1
+        return super().partial_response_on_disconnect()
+
+
+@pytest.mark.parametrize(("fallbacks", "partial_builds"), (([{"a": ["b"]}], 1), ([], 0)))
+async def test_a_cut_responses_stream_builds_its_partial_only_when_a_fallback_can_answer(
+    fallbacks: list[dict[str, list[str]]], partial_builds: int
+) -> None:
+    primary: Final = _CountsPartialBuilds(
+        MidStreamFallbackError(
+            message="stream cut",
+            model="d1",
+            llm_provider="anthropic",
+            original_exception=rate_limit(message="stream cut"),
+            generated_content="hel",
+            is_pre_first_chunk=False,
+        ),
+        _shared_logging(),
+    )
+    host: Final = ScriptedHost()
+    host.answer("openai/a", lambda **_request: primary)  # kwargs-ok: the host passes the request kwargs
+    host.answer("openai/b", rate_limit(message="fallback down"))
+    core: Final = rust_core(
+        host, model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=fallbacks, num_retries=0
+    )
+    stream: Final = await core.aresponses(model="a", input="hi", stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+
+    with pytest.raises(RateLimitError, match="stream cut"):
+        async for _ in stream:  # pyright: ignore[reportUnknownVariableType]  # an async stream
+            pass
+
+    assert primary.partial_builds == partial_builds
 
 
 class _StreamThatOutlivesItsConsumer:
