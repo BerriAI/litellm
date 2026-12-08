@@ -35,7 +35,7 @@ import {
 import { availableRoleDisplayLabel, hasProxyWideSpendView, rolesWithWriteAccess } from "@/utils/roles";
 import { teamDetailHref } from "@/utils/entityLinks";
 import { BadgeLink } from "@/components/shared/BadgeLink";
-import { UserEditView } from "../user_edit_view";
+import { unlessUndefined, UserEditView } from "../user_edit_view";
 import OnboardingModal, { InvitationLink } from "@/components/onboarding_link";
 import { formatNumberWithCommas, copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
 import { ArrowLeft, CheckIcon, CopyIcon, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -340,7 +340,6 @@ export default function UserInfoView({
         null,
       );
 
-      const { max_parallel_requests: maxParallelRequests = userData.max_parallel_requests } = formValues;
       // Update local state with new values
       if (shouldRefreshBudget(userData, formValues)) {
         setUserData(await userGetInfoV2(accessToken, userData.user_id));
@@ -354,7 +353,7 @@ export default function UserInfoView({
           max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
           tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
           rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
-          max_parallel_requests: maxParallelRequests,
+          max_parallel_requests: unlessUndefined(formValues.max_parallel_requests, userData.max_parallel_requests),
           budget_duration:
             formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
           metadata: formValues.metadata ?? userData.metadata,

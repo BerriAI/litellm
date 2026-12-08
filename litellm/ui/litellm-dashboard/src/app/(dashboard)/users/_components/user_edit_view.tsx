@@ -99,6 +99,14 @@ const buildPermissionFieldValues = (objectPermission: ObjectPermission | null | 
   skills: objectPermission?.skills ?? [],
 });
 
+type StoredLimits = Partial<Record<"tpm_limit" | "rpm_limit" | "max_parallel_requests", number | null>>;
+
+const limitFormValues = (userInfo: StoredLimits | undefined) => ({
+  tpm_limit: userInfo?.tpm_limit ?? "",
+  rpm_limit: userInfo?.rpm_limit ?? "",
+  max_parallel_requests: userInfo?.max_parallel_requests ?? "",
+});
+
 // antd only reported the fields that were actually mounted, so the identity and
 // MCP keys have to stay out of the store entirely when their controls are not
 // rendered, or the request grows keys the previous form never sent.
@@ -116,9 +124,7 @@ const toFormValues = (
       : {
           user_id: userData.user_id,
           user_email: userData.user_info?.user_email,
-          tpm_limit: userData.user_info?.tpm_limit ?? "",
-          rpm_limit: userData.user_info?.rpm_limit ?? "",
-          max_parallel_requests: userData.user_info?.max_parallel_requests ?? "",
+          ...limitFormValues(userData.user_info),
         }),
     user_alias: userData.user_info?.user_alias,
     user_role: userData.user_info?.user_role,
@@ -147,6 +153,8 @@ const parseMetadata = (metadata: string | null | undefined): ParsedMetadata => {
 
 const changedLimit = (value: number | null, stored: number | null | undefined): number | null | undefined =>
   value === (stored ?? null) ? undefined : value;
+
+export const unlessUndefined = <T,>(next: T | undefined, current: T): T => (next === undefined ? current : next);
 
 const labelWithHint = (label: string, hint: string): React.ReactNode => (
   <>
