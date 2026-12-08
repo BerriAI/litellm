@@ -4,6 +4,9 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 
 import litellm
 
@@ -289,3 +292,52 @@ async def test_allm_passthrough_route_bedrock_sends_non_ascii_x_pass_headers_as_
     expected: Final = {"x-utf8-label": "café ☕", "x-latin1-label": "José", "x-sdk-label": "naïve ☕"}
     assert {name: sent[0].headers[name] for name in expected} == expected
     assert {(name.encode(), text.encode()) for name, text in expected.items()} <= set(sent[0].headers.raw)
+
+
+def _signature_aws_computes_for(request: httpx.Request) -> str:
+    signed_names: Final = request.headers["authorization"].partition("SignedHeaders=")[2].partition(",")[0].split(";")
+    # AWS reads header bytes as ISO-8859-1 when it checks SigV4: live Bedrock us-east-1 on 2026-12-08 accepted a
+    # UTF-8 metadata header signed as its latin-1 text and answered 403 SignatureDoesNotMatch when signed as UTF-8 text
+    received: Final = {name.decode().lower(): value.decode("latin-1") for name, value in request.headers.raw}
+    aws_request: Final = AWSRequest(
+        method=request.method,
+        url=str(request.url),
+        data=request.content,
+        headers={name: received[name] for name in signed_names},
+    )
+    aws_request.context["timestamp"] = received["x-amz-date"]
+    signer: Final = SigV4Auth(Credentials("AKIAPASSTHROUGHKEY", "passthrough-secret"), "bedrock", "us-east-1")
+    return signer.signature(signer.string_to_sign(aws_request, signer.canonical_request(aws_request)), aws_request)
+
+
+@pytest.mark.parametrize(
+    "caller_value",
+    ['{"team":"José"}'.encode().decode("latin-1"), '{"team":"José"}'.encode("latin-1").decode("latin-1")],
+    ids=["utf8_client", "latin1_client"],
+)
+@pytest.mark.asyncio
+async def test_allm_passthrough_route_bedrock_signs_a_non_ascii_signed_header_as_aws_reads_it(
+    caller_value: str,
+) -> None:
+    sent: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=_BEDROCK_CONVERSE_REPLY, request=request)
+
+    response: Final = await allm_passthrough_route(
+        method="POST",
+        endpoint="/model/us.anthropic.claude-haiku-5-5/converse",
+        model="bedrock/us.anthropic.claude-haiku-5-5",
+        json={"messages": [{"role": "user", "content": [{"text": "Hi"}]}]},
+        request_headers={"x-pass-X-Amzn-Bedrock-Trace-Label": caller_value},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+        aws_access_key_id="AKIAPASSTHROUGHKEY",
+        aws_secret_access_key="passthrough-secret",
+        aws_region_name="us-east-1",
+    )
+
+    assert response.status_code == 200
+    assert sent[0].headers["x-amzn-bedrock-trace-label"] == '{"team":"José"}'
+    assert "x-amzn-bedrock-trace-label" in sent[0].headers["authorization"]
+    assert sent[0].headers["authorization"].endswith(f"Signature={_signature_aws_computes_for(sent[0])}")

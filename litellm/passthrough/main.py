@@ -31,11 +31,12 @@ _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSe
 _ASGI_HEADER_ENCODING: Final = "latin-1"
 
 
-def _caller_header_text(value: str) -> str:
+def _utf8_wire_header_value(value: str) -> str:
     try:
-        return value.encode(_ASGI_HEADER_ENCODING).decode("utf-8")
+        value.encode(_ASGI_HEADER_ENCODING).decode("utf-8")
     except UnicodeError:
-        return value
+        return value.encode("utf-8").decode(_ASGI_HEADER_ENCODING)
+    return value
 
 
 def raise_for_provider_status(response: httpx.Response) -> None:
@@ -566,7 +567,7 @@ def llm_passthrough_route(
         data if isinstance(data, dict) else (json if isinstance(json, dict) else None)
     )
     headers, signed_json_body = provider_config.sign_request(
-        headers=headers,
+        headers={name: _utf8_wire_header_value(value) for name, value in headers.items()},
         litellm_params={**litellm_params_dict, "guardrailConfig": guardrailConfig},
         request_data=_request_data,
         api_base=str(updated_url),
@@ -585,7 +586,7 @@ def llm_passthrough_route(
         files=files,
         json=json if (signed_json_body is None and content is None) else None,
         params=params,
-        headers=httpx.Headers({name: _caller_header_text(value) for name, value in headers.items()}, encoding="utf-8"),
+        headers=httpx.Headers(headers, encoding=_ASGI_HEADER_ENCODING),
         cookies=cookies,
     )
 
