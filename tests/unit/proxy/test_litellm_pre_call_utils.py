@@ -74,7 +74,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     resolve_tenant_otel_destinations,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
-from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
 from litellm.types.caching import LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -10858,6 +10858,36 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
         updated[metadata_key]["session_id"]
         if general_settings.get("missing_session_id") == "generate"
         else "per-call-random-trace-id"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("general_settings", [{}, {"missing_session_id": "generate"}])
+@pytest.mark.parametrize("sent_in", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize("path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")])
+async def test_client_supplied_generated_session_marker_keeps_the_callers_session_totals(
+    path: str, metadata_key: str, sent_in: str, general_settings: dict[str, str]
+):
+    """The generated-session marker is proxy-owned: only the missing-session policy sets it. A caller that sends it
+    beside its own session must not take that session out of its session spend totals."""
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "gpt-4o",
+            "messages": [],
+            "litellm_session_id": "caller-session",
+            sent_in: {"session_id": "caller-session", SESSION_ID_GENERATED_METADATA_KEY: True},
+        },
+        request=_request_for(path),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings=general_settings,
+    )
+
+    assert (
+        caller_session_for_accounting(
+            {"litellm_params": {"litellm_session_id": updated["litellm_session_id"], "metadata": updated[metadata_key]}}
+        )
+        == "caller-session"
     )
 
 

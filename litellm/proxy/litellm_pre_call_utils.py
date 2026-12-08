@@ -1345,7 +1345,8 @@ def apply_missing_session_id_policy(
 ) -> None:
     for metadata_key in ("metadata", "litellm_metadata"):
         if isinstance(client_metadata := data.get(metadata_key), dict):
-            client_metadata.pop(SESSION_ID_OMITTED_METADATA_KEY, None)
+            for proxy_owned_marker in (SESSION_ID_OMITTED_METADATA_KEY, SESSION_ID_GENERATED_METADATA_KEY):
+                client_metadata.pop(proxy_owned_marker, None)
     metadata: Final = data.get(_metadata_variable_name)
     policy: Final = general_settings.get("missing_session_id") if general_settings else None
     if policy is None or not _is_llm_inference_route(request):
