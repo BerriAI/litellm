@@ -4231,7 +4231,7 @@ class Logging(LiteLLMLoggingBaseClass):
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
             return
-        masking_failed = False
+        masking_failed = False  # rebind-ok: collect failures while running all masking hooks
         for callback in self._async_failure_callbacks():
             if not isinstance(callback, CustomGuardrail):
                 continue
@@ -4275,9 +4275,9 @@ class Logging(LiteLLMLoggingBaseClass):
     def _deduplicate_refusal_callbacks(
         callbacks: tuple[str | Callable[..., object] | CustomLogger, ...],
     ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        unique: Final[
+        unique: Final[  # mutable-ok: preserve first registration order
             dict[object, str | Callable[..., object] | CustomLogger]
-        ] = {}  # mutable-ok: preserve first registration order
+        ] = {}
         for callback in callbacks:
             callback_type = type(callback)
             inline_meter = isinstance(callback, CustomLogger) and callback.billed_stream_failure_delivery == "inline"
