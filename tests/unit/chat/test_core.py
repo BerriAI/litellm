@@ -7,7 +7,7 @@ from litellm.chat import Chat, PythonTool
 from litellm.chat.stores import InMemoryChatStore, TurnConflict
 from litellm.types.utils import ModelResponseStream
 
-from conftest import ProviderStream
+from .conftest import ProviderStream
 
 
 @pytest.mark.asyncio

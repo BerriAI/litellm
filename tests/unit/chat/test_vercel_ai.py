@@ -11,7 +11,7 @@ from litellm.chat.adapters.vercel_ai import create_chat_router
 from litellm.chat.stores import InMemoryChatStore
 from litellm.types.utils import ModelResponseStream
 
-from conftest import ProviderStream
+from .conftest import ProviderStream
 
 
 @pytest.mark.parametrize("version", [5, 6])
