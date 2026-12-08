@@ -773,6 +773,9 @@ async def stream_failure(
 
     if not _relayed(head):
         verbose_proxy_logger.error("Error in chunk_processor: %s", error)
+    if logger.refusal_closes_stream:
+        logger.record_refused_stream_relayed(chunks)
+        return
     # Python's stream fails before its success handler records `cache_hit`; only a cache hit
     # stamps it earlier.
     if logger.model_call_details.get("cache_hit") is not True:

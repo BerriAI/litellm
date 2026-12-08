@@ -1401,6 +1401,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._sync_success_scheduled: bool = False
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
+        self._stream_failure_report_detached: bool = False
         self._stream_success_refused: bool = False
         self._refusal_closes_stream: bool = False
         self._refused_stream_relayed: tuple[bytes, ...] = ()
@@ -3777,6 +3778,18 @@ class Logging(LiteLLMLoggingBaseClass):
             return False
         self._stream_failure_claimed = True
         return True
+
+    def detach_stream_failure_report(self) -> bool:
+        """Claim the stream's failure report for a task that outlives the client stream, which then frees the
+        request's parallel slot when it ends."""
+        if not self.claim_stream_failure_report():
+            return False
+        self._stream_failure_report_detached = True
+        return True
+
+    @property
+    def stream_failure_report_detached(self) -> bool:
+        return self._stream_failure_report_detached
 
     def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the

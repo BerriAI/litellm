@@ -812,7 +812,8 @@ CHAT_COMPLETIONS_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
 DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS: Final = 1.0
 # Bedrock keeps generating, and charging, after the proxy disconnects. A provider that stops when the
 # connection closes would generate the rest of the reply only because of the drain, so it is not drained.
-CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS: Final = frozenset({"bedrock"})
+PROVIDERS_GENERATING_PAST_A_DISCONNECT: Final = frozenset({"bedrock"})
+CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS: Final = PROVIDERS_GENERATING_PAST_A_DISCONNECT
 RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS: Final = get_env_float(
     "RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS", 600.0
 )
