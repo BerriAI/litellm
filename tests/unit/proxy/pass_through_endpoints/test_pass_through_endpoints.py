@@ -9965,6 +9965,43 @@ class UpstreamFinishingTheTurnAfterTheClientLeft:
 
 
 @pytest.mark.asyncio
+async def test_websocket_passthrough_keeps_its_parallel_slot_until_the_upstream_turn_finishes() -> None:
+    from starlette.types import Message, Receive, Scope, Send
+
+    from litellm.proxy.middleware.redis_request_batch_middleware import (
+        RedisRequestBatchMiddleware,
+        legacy_parallel_slots,
+    )
+
+    client_left: Final = asyncio.Event()
+    client: Final = _walking_out_client(
+        [json.dumps({"type": "response.create", "model": "gpt-5.4"})], '"response.created"', None, client_left
+    )
+    upstream: Final = UpstreamFinishingTheTurnAfterTheClientLeft(
+        client_left, _responses_turn_started("gpt-5.4"), (_responses_turn_ended("gpt-5.4"),)
+    )
+    upstream_closed_at_release: Final[list[bool]] = []
+
+    async def release() -> None:
+        upstream_closed_at_release.append(bool(upstream.close.await_count))
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        slots: Final = legacy_parallel_slots.get()
+        assert slots is not None
+        slots.push_async_callback(release)
+        client.receive = receive
+        relayed: Final = await _relay_turns(client, upstream, RecordingFrameModelGate(), walkout_turn_drain_seconds=5)
+        assert _logged_frame_types(relayed) == [["response.created", "response.completed"]]
+
+    async def send(message: Message) -> None:
+        pytest.fail(f"Unexpected ASGI message: {message}")
+
+    await RedisRequestBatchMiddleware(app)({"type": "websocket"}, client.receive, send)
+
+    assert upstream_closed_at_release == [True]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("hang_up_read_before_the_next_send", [True, False], ids=["read_first", "found_by_a_send"])
 async def test_websocket_passthrough_bills_the_turn_a_client_walked_out_of_once_the_provider_ends_it(
     hang_up_read_before_the_next_send: bool,

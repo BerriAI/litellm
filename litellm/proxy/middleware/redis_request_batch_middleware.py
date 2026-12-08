@@ -1,4 +1,5 @@
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from typing import Final
 
@@ -17,6 +18,19 @@ class LegacyParallelSlots(AsyncExitStack):
 
 
 legacy_parallel_slots: Final[ContextVar[LegacyParallelSlots | None]] = ContextVar("legacy_parallel_slots", default=None)
+
+
+@asynccontextmanager
+async def retain_legacy_parallel_slots(*, drains_after_disconnect: bool) -> AsyncGenerator[None]:
+    """Let an upstream relay own its slots when it can outlive the client socket."""
+    slots: Final = legacy_parallel_slots.get() if drains_after_disconnect else None
+    releases: Final = slots.pop_all() if slots is not None else None
+    try:
+        yield
+    finally:
+        if releases is not None:
+            with CancelScope(shield=True):
+                await releases.aclose()
 
 
 class RedisRequestBatchMiddleware:

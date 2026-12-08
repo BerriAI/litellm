@@ -180,6 +180,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
+from litellm.proxy.middleware.redis_request_batch_middleware import retain_legacy_parallel_slots
 from litellm.proxy.middleware.request_size_limit_middleware import websocket_message_exceeds_limit
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
@@ -3942,7 +3943,10 @@ async def websocket_passthrough_request(
                 logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
             )
         )
-        async with upstream_connection as upstream_ws:
+        async with (
+            retain_legacy_parallel_slots(drains_after_disconnect=upstream_frame_kind is not None),
+            upstream_connection as upstream_ws,
+        ):
             if configured_session is not None:
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
                 configured_session.started()
