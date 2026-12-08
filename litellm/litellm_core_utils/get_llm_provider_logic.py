@@ -440,12 +440,10 @@ def _get_llm_provider(
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
                     elif endpoint in ("https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.xyz/v1"):
-                        if urlparse(api_base).scheme.lower() == "http":
-                            raise ValueError("Hyperbolic api_base must use https")
-                        if not api_key and urlparse(api_base).port not in (None, 443):
-                            raise ValueError("A non-default Hyperbolic port requires an explicit api_key")
                         custom_llm_provider = "hyperbolic"
-                        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
+                        _, dynamic_api_key = litellm.HyperbolicChatConfig().get_openai_compatible_provider_info(
+                            api_base, api_key
+                        )
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
                         custom_llm_provider = "vercel_ai_gateway"
                         dynamic_api_key = get_secret_str("VERCEL_AI_GATEWAY_API_KEY")
