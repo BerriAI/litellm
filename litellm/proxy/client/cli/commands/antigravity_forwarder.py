@@ -1,3 +1,4 @@
+import os
 import re
 import secrets
 import ssl
@@ -169,6 +170,7 @@ def subscription_forwarder(
     key_provider: Callable[[], str | None] | None = None,
     server_factory: type[_Forwarder] = _Forwarder,
 ) -> Generator[str, None, None]:
+    os.environ.pop("SSLKEYLOGFILE", None)
     try:
         trust: Final = ssl.create_default_context(cafile=ca)
     except OSError:
