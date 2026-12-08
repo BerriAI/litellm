@@ -150,7 +150,10 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             )
             key: Final = scenario.key(models=[MODEL], metadata={"tags": ["soniox-wire"]}, **budgets)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}{root_path}/soniox"
-            headers: Final = {"Authorization": f"Bearer {key}"}
+            headers: Final = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "Application/x-www-form-urlencoded; charset=utf-8",
+            }
 
             with pytest.raises(InvalidStatus) as invalid:
                 async with connect(endpoint, additional_headers={"Authorization": "Bearer invalid-test-key"}):
@@ -159,7 +162,13 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
 
             for denied_key in (restricted, aliased, route_denied, customer_bound):
                 with pytest.raises(InvalidStatus) as denied:
-                    async with connect(endpoint, additional_headers={"api-key": denied_key}):
+                    async with connect(
+                        endpoint,
+                        additional_headers={
+                            "api-key": denied_key,
+                            "Content-Type": "Application/x-www-form-urlencoded; charset=utf-8",
+                        },
+                    ):
                         pytest.fail("A key without Soniox access upgraded the socket")
                 assert denied.value.response.status_code == 403
 
