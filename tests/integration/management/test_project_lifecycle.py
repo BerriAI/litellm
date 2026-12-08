@@ -49,7 +49,7 @@ _CONNECTION_BUDGET: Final = re.compile(
 _OWNERSHIP_MARKER: Final = re.compile(rb"ownership-[0-9a-f]{32}")
 
 
-def _ownership_config(directory: Path) -> Path:
+def _project_config(directory: Path, **general_overrides: JsonValue) -> Path:
     source: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
     settings: Final = CONFIGURATION.validate_python(yaml.safe_load(source.read_text()))
     general: Final = CONFIGURATION.validate_python(settings["general_settings"])
@@ -58,9 +58,10 @@ def _ownership_config(directory: Path) -> Path:
         "general_settings": {
             **general,
             "database_connection_pool_limit": pool_limit_for_prisma(_OWNERSHIP_PRISMA_CONNECTIONS),
+            **general_overrides,
         },
     }
-    destination: Final = directory / "ownership-proxy-config.yaml"
+    destination: Final = directory / "project-proxy-config.yaml"
     destination.write_text(yaml.safe_dump(configured, sort_keys=False))
     return destination
 
@@ -1026,7 +1027,7 @@ def ownership_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[OwnedP
             gateway,
             directory,
             {"LITELLM_SALT_KEY": _OWNED_PROXY_SALT_KEY},
-            config=_ownership_config(directory),
+            config=_project_config(directory),
             workers=2,
         ) as owned:
             yield owned
@@ -1168,6 +1169,68 @@ def test_project_save_uses_effective_team_models(
         finally:
             deleted: Final = gateway.request("DELETE", f"/v1/access_group/{group_id}")
             assert deleted.status_code == 204, deleted.text
+
+
+@pytest.fixture(scope="module")
+def quota_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("project-model-quota")
+    with (
+        gateway_from_environment() as gateway,
+        owned_proxy(
+            gateway, directory, {}, config=_project_config(directory, enforce_project_model_quota=True), workers=2
+        ) as quota,
+    ):
+        yield quota
+
+
+@pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize(
+    ("inherit", "has_quota", "message"),
+    [
+        (False, True, None),
+        (False, False, "without a positive rpm/tpm quota"),
+        (True, False, "expand to multiple models"),
+        (True, True, "expand to multiple models"),
+    ],
+)
+def test_project_save_with_quota_requires_concrete_granted_models(
+    quota_gateway: Gateway, operation: str, inherit: bool, has_quota: bool, message: str | None
+) -> None:
+    with quota_gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team: Final = scenario.team(models=["no-default-models"])
+        group: Final = quota_gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": model,
+                "access_model_names": [model],
+                "assigned_team_ids": [team],
+            },
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        scenario.cleanups.callback(quota_gateway.request, "DELETE", f"/v1/access_group/{group_id}")
+        project: Final = scenario.project(team) if operation == "update" else None
+        selected: Final = "all-team-models" if inherit else model
+        params: Final[dict[str, JsonValue]] = {"team_id": team, "models": [selected]}
+        if project is not None:
+            params["project_id"] = project
+        if has_quota:
+            params.update({"model_rpm_limit": {selected: 20}, "model_tpm_limit": {selected: 2000}})
+        response: Final = quota_gateway.request("POST", f"/project/{operation}", params)
+        if response.status_code == 200 and project is None:
+            created: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+            scenario.cleanups.callback(scenario.delete_project, created)
+        if message is not None:
+            assert response.status_code == 400, response.text
+            assert message in response.text
+            if project is not None:
+                assert _project_rows(project)[0]["models"] == []
+            return
+        assert response.status_code == 200, response.text
+        saved: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+        assert _project_rows(saved)[0]["models"] == [model]
 
 
 def test_project_create_rejects_non_admin_before_model_validation(gateway: Gateway) -> None:
