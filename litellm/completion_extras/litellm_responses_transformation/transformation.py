@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    REASONING_SUMMARY_SEPARATOR,
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
@@ -2542,7 +2543,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         replays_openai_history: bool = False,
         structured_output: bool = False,
         item_phase: Phase | None = None,
-        reasoning_summary_streamed: bool = False,
+        reasoning_summary_separator: str | None = None,
         keeps_raw_reasoning_text: bool = False,
     ) -> "ModelResponseStream":
         """
@@ -2555,7 +2556,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             replays_openai_history: Record the completed output's item sequence for the next turn
             structured_output: Only the first message item became content
             item_phase: Phase of the message item this chunk belongs to
-            reasoning_summary_streamed: Whether earlier chunks already streamed reasoning summary text
+            reasoning_summary_separator: Text that opens a new summary part after earlier summary text, if any
 
         Returns:
             ModelResponseStream: OpenAI-formatted streaming chunk
@@ -2752,8 +2753,10 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 ],
                 provider_specific_fields={PHASE_FIELD: item_phase} if item_phase is not None else None,
             )
-        elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_streamed:
-            return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=" "))])
+        elif event_type == "response.reasoning_summary_part.added" and reasoning_summary_separator:
+            return ModelResponseStream(
+                choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=reasoning_summary_separator))]
+            )
         elif event_type == "response.reasoning_summary_text.delta":
             content_part = parsed_chunk.get("delta", None)
             if content_part:
@@ -2879,7 +2882,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
                 replays_openai_history=self._replays_openai_history,
                 structured_output=self._structured_output,
                 item_phase=self._item_phase(event),
-                reasoning_summary_streamed=self._reasoning_summary_streamed,
+                reasoning_summary_separator=self._reasoning_summary_separator(),
                 keeps_raw_reasoning_text=self._streams_reasoning_signatures,
             )
         )
@@ -2890,7 +2893,14 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if _responses_event_type(event) == "response.reasoning_summary_text.delta" and event.get("delta"):
             self._reasoning_summary_streamed = True
             self._summary_streamed_outputs = self._summary_streamed_outputs | {_stream_output_index(event)}
+        if reasoning_chunk is not None:
+            self._reasoning_summary_streamed = False
         return self._with_served_service_tier(self._with_stream_scoped_id(translated))
+
+    def _reasoning_summary_separator(self) -> str | None:
+        if not self._reasoning_summary_streamed:
+            return None
+        return REASONING_SUMMARY_SEPARATOR if self._streams_reasoning_signatures else " "
 
     def _is_text_delta_after_structured_answer(self, chunk: _StreamEvent) -> bool:
         """Under a structured response_format the first message item is the whole answer, so

@@ -4817,6 +4817,72 @@ def test_streamed_reasoning_summary_reaches_messages_clients_once_with_its_signa
     ]
 
 
+def test_streamed_reasoning_summary_parts_reach_messages_clients_joined_like_non_streamed_thinking():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.prompt_templates.reasoning_utils import thinking_blocks_from_reasoning_items
+    from litellm.llms.anthropic.messages.adapters.streaming_iterator import AnthropicStreamWrapper
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    items: Final = tuple(
+        {
+            "type": "reasoning",
+            "id": f"rs_{output_index}",
+            "encrypted_content": f"gAAAA_item_{output_index}",
+            "summary": [{"type": "summary_text", "text": text} for text in parts],
+        }
+        for output_index, parts in enumerate(
+            (("**Planning**\n\nList the cases.", "**Checking**\n\nTest each case."), ("**Answering**", "Done."))
+        )
+    )
+
+    def item_events(output_index: int, item: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+        return (
+            *itertools.chain.from_iterable(
+                (
+                    {"type": "response.reasoning_summary_part.added", "output_index": output_index, "summary_index": i},
+                    {
+                        "type": "response.reasoning_summary_text.delta",
+                        "output_index": output_index,
+                        "summary_index": i,
+                        "delta": part["text"],
+                    },
+                )
+                for i, part in enumerate(item["summary"])
+            ),
+            {"type": "response.output_item.done", "output_index": output_index, "item": item},
+        )
+
+    events: Final = (
+        *itertools.chain.from_iterable(item_events(output_index, item) for output_index, item in enumerate(items)),
+        {"type": "response.output_text.delta", "output_index": len(items), "delta": "Answer."},
+    )
+    parser: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, streams_reasoning_signatures=True
+    )
+    chunks: Final = (
+        *(parser.chunk_parser(event) for event in events),
+        ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    )
+
+    sse_events: Final = list(AnthropicStreamWrapper(completion_stream=iter(chunks), model="chatgpt/gpt-5.5"))
+    thinking_indexes: Final = tuple(
+        event["index"]
+        for event in sse_events
+        if event.get("type") == "content_block_start" and event["content_block"]["type"] == "thinking"
+    )
+    streamed_thinking: Final = tuple(
+        "".join(
+            event["delta"].get("thinking", "")
+            for event in sse_events
+            if event.get("type") == "content_block_delta" and event["index"] == index
+        )
+        for index in thinking_indexes
+    )
+    assert streamed_thinking == tuple(block["thinking"] for block in thinking_blocks_from_reasoning_items(items))
+
+
 def test_reasoning_item_repeated_at_stream_end_reaches_messages_clients_once():
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,

@@ -148,7 +148,7 @@ def warn_resending_without_rejected_reasoning(
     )
 
 
-_REASONING_SUMMARY_SEPARATOR: Final = "\n\n"
+REASONING_SUMMARY_SEPARATOR: Final = "\n\n"
 
 
 _OBJECT_TUPLE: Final = TypeAdapter(tuple[object, ...])
@@ -175,7 +175,7 @@ def _reasoning_summary_part_text(part: object) -> str:
 
 def _reasoning_parts_text(parts: object) -> str:
     texts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(parts))
-    return _REASONING_SUMMARY_SEPARATOR.join(text for text in texts if text)
+    return REASONING_SUMMARY_SEPARATOR.join(text for text in texts if text)
 
 
 def _reasoning_item_text(item: Mapping[str, object]) -> str:
