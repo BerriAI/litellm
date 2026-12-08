@@ -24,8 +24,13 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    BilledDeploymentTokens,
+    billed_deployment_tokens,
+)
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.utils import LiteLLMPydanticObjectBase
@@ -144,6 +149,25 @@ def _shared_increments(
             ttl=SHARED_USAGE_TTL_SECONDS,
         ),
     )
+
+
+def _with_billed_usage(usage: object, billed: BilledDeploymentTokens, minute: str) -> Mapping[str, object]:
+    deployments: Final = as_str_mapping(usage) or {}
+    deployment: Final = as_str_mapping(deployments.get(billed.deployment_id)) or {}
+    counts: Final = as_str_mapping(deployment.get(minute)) or {}
+    tpm: Final = counts.get("tpm", 0)
+    rpm: Final = counts.get("rpm", 0)
+    return {
+        **deployments,
+        billed.deployment_id: {
+            **deployment,
+            minute: {
+                **counts,
+                "tpm": (tpm if isinstance(tpm, int) else 0) + billed.tokens,
+                "rpm": (rpm if isinstance(rpm, int) else 0) + 1,
+            },
+        },
+    }
 
 
 def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
@@ -371,16 +395,47 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
 
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return is_answer_without_an_image(exception)
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        billed: Final = billed_deployment_tokens(kwargs)
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or billed is None or billed.model_group is None:
+            return
+        now: Final = self.clock()
+        latency_key: Final = f"{billed.model_group}_map"
+        self.router_cache.set_cache(
+            key=latency_key,
+            value=_with_billed_usage(self.router_cache.get_cache(key=latency_key), billed, _precise_minute(now)),
+            ttl=self.routing_args.ttl,
+        )
+        self._increment_shared_usage(billed.model_group, billed.deployment_id, _shared_minute(now), billed.tokens)
+
+    async def _async_count_billed_usage(self, billed: BilledDeploymentTokens, model_group: str) -> None:
+        now: Final = self.clock()
+        latency_key: Final = f"{model_group}_map"
+        usage: Final = await self.router_cache.async_get_cache(key=latency_key, local_only=True)
+        await self.router_cache.async_set_cache(
+            key=latency_key, value=_with_billed_usage(usage, billed, _precise_minute(now)), ttl=self.routing_args.ttl
+        )
+        await self._async_increment_shared_usage(model_group, billed.deployment_id, _shared_minute(now), billed.tokens)
+
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ):
         """
-        Check if Timeout Error, if timeout set deployment latency -> 100
+        Count a billed failure's tokens toward its deployment, and on a timeout set its latency -> 1000
         """
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
         try:
+            billed: Final = billed_deployment_tokens(kwargs)
+            if billed is not None and billed.model_group is not None:
+                await self._async_count_billed_usage(billed, billed.model_group)
             metadata_field: Final = self._select_metadata_field(kwargs)
             if metadata_field is None:
                 return
