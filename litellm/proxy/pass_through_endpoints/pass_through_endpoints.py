@@ -3951,7 +3951,7 @@ async def websocket_passthrough_request(
     )
     websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
     try:
-        await proxy_logging_obj.pre_call_hook(
+        updated_hook_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=websocket_hook_data,
             call_type="pass_through_endpoint",
@@ -3966,6 +3966,14 @@ async def websocket_passthrough_request(
             await websocket.send_denial_response(denial)
             return
         raise
+    if (
+        prepare_session is not None
+        and model is not None
+        and (as_str_mapping(updated_hook_data) or {}).get("model") != model
+    ):
+        verbose_proxy_logger.warning("Native WebSocket admission refused: pre-call hook changed the authorized model")
+        await websocket.close(code=1008, reason="Soniox realtime cannot change the authorized model")
+        return
     configured_session: Final = None if prepare_session is None else await prepare_session()
     if prepare_session is not None and configured_session is None:
         return

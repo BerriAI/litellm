@@ -8032,7 +8032,7 @@ def _patched_websocket_passthrough_environment(upstream_ws):
         ),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
     ):
-        mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
         mock_proxy_logging.post_call_success_hook = AsyncMock()
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
         mock_proxy_logging.get_proxy_hook.return_value = None
@@ -8045,6 +8045,38 @@ def _patched_websocket_passthrough_environment(upstream_ws):
 
 async def _pending_receive():
     await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("policy_model", ["soniox-rt", "other-model"])
+async def test_soniox_refuses_pre_call_model_changes(monkeypatch: pytest.MonkeyPatch, policy_model: str) -> None:
+    from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
+
+    class ModelPolicy(CustomLoggerV2):
+        @on(Hook.pre_call, writes={Field.model})
+        async def enforce(self, view: object, context: CallContext[object]) -> Patch:
+            return Patch().set(Field.model, policy_model)
+
+    socket: Final = _client_websocket(_pending_receive)
+    prepare_session: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(litellm, "callbacks", [ModelPolicy()])
+    with _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging:
+        proxy_logging.pre_call_hook = ProxyLogging(user_api_key_cache=UserApiKeyCache()).pre_call_hook
+        await websocket_passthrough_request(
+            websocket=socket,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            model="soniox-rt",
+            accept_websocket=False,
+            prepare_session=prepare_session,
+        )
+    assert prepare_session.await_count == (1 if policy_model == "soniox-rt" else 0)
+    assert socket.close.await_args == (
+        None
+        if policy_model == "soniox-rt"
+        else call(code=1008, reason="Soniox realtime cannot change the authorized model")
+    )
 
 
 @pytest.mark.parametrize(
