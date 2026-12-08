@@ -686,23 +686,27 @@ def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_param
 
 
 @pytest.mark.parametrize(
-    ("model", "part_resolution", "detail"),
+    ("model", "part_resolution", "detail", "request_wide_resolution"),
     [
-        ("gemini-4-argon-image", False, "original"),
-        ("gemini-4-argon-image", False, "auto"),
-        ("gemini-4-argon-image", False, None),
-        ("gemini-2.9-flash", False, "high"),
-        ("gemini-4-argon", True, "high"),
-        ("gemini-1.9-pro", None, "high"),
+        ("gemini-4-argon-image", False, "original", None),
+        ("gemini-4-argon-image", False, "auto", None),
+        ("gemini-4-argon-image", False, None, None),
+        ("gemini-2.9-flash", False, "high", "MEDIA_RESOLUTION_HIGH"),
+        ("gemini-2.5-computer-use-preview-12-2026", False, "high", "MEDIA_RESOLUTION_HIGH"),
+        ("gemini-2.0-flash-new", False, "high", "MEDIA_RESOLUTION_HIGH"),
+        ("gemini-4-argon", True, "high", None),
+        ("gemini-1.9-pro", None, "high", None),
     ],
 )
 def test_detail_a_model_can_take_needs_no_drop_params(
-    monkeypatch: pytest.MonkeyPatch, model: str, part_resolution: bool | None, detail: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    part_resolution: bool | None,
+    detail: str | None,
+    request_wide_resolution: str | None,
 ) -> None:
     if part_resolution is not None:
-        monkeypatch.setitem(
-            litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": part_resolution}
-        )
+        monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": part_resolution})
 
     result: Final = transform_request_body(
         messages=_image_request(detail),
@@ -714,8 +718,7 @@ def test_detail_a_model_can_take_needs_no_drop_params(
     )
 
     assert result["contents"][-1]["parts"][0]["inline_data"] == {"data": "aW1hZ2U=", "mime_type": "image/png"}
-    if model == "gemini-2.9-flash":
-        assert result["generationConfig"] == {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}
+    assert (result.get("generationConfig") or {}).get("mediaResolution") == request_wide_resolution
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
