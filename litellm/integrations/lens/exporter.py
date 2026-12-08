@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import cache
 from io import BytesIO
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -38,6 +39,12 @@ MANAGED_BATCH_SECONDS: Final = 0.25
 _PAYLOAD: Final = TypeAdapter(SpendLogPayload)
 _EXPORTED_FIELDS: Final = frozenset(SpendLogPayload.__annotations__) - {"messages", "response"}
 _ROW: Final = TypeAdapter(dict[str, object])
+_CONTENT_METADATA: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "mcp_tool_call_metadata": frozenset(("arguments", "result")),
+        "vector_store_request_metadata": frozenset(("query", "vector_store_search_response")),
+    }
+)
 
 
 class ExportFailure(Enum):
@@ -120,9 +127,34 @@ def _record(raw: object, kwargs: Mapping[str, object]) -> SpendLogRecord | Expor
     return spend_log_row_from_payload(payload, kwargs)
 
 
-def _without_error_text(row: Mapping[str, object]) -> Mapping[str, object]:
-    """The same record without the provider's error text, which can quote the prompt it rejected."""
-    return {**row, "error_str": ""}
+def _without_fields(value: object, fields: frozenset[str]) -> object:
+    if _is_mapping(value):
+        return {key: item for key, item in value.items() if key not in fields}
+    if _is_sequence(value):
+        return [_without_fields(item, fields) for item in value]
+    return value
+
+
+def _names_content(metadata: str) -> bool:
+    return any(name in metadata for name in _CONTENT_METADATA)
+
+
+def _may_carry_content(row: Mapping[str, object]) -> bool:
+    metadata: Final = row.get("metadata")
+    return bool(row.get("error_str")) or (isinstance(metadata, str) and _names_content(metadata))
+
+
+def _without_content(row: Mapping[str, object]) -> Mapping[str, object]:
+    """The same record without what can quote the conversation: the provider's error text and the arguments, results,
+    and searches of tool calls."""
+    metadata: Final = row.get("metadata")
+    if not isinstance(metadata, str) or not _names_content(metadata):
+        return {**row, "error_str": ""}
+    kept: Final = {
+        key: _without_fields(value, _CONTENT_METADATA[key]) if key in _CONTENT_METADATA else value
+        for key, value in _ROW.validate_json(metadata).items()
+    }
+    return {**row, "error_str": "", "metadata": json.dumps(kept)}
 
 
 def _exported_fields(raw: object) -> object:
@@ -170,7 +202,7 @@ class _QueuedRecord:
     data: bytes
     owner: str | None
     subject: LensSubject | None = None
-    error_text: bool = False
+    may_carry_content: bool = False
 
 
 def _withholds_messages(_stored: bool | None) -> bool:
@@ -221,7 +253,11 @@ class LensExporter(CustomLogger):
         self.counters.add_dropped(count)
 
     def enqueue(
-        self, record: bytes, owner: str | None = None, subject: LensSubject | None = None, error_text: bool = False
+        self,
+        record: bytes,
+        owner: str | None = None,
+        subject: LensSubject | None = None,
+        may_carry_content: bool = False,
     ) -> bool:
         if (
             self.closed
@@ -231,7 +267,7 @@ class LensExporter(CustomLogger):
         ):
             self._drop(1)
             return False
-        self.queue.append(_QueuedRecord(data=record, owner=owner, subject=subject, error_text=error_text))
+        self.queue.append(_QueuedRecord(data=record, owner=owner, subject=subject, may_carry_content=may_carry_content))
         self.buffered_events += 1
         self.buffered_bytes += len(record)
         self.wake.set()
@@ -267,13 +303,17 @@ class LensExporter(CustomLogger):
             started_without_capture: Final = policy.admission is not None and not self.captures_messages(
                 policy.admission.message_content
             )
-            sent: Final = _without_error_text(row) if started_without_capture else row
-            record: Final = encode_record(sent)
+            record: Final = encode_record(_without_content(row) if started_without_capture else row)
             if isinstance(record, ExportFailure):
                 self._drop(1)
                 self._log_failure(record.value)
                 return
-            self.enqueue(record, policy.owner_id, policy.subject, error_text=bool(sent["error_str"]))
+            self.enqueue(
+                record,
+                policy.owner_id,
+                policy.subject,
+                may_carry_content=not started_without_capture and _may_carry_content(row),
+            )
         except ValidationError as error:
             self._drop(1)
             fields: Final = tuple(
@@ -333,10 +373,13 @@ class LensExporter(CustomLogger):
         return tuple(record for record in allowed if record is not None)
 
     def _within_capture(self, record: _QueuedRecord, decision: CollectionDecision) -> _QueuedRecord | None:
-        if not record.error_text or self.captures_messages(decision.message_content):
+        if not record.may_carry_content or self.captures_messages(decision.message_content):
             return record
-        redacted: Final = encode_record(_without_error_text(_ROW.validate_json(record.data)))
-        return replace(record, data=redacted, error_text=False) if isinstance(redacted, bytes) else None
+        try:
+            redacted: Final = encode_record(_without_content(_ROW.validate_json(record.data)))
+        except ValidationError:
+            return None
+        return replace(record, data=redacted, may_carry_content=False) if isinstance(redacted, bytes) else None
 
     async def _send(self, batch: tuple[_QueuedRecord, ...]) -> None:
         remaining = batch  # rebind-ok: a retry must discard any records newly excluded since the last attempt

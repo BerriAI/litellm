@@ -829,6 +829,86 @@ async def test_error_text_is_removed_when_request_metadata_carries_an_empty_erro
     ]
 
 
+_TOOL_CALL: Final = {"name": "lookup", "mcp_server_name": "records"}
+_SEARCH: Final = {"vector_store_id": "vs_1", "custom_llm_provider": "openai"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "capture", "captured_at_start", "tool_call", "searches"),
+    (
+        ("everyone", False, False, _TOOL_CALL, [_SEARCH]),
+        ("everyone", False, None, _TOOL_CALL, [_SEARCH]),
+        (
+            "everyone",
+            True,
+            True,
+            {**_TOOL_CALL, "arguments": {"patient": "Ada"}, "result": {"diagnosis": "private"}},
+            [{**_SEARCH, "query": "Ada's diagnosis", "vector_store_search_response": {"data": [{"score": 0.9}]}}],
+        ),
+        (
+            None,
+            False,
+            None,
+            {**_TOOL_CALL, "arguments": {"patient": "Ada"}, "result": {"diagnosis": "private"}},
+            [{**_SEARCH, "query": "Ada's diagnosis", "vector_store_search_response": {"data": [{"score": 0.9}]}}],
+        ),
+    ),
+    ids=("off-at-start", "off-when-sent", "capture-on", "never-configured"),
+)
+async def test_tool_arguments_results_and_searches_reach_lens_only_when_message_capture_allows_it(
+    mode: CollectionMode | None,
+    capture: bool,
+    captured_at_start: bool | None,
+    tool_call: dict[str, object],
+    searches: list[dict[str, object]],
+    collection_database: Callable[..., CollectionDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+    collection_database(mode).message_content = capture
+    received: Final[list[dict[str, str]]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.extend(json.loads(request.content))
+        return httpx.Response(204)
+
+    caller: Final = UserAPIKeyAuth(user_id="owner", team_id="team")
+    if captured_at_start is not None:
+        caller.record_lens_admission(CollectionSnapshot(paused=False, message_content=captured_at_start))
+    called: Final[dict[str, object]] = {"litellm_params": {"metadata": {"user_api_key_auth": caller, "project": "x"}}}
+    called["standard_logging_object"] = {
+        "id": "tool-call",
+        "call_type": "call_mcp_tool",
+        "metadata": {
+            "user_api_key_alias": "records-agent",
+            "mcp_tool_call_metadata": {
+                **_TOOL_CALL,
+                "arguments": {"patient": "Ada"},
+                "result": {"diagnosis": "private"},
+            },
+            "vector_store_request_metadata": [
+                {**_SEARCH, "query": "Ada's diagnosis", "vector_store_search_response": {"data": [{"score": 0.9}]}}
+            ],
+        },
+    }
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client, sleep=_no_wait, captures_messages=lambda stored: stored is True)
+        exporter.start()
+        await exporter.async_log_success_event(called, None, None, None)
+        await exporter.aclose()
+    assert [row["request_id"] for row in received] == ["tool-call"]
+    metadata: Final = json.loads(received[0]["metadata"])
+    assert (
+        metadata["mcp_tool_call_metadata"],
+        metadata["vector_store_request_metadata"],
+        metadata["user_api_key_alias"],
+        metadata["project"],
+    ) == (tool_call, searches, "records-agent", "x")
+    assert exporter.buffered_bytes == 0
+
+
 @pytest.mark.asyncio
 async def test_a_record_queued_before_the_first_mode_is_saved_obeys_the_capture_setting_it_is_sent_under(
     collection_database: Callable[..., CollectionDatabase], monkeypatch: pytest.MonkeyPatch
