@@ -234,3 +234,22 @@ def test_hyperbolic_is_not_inferred_off_the_default_https_origin(
     _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base)
 
     assert (provider, dynamic_api_key) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("hyperbolic/glm-5.3-flash", None),
+        ("glm-5.3-flash", "https://api.hyperbolic.ai/inference/v1"),
+    ],
+)
+def test_hyperbolic_without_a_key_is_rejected_instead_of_sending_the_openai_key(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str | None
+) -> None:
+    monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
+    monkeypatch.delenv("HYPERBOLIC_API_BASE", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setattr(litellm, "api_key", None)
+
+    with pytest.raises(litellm.AuthenticationError, match="Set HYPERBOLIC_API_KEY or pass api_key"):
+        litellm.completion(model=model, api_base=api_base, messages=[{"role": "user", "content": "hi"}])

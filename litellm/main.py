@@ -3017,12 +3017,23 @@ def _missing_provider_key_error(ctx: CompletionDispatchContext) -> Authenticatio
         return AuthenticationError(
             message="Set BIGMODEL_API_KEY or pass api_key", llm_provider="bigmodel", model=ctx.model
         )
+    uses_openai_client: Final = isinstance(_dispatch_client_openai(ctx), openai.OpenAI | openai.AsyncOpenAI)
+    forwarded_headers: Final = _FORWARDED_HEADERS_ADAPTER.validate_python(ctx.headers or litellm.headers)
+    if (
+        ctx.custom_llm_provider == "hyperbolic"
+        and not (ctx.api_key or litellm.api_key or uses_openai_client)
+        and not any(name.lower() == "authorization" for name in forwarded_headers or ())
+    ):
+        # without this the dispatcher falls back to OPENAI_API_KEY and sends it to Hyperbolic
+        return AuthenticationError(
+            message="Set HYPERBOLIC_API_KEY or pass api_key", llm_provider="hyperbolic", model=ctx.model
+        )
     return missing_json_provider_key_error(
         ctx.custom_llm_provider,
         ctx.model,
         ctx.api_key,
-        isinstance(_dispatch_client_openai(ctx), openai.OpenAI | openai.AsyncOpenAI),
-        _FORWARDED_HEADERS_ADAPTER.validate_python(ctx.headers or litellm.headers),
+        uses_openai_client,
+        forwarded_headers,
     )
 
 
