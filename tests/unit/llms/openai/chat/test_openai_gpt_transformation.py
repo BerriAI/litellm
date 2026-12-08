@@ -2115,7 +2115,7 @@ class TestToolReferenceAsText:
         )
 
         tool_message = request["messages"][2]
-        assert tool_message["content"] == [*text_parts, {"type": "text", "text": "Loaded tool WebFetch."}]
+        assert tool_message["content"] == [*text_parts, {"type": "text", "text": "\nLoaded tool WebFetch."}]
         assert tool_message["tool_call_id"] == "call_1"
 
     def test_transform_request_names_the_loaded_tool_beside_a_hoisted_image(self):
@@ -2133,7 +2133,7 @@ class TestToolReferenceAsText:
             "role": "tool",
             "tool_call_id": "call_1",
             "content": [
-                {"type": "text", "text": "Loaded tool WebFetch."},
+                {"type": "text", "text": "Loaded tool WebFetch.\n"},
                 {"type": "text", "text": TOOL_RESULT_IMAGE_PLACEHOLDER},
             ],
         }

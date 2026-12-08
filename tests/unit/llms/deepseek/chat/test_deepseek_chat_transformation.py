@@ -537,7 +537,7 @@ class TestDeepSeekVisionMultimodalContent:
             "role": "tool",
             "tool_call_id": "call_1",
             "content": [
-                {"type": "text", "text": "Loaded tool get_weather."},
+                {"type": "text", "text": "Loaded tool get_weather.\n"},
                 {"type": "text", "text": TOOL_RESULT_IMAGE_PLACEHOLDER},
             ],
         }
