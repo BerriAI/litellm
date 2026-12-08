@@ -10132,7 +10132,7 @@ _WEATHER_TOOL: Final = {
 }
 
 
-def _weather_call(city: str) -> dict[str, object]:
+def _weather_tool_call(city: str) -> dict[str, object]:
     return {
         "id": "call_0",
         "type": "function",
@@ -10159,7 +10159,7 @@ def test_a_stored_follow_up_that_reuses_a_call_id_for_a_new_call_reaches_the_mod
         return ChatCompletionSession(
             messages=[
                 {"role": "user", "content": "weather in Paris?"},
-                {"role": "assistant", "content": None, "tool_calls": [_weather_call("Paris")]},
+                {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call("Paris")]},
                 _stored_tool_output("call_0", "sunny, 20C"),
                 {"role": "assistant", "content": "Paris is sunny."},
             ],
