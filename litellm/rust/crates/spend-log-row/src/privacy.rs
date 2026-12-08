@@ -46,12 +46,12 @@ impl SpendLogRowBuilder {
     }
 
     pub(crate) fn truncated_for_db(&self, value: &str) -> String {
-        truncated(value, self.config.max_string_length_prompt_in_db)
+        truncate_for_db(value, self.config.max_string_length_prompt_in_db)
     }
 
     /// `_compaction_summary_for_db(summary)`.
     pub(crate) fn compaction_summary_for_db(&self, summary: &str) -> String {
-        truncated(
+        truncate_for_db(
             &self.without_tokens(summary),
             self.config
                 .max_string_length_prompt_in_db
@@ -259,7 +259,7 @@ fn dict_entries(value: Value) -> Vec<(Value, Value)> {
     }
 }
 
-pub(crate) fn truncated(value: &str, max_length: i64) -> String {
+pub(crate) fn truncate_for_db(value: &str, max_length: i64) -> String {
     let length = char_len(value) as i64;
     if length <= max_length {
         return value.to_owned();

@@ -76,7 +76,7 @@ fn attempt<S: RowSource>(
     };
     let basis = &query.header.basis;
     let call = rule.call(basis, &query.usage, &row.facts().provider_entry)?;
-    let usage = query.usage.billed();
+    let usage = query.usage.to_billed_usage();
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
     let (lines, defaulted_to_zero, prompt, completion) =
@@ -116,7 +116,7 @@ fn attempt<S: RowSource>(
             &quote_of(counted, &call, usage.prompt_tokens),
             query.usage.cache_read.explicit,
         )
-        .scaled(multiplier)
+        .scale(multiplier)
     });
     let receipt = Receipt {
         candidate: Some(candidate.clone()),
@@ -141,7 +141,7 @@ fn attempt<S: RowSource>(
         basis: basis.clone(),
         total: 0.0,
     };
-    Some(adjusted(source, query, candidate, receipt).into())
+    Some(apply_adjustments(source, query, candidate, receipt).into())
 }
 
 fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64) -> Quote<'a> {
@@ -151,7 +151,7 @@ fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64
 }
 
 /// Applies the discount and margin the query asks for and settles the total
-fn adjusted<S: RowSource>(
+fn apply_adjustments<S: RowSource>(
     source: &S,
     query: &TokensQuery,
     candidate: &Candidate,

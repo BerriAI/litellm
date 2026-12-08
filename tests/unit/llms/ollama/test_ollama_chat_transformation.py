@@ -1101,10 +1101,178 @@ class TestOllamaToolCallTransformation:
             {"id": "call_abc123", "function": {"name": "read_file", "arguments": expected}}
         ]
 
+    def test_replayed_glued_tool_call_is_split_into_calls_that_each_have_a_tool_result(self):
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b",
+            messages=self._replayed_history('{"path": "a.rs"}{"path": "b.rs"}'),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        tool_calls: Final = result["messages"][1]["tool_calls"]
+        call_ids: Final = [tool_call["id"] for tool_call in tool_calls]
+        assert [tool_call["function"] for tool_call in tool_calls] == [
+            {"name": "read_file", "arguments": {"path": "a.rs"}},
+            {"name": "read_file", "arguments": {"path": "b.rs"}},
+        ]
+        assert call_ids[0] == "call_abc123"
+        assert len(set(call_ids)) == 2
+        assert [
+            (message["role"], message["tool_call_id"], message["content"]) for message in result["messages"][2:]
+        ] == [("tool", call_id, "fn main() {}") for call_id in call_ids]
+
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [('{"path": "a.rs"}{"path": "a.rs"}', {"path": "a.rs"}), ('{"path": "a}{b.rs"}', {"path": "a}{b.rs"})],
+        ids=["repeated_object", "braces_inside_a_string"],
+    )
+    def test_replayed_tool_call_holding_one_distinct_object_stays_one_call(self, arguments: str, expected: object):
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b",
+            messages=self._replayed_history(arguments),
+            optional_params={},
+            litellm_params={},
+            headers={},
+        )
+
+        assert result["messages"][1]["tool_calls"] == [
+            {"id": "call_abc123", "function": {"name": "read_file", "arguments": expected}}
+        ]
+        assert [message["tool_call_id"] for message in result["messages"][2:]] == ["call_abc123"]
+
+    def test_replayed_glued_tool_call_outside_an_assistant_turn_answers_400(self):
+        glued_call: Final = {
+            "id": "call_abc123",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": "user", "content": "Read a.rs and b.rs", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+        assert "call_abc123" in str(exc_info.value)
+
+    @pytest.mark.parametrize("role", ["assistant", "user"])
+    def test_replayed_glued_tool_call_without_an_id_answers_400(self, role: str):
+        glued_call: Final = {
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": role, "content": "Read a.rs and b.rs", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+
+    @pytest.mark.parametrize(
+        ("arguments", "expected"),
+        [('{"path": "a.rs"}{"path": "a.rs"}', {"path": "a.rs"}), ("{}{}", {})],
+        ids=["repeated_object", "repeated_empty_object"],
+    )
+    def test_replayed_tool_call_without_an_id_holding_one_distinct_object_stays_one_call(
+        self, arguments: str, expected: object
+    ):
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                {"role": "user", "content": "Read a.rs"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"type": "function", "function": {"name": "read_file", "arguments": arguments}}],
+                },
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+
+        assert [tool_call["function"] for tool_call in result["messages"][1]["tool_calls"]] == [
+            {"name": "read_file", "arguments": expected}
+        ]
+
+    def test_replayed_tool_result_is_copied_only_within_its_own_assistant_turn(self):
+        def assistant_turn(arguments: str) -> dict[str, object]:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_abc123", "type": "function", "function": {"name": "exec", "arguments": arguments}}
+                ],
+            }
+
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                {"role": "user", "content": "List the files"},
+                assistant_turn('{"cmd": "ls"}'),
+                {"role": "tool", "tool_call_id": "call_abc123", "content": "a.rs"},
+                {"role": "user", "content": "Run ls and pwd"},
+                assistant_turn('{"cmd": "ls"}{"cmd": "pwd"}'),
+                {"role": "tool", "tool_call_id": "call_abc123", "content": "b.rs"},
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+
+        split_call_ids: Final = [tool_call["id"] for tool_call in result["messages"][4]["tool_calls"]]
+        assert len(set(split_call_ids)) == 2
+        assert [
+            (message["tool_call_id"], message["content"]) for message in result["messages"] if message["role"] == "tool"
+        ] == [("call_abc123", "a.rs"), *((call_id, "b.rs") for call_id in split_call_ids)]
+
+    def test_replayed_tool_result_whose_id_is_not_a_string_is_forwarded_unchanged(self):
+        messages: Final = cast(
+            list[AllMessageValues],
+            [
+                *self._replayed_history('{"path": "a.rs"}')[:2],
+                {"role": "tool", "tool_call_id": ["call_abc123"], "content": "fn main() {}"},
+            ],
+        )
+
+        result: Final = OllamaChatConfig().transform_request(
+            model="qwen3:8b", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+
+        assert [message.get("tool_call_id") for message in result["messages"]] == [None, None, ["call_abc123"]]
+
+    def test_replayed_glued_tool_call_whose_id_is_not_a_string_answers_400(self):
+        glued_call: Final = {
+            "id": ["call_abc123"],
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path": "a.rs"}{"path": "b.rs"}'},
+        }
+        messages: Final = cast(
+            list[AllMessageValues], [{"role": "assistant", "content": "", "tool_calls": [glued_call]}]
+        )
+
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            litellm.completion(model="ollama_chat/qwen3:8b", messages=messages, api_base="http://127.0.0.1:9")
+
+        assert exc_info.value.status_code == 400
+
     @pytest.mark.parametrize(
         "arguments",
-        ['{"path": "a.rs"}{"path": "b.rs"}', '["a.rs", "b.rs"]', '[["path", "a.rs"]]', "[]"],
-        ids=["glued", "array", "pairs", "empty_array"],
+        [
+            '{"path": "a.rs"}{"path": "b.rs"} trailing',
+            '{"path": "a.rs"}["b.rs"]',
+            "".join(f'{{"path": "{n}.rs"}}' for n in range(9)),
+            '["a.rs", "b.rs"]',
+            '[["path", "a.rs"]]',
+            "[]",
+        ],
+        ids=["glued_then_garbage", "glued_array", "glued_past_the_cap", "array", "pairs", "empty_array"],
     )
     def test_replayed_tool_call_arguments_that_are_not_an_object_answer_400_without_echoing_them(
         self, arguments: str
@@ -1413,6 +1581,64 @@ def test_ollama_chat_drop_params_sends_only_the_tools_ollama_can_call(
     )
 
     assert json.loads(route.calls.last.request.content).get("tools") == sent_tools
+    assert response.choices[0].message.content == "Sunny"
+
+
+_VOICEMAIL: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+
+
+def test_ollama_chat_answers_400_for_audio_it_cannot_send(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    with pytest.raises(litellm.BadRequestError, match="remove input_audio from the message"):
+        litellm.completion(model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434")
+
+    assert not route.called
+
+
+def test_ollama_chat_estimates_prompt_tokens_without_the_audio_it_dropped(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    respx_mock.post("http://ollama.test:11434/api/chat").respond(
+        json={"model": "qwen3:0.6b", "message": {"role": "assistant", "content": "Sunny"}, "done": True, "eval_count": 3}
+    )
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    text_turn: Final = [{"role": "user", "content": [_VOICEMAIL[0]["content"][0]]}]
+    assert response.usage.prompt_tokens == litellm.token_counter(messages=text_turn)
+
+
+def test_ollama_chat_drop_params_sends_the_text_without_the_audio(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = _ollama_chat_route(respx_mock)
+
+    response: Final = litellm.completion(
+        model="ollama_chat/qwen3:0.6b", messages=_VOICEMAIL, api_base="http://ollama.test:11434", drop_params=True
+    )
+
+    assert json.loads(route.calls.last.request.content)["messages"] == [
+        {"role": "user", "content": "What does the audio say?", "images": []}
+    ]
     assert response.choices[0].message.content == "Sunny"
 
 

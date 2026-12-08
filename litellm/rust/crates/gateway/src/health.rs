@@ -10,17 +10,17 @@ const DATABASE_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
-        .route("/health/readiness", get(readiness))
+        .route("/health/readiness", get(health_readiness))
         .with_state(state)
 }
 
-async fn readiness(State(database): State<Option<Pools>>) -> Json<Value> {
+async fn health_readiness(State(database): State<Option<Pools>>) -> Json<Value> {
     let db = match &database {
         None => "Not connected",
         Some(pools) => {
-            let check = litellm_db::health_check(pools.writer());
+            let check = litellm_db::health_check(pools);
             match litellm_db::within(Some(DATABASE_CHECK_TIMEOUT), check).await {
-                Ok(()) => "connected",
+                Ok(_) => "connected",
                 Err(_) => "disconnected",
             }
         }

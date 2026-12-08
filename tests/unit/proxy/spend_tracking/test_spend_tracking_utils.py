@@ -25,6 +25,7 @@ from litellm.constants import (
     LITTELM_CLI_SERVICE_ACCOUNT_NAME,
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
+    PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELM_STRING,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
@@ -66,6 +67,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     should_store_prompts_and_responses_in_spend_logs,
     spend_log_row_with_retained_metadata,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_messages_for_spend_logs_payload,
     _get_proxy_server_request_for_spend_logs_payload,
@@ -378,6 +380,63 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     )
     assert error is not None
     assert ("stored prompt" in error["error_message"]) is not no_log, error
+
+
+@pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
+def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
+    monkeypatch: pytest.MonkeyPatch, excluded_field: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
+    monkeypatch.setattr(litellm, "standard_logging_payload_excluded_fields", [excluded_field])
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=now,
+        litellm_call_id="excluded-model-map",
+        function_id="excluded-model-map",
+    )
+    logger.update_environment_variables(optional_params={}, custom_llm_provider="openai", litellm_params={})
+    response: Final = litellm.ModelResponse(
+        id="chatcmpl-excluded-model-map",
+        model="gpt-4o-mini",
+        usage=litellm.Usage(
+            prompt_tokens=2000,
+            completion_tokens=5,
+            total_tokens=2005,
+            prompt_tokens_details={"cached_tokens": 1500},
+        ),
+    )
+    standard: Final = get_standard_logging_object_payload(
+        kwargs=logger.model_call_details,
+        init_response_obj=response,
+        start_time=now,
+        end_time=now,
+        logging_obj=logger,
+        status="success",
+    )
+    callback_kwargs: Final = ProxyDBLogger().redact_standard_logging_payload_from_model_call_details(
+        {
+            **logger.model_call_details,
+            "litellm_params": {"metadata": {"user_api_key_team_id": "team-1"}},
+            "standard_logging_object": standard,
+            "response_cost": 0.5,
+        }
+    )
+    assert excluded_field not in cast(dict, callback_kwargs["standard_logging_object"])
+
+    payload: Final = get_logging_payload(kwargs=callback_kwargs, response_obj=response, start_time=now, end_time=now)
+
+    assert (payload["spend"], payload["team_id"]) == (0.5, "team-1"), payload
+    stored_model_map: Final = json.loads(payload["metadata"])["model_map_information"]
+    assert (stored_model_map is None) is (excluded_field == "model_map_information"), stored_model_map
+    stored_usage: Final = json.loads(payload["metadata"])["usage_object"]
+    assert stored_usage["prompt_tokens_details"]["cached_tokens"] == 1500, stored_usage
 
 
 @pytest.mark.parametrize("store_prompts,redact", [(True, False), (False, False), (True, True)])
@@ -6046,24 +6105,19 @@ def test_get_spend_logs_id_prefers_the_response_id_for_batch_and_file_calls(call
     assert get_spend_logs_id(call_type, {"id": "batch_abc123"}, {"litellm_call_id": "call-id-1"}) == expected
 
 
-@pytest.mark.parametrize("status_call_type", ["avideo_status", "video_status"])
 @pytest.mark.parametrize(
-    ("response_cost", "status_id"),
+    ("status_call_type", "response_cost", "status_id"),
     [
-        (0.42, "video_abc_video_cost"),
-        (0.0, "video_abc"),
-        (None, "video_abc"),
-        (float("nan"), "video_abc"),
+        ("avideo_status", 0.42, "video_abc_video_cost"),
+        ("video_status", 0.42, "video_abc_video_cost"),
+        ("avideo_status", 0.0, "video_abc_video_status"),
+        ("video_status", None, "video_abc_video_status"),
+        ("avideo_status", float("nan"), "video_abc_video_status"),
     ],
-    ids=["charged", "free", "unpriced", "non_finite"],
 )
-def test_get_logging_payload_gives_only_a_charged_video_poll_a_row_of_its_own(
-    status_call_type, response_cost, status_id
-):
-    """A custom provider charges the video on the poll that sees it completed, so that poll needs
-    a row apart from the create row, which answers with the same video id and would drop it on the
-    skip_duplicates insert. A poll that charges nothing keeps the bare id, so it still lands on the
-    create row and adds no row of its own."""
+def test_get_logging_payload_keeps_every_video_poll_off_the_create_row(status_call_type, response_cost, status_id):
+    """A poll answers with the create's video id, and the skip_duplicates insert keeps whichever row
+    lands first, so a poll sharing the create's id drops the create row and its spend (#55740)."""
     from litellm.types.videos.main import VideoObject
 
     video = VideoObject(id="video_abc", object="video", status="completed")
@@ -6639,6 +6693,143 @@ def test_get_logging_payload_drops_a_client_model_group_that_is_not_a_string(cli
     )
 
     assert payload["model_group"] == ""
+
+
+_CATALOG_MODEL: Final = "gemini-3-flash-preview"
+_ATTRIBUTION_TIME: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(params=[True, False], ids=["ledger", "legacy"])
+def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
+    forget: Final = capture_spend_logs_ledger_setting({"use_spend_logs_ledger": request.param})
+    yield
+    forget()
+
+
+def _attribution_row(
+    request_metadata: Mapping[str, object],
+    payload_fields: Mapping[str, object],
+    requested_model: str = _CATALOG_MODEL,
+    response_obj: object = None,
+) -> SpendLogsPayload:
+    standard_logging_object: Final = {
+        **_make_standard_logging_payload_with_usage_object(usage_object={}),
+        "call_type": "agenerate_content",
+        "model": requested_model,
+        "model_group": "",
+        "model_id": "",
+        "custom_llm_provider": "vertex_ai",
+        "model_map_information": {"model_map_key": _CATALOG_MODEL, "model_map_value": None},
+        "hidden_params": {"model_id": "vertex-deployment"},
+        **payload_fields,
+    }
+    return get_logging_payload(
+        kwargs={
+            "model": requested_model,
+            "call_type": "agenerate_content",
+            "litellm_params": {"metadata": {"user_api_key": "test-key", **request_metadata}},
+            "standard_logging_object": standard_logging_object,
+        },
+        response_obj={"id": "resp-attribution"} if response_obj is None else response_obj,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "request_metadata,payload_fields,expected",
+    [
+        pytest.param({}, {}, (_CATALOG_MODEL, "vertex-deployment"), id="no_router_attribution"),
+        pytest.param(
+            {"model_group": "configured-group", "model_info": {"id": "configured-id"}},
+            {"model_group": "payload-group", "model_id": "payload-id"},
+            ("configured-group", "configured-id"),
+            id="request_metadata_wins",
+        ),
+        pytest.param(
+            {},
+            {"model_group": "payload-group", "model_id": "payload-id"},
+            ("payload-group", "payload-id"),
+            id="payload_attribution_wins",
+        ),
+        pytest.param(
+            {"model_group": "configured-group"}, {}, ("configured-group", "vertex-deployment"), id="only_group_known"
+        ),
+        pytest.param({}, {"model_id": "payload-id"}, (_CATALOG_MODEL, "payload-id"), id="only_id_known"),
+        pytest.param(
+            {"model_group": 7},
+            {"model_group": ["payload-group"]},
+            (_CATALOG_MODEL, "vertex-deployment"),
+            id="non_string_router_group_on_success",
+        ),
+        pytest.param(
+            {},
+            {
+                "model_map_information": {"model_map_key": "", "model_map_value": None},
+                "hidden_params": {"model_id": ""},
+            },
+            ("", ""),
+            id="empty_fallbacks",
+        ),
+        pytest.param(
+            {},
+            {"model_map_information": {"model_map_key": 7, "model_map_value": None}, "hidden_params": {"model_id": 7}},
+            ("", ""),
+            id="non_string_fallbacks",
+        ),
+        pytest.param(
+            {},
+            {"model_map_information": _CATALOG_MODEL, "hidden_params": {}},
+            ("", ""),
+            id="malformed_catalog_and_missing_deployment",
+        ),
+    ],
+)
+def test_get_logging_payload_fills_success_attribution_from_catalog_and_deployment(
+    request_metadata: Mapping[str, object],
+    payload_fields: Mapping[str, object],
+    expected: tuple[str, str],
+):
+    row: Final = _attribution_row(request_metadata, payload_fields)
+
+    assert (row["model_group"], row["model_id"]) == expected
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+def test_get_logging_payload_leaves_failed_request_attribution_empty_without_router_values():
+    row: Final = _attribution_row({"status": "failure"}, {"status": "failure"}, response_obj=ValueError("timed out"))
+
+    assert (row["model"], row["model_group"], row["model_id"]) == (_CATALOG_MODEL, "", "")
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "requested_model,failure",
+    [
+        pytest.param(
+            "please summarize my secret notes",
+            ValueError("provider timed out"),
+            id="prompt_shaped_failure",
+        ),
+        pytest.param(
+            _CATALOG_MODEL,
+            ProxyModelNotFoundError(route="agenerate_content", model_name=_CATALOG_MODEL),
+            id="rejected_as_unknown_model",
+        ),
+    ],
+)
+def test_get_logging_payload_keeps_placeholdered_rows_free_of_catalog_attribution(
+    requested_model: str, failure: Exception
+):
+    row: Final = _attribution_row(
+        {"status": "failure"},
+        {"status": "failure", "model": None, "model_map_information": {"model_map_key": requested_model}},
+        requested_model=requested_model,
+        response_obj=failure,
+    )
+
+    assert (row["model"], row["model_group"], row["model_id"]) == (UNKNOWN_MODEL_SPEND_LOG_MODEL, "", "")
 
 
 def test_get_logging_payload_router_rejected_request_without_router_leaves_provider_empty():
@@ -9343,3 +9534,389 @@ async def test_client_metadata_cannot_attribute_a_chat_request_to_generate_conte
     )
     assert updated["metadata"]["user_api_key_request_route"] == "/chat/completions"
     assert "route_call_type" not in stored
+
+
+def _prefix_hash_ids(count: int) -> list[str]:
+    return [f"hash-{index}" for index in range(count)]
+
+
+def _prefix_spend_row(
+    monkeypatch: pytest.MonkeyPatch,
+    spend_logs_metadata: Mapping[str, object],
+    usage: Mapping[str, int],
+    standard_logging_tokens: Mapping[str, int] | None = None,
+) -> SpendLogsPayload:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    kwargs: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "call_type": "acompletion",
+        "response_cost": 0.125,
+        "litellm_params": {"metadata": {"status": "success", "spend_logs_metadata": dict(spend_logs_metadata)}},
+        **(
+            {
+                "standard_logging_object": {
+                    "metadata": {},
+                    "model_map_information": None,
+                    **dict(standard_logging_tokens),
+                }
+            }
+            if standard_logging_tokens is not None
+            else {}
+        ),
+    }
+    return get_logging_payload(kwargs, {"id": "chatcmpl-prefix", "usage": dict(usage)}, now, now)
+
+
+@pytest.mark.parametrize(
+    ("prompt_tokens", "hashes", "kept"),
+    [
+        (511, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
+        (512, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, True),
+        (513, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}, False),
+        (1000, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
+        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(2)}, True),
+        (516, {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}, False),
+        (1000, {"block_size": 256, "hash_ids": _prefix_hash_ids(4)}, True),
+        (512, {"block_size": "512", "hash_ids": _prefix_hash_ids(1)}, False),
+        (0, {"block_size": 512, "hash_ids": []}, False),
+    ],
+)
+def test_spend_row_keeps_prefix_hashes_only_when_they_match_stored_prompt_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_tokens: int,
+    hashes: Mapping[str, object],
+    kept: bool,
+) -> None:
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": dict(hashes)},
+        {"prompt_tokens": prompt_tokens, "completion_tokens": 17, "total_tokens": prompt_tokens + 17},
+    )
+    stored: Final = json.loads(row["metadata"])
+    expected: Final = {
+        "owner": "kept",
+        **({"prefix_block_hashes": dict(hashes)} if kept else {"prefix_block_hashes_status": "token_count_mismatch"}),
+    }
+    assert stored["spend_logs_metadata"] == expected
+    assert stored["status"] == "success"
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"]) == (
+        prompt_tokens,
+        17,
+        prompt_tokens + 17,
+        0.125,
+    )
+
+
+def test_a_prefix_hash_mismatch_records_status_and_preserves_unrelated_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    usage: Final = {"prompt_tokens": 1000, "completion_tokens": 17, "total_tokens": 1017}
+    plain: Final = {"owner": "kept", "nested": {"plan": "original"}}
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(3)}
+    captured: Final = {**plain, "prefix_block_hashes": hashes, "prefix_block_hashes_status": "captured"}
+    dropped: Final = _prefix_spend_row(monkeypatch, captured, usage)
+    untouched: Final = _prefix_spend_row(monkeypatch, plain, usage)
+    assert json.loads(dropped["metadata"]) == {
+        **json.loads(untouched["metadata"]),
+        "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
+    }
+    assert (dropped["prompt_tokens"], dropped["completion_tokens"], dropped["total_tokens"]) == (1000, 17, 1017)
+    assert dropped["spend"] == untouched["spend"] == 0.125
+    assert dropped["status"] == untouched["status"] == "success"
+
+
+def test_prefix_hashes_follow_response_usage_ahead_of_the_logging_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    row: Final = _prefix_spend_row(
+        monkeypatch,
+        {"owner": "kept", "prefix_block_hashes": hashes},
+        {"prompt_tokens": 512, "completion_tokens": 1, "total_tokens": 513},
+        {"prompt_tokens": 1000, "completion_tokens": 1, "total_tokens": 1001},
+    )
+    stored: Final = json.loads(row["metadata"])
+    assert stored["spend_logs_metadata"] == {"owner": "kept", "prefix_block_hashes": hashes}
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"], row["spend"]) == (512, 1, 513, 0.125)
+
+
+@pytest.mark.parametrize("prompt_tokens", (None, "512", True))
+def test_invalid_prompt_usage_drops_prefix_hashes_without_losing_the_spend_row(
+    monkeypatch: pytest.MonkeyPatch, prompt_tokens: object
+) -> None:
+    usage: Final = {"prompt_tokens": prompt_tokens, "completion_tokens": 1, "total_tokens": 513}
+    plain: Final = {"owner": "kept"}
+    hashes: Final = {"block_size": 512, "hash_ids": _prefix_hash_ids(1)}
+    original: Final = _prefix_spend_row(monkeypatch, plain, usage)
+    row: Final = _prefix_spend_row(monkeypatch, {**plain, "prefix_block_hashes": hashes}, usage)
+    assert json.loads(row["metadata"]) == {
+        **json.loads(original["metadata"]),
+        "spend_logs_metadata": {**plain, "prefix_block_hashes_status": "token_count_mismatch"},
+    }
+    assert row["spend"] == original["spend"] == 0.125
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        pytest.param({"agent_actor_chain": "wlp1agent -> 0oa1service"}, "wlp1agent -> 0oa1service", id="string"),
+        pytest.param({}, None, id="missing"),
+        pytest.param({"agent_actor_chain": ["wlp1agent"]}, None, id="non_string"),
+    ],
+)
+def test_spend_row_stores_string_agent_actor_chain_and_clears_others(
+    metadata: Mapping[str, object], expected: str | None
+) -> None:
+    stored: Final = _stored_spend_metadata("acompletion", {"metadata": metadata})
+    assert stored["agent_actor_chain"] == expected
+
+
+@pytest.mark.parametrize(
+    ("actor_chain", "expected"),
+    [
+        pytest.param((), None, id="unverified_strips_forged"),
+        pytest.param(("wlp1agent", "0oa1service"), "wlp1agent,0oa1service", id="verified_replaces_forged"),
+    ],
+)
+def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_chain(
+    actor_chain: tuple[str, ...], expected: str | None
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
+    from litellm.types.proxy.agent_identity import ManagedAgentContext
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id="invoice-bot", user_id="maria")
+    if actor_chain:
+        auth.managed_agent_context = ManagedAgentContext(
+            agent_id="invoice-bot", mode="delegated", user_id="maria", actor_chain=actor_chain
+        )
+    metadata: Final = _failure_metadata(auth, ValueError("model must be a string"), None)
+    request_data: Final[dict[str, object]] = {
+        "model": 123,
+        "metadata": {"agent_actor_chain": "forged-actor", "caller_key": "kept"},
+    }
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions")
+    params: Final = failure_request["litellm_params"]
+    assert isinstance(params, dict)
+    logged_metadata: Final = params["metadata"]
+    assert isinstance(logged_metadata, dict)
+    assert logged_metadata.get("agent_actor_chain") == expected
+    assert ("agent_actor_chain" in logged_metadata) is (expected is not None)
+    assert logged_metadata["caller_key"] == "kept"
+    held: Final = request_data["metadata"]
+    assert isinstance(held, dict)
+    assert held.get("agent_actor_chain") == expected
+
+
+def _agent_auth(agent: str | None, invoked: str | None, chain: tuple[str, ...]) -> UserAPIKeyAuth:
+    from litellm.types.proxy.agent_identity import ManagedAgentContext
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id=agent, user_id="maria")
+    auth.invoked_agent_id = invoked
+    if chain:
+        auth.managed_agent_context = ManagedAgentContext(
+            agent_id="invoice-bot", mode="delegated", user_id="maria", actor_chain=chain
+        )
+    return auth
+
+
+def _agent_columns(payload: Mapping[str, object]) -> Mapping[str, object]:
+    stored: Final = json.loads(str(payload["metadata"]))
+    return {
+        "agent_id": payload.get("agent_id"),
+        "billing_agent_id": payload.get("billing_agent_id"),
+        "agent_execution_mode": stored.get("agent_execution_mode"),
+        "verified_human_user_id": stored.get("verified_human_user_id"),
+        "agent_actor_chain": stored.get("agent_actor_chain"),
+    }
+
+
+@pytest.mark.parametrize("builder", ["legacy", "rust"])
+@pytest.mark.parametrize(
+    ("agent", "invoked", "chain", "caller_metadata", "expected"),
+    [
+        pytest.param(
+            "invoice-bot",
+            None,
+            (),
+            {"billing_agent_id": "other-bot", "agent_id": "other-bot"},
+            {
+                "agent_id": "invoice-bot",
+                "billing_agent_id": "invoice-bot",
+                "agent_execution_mode": None,
+                "verified_human_user_id": None,
+                "agent_actor_chain": None,
+            },
+            id="key_agent_with_another_agent_in_body",
+        ),
+        pytest.param(
+            "invoice-bot",
+            None,
+            ("wlp1agent", "0oa1service"),
+            {},
+            {
+                "agent_id": "invoice-bot",
+                "billing_agent_id": "invoice-bot",
+                "agent_execution_mode": "delegated",
+                "verified_human_user_id": "maria",
+                "agent_actor_chain": "wlp1agent,0oa1service",
+            },
+            id="delegated_actor_chain",
+        ),
+        pytest.param(
+            None,
+            "target-bot",
+            (),
+            {},
+            {
+                "agent_id": "target-bot",
+                "billing_agent_id": "target-bot",
+                "agent_execution_mode": None,
+                "verified_human_user_id": None,
+                "agent_actor_chain": None,
+            },
+            id="invoked_agent_without_key_agent",
+        ),
+        pytest.param(
+            None,
+            None,
+            (),
+            {"agent_id": "other-bot"},
+            {
+                "agent_id": None,
+                "billing_agent_id": None,
+                "agent_execution_mode": None,
+                "verified_human_user_id": None,
+                "agent_actor_chain": None,
+            },
+            id="no_agent_caller_label",
+        ),
+    ],
+)
+def test_guardrail_bucket_keeps_the_proxy_stamped_agent_on_the_spend_row(
+    builder: str,
+    agent: str | None,
+    invoked: str | None,
+    chain: tuple[str, ...],
+    caller_metadata: Mapping[str, object],
+    expected: Mapping[str, object],
+) -> None:
+    from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
+
+    stamped: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-4", "metadata": dict(caller_metadata)},
+        user_api_key_dict=_agent_auth(agent, invoked, chain),
+        _metadata_variable_name="metadata",
+    )["metadata"]
+    kwargs: Final = {
+        "model": "gpt-4",
+        "call_type": "acompletion",
+        "litellm_params": {"metadata": stamped, "litellm_metadata": {"_panw_pre_call_scanned_c2": True}},
+    }
+    now: Final = datetime.datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    payload: Final = (
+        get_logging_payload(kwargs=kwargs, response_obj={"id": "r"}, start_time=now, end_time=now)
+        if builder == "legacy"
+        else spendlogs_payload_rust(kwargs, {"id": "r"}, now, now, None)
+    )
+
+    assert _agent_columns(payload) == expected
+
+
+_PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY: Final = MappingProxyType(
+    {**dict.fromkeys(PROXY_STAMPED_AGENT_METADATA_KEYS, "other-bot"), "caller_key": "kept"}
+)
+
+
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_passthrough_spend_row_ignores_proxy_only_agent_fields_in_the_body(
+    monkeypatch: pytest.MonkeyPatch, bucket: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    context: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/openai/v1/chat/completions",
+                "headers": [],
+                "query_string": b"",
+            }
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        passthrough_logging_payload=PassthroughStandardLoggingPayload(url="https://api.openai.com/v1/chat/completions"),
+        logging_obj=LiteLLMLoggingObj(
+            model="test-model",
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=datetime.datetime(2026, 12, 6, tzinfo=timezone.utc),
+            litellm_call_id="agent-fields",
+            function_id="agent-fields",
+        ),
+        _parsed_body={
+            "messages": [{"role": "user", "content": "hi"}],
+            bucket: dict(_PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY),
+        },
+    )
+    params: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object]).validate_python(context["litellm_params"])
+    payload, _ = _spend_log_for(params)
+
+    assert _agent_columns(payload) == dict.fromkeys(_agent_columns(payload), None)
+
+
+@pytest.mark.parametrize(
+    ("agent", "expected"),
+    [
+        pytest.param(
+            "invoice-bot",
+            {
+                "actor_agent_id": "invoice-bot",
+                "target_agent_id": None,
+                "billing_agent_id": "invoice-bot",
+                "agent_execution_mode": None,
+                "verified_human_user_id": None,
+                "caller_key": "kept",
+            },
+            id="key_agent",
+        ),
+        pytest.param(
+            None,
+            {
+                "actor_agent_id": None,
+                "target_agent_id": None,
+                "billing_agent_id": None,
+                "agent_execution_mode": None,
+                "verified_human_user_id": None,
+                "caller_key": "kept",
+            },
+            id="no_agent",
+        ),
+    ],
+)
+def test_failure_spend_request_takes_proxy_only_agent_fields_from_the_key(
+    agent: str | None, expected: Mapping[str, object]
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import _failure_metadata, _failure_spend_request
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id=agent)
+    request_data: Final = {"model": 123, "metadata": dict(_PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY)}
+    failure_request: Final = _failure_spend_request(
+        request_data, _failure_metadata(auth, ValueError("model must be a string"), None), "/v1/responses"
+    )
+    params: Final = failure_request["litellm_params"]
+    assert isinstance(params, dict)
+    logged: Final = params["metadata"]
+    assert isinstance(logged, dict)
+
+    assert {key: logged.get(key, "<absent>") for key in (*PROXY_STAMPED_AGENT_METADATA_KEYS, "caller_key")} == {
+        **expected,
+        "agent_actor_chain": "<absent>",
+    }

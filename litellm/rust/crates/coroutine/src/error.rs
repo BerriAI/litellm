@@ -4,7 +4,7 @@ pub enum ResumeError {
     #[error("coroutine resumed after it finished")]
     Finished,
     #[error("coroutine resumed before the reply to its last yield was sent or dropped")]
-    Unanswered,
+    NoResponse,
 }
 
 /// No answer will come to a yield: its [`Reply`](crate::Reply) was dropped unsent, or the

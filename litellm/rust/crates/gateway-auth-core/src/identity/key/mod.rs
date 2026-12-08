@@ -50,7 +50,7 @@ pub enum KeyIdentity<R: Rows> {
 }
 
 /// Who holds a verified virtual key: its owner, team, organization and project, read before any budget.
-pub(crate) async fn principal<H: AuthHost>(
+pub(crate) async fn resolve_principal<H: AuthHost>(
     host: &H,
     key: Keyed<KeyRow<H>>,
     end_user: EndUserRow<H>,
@@ -67,7 +67,7 @@ pub(crate) async fn principal<H: AuthHost>(
         });
         match org_id {
             Some(id) => {
-                let org = Box::pin(host.org(&id, AffiliationRead::Key)).await?;
+                let org = Box::pin(host.find_org(&id, AffiliationRead::Key)).await?;
                 Named::of(Some(id), org.map(|org| org.row))
             }
             None => None,

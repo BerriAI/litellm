@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 test-support = []
-fips = ["rustls/fips", "litellm-http/fips", "litellm-at-rest/fips"]
+fips = ["rustls/fips", "litellm-http/fips", "litellm-at-rest/fips", "litellm-redis-client/fips"]
 
 [dependencies]
 litellm-at-rest.workspace = true
@@ -48,6 +48,8 @@ litellm-auth-aws.workspace = true
 litellm-circuit-breaker.workspace = true
 litellm-cost.workspace = true
 litellm-redis-client.workspace = true
+litellm-cache-redis.workspace = true
+litellm-cache-response.workspace = true
 litellm-redis-store.workspace = true
 litellm-callbacks-parallel-request-limiter.workspace = true
 litellm-callbacks-model-capacity.workspace = true

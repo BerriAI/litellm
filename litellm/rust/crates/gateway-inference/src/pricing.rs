@@ -103,7 +103,7 @@ impl CostMapPricing {
 /// How `catalog` is read: its own providers are the names a model path may start with.
 fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
     let providers = catalog
-        .served()
+        .served_entries()
         .filter_map(|(_, fields)| fields.get("litellm_provider")?.as_str())
         .map(str::to_owned)
         .collect();
@@ -207,7 +207,7 @@ pub(crate) fn priced_wherever_served(
         .into_iter()
         .all(|secret| {
             identity(deployment, catalog, &|_| secret.map(str::to_owned)).is_some_and(|identity| {
-                litellm_inference_messages::priced(
+                litellm_inference_messages::has_price(
                     pricing,
                     &deployment.params.model,
                     deployment.params.custom_llm_provider.as_deref(),
@@ -356,7 +356,7 @@ mod tests {
         #[case] tokens: u64,
     ) {
         let pricing = CostMapPricing::new(
-            Arc::new(ArcSwap::from_pointee(CostMap::bundled())),
+            Arc::new(ArcSwap::from_pointee(CostMap::from_bundled())),
             CostConfig::default(),
         );
 
@@ -369,7 +369,7 @@ mod tests {
     /// The bundled cost map prices a Claude call at its row's own rates.
     #[rstest]
     fn a_call_is_priced_at_its_cost_map_rows_rates() {
-        let cost_map = CostMap::bundled();
+        let cost_map = CostMap::from_bundled();
         let row = cost_map.catalog().get("claude-opus-5-5").unwrap();
         let rate = |key: &str| row[key].as_f64().unwrap();
         let listed = 1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token");
@@ -418,7 +418,7 @@ mod tests {
         #[case] region: &str,
         #[case] row: &str,
     ) {
-        let cost_map = CostMap::bundled();
+        let cost_map = CostMap::from_bundled();
         let row = cost_map.catalog().get(row).unwrap();
         let rate = |key: &str| row[key].as_f64().unwrap();
         let listed = 1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token");
@@ -444,7 +444,7 @@ mod tests {
     #[case::the_reported_requests(2, 2.0)]
     #[case::one_call_for_none_reported(0, 1.0)]
     fn a_bedrock_mantle_web_search_is_billed_per_call(#[case] requests: u64, #[case] calls: f64) {
-        let cost_map = CostMap::bundled();
+        let cost_map = CostMap::from_bundled();
         let model = "anthropic.claude-opus-5-5";
         let per_search = cost_map
             .catalog()
@@ -477,7 +477,7 @@ mod tests {
     /// A cost map installed after a call was priced prices the next call.
     #[rstest]
     fn a_call_is_priced_over_the_cost_map_installed_last() {
-        let installed = Arc::new(ArcSwap::from_pointee(CostMap::bundled()));
+        let installed = Arc::new(ArcSwap::from_pointee(CostMap::from_bundled()));
         let pricing = CostMapPricing::new(installed.clone(), CostConfig::default());
         pricing.price(&call("claude-opus-5-5")).unwrap();
         installed.store(Arc::new(
@@ -562,7 +562,7 @@ mod tests {
     #[case::the_calls_provider("anthropic", 0.25)]
     #[case::another_provider("vertex_ai", 0.0)]
     fn a_configured_discount_comes_off_the_price(#[case] discounted: &str, #[case] fraction: f64) {
-        let cost_map = CostMap::bundled();
+        let cost_map = CostMap::from_bundled();
         let rate = |price: &str| {
             cost_map.catalog().get("claude-opus-5-5").unwrap()[price]
                 .as_f64()
@@ -666,7 +666,7 @@ mod tests {
                 .map(|(_, value)| (*value).to_owned())
         })
         .is_some_and(|identity| {
-            litellm_inference_messages::priced(
+            litellm_inference_messages::has_price(
                 &pricing,
                 &deployment.params.model,
                 deployment.params.custom_llm_provider.as_deref(),
