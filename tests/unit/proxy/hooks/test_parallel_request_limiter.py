@@ -8,7 +8,7 @@ import itertools
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from opentelemetry.trace import Span
@@ -32,12 +32,13 @@ from litellm.proxy.hooks.parallel_request_limiter import (
     legacy_websocket_slot_id,
 )
 from litellm.proxy.middleware.redis_request_batch_middleware import (
+    LegacyParallelSlots,
     RedisRequestBatchMiddleware,
     legacy_parallel_slots,
 )
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
-from litellm.rust_bridge._rust import GaugesAcquired
+from litellm.rust_bridge._rust import GaugesAcquired, RedisStoreError
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
@@ -234,6 +235,79 @@ async def test_http_admission_releases_the_shared_slot_if_the_response_finishes_
 
     assert len(acquired) == 1
     assert released == acquired
+
+
+@pytest.mark.asyncio
+async def test_shared_key_still_counts_a_locally_admitted_socket_when_redis_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Final = Mock(spec=RedisCache)
+    redis.async_batch_get_cache.return_value = {}
+    cache: Final = DualCache(redis_cache=redis)
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=_frozen_clock)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("redis-recovery"), max_parallel_requests=1)
+    acquire: Final = AsyncMock(side_effect=[RedisStoreError("timeout"), GaugesAcquired([1])])
+    release: Final = AsyncMock(return_value=(0,))
+    store: Final = Mock(spec=RateLimitStore, parallel_acquire=acquire, parallel_release=release)
+    monkeypatch.setitem(vars(handler), "_shared_rate_limits", store)
+
+    socket_token: Final = legacy_websocket_slot_id.set("active-socket")
+    try:
+        await handler.async_pre_call_hook(auth, cache, {}, CallTypes.pass_through.value)
+    finally:
+        legacy_websocket_slot_id.reset(socket_token)
+
+    async with LegacyParallelSlots() as slots:
+        http_token: Final = legacy_parallel_slots.set(slots)
+        try:
+            with pytest.raises(ProxyRateLimitError):
+                await handler.async_pre_call_hook(auth, cache, {}, CallTypes.completion.value)
+            assert acquire.await_count == 1
+            await handler.async_release_admitted_max_parallel_requests(auth)
+            await handler.async_pre_call_hook(auth, cache, {}, CallTypes.completion.value)
+        finally:
+            legacy_parallel_slots.reset(http_token)
+
+    assert acquire.await_count == 2
+    assert release.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_key_retries_the_same_redis_slot_after_a_failed_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Final = Mock(spec=RedisCache)
+    redis.async_batch_get_cache.return_value = {}
+    cache: Final = DualCache(redis_cache=redis)
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=_frozen_clock)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("redis-release-retry"), max_parallel_requests=1)
+    acquire: Final = AsyncMock(return_value=GaugesAcquired([1]))
+    recovered: Final = asyncio.Event()
+    releases: Final[list[str]] = []
+
+    async def release(scopes: tuple[RateLimitScope, ...], slot: str, *, batch: Batch) -> tuple[int, ...]:
+        releases.append(slot)
+        if len(releases) == 1:
+            raise RedisStoreError("timeout")
+        recovered.set()
+        return (0,)
+
+    store: Final = Mock(spec=RateLimitStore, parallel_acquire=acquire, parallel_release=release)
+    monkeypatch.setitem(vars(handler), "_shared_rate_limits", store)
+
+    async with LegacyParallelSlots() as slots:
+        token: Final = legacy_parallel_slots.set(slots)
+        try:
+            await handler.async_pre_call_hook(auth, cache, {}, CallTypes.completion.value)
+        finally:
+            legacy_parallel_slots.reset(token)
+
+    async with asyncio.timeout(5):
+        await recovered.wait()
+
+    assert acquire.await_count == 1
+    assert len(releases) == 2
+    assert releases[0] == releases[1]
 
 
 @pytest.mark.asyncio

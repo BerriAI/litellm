@@ -1,10 +1,11 @@
 import asyncio
 import sys
 from collections.abc import Callable, Mapping
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import cached_property
+from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias
 from uuid import uuid4
@@ -63,6 +64,11 @@ def _precise_minute(now: datetime) -> str:
 SLOT_RELEASED_BEFORE_LOGGING: Final = "parallel_request_slot_released_before_logging"
 # Soniox caps a stream at 300 minutes. Allow time for setup and transport teardown.
 _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS: Final = 6 * 60 * 60
+_SHARED_RELEASE_RETRY_SECONDS: Final = 2
+_TRANSIENT_REDIS_ERRORS: Final = (("timeout",), ("breaker_open",), ("transport",))
+_SharedSlot: TypeAlias = tuple[RateLimitScope, str]
+_LocalSharedSlots: TypeAlias = dict[RateLimitScope, dict[str, bool]]
+_PendingReleases: TypeAlias = dict[_SharedSlot, float]
 
 
 def _logged_usage(kwargs: Mapping[str, object], response_obj: object) -> object:
@@ -230,6 +236,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         # Native sockets can outlive the legacy cache's TTL.
         self._global_websocket_slots: Final[set[str]] = set()  # mutable-ok: tracks sockets until they close
         self._key_websocket_slots: Final[dict[str, set[str]]] = {}  # mutable-ok: tracks live sockets by key
+        self._shared_key_slots: Final[_LocalSharedSlots] = {}
+        self._pending_shared_releases: Final[_PendingReleases] = {}
+        self._shared_release_retry: asyncio.Task[None] | None = None
 
     @cached_property
     def _shared_rate_limits(self) -> RateLimitStore:
@@ -570,9 +579,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _model: Final = model_value if isinstance(model_value, str) else None
             model_limits: Final = _key_model_limits(user_api_key_dict, _model)
             scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
-            shared_acquired: Final = shared_slot is not None and await self._acquire_shared_key(
-                shared_slot, scopes, _model
-            )
+            if shared_slot is not None:
+                await self._acquire_shared_key(shared_slot, scopes, _model)
             for scope in scopes:
                 await self._admit_scope(
                     user_api_key_dict,
@@ -583,7 +591,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     model_limits,
                     values_to_update_in_cache,
                     native_websocket=websocket_slot is not None,
-                    shared_parallel=shared_acquired,
+                    shared_parallel=shared_slot is not None,
                 )
             if shared_slot is not None and websocket_slot is None and request_slots is not None:
                 if not request_slots.accepting_slots:
@@ -620,16 +628,28 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             raise
 
     async def _acquire_shared_key(
-        self, shared_slot: tuple[RateLimitScope, str], scopes: tuple[_RateLimitScope, ...], model: str | None
-    ) -> bool:
+        self, shared_slot: _SharedSlot, scopes: tuple[_RateLimitScope, ...], model: str | None
+    ) -> None:
         scope: Final = next(scope for scope in scopes if scope.rate_limit_type == "key")
         key, slot = shared_slot
+        slots: Final = self._shared_key_slots.setdefault(key, {})
+        if len(slots) >= scope.max_parallel_requests:
+            if not slots:
+                del self._shared_key_slots[key]
+            self._raise_limit_reached(scope, RateLimitType.CONCURRENT_REQUESTS, model)
+        slots[slot] = True
 
         async def acquire() -> None:
-            result: Final = await self._shared_rate_limits.parallel_acquire(
-                ((key, scope.max_parallel_requests),), _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS, slot, batch=Batch.NONE
-            )
+            try:
+                result: Final = await self._shared_rate_limits.parallel_acquire(
+                    ((key, scope.max_parallel_requests),), _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS, slot, batch=Batch.NONE
+                )
+            except RedisStoreError as error:
+                if error.args[:1] == ("breaker_open",):
+                    slots[slot] = False
+                raise
             if isinstance(result, GaugeOverLimit):
+                slots[slot] = False
                 self._raise_limit_reached(scope, RateLimitType.CONCURRENT_REQUESTS, model)
 
         # The caller releases the slot on failure. Wait out a cancelled acquire so Redis sees release last.
@@ -642,22 +662,62 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             finally:
                 raise
         except RedisStoreError as error:
-            if error.args[:1] not in (("timeout",), ("breaker_open",), ("transport",)):
+            if error.args[:1] not in _TRANSIENT_REDIS_ERRORS:
                 raise
-            # Preserve legacy admission during Redis outages. Still release the
-            # candidate slot at teardown because the script may have reached Redis.
-            verbose_proxy_logger.warning("Redis unavailable for legacy parallel admission, using legacy counters")
-            return False
-        return True
+            # Keep this slot counted locally after recovery. The acquire may also have reached Redis.
+            verbose_proxy_logger.warning("Redis unavailable for legacy parallel admission, using local slots")
 
-    async def _release_shared_key(self, shared_slot: tuple[RateLimitScope, str] | None) -> None:
+    async def _release_shared_key(self, shared_slot: _SharedSlot | None) -> None:
         if shared_slot is None:
             return
         key, slot = shared_slot
+        slots: Final = self._shared_key_slots.get(key)
+        if slots is None or slot not in slots:
+            return
+        may_hold_redis_slot: Final = slots.pop(slot)
+        if not slots:
+            del self._shared_key_slots[key]
+        if not may_hold_redis_slot:
+            return
         try:
             await self._shared_rate_limits.parallel_release((key,), slot, batch=Batch.NONE)
-        except Exception:  # noqa: BLE001 - a leaked slot expires if Redis is unavailable at disconnect
+        except asyncio.CancelledError:
+            self._queue_shared_release(shared_slot)
+            raise
+        except RedisStoreError as error:
+            if error.args[:1] in _TRANSIENT_REDIS_ERRORS:
+                self._queue_shared_release(shared_slot)
+                return
             verbose_proxy_logger.warning("Could not release the legacy parallel request slot in Redis", exc_info=True)
+        except Exception:  # noqa: BLE001 - always finish local cleanup even if the Redis release fails
+            verbose_proxy_logger.warning("Could not release the legacy parallel request slot in Redis", exc_info=True)
+
+    def _queue_shared_release(self, shared_slot: _SharedSlot) -> None:
+        self._pending_shared_releases[shared_slot] = monotonic() + _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS
+        if self._shared_release_retry is None or self._shared_release_retry.done():
+            self._shared_release_retry = asyncio.create_task(self._retry_shared_releases(), context=Context())
+
+    async def _retry_shared_releases(self) -> None:
+        while self._pending_shared_releases:
+            for shared_slot, expires in tuple(self._pending_shared_releases.items()):
+                if not await self._retry_shared_release(shared_slot, expires):
+                    await asyncio.sleep(_SHARED_RELEASE_RETRY_SECONDS)
+                    break
+                del self._pending_shared_releases[shared_slot]
+
+    async def _retry_shared_release(self, shared_slot: _SharedSlot, expires: float) -> bool:
+        if monotonic() >= expires:
+            return True
+        key, slot = shared_slot
+        try:
+            await self._shared_rate_limits.parallel_release((key,), slot, batch=Batch.NONE)
+        except RedisStoreError as error:
+            if error.args[:1] in _TRANSIENT_REDIS_ERRORS:
+                return False
+            verbose_proxy_logger.warning("Could not retry legacy parallel slot release", exc_info=True)
+        except Exception:  # noqa: BLE001 - keep draining other released slots
+            verbose_proxy_logger.warning("Could not retry legacy parallel slot release", exc_info=True)
+        return True
 
     async def _change_global_slots(self, difference: int, span: "Span | None") -> None:
         await self.internal_usage_cache.async_increment_cache(
