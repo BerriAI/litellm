@@ -8904,10 +8904,16 @@ def speech(
             stream=stream_audio,
         )
     elif (
-        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode", "sarvam")
         and text_to_speech_provider_config is not None
     ):
-        if api_base is not None:
+        if custom_llm_provider == "sarvam":
+            if stream_audio and not text_to_speech_provider_config.supports_streaming:
+                raise litellm.UnsupportedParamsError(
+                    message="Bulbul streaming is unavailable on this endpoint", model=model, llm_provider="sarvam"
+                )
+            litellm_params_dict["api_base"] = caller_api_base
+        elif api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
             litellm_params_dict["api_key"] = api_key
