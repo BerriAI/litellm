@@ -25,6 +25,12 @@
 //! and seeds the counter from the row again. The
 //! shared Redis counter is left to the reset job, since deleting it again here would drop charges
 //! other pods made in the new period that the row does not hold yet.
+//!
+//! The caller's row comes from the auth cache, so it can name the period before the reset for as
+//! long as that cache keeps it. A counter about to refuse its caller reads its row's period straight
+//! from the database, at most once per [`FLOOR_TTL`], and when the row names a later one it rolls
+//! the copy over as above and seeds it from the spend that read found. A read that fails or finds
+//! nothing leaves the refusal as it was, and a counter under its budget reads nothing more.
 
 use std::sync::Arc;
 
@@ -38,6 +44,17 @@ use litellm_redis_store::{
 /// The spend a counter's row holds, `None` when it has no row or the read failed.
 pub trait RowSpend: Send + Sync {
     fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>>;
+
+    /// The spend and `budget_reset_at` of `counter`'s row, `None` for a counter whose budget
+    /// period is not read, without a row or when the read failed.
+    fn find_period<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<RowPeriod>>;
+}
+
+/// A counter's row as a budget period check reads it straight from the database.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowPeriod {
+    pub spend: f64,
+    pub budget_reset_at: Option<IsoDateTime>,
 }
 
 /// Reads a counter's current spend from the store the spend log charges, seeding and repairing it
@@ -87,6 +104,12 @@ impl SpendReader {
                 Seed::NoRow => fallback_spend,
             },
         };
+        let current = match (budget_reset_at, max_budget) {
+            (Some(reset_at), Some(max_budget)) if current >= max_budget => {
+                self.roll_over(counter, reset_at).await.unwrap_or(current)
+            }
+            _ => current,
+        };
         if max_budget.is_none_or(|max_budget| current >= max_budget) || fallback_spend <= current {
             return current;
         }
@@ -98,6 +121,43 @@ impl SpendReader {
             Some(_) => current,
             None => fallback_spend,
         }
+    }
+
+    /// The spend of a counter about to refuse once its row names a budget period later than
+    /// `reset_at`, seeded from the spend the same row read found. `None` leaves the refusal: the row
+    /// was read for this counter within [`FLOOR_TTL`], the read failed, or the period is the same.
+    async fn roll_over(&self, counter: &SpendCounter, reset_at: IsoDateTime) -> Option<f64> {
+        if !self
+            .store
+            .claim_period_read(counter)
+            .inspect_err(
+                |error| tracing::debug!(%error, "claiming a spend counter's period read failed"),
+            )
+            .ok()?
+        {
+            return None;
+        }
+        let row = self.rows.find_period(counter).await?;
+        let later = row
+            .budget_reset_at
+            .filter(|later| later.utc_microseconds() > reset_at.utc_microseconds())?;
+        self.store
+            .follow_period(counter, later)
+            .and_then(|()| {
+                self.store
+                    .set_floor(counter, Number::Float(row.spend), Some(FLOOR_TTL))
+            })
+            .inspect_err(|error| tracing::debug!(%error, "rolling a spend counter over to its row's budget period failed"))
+            .ok()?;
+        let _seeding = self.store.lock_seeds(std::slice::from_ref(counter)).await;
+        Some(match self.read_cached_spend(counter).await {
+            Some(current) => current,
+            None => self
+                .store
+                .seed(counter, Number::Float(row.spend), LostSeed::ReturnSeed)
+                .await
+                .map_or(row.spend, Number::as_f64),
+        })
     }
 
     async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
@@ -186,12 +246,14 @@ mod tests {
 
     use super::*;
 
-    /// The spend each counter's row holds, by key, counting the reads. Each read moves `clock` on
-    /// by a second when there is one.
+    /// The spend and budget period each counter's row holds, by key, counting the reads of each.
+    /// A spend read moves `clock` on by a second when there is one.
     #[derive(Default)]
     struct Rows {
         spend: Mutex<HashMap<String, f64>>,
+        periods: Mutex<HashMap<String, IsoDateTime>>,
         reads: AtomicUsize,
+        period_reads: AtomicUsize,
         clock: Option<Arc<AtomicU64>>,
     }
 
@@ -204,8 +266,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                 ),
-                reads: AtomicUsize::new(0),
-                clock: None,
+                ..Self::default()
             })
         }
 
@@ -217,8 +278,8 @@ mod tests {
         ) -> Arc<Self> {
             Arc::new(Self {
                 spend: Mutex::new([(counter.key(), spend)].into_iter().collect()),
-                reads: AtomicUsize::new(0),
                 clock: Some(seconds),
+                ..Self::default()
             })
         }
 
@@ -227,8 +288,18 @@ mod tests {
             self.spend.lock().unwrap().insert(counter.key(), carried);
         }
 
+        /// What Python's budget reset job writes to the row: `carried` spend and `next` period.
+        fn roll(&self, counter: &SpendCounter, carried: f64, next: IsoDateTime) {
+            self.reset(counter, carried);
+            self.periods.lock().unwrap().insert(counter.key(), next);
+        }
+
         fn reads(&self) -> usize {
             self.reads.load(Ordering::SeqCst)
+        }
+
+        fn period_reads(&self) -> usize {
+            self.period_reads.load(Ordering::SeqCst)
         }
     }
 
@@ -241,6 +312,20 @@ mod tests {
                     seconds.fetch_add(1, Ordering::SeqCst);
                 }
                 self.spend.lock().unwrap().get(&counter.key()).copied()
+            })
+        }
+
+        fn find_period<'a>(
+            &'a self,
+            counter: &'a SpendCounter,
+        ) -> BoxFuture<'a, Option<RowPeriod>> {
+            Box::pin(async move {
+                self.period_reads.fetch_add(1, Ordering::SeqCst);
+                let spend = self.spend.lock().unwrap().get(&counter.key()).copied()?;
+                Some(RowPeriod {
+                    spend,
+                    budget_reset_at: self.periods.lock().unwrap().get(&counter.key()).copied(),
+                })
             })
         }
     }
@@ -614,6 +699,101 @@ mod tests {
         let read = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
 
         assert_eq!(read, 3.0);
+    }
+
+    /// A reader with no Redis on the clock `seconds` moves, over a key whose row holds 12.5 against
+    /// a budget of 10 in the period ending on day 1.
+    fn refusing_without_redis() -> (SpendReader, Arc<AtomicU64>, Arc<Rows>) {
+        let (clock, seconds) = clock();
+        let store = Arc::new(SpendCounters::with_clock(None, clock));
+        let rows = Rows::holding(&key(), Some(12.5));
+        rows.roll(&key(), 12.5, day(1));
+        (SpendReader::new(store, rows.clone()), seconds, rows)
+    }
+
+    /// The auth cache keeps the key's row from before Python's budget reset job rolled it over, so
+    /// the caller still names the old period. A counter about to refuse reads its row's period from
+    /// the database once the last such read is [`FLOOR_TTL`] old, and rolls over to what it finds.
+    #[rstest]
+    #[case::a_zeroed_row_admits(Some((0.0, day(31))), 0.0)]
+    #[case::a_carried_spend_over_the_budget_still_refuses(Some((11.0, day(31))), 11.0)]
+    #[case::a_carried_spend_under_the_budget_admits(Some((4.0, day(31))), 4.0)]
+    #[case::the_same_period_keeps_the_refusal(None, 12.5)]
+    #[tokio::test]
+    async fn without_redis_a_refusal_follows_a_period_its_callers_cached_row_has_not_seen(
+        #[case] rolled: Option<(f64, IsoDateTime)>,
+        #[case] after: f64,
+    ) {
+        let (reader, seconds, rows) = refusing_without_redis();
+        let before = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        if let Some((carried, next)) = rolled {
+            rows.roll(&key(), carried, next);
+        }
+        seconds.fetch_add(FLOOR_TTL.as_secs() + 1, Ordering::SeqCst);
+
+        let read = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+
+        assert_eq!((before, read), (12.5, after));
+    }
+
+    /// `/key/{key}/reset_spend` lowers the row's spend and leaves its period, and nothing reaches
+    /// this process's copy without Redis. Refused reads do not keep the copy alive, so it expires
+    /// 600 seconds after it was seeded and the next read seeds it from the row.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_refused_reads_do_not_keep_a_copy_past_its_ttl() {
+        let (reader, seconds, rows) = refusing_without_redis();
+        let before = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        rows.reset(&key(), 0.0);
+        seconds.fetch_add(300, Ordering::SeqCst);
+        let refused = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        seconds.fetch_add(301, Ordering::SeqCst);
+
+        let read = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+
+        assert_eq!((before, refused, read), (12.5, 12.5, 0.0));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_a_refusal_whose_row_read_fails_still_refuses() {
+        let (clock, _) = clock();
+        let store = Arc::new(SpendCounters::with_clock(None, clock));
+        store.set_local(&key(), Number::Float(12.5), None).unwrap();
+        let rows = Rows::holding(&key(), None);
+        let reader = SpendReader::new(store, rows.clone());
+
+        let read = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+
+        assert_eq!((read, rows.period_reads()), (12.5, 1));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_counter_under_its_budget_never_reads_its_rows_period() {
+        let (reader, _, rows) = refusing_without_redis();
+        rows.roll(&key(), 1.0, day(31));
+
+        reader.current(&key(), 1.0, Some(10.0), Some(day(1))).await;
+        reader.current(&key(), 1.0, Some(10.0), Some(day(1))).await;
+
+        assert_eq!(rows.period_reads(), 0);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn refusals_read_their_rows_period_once_per_floor_window() {
+        let (reader, seconds, rows) = refusing_without_redis();
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        seconds.fetch_add(FLOOR_TTL.as_secs() - 1, Ordering::SeqCst);
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        let within = rows.period_reads();
+        seconds.fetch_add(1, Ordering::SeqCst);
+
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+
+        assert_eq!((within, rows.period_reads()), (1, 2));
     }
 
     /// With Redis the reset job deletes the shared counter itself, so a later period leaves what

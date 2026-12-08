@@ -41,9 +41,10 @@ const SET_MAX: &str = concat!(
 /// window.
 pub const FLOOR_TTL: Duration = Duration::from_secs(5);
 
-/// How long a read that names a counter's budget period keeps the counter's memory entry, which
-/// holds the period and this process's copy of the spend together. It matches the 600 seconds
-/// `InMemoryCache` gives a new copy, so a read never shortens the life of the copy it keeps.
+/// The TTL a read that names a counter's budget period gives the counter's memory entry, which
+/// holds the period and this process's copy of the spend together, when it has none. It matches
+/// the 600 seconds `InMemoryCache` gives a new copy. A read never moves a live entry's deadline, so
+/// a copy refused against expires on time and a spend lowered on its row alone is read again.
 const PERIOD_TTL: Duration = Duration::from_secs(600);
 
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
@@ -475,7 +476,7 @@ impl SpendCounters {
 
     /// Keeps `reset_at`, a `budget_reset_at` a read of `counter`'s row named, as the budget period
     /// of this process's copy of the counter, in the copy's own memory entry and never in Redis,
-    /// for another [`PERIOD_TTL`]. A copy kept under an earlier period, or under none, may hold
+    /// keeping a live entry's deadline and giving a new one [`PERIOD_TTL`]. A copy kept under an earlier period, or under none, may hold
     /// spend from before `reset_at`, so it is dropped with its floor. A copy kept under `reset_at`
     /// or a later one stays, and so does that later period.
     pub fn follow_period(
@@ -497,7 +498,21 @@ impl SpendCounters {
                 }
             }
         };
-        Ok(memory.refresh(&key, kept, PERIOD_TTL)?)
+        Ok(memory.set(&key, kept, Some(PERIOD_TTL))?)
+    }
+
+    /// Whether this process may read `counter`'s row for its budget period now: `true` at most once
+    /// per [`FLOOR_TTL`], as a floor is read, so a counter that keeps refusing reads its row once
+    /// per window however many calls it refuses.
+    pub fn claim_period_read(&self, counter: &SpendCounter) -> Result<bool, Error> {
+        let key = counter.period_read_key();
+        let memory = self.cache.memory();
+        let _guard = memory.guard();
+        if memory.get(&key)?.is_some() {
+            return Ok(false);
+        }
+        memory.set(&key, Local::default(), Some(FLOOR_TTL))?;
+        Ok(true)
     }
 
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {

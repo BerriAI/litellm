@@ -367,6 +367,13 @@ mod tests {
         fn find_spend<'a>(&'a self, _: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
             Box::pin(async { None })
         }
+
+        fn find_period<'a>(
+            &'a self,
+            _: &'a SpendCounter,
+        ) -> BoxFuture<'a, Option<litellm_callbacks_budgets::RowPeriod>> {
+            Box::pin(async { None })
+        }
     }
 
     const MAX: f64 = 10.0;

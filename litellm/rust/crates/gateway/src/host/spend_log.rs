@@ -15,12 +15,12 @@ use std::sync::Arc;
 
 use futures_util::future::{BoxFuture, join_all};
 use litellm_callbacks::{HostCall, HostFault, HostReply};
-use litellm_callbacks_budgets::RowSpend;
+use litellm_callbacks_budgets::{RowPeriod, RowSpend};
 use litellm_callbacks_spend_log::host::{
     AccountingContext, AfterCharge, AfterWrite, BatchAccounting, EnrichKeyIdentity,
     FailedTrackingAlert, IncrementSearchFreeTier, LoggedCost,
 };
-use litellm_python_compat::Value as CachedValue;
+use litellm_python_compat::{Value as CachedValue, datetime::IsoDateTime};
 use litellm_redis_store::{
     Number,
     auth_cache::{AuthCache, AuthObject},
@@ -177,6 +177,34 @@ impl Rows {
 impl RowSpend for Rows {
     fn find_spend<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<f64>> {
         Box::pin(self.find_spend(counter))
+    }
+
+    /// Only a key's own counter follows its row's budget period.
+    fn find_period<'a>(&'a self, counter: &'a SpendCounter) -> BoxFuture<'a, Option<RowPeriod>> {
+        Box::pin(async move {
+            let SpendCounter::Key {
+                token,
+                window: None,
+            } = counter
+            else {
+                return None;
+            };
+            let key = self
+                .keys
+                .find(token, Side::Read)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(error = %litellm_error::Report::new(error), "a key's budget period could not be read");
+                })
+                .ok()??;
+            let view = key.view();
+            Some(RowPeriod {
+                spend: view.spend,
+                budget_reset_at: view
+                    .budget_reset_at
+                    .map(|at| IsoDateTime::utc(at.and_utc().timestamp_micros())),
+            })
+        })
     }
 }
 

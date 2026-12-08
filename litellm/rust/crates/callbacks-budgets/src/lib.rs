@@ -19,5 +19,5 @@ pub use engine::{
 pub use litellm_callbacks::{BudgetPlan, BudgetReservation};
 pub use litellm_python_compat::number::PyNumber;
 pub use plan::{Plan, PlannedCounter};
-pub use reader::{RowSpend, SpendReader};
+pub use reader::{RowPeriod, RowSpend, SpendReader};
 pub use window::{ErrorKind, Moment, ReservationError};

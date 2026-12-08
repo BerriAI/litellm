@@ -969,6 +969,43 @@ async fn without_redis_a_key_refused_before_its_budget_reset_is_answered_by_its_
     );
 }
 
+/// With the auth cache's default 60 second TTL the gateway keeps the key's row from before
+/// Python's budget reset job rolled it over. A refusing counter reads the row's period from the
+/// database once per floor window, so a few seconds after the reset the key is served again.
+#[rstest]
+#[case::reset_to_zero(json!({"spend": 0.0, "budget_reset_at": NEXT_PERIOD_END}), (Some(200), None))]
+#[case::reset_to_a_carried_spend_over_its_budget(
+    json!({"spend": 11.0, "budget_reset_at": NEXT_PERIOD_END}),
+    (Some(422), Some(11.0))
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn without_redis_a_key_refused_before_its_budget_reset_is_served_seconds_after_it(
+    #[case] reset: Value,
+    #[case] after: (Option<u16>, Option<f64>),
+) {
+    let gateway = Gateway::configured(
+        json!({"max_budget": 10.0, "spend": 12.5, "budget_duration": "30d", "budget_reset_at": PERIOD_END}),
+        PRICED,
+        text(),
+        json!({"input_tokens": 1, "output_tokens": 1}),
+        true,
+        "",
+    )
+    .await;
+    let before = gateway.send_with(json!({})).await;
+    gateway.held.update_key(KEY, reset).await;
+    tokio::time::sleep(litellm_redis_store::spend_counters::FLOOR_TTL).await;
+
+    let outcome = gateway.send_with(json!({})).await;
+    gateway.close().await;
+
+    assert_eq!(
+        (answered(&before), answered(&outcome)),
+        ((Some(422), Some(12.5)), after),
+        "{outcome:?}"
+    );
+}
+
 /// What one answer reporting 1000 input and 100 output tokens of [`PRICED`] costs, at the bundled
 /// cost map's rates.
 fn small_response_cost() -> f64 {
