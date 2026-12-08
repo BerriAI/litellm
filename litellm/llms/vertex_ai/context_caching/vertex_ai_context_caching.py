@@ -113,26 +113,41 @@ class _CacheCannotDownloadWebMediaError(Exception):
 
 
 MAX_FAILED_CACHE_DOWNLOADS: Final = 1_000
+FALLBACK_CACHE_LOOKUP_INTERVAL_SECONDS: Final = 60.0
 
 
 class FailedCacheDownloads:
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock: Final = clock
         self._lock: Final = threading.Lock()
-        self._retry_at: Mapping[str, float] = MappingProxyType({})
+        self._fallbacks: Mapping[str, tuple[float, float]] = MappingProxyType({})
 
     def remember(self, cache_key: str, seconds: float) -> None:
         now: Final = self._clock()
         with self._lock:
             unexpired: Final = tuple(
-                (key, retry_at) for key, retry_at in self._retry_at.items() if retry_at > now and key != cache_key
+                (key, times) for key, times in self._fallbacks.items() if times[0] > now and key != cache_key
             )
-            self._retry_at = MappingProxyType(
-                dict((*unexpired[1 - MAX_FAILED_CACHE_DOWNLOADS :], (cache_key, now + seconds)))
+            next_lookup: Final = now + FALLBACK_CACHE_LOOKUP_INTERVAL_SECONDS
+            self._fallbacks = MappingProxyType(
+                dict((*unexpired[1 - MAX_FAILED_CACHE_DOWNLOADS :], (cache_key, (now + seconds, next_lookup))))
             )
 
     def recalls(self, cache_key: str) -> bool:
-        return self._retry_at.get(cache_key, 0.0) > self._clock()
+        return self._fallbacks.get(cache_key, (0.0, 0.0))[0] > self._clock()
+
+    def claims_cache_lookup(self, cache_key: str) -> bool:
+        now: Final = self._clock()
+        with self._lock:
+            retry_at, next_lookup = self._fallbacks.get(cache_key, (0.0, 0.0))
+            if retry_at <= now:
+                return True
+            if next_lookup > now:
+                return False
+            self._fallbacks = MappingProxyType(
+                {**self._fallbacks, cache_key: (retry_at, now + FALLBACK_CACHE_LOOKUP_INTERVAL_SECONDS)}
+            )
+            return True
 
 
 failed_cache_downloads: Final = FailedCacheDownloads()
@@ -721,6 +736,8 @@ class ContextCachingEndpoints(VertexBase):
         generated_cache_key: Final = _cache_key(
             cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
+        if downloads_web_media_gemini_fetches and not self._failed_downloads.claims_cache_lookup(generated_cache_key):
+            return without_web_media_downloads()
         google_cache_name: Final = self.check_cache(
             cache_key=generated_cache_key,
             client=client,
@@ -945,6 +962,8 @@ class ContextCachingEndpoints(VertexBase):
         generated_cache_key: Final = _cache_key(
             cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
+        if downloads_web_media_gemini_fetches and not self._failed_downloads.claims_cache_lookup(generated_cache_key):
+            return await without_web_media_downloads()
         google_cache_name: Final = await self.async_check_cache(
             cache_key=generated_cache_key,
             client=client,
