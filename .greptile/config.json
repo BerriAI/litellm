@@ -2,6 +2,25 @@
   "autoReview": [],
   "effort": "base",
   "strictness": 2,
+  "statusCheck": false,
+  "statusCommentsEnabled": false,
+  "fixWithAI": false,
+  "confidenceScoreSection": {
+    "included": true
+  },
+  "issuesTableSection": {
+    "included": true
+  },
+  "summarySection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
+  "sequenceDiagramSection": {
+    "included": true,
+    "collapsible": true,
+    "defaultOpen": false
+  },
   "rules": [
     {
       "id": "sql-work-budget",
@@ -53,6 +72,8 @@
         "litellm/**/migrations/**",
         "litellm/**/schema.prisma",
         "litellm/schema.prisma",
+        ".greptile",
+        "greptile.json",
         "**/.greptile/**",
         "**/greptile.json"
       ]
