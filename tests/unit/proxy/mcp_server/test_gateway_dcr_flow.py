@@ -2205,6 +2205,10 @@ async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database(
         ("https://moyai.example/auth/litellm/callback?next=1", "https://moyai.example"),
         ("https://moyai.example/auth/litellm/callback", "https://moyai.example/workspace"),
         ("https://moyai.example/ui?workspace=qa/auth/litellm/callback", "https://moyai.example/ui?workspace=qa"),
+        (
+            "https://moyai.example/auth/litellm/callback?to=/auth/litellm/callback",
+            "https://moyai.example/auth/litellm/callback?to=",
+        ),
         (LOOPBACK_REDIRECT_URI, "https://moyai.example"),
     ],
     ids=[
@@ -2212,6 +2216,7 @@ async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database(
         "callback with a query",
         "deployment mounted elsewhere",
         "connected address with a query",
+        "connected address with a query after the callback path",
         "loopback client",
     ],
 )
