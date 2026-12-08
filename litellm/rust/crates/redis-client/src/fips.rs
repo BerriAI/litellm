@@ -1,6 +1,13 @@
 //! The FIPS build's decryption of a PKCS#8 `ENCRYPTED PRIVATE KEY`: `pkcs8` reads the PBES2 parameters, and
 //! aws-lc-rs runs PBKDF2 and AES-CBC in the AWS-LC FIPS module. Keys the module would not decrypt as an approved
-//! service are refused: des-ede3-cbc, scrypt, HMAC-SHA224, and PBKDF2 below the module's approved minimums
+//! service are refused: des-ede3-cbc, scrypt, and PBKDF2 below the module's approved minimums. HMAC-SHA224 PRF keys
+//! are refused too, because aws-lc-rs has no PBKDF2 with HMAC-SHA224.
+//!
+//! We looked for a library call that decrypts the whole key in the module and found no better option. aws-lc-rs
+//! has no API for encrypted PKCS#8 keys. AWS-LC's own `PKCS8_parse_encrypted_private_key` is reachable only through
+//! `unsafe` FFI, and its decoder accepts only an HMAC-SHA1 or HMAC-SHA256 PRF. rust-openssl built on AWS-LC needs
+//! the aws-lc-rs 1.19 bump and adds the `openssl` crates. This file only maps the key's parameters onto aws-lc-rs
+//! calls and runs no crypto of its own.
 
 use std::num::NonZeroU32;
 
