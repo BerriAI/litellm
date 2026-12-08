@@ -1,5 +1,6 @@
 import json
-from asyncio import FIRST_COMPLETED, Event, create_task, wait
+from asyncio import FIRST_COMPLETED, Event, Semaphore, create_task, gather, wait
+from base64 import urlsafe_b64decode
 from datetime import datetime, timezone
 from io import BytesIO
 from secrets import token_urlsafe
@@ -9,6 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
@@ -283,9 +285,9 @@ def _deployment_router(**model_info: object) -> Router:
 
 @pytest.mark.asyncio
 @respx.mock
-@pytest.mark.parametrize("rate", [0.003, 0.0, None], ids=["priced", "free", "unpriced"])
+@pytest.mark.parametrize("rate", [0.003, 0.0], ids=["priced", "free"])
 async def test_settlement_keeps_submission_access_groups_and_deployment_price(
-    monkeypatch: pytest.MonkeyPatch, rate: float | None
+    monkeypatch: pytest.MonkeyPatch, rate: float
 ) -> None:
     monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -318,13 +320,10 @@ async def test_settlement_keeps_submission_access_groups_and_deployment_price(
         "aget_3d_generation", {**poll, "litellm_logging_obj": logging}, router, polled_auth
     )
     cost: Final = logging.prepare_response_cost(result, datetime.now(timezone.utc))
-    if rate is None:
-        assert cost is None
-    else:
-        assert cost is not None
-        assert cost.payload["request_model_access_groups"] == ("submission-group",)
-        assert cost.payload["model_id"] == "deployment"
-        assert cost.amount == 10 * rate
+    assert cost is not None
+    assert cost.payload["request_model_access_groups"] == ("submission-group",)
+    assert cost.payload["model_id"] == "deployment"
+    assert cost.amount == 10 * rate
 
 
 @pytest.mark.asyncio
@@ -364,3 +363,119 @@ async def test_create_holds_the_deployment_slot_until_the_upstream_request_finis
         result: Final = await first
     assert isinstance(result, Generation3D)
     assert endpoint.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_create_counts_against_the_deployment_rpm_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "seed3d",
+                "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "rpm": 1},
+                "model_info": {"id": "deployment", "output_cost_per_token": 0.003},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+    )
+    auth: Final = UserAPIKeyAuth(token="owner")
+    endpoint: Final = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    request: Final = {"model": "seed3d", "image": _IMAGE}
+    assert isinstance(await dispatch_3d("acreate_3d_generation", request, router, auth), Generation3D)
+    with pytest.raises(RateLimitError):
+        await dispatch_3d("acreate_3d_generation", request, router, auth)
+    assert endpoint.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_job_id_hides_spend_attribution_from_the_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    auth: Final = UserAPIKeyAuth(token="owner", team_id="private-team", matched_model_access_groups=["private-group"])
+    created: Final = await dispatch_3d(
+        "acreate_3d_generation",
+        {"model": "seed3d", "image": _IMAGE},
+        _deployment_router(output_cost_per_token=0.003),
+        auth,
+    )
+    assert isinstance(created, Generation3D)
+    readable: Final = b"".join(
+        urlsafe_b64decode(part + "=" * (-len(part) % 4)) for part in created.id.split(".") if part
+    )
+    for private in (b"private-team", b"private-group", b"deployment", b"task-1"):
+        assert private not in readable, f"{private!r} is readable in the job ID"
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
+async def test_create_is_refused_before_the_upstream_call_when_no_price_is_known(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "model_cost", {})
+    upstream: Final = respx.post(url__regex=r".*/contents/generations/tasks$").respond(json={"id": "task-1"})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "seed3d",
+                "litellm_params": {"model": f"{provider}/{_MODEL}", "api_key": "<API_KEY>"},
+                "model_info": {"id": "deployment"},
+            }
+        ]
+    )
+    with pytest.raises(HTTPException) as refused:
+        await dispatch_3d(
+            "acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, UserAPIKeyAuth(token="owner")
+        )
+    assert refused.value.status_code == 400
+    assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_downloads_beyond_the_concurrency_cap_are_refused_until_one_finishes() -> None:
+    with BytesIO() as buffer:
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr("model.glb", b"model bytes")
+        archive_bytes: Final = buffer.getvalue()
+    cap: Final = generation_3d._MAX_CONCURRENT_DOWNLOADS
+    started: Final = Semaphore(0)
+    release: Final = Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "assets.volces.com":
+            started.release()
+            await release.wait()
+            return httpx.Response(200, content=archive_bytes)
+        return httpx.Response(
+            200,
+            json={
+                "id": "task-1",
+                "status": "succeeded",
+                "created_at": 100,
+                "content": {"file_url": "https://assets.volces.com/model.zip"},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        held: Final = tuple(
+            create_task(aget_3d_generation_content(_job(), api_key="<API_KEY>", client=client)) for _ in range(cap)
+        )
+        try:
+            for _ in range(cap):
+                await started.acquire()
+            with pytest.raises(APIError, match="Too many 3D downloads") as refused:
+                await aget_3d_generation_content(_job(), api_key="<API_KEY>", client=client)
+            assert refused.value.status_code == 429
+        finally:
+            release.set()
+        assert await gather(*held) == [b"model bytes"] * cap
+        assert await aget_3d_generation_content(_job(), api_key="<API_KEY>", client=client) == b"model bytes"

@@ -1,8 +1,8 @@
 from asyncio import to_thread
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from io import BytesIO
 from tempfile import TemporaryFile
+from threading import BoundedSemaphore
 from time import time
 from typing import BinaryIO, Final, Literal
 from zipfile import BadZipFile, ZipFile
@@ -26,6 +26,8 @@ from litellm.types.generation_3d import (
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
+_MAX_CONCURRENT_DOWNLOADS: Final = 4
+_downloads: Final = BoundedSemaphore(_MAX_CONCURRENT_DOWNLOADS)
 
 
 class _Created(BaseModel):
@@ -226,6 +228,8 @@ class Ark3DConfig:
             raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
         if download_url.port not in (None, 443):
             raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
+        if not _downloads.acquire(blocking=False):
+            raise self.upstream_error(job.model, "Too many 3D downloads are in progress, retry shortly", 429)
         try:
             async with client.stream("GET", download_url, follow_redirects=False) as response:
                 response.raise_for_status()
@@ -237,6 +241,8 @@ class Ark3DConfig:
                     return await to_thread(_model_from_archive, archive, job.output_format)
         except (httpx.HTTPError, OSError, BadZipFile, ValueError, RuntimeError) as exc:
             raise self.upstream_error(job.model, "Could not read Ark's 3D output archive") from exc
+        finally:
+            _downloads.release()
 
 
 def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
@@ -244,12 +250,11 @@ def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> byt
         assets: Final = tuple(info for info in files.infolist() if info.filename.lower().endswith(f".{output_format}"))
         if len(assets) != 1 or assets[0].file_size > _MAX_ASSET_BYTES:
             raise ValueError("Expected one 3D model of the requested format")
-        with files.open(assets[0]) as model, BytesIO() as data:
-            for chunk in iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""):
-                if data.tell() + len(chunk) > _MAX_ASSET_BYTES:
-                    raise ValueError("The 3D model is too large")
-                _ = data.write(chunk)
-            return data.getvalue()
+        with files.open(assets[0]) as model:
+            data: Final = model.read(_MAX_ASSET_BYTES + 1)
+        if len(data) > _MAX_ASSET_BYTES:
+            raise ValueError("The 3D model is too large")
+        return data
 
 
 VOLCENGINE_3D: Final = Ark3DConfig(

@@ -4,10 +4,10 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
-import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from litellm.cost.generation_3d import generation_3d_output_rate
 from litellm.exceptions import BadRequestError
 from litellm.generation_3d import (
     acreate_3d_generation,
@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
@@ -87,6 +88,7 @@ class Create3DRequest(BaseModel):
 class _JobToken(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    aud: Literal["litellm.3d.generation"] = _AUDIENCE
     id: str
     owner: str
     deployment: str
@@ -123,10 +125,8 @@ def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
     try:
         if len(generation_id) > 8192:
             raise ValueError("Invalid ID length")
-        payload: Final = _JobToken.model_validate(
-            jwt.decode(generation_id, secret, algorithms=["HS256"], audience=_AUDIENCE)
-        )
-    except (jwt.InvalidTokenError, ValueError) as exc:
+        payload: Final = _JobToken.model_validate_json(decrypt_if_encrypted_with(generation_id, secret) or "")
+    except ValueError as exc:
         raise HTTPException(status_code=404, detail="3D generation not found") from exc
     if payload.owner != owner:
         raise HTTPException(status_code=404, detail="3D generation not found")
@@ -164,6 +164,16 @@ async def _run_3d(
         if llm_router.health().is_blocked(deployment):
             raise HTTPException(status_code=503, detail="The 3D generation deployment is unavailable")
         settings: Final = deployment.litellm_params
+        output_rate: Final = (
+            deployment.model_info.output_cost_per_token
+            if deployment.model_info.output_cost_per_token is not None
+            else settings.output_cost_per_token
+        )
+        if generation_3d_output_rate(settings.model, output_rate) is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Set output_cost_per_token on this 3D generation deployment, LiteLLM has no price for its model",
+            )
         if (params.extra_body or {}).keys() & {
             "api_key",
             "api_base",
@@ -179,6 +189,7 @@ async def _run_3d(
                 status_code=400, detail="extra_body cannot override unified fields or provider credentials"
             )
         with llm_router.health().deployment_slot(selected, data):
+            await llm_router.async_routing_strategy_pre_call_checks(deployment=dict(selected), parent_otel_span=None)
             response: Final = await acreate_3d_generation(
                 settings.model,
                 image=params.image,
@@ -197,12 +208,11 @@ async def _run_3d(
             deployment=deployment_id,
             model=params.model,
             attribution=_spend_attribution(auth),
-            output_rate=deployment.model_info.output_cost_per_token
-            if deployment.model_info.output_cost_per_token is not None
-            else settings.output_cost_per_token,
+            output_rate=output_rate,
         )
-        signed: Final = jwt.encode({**job_token.model_dump(), "aud": _AUDIENCE}, secret, algorithm="HS256")
-        return response.model_copy(update={"id": signed})
+        return response.model_copy(
+            update={"id": encrypt_value_helper(job_token.model_dump_json(), new_encryption_key=secret)}
+        )
     generation_id: Final = data.get("generation_id")
     if not isinstance(generation_id, str):
         raise HTTPException(status_code=404, detail="3D generation not found")
