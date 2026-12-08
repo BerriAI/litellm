@@ -131036,5 +131036,203 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": false
+    },
+    "databricks/system.ai.gpt-6-1-terra": {
+        "alias_of": "databricks/databricks-gpt-6-1-terra"
+    },
+    "databricks/system.ai.databricks-gemini-4-argon": {
+        "alias_of": "databricks/databricks-gemini-4-argon"
+    },
+    "databricks/system.ai.gpt-6-1-sol": {
+        "alias_of": "databricks/databricks-gpt-6-1-sol"
+    },
+    "databricks/system.ai.gpt-6-sol": {
+        "alias_of": "databricks/databricks-gpt-6-sol"
+    },
+    "databricks/system.ai.gpt-6-luna": {
+        "alias_of": "databricks/databricks-gpt-6-luna"
+    },
+    "databricks/system.ai.gpt-6-astra": {
+        "alias_of": "databricks/databricks-gpt-6-astra"
+    },
+    "databricks/system.ai.gpt-5-6-sol": {
+        "alias_of": "databricks/databricks-gpt-5-6-sol"
+    },
+    "databricks/system.ai.gpt-5-6-terra": {
+        "alias_of": "databricks/databricks-gpt-5-6-terra"
+    },
+    "databricks/system.ai.gpt-5-6-luna": {
+        "alias_of": "databricks/databricks-gpt-5-6-luna"
+    },
+    "databricks/system.ai.gpt-5-5-pro": {
+        "alias_of": "databricks/databricks-gpt-5-5-pro"
+    },
+    "databricks/system.ai.gpt-5-5": {
+        "alias_of": "databricks/databricks-gpt-5-5"
+    },
+    "databricks/system.ai.gpt-5-4": {
+        "alias_of": "databricks/databricks-gpt-5-4"
+    },
+    "databricks/system.ai.gpt-5-4-mini": {
+        "alias_of": "databricks/databricks-gpt-5-4-mini"
+    },
+    "databricks/system.ai.gpt-5-4-nano": {
+        "alias_of": "databricks/databricks-gpt-5-4-nano"
+    },
+    "databricks/system.ai.gpt-5-3-codex": {
+        "alias_of": "databricks/databricks-gpt-5-3-codex"
+    },
+    "databricks/system.ai.gpt-5-2": {
+        "alias_of": "databricks/databricks-gpt-5-2"
+    },
+    "databricks/system.ai.gpt-5-1": {
+        "alias_of": "databricks/databricks-gpt-5-1"
+    },
+    "databricks/system.ai.gpt-5": {
+        "alias_of": "databricks/databricks-gpt-5"
+    },
+    "databricks/system.ai.gpt-5-mini": {
+        "alias_of": "databricks/databricks-gpt-5-mini"
+    },
+    "databricks/system.ai.gpt-5-nano": {
+        "alias_of": "databricks/databricks-gpt-5-nano"
+    },
+    "databricks/system.ai.gemini-3-8-flash": {
+        "alias_of": "databricks/databricks-gemini-3-8-flash"
+    },
+    "databricks/system.ai.gemini-3-7-flash": {
+        "alias_of": "databricks/databricks-gemini-3-7-flash"
+    },
+    "databricks/system.ai.gemini-3-5-flash": {
+        "alias_of": "databricks/databricks-gemini-3-5-flash"
+    },
+    "databricks/system.ai.gemini-3-5-flash-lite": {
+        "alias_of": "databricks/databricks-gemini-3-5-flash-lite"
+    },
+    "databricks/system.ai.gemini-3-1-pro": {
+        "alias_of": "databricks/databricks-gemini-3-1-pro"
+    },
+    "databricks/system.ai.databricks-gemini-nano-banana-2-1": {
+        "alias_of": "databricks/databricks-gemini-nano-banana-2-1"
+    },
+    "databricks/system.ai.databricks-gemini-3-1-flash-image": {
+        "alias_of": "databricks/databricks-gemini-3-1-flash-image"
+    },
+    "databricks/system.ai.gemini-3-1-flash-lite": {
+        "alias_of": "databricks/databricks-gemini-3-1-flash-lite"
+    },
+    "databricks/system.ai.databricks-gemini-3-pro-image": {
+        "alias_of": "databricks/databricks-gemini-3-pro-image"
+    },
+    "databricks/system.ai.gemini-3-flash": {
+        "alias_of": "databricks/databricks-gemini-3-flash"
+    },
+    "databricks/system.ai.openjev-qwen35-4b": {
+        "alias_of": "databricks/databricks-openjev-qwen35-4b"
+    },
+    "databricks/system.ai.typesafeai-jev-1-14-0": {
+        "alias_of": "databricks/databricks-typesafeai-jev-1-14-0"
+    },
+    "databricks/system.ai.qwen35-122b-a10b": {
+        "alias_of": "databricks/databricks-qwen35-122b-a10b"
+    },
+    "databricks/system.ai.qwen3-embedding-0-6b": {
+        "alias_of": "databricks/databricks-qwen3-embedding-0-6b"
+    },
+    "databricks/system.ai.qwen3-next-80b-a3b-instruct": {
+        "alias_of": "databricks/databricks-qwen3-next-80b-a3b-instruct"
+    },
+    "databricks/system.ai.grok-4-7": {
+        "alias_of": "databricks/databricks-grok-4-7"
+    },
+    "databricks/system.ai.grok-4-6": {
+        "alias_of": "databricks/databricks-grok-4-6"
+    },
+    "databricks/system.ai.glm-5-3": {
+        "alias_of": "databricks/databricks-glm-5-3"
+    },
+    "databricks/system.ai.glm-5-3-flash": {
+        "alias_of": "databricks/databricks-glm-5-3-flash"
+    },
+    "databricks/system.ai.glm-5-2": {
+        "alias_of": "databricks/databricks-glm-5-2"
+    },
+    "databricks/system.ai.kimi-k3-1-pro": {
+        "alias_of": "databricks/databricks-kimi-k3-1-pro"
+    },
+    "databricks/system.ai.deepseek-v4-1-flash-1017": {
+        "alias_of": "databricks/databricks-deepseek-v4-1-flash-1017"
+    },
+    "databricks/system.ai.deepseek-v4-1-flash": {
+        "alias_of": "databricks/databricks-deepseek-v4-1-flash"
+    },
+    "databricks/system.ai.gpt-oss-120b": {
+        "alias_of": "databricks/databricks-gpt-oss-120b"
+    },
+    "databricks/system.ai.gpt-oss-20b": {
+        "alias_of": "databricks/databricks-gpt-oss-20b"
+    },
+    "databricks/system.ai.gemma-3-12b": {
+        "alias_of": "databricks/databricks-gemma-3-12b"
+    },
+    "databricks/system.ai.llama-4-maverick": {
+        "alias_of": "databricks/databricks-llama-4-maverick"
+    },
+    "databricks/system.ai.meta-llama-3-3-70b-instruct": {
+        "alias_of": "databricks/databricks-meta-llama-3-3-70b-instruct"
+    },
+    "databricks/system.ai.meta-llama-3-1-8b-instruct": {
+        "alias_of": "databricks/databricks-meta-llama-3-1-8b-instruct"
+    },
+    "databricks/system.ai.claude-haiku-5-5": {
+        "alias_of": "databricks/databricks-claude-haiku-5-5"
+    },
+    "databricks/system.ai.claude-haiku-4-5": {
+        "alias_of": "databricks/databricks-claude-haiku-4-5"
+    },
+    "databricks/system.ai.claude-sonnet-5-5": {
+        "alias_of": "databricks/databricks-claude-sonnet-5-5"
+    },
+    "databricks/system.ai.claude-sonnet-5": {
+        "alias_of": "databricks/databricks-claude-sonnet-5"
+    },
+    "databricks/system.ai.claude-sonnet-4-6": {
+        "alias_of": "databricks/databricks-claude-sonnet-4-6"
+    },
+    "databricks/system.ai.claude-sonnet-4-5": {
+        "alias_of": "databricks/databricks-claude-sonnet-4-5"
+    },
+    "databricks/system.ai.claude-fable-5-1": {
+        "alias_of": "databricks/databricks-claude-fable-5-1"
+    },
+    "databricks/system.ai.claude-fable-5": {
+        "alias_of": "databricks/databricks-claude-fable-5"
+    },
+    "databricks/system.ai.claude-opus-5-5": {
+        "alias_of": "databricks/databricks-claude-opus-5-5"
+    },
+    "databricks/system.ai.claude-opus-5": {
+        "alias_of": "databricks/databricks-claude-opus-5"
+    },
+    "databricks/system.ai.claude-opus-4-8": {
+        "alias_of": "databricks/databricks-claude-opus-4-8"
+    },
+    "databricks/system.ai.claude-opus-4-7": {
+        "alias_of": "databricks/databricks-claude-opus-4-7"
+    },
+    "databricks/system.ai.claude-opus-4-6": {
+        "alias_of": "databricks/databricks-claude-opus-4-6"
+    },
+    "databricks/system.ai.claude-opus-4-5": {
+        "alias_of": "databricks/databricks-claude-opus-4-5"
+    },
+    "databricks/system.ai.claude-opus-4-1": {
+        "alias_of": "databricks/databricks-claude-opus-4-1"
+    },
+    "databricks/system.ai.gte-large-en": {
+        "alias_of": "databricks/databricks-gte-large-en"
+    },
+    "databricks/system.ai.bge-large-en": {
+        "alias_of": "databricks/databricks-bge-large-en"
     }
 }

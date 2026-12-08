@@ -331,3 +331,37 @@ def test_every_databricks_priority_row_prices_every_standard_rate_at_the_priorit
     for key, row in priority_rows.items():
         missing = sorted(f for f in row if _is_standard_rate_key(f) and f"{f}_priority" not in row)
         assert not missing, f"{key} bills these at the standard rate on priority requests: {missing}"
+
+
+def _unity_gateway_alias(key: str, row: object) -> str | None:
+    if not key.startswith("databricks/system.ai.") or not isinstance(row, dict) or set(row) != {"alias_of"}:
+        return None
+    target: Final = row.get("alias_of")
+    return target if isinstance(target, str) else None
+
+
+def _unity_gateway_aliases(cost_map: object) -> dict[str, str]:
+    rows: Final = cost_map if isinstance(cost_map, dict) else {}
+    return {
+        key: resolved
+        for key, row in rows.items()
+        if isinstance(key, str) and (resolved := _unity_gateway_alias(key, row)) is not None
+    }
+
+
+def test_unity_gateway_names_bill_the_same_call_as_their_endpoint_rows(local_model_cost_map: None) -> None:
+    main_cost: Final = json.loads(MAIN_PRICES.read_text())
+    backup_cost: Final = json.loads(BACKUP_PRICES.read_text())
+    aliases: Final = _unity_gateway_aliases(main_cost)
+    assert aliases["databricks/system.ai.claude-sonnet-5"] == "databricks/databricks-claude-sonnet-5"
+    assert "databricks/system.ai.kimi-k3-1-pro-fast" not in main_cost
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200)
+    for gateway_name, endpoint_name in aliases.items():
+        assert backup_cost[gateway_name] == {"alias_of": endpoint_name}
+        gateway_cost: Final = cost_per_token(model=gateway_name, usage=usage)
+        assert gateway_cost == pytest.approx(cost_per_token(model=endpoint_name, usage=usage))
+        assert gateway_cost != pytest.approx((0, 0))
+        gateway_info: Final = _model_info(gateway_name)
+        endpoint_info: Final = _model_info(endpoint_name)
+        assert gateway_info["max_input_tokens"] == endpoint_info["max_input_tokens"]
+        assert gateway_info.get("max_output_tokens") == endpoint_info.get("max_output_tokens")
