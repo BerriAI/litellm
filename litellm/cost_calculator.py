@@ -632,8 +632,8 @@ def cost_per_token(
                 model_info=requested_model_info_override,
             )
         character_price: Final = requested_model_info_override.get("input_cost_per_character")
-        if call_type in _SPEECH_CALL_TYPES and character_price is not None:
-            return (prompt_characters or 0) * character_price, 0.0
+        if call_type in _SPEECH_CALL_TYPES and character_price is not None and prompt_characters is not None:
+            return prompt_characters * character_price, 0.0
         per_second: Final = _per_second_pricing_cost_from_info(
             requested_model_info_override,
             response_time_ms,

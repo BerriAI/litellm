@@ -2375,6 +2375,34 @@ def _transcription_lasting(seconds: float | None, response_ms: float = 2000) -> 
     return transcription
 
 
+@pytest.mark.parametrize(
+    ("prompt_characters", "expected_cost"),
+    [
+        (None, (0.06, 0.02)),
+        (0, (0.0, 0.0)),
+        (4, (0.4, 0.0)),
+    ],
+)
+def test_speech_deployment_uses_character_rate_only_with_a_character_count(
+    prompt_characters: int | None, expected_cost: tuple[float, float]
+) -> None:
+    cost: Final = cost_per_token(
+        model="tts-1",
+        custom_llm_provider="openai",
+        call_type="speech",
+        prompt_tokens=3,
+        completion_tokens=2,
+        prompt_characters=prompt_characters,
+        requested_model_info_override={
+            "input_cost_per_character": 0.1,
+            "input_cost_per_token": 0.02,
+            "output_cost_per_token": 0.01,
+        },
+    )
+
+    assert cost == pytest.approx(expected_cost)
+
+
 @pytest.mark.parametrize("declared_provider", (None, "groq"))
 @pytest.mark.parametrize(
     ("model", "prices", "call_type", "response", "prompt", "expected_cost"),
