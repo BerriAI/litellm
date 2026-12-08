@@ -5390,8 +5390,9 @@ class ProxyLogging:
         reporting: Awaitable[HTTPException | None], logging_obj: object
     ) -> HTTPException | None:
         """Await the ``post_call_failure_hook`` of an error that ended a stream. A refused stream's failure log is its
-        only spend row, so a client disconnect does not cancel it."""
-        if not isinstance(logging_obj, Logging) or not logging_obj.stream_success_refused:
+        only spend row, or its only failure event once its success was claimed, so a client disconnect does not
+        cancel it."""
+        if not _is_refused_stream(logging_obj):
             return await reporting
         reported: Final = asyncio.ensure_future(reporting)
         try:
