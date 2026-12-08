@@ -676,15 +676,17 @@ class _SuccessCountingLogger(CustomLogger):
         super().__init__()
         self.successes = 0
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
         self.successes += 1
 
 
 @pytest.mark.parametrize("refused, expected_successes", [(True, 0), (False, 1)])
 @pytest.mark.asyncio
 async def test_stream_a_post_call_hook_already_refused_logs_no_success_when_it_completes(
-    monkeypatch, refused, expected_successes
-):
+    monkeypatch: pytest.MonkeyPatch, refused: bool, expected_successes: int
+) -> None:
     recorder: Final = _SuccessCountingLogger()
     monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
     logging_obj: Final = _real_logging_obj()
