@@ -215,6 +215,7 @@ const resolveSnippetBaseUrl = (configured: string | null | undefined, fallback: 
   const isHttp = url.protocol === "http:";
   if (!isHttp && url.protocol !== "https:") return fallback;
   if (isHttp && fallback.startsWith("https://")) return fallback;
+  if (/[{}]/.test(url.hostname)) return fallback;
   return url.href.replace(/'/g, "%27").replace(/\/+$/, "");
 };
 
