@@ -1874,13 +1874,24 @@ def _bedrock_job_batch(metadata: dict[str, str]):
 async def _completed_bedrock_batch(
     monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]], metadata: dict[str, str], model_name: str | None
 ) -> bu.BatchCostUsageResult:
-    async def fake_fetch(batch: object, custom_llm_provider: str, litellm_params: dict | None = None) -> bytes:
-        return _vertex_jsonl(rows)
-
-    monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
-    return await bu.handle_completed_batch(
-        _bedrock_job_batch(metadata), custom_llm_provider="bedrock", model_name=model_name
-    )
+    monkeypatch.delenv("AWS_S3_BUCKET_NAME", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    with respx.mock:
+        output_read: Final = respx.get(
+            "https://s3.us-west-2.amazonaws.com/bucket/litellm-batch-outputs/abc123/input.jsonl.out"
+        ).mock(return_value=httpx.Response(200, content=_vertex_jsonl(rows)))
+        result: Final = await bu.handle_completed_batch(
+            _bedrock_job_batch(metadata),
+            custom_llm_provider="bedrock",
+            model_name=model_name,
+            litellm_params={"s3_bucket_name": "bucket", "aws_region_name": "us-west-2"},
+        )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    assert output_read.call_count == 1
+    return result
 
 
 @pytest.mark.asyncio
