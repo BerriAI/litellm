@@ -49,6 +49,7 @@ from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
+from litellm.types.utils import ModelResponse, Usage
 
 
 def test_response_is_a_detached_public_messages_dict() -> None:
@@ -4331,6 +4332,49 @@ def test_the_route_prices_at_the_vertex_location_its_logging_would_price_at(
 
     assert isinstance(priced_at, dict)
     assert priced_at["vertex_location"] == logged_at == (deployment_location or "europe-west4")
+
+
+_LONDON_BEDROCK: Final = MappingProxyType(
+    {
+        "model": "bedrock/amazon.nova-pro-v1:0",
+        "api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+        "aws_region_name": "us-east-1",
+    }
+)
+
+
+def test_a_bedrock_call_hands_the_route_the_region_of_the_aws_host_that_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+
+    pricing: Final = messages_host.settings({"litellm_logging_obj": _priced_logger({})}, {**_CALL, **_LONDON_BEDROCK})[
+        "pricing"
+    ]
+
+    assert isinstance(pricing, dict)
+    assert pricing["region"] == "eu-west-2"
+
+
+def test_a_bedrock_model_id_call_python_prices_is_priced_for_the_aws_host_that_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    logger: Final = _priced_logger({})
+    request: Final = {
+        **_CALL,
+        **_LONDON_BEDROCK,
+        "model_id": "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/abc123",
+        "litellm_logging_obj": logger,
+    }
+
+    assert messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"] is None
+    messages_host.log_resolved_call(request, "bedrock")
+    price: Final = litellm.model_cost["bedrock/eu-west-2/amazon.nova-pro-v1:0"]
+
+    assert logger.response_cost_calculator(
+        result=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000))
+    ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
 
 
 def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> None:
