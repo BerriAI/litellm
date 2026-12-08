@@ -14937,7 +14937,7 @@ def _gemini_503_echoing_its_key_transport() -> httpx.MockTransport:
 
 @pytest.mark.asyncio
 async def test_gemini_streamed_error_hides_its_own_key_and_keeps_the_inner_429():
-    sent_key: Final = "sent" + "key"
+    sent_key: Final = "sent" + "-key-value"
     call: Final = {**_gemini_call(stream=True), "api_key": sent_key}
     sync_client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_echoing_its_key_transport()))
     async_client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_echoing_its_key_transport()))

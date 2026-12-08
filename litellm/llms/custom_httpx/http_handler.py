@@ -683,6 +683,7 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     return error_message
 
 
+_MIN_MASKED_CREDENTIAL_LENGTH: Final = 8
 _CREDENTIAL_HEADERS: Final = ("authorization", "x-goog-api-key", "x-api-key", "api-key")
 
 
@@ -696,7 +697,11 @@ def mask_request_credentials_in_error_body(body: bytes, request: httpx.Request) 
         *((header_value(request.headers, name) or "").rpartition(" ")[2] for name in _CREDENTIAL_HEADERS),
     )
     forms: Final = sorted(
-        frozenset(chain.from_iterable(_written_forms(credential) for credential in filter(None, sent))),
+        frozenset(
+            chain.from_iterable(
+                _written_forms(credential) for credential in sent if len(credential) >= _MIN_MASKED_CREDENTIAL_LENGTH
+            )
+        ),
         key=len,
         reverse=True,
     )

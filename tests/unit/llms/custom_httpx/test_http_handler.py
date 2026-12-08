@@ -2918,3 +2918,16 @@ async def test_streamed_error_body_hides_the_credentials_it_was_sent_and_keeps_t
         "message": "quota exceeded calling https://upstream.test/v1?key=[REDACTED_API_KEY]&alt=sse"
         " with [REDACTED_API_KEY] today",
     }
+
+
+@pytest.mark.asyncio
+async def test_streamed_error_body_is_left_whole_when_the_sent_key_is_too_short_to_be_a_secret():
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": "e"})
+    headers: Final = {"x-goog-api-key": "1"}
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
+    with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
+        sync_handler.post(str(url), headers=headers, stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as async_streamed:
+        await async_handler.post(str(url), headers=headers, stream=True)
+    assert sync_streamed.value.text == async_streamed.value.text == STREAMED_ERROR_BODY
