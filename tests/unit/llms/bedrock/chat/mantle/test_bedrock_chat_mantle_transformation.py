@@ -301,3 +301,29 @@ def test_mantle_claude_drop_params_drops_extra_body_messages_and_keeps_its_think
     sent: Final = json.loads(respond.call_args.args[0].content)
     assert sent["thinking"] == thinking
     assert "from extra_body" not in json.dumps(sent["messages"])
+
+
+@pytest.mark.parametrize(
+    ("requested", "sent"),
+    [
+        ({"temperature": 0.1, "top_p": 1}, {"temperature": 0.1}),
+        ({"temperature": 0.1, "top_p": 1, "max_tokens": 4096, "reasoning_effort": "low"}, {"top_p": 1}),
+    ],
+)
+def test_drop_params_sends_one_of_temperature_and_top_p_when_the_mantle_row_rejects_the_pair(
+    monkeypatch: pytest.MonkeyPatch, requested: dict[str, object], sent: dict[str, float]
+) -> None:
+    from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+
+    monkeypatch.setitem(
+        litellm.model_cost, "bedrock/mantle/anthropic.claude-pair-9", {"supports_temperature_with_top_p": False}
+    )
+
+    result: Final = AmazonMantleConfig().map_openai_params(
+        non_default_params=dict(requested),
+        optional_params={},
+        model="mantle/anthropic.claude-pair-9",
+        drop_params=True,
+    )
+
+    assert {name: result[name] for name in ("temperature", "top_p") if name in result} == sent

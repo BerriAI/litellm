@@ -335,6 +335,11 @@ class AnthropicMessagesRequestUtils:
                 optional_params=filtered_params,
                 custom_llm_provider=custom_llm_provider,
             )
+            sampling_pair: Final = AnthropicModelInfo.sampling_pair_decision(
+                model, filtered_params, drop_params, custom_llm_provider or "anthropic"
+            )
+            if isinstance(sampling_pair, str):
+                filtered_params.pop(sampling_pair)
             for param in ("temperature", "top_p", "top_k"):
                 if param in filtered_params:
                     AnthropicModelInfo._apply_sampling_param(  # pyright: ignore[reportPrivateUsage]  # same gating the /chat/completions path applies; forking it would drift
