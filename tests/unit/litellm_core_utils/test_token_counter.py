@@ -3639,6 +3639,61 @@ def test_non_openai_models_keep_pricing_pdf_pages_as_claude_renders_them(model: 
     assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,))) == _text_cost(model, _REVENUE_LINE) + 1534
 
 
+_BEDROCK_DEEPSEEK_R1_MODELS: Final = ("bedrock/us.deepseek.r1-v1:0", "bedrock/converse/deepseek.r1-v1:0")
+
+
+@pytest.mark.parametrize(
+    "wrap", [_as_pdf_document, _as_pdf_file, _as_pdf_tool_result], ids=["document", "file", "tool_result"]
+)
+@pytest.mark.parametrize("model", _BEDROCK_DEEPSEEK_R1_MODELS)
+def test_a_text_only_model_that_reads_pdfs_prices_each_page_as_its_text_with_no_page_image(
+    model: str, wrap: Callable[[str], Mapping[str, object]]
+):
+    """Bedrock DeepSeek R1 reads a PDF as its page text and bills no page image: on 2026-12-08 Converse billed
+    us.deepseek.r1-v1:0 125 for one sparse text page and 59 for one scanned page, against 13 for the bare prompt.
+
+    Before the fix R1 got Claude's pricing, about 1600 tokens for the sparse page.
+    """
+    assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,)), wrap) == _text_cost(model, _REVENUE_LINE)
+    assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE)), wrap) == _text_cost(
+        model, _REVENUE_LINE, _HEADCOUNT_LINE
+    )
+    assert _pdf_cost(model, _pdf_base64(("",)), wrap) == 0
+    scanned_page: Final = _pdf_base64(("",), xobjects=(_ONE_PIXEL_IMAGE,), drawing=_DRAW_X0)
+    assert _pdf_cost(model, scanned_page, wrap) == 0
+
+
+@pytest.mark.parametrize("model", _BEDROCK_DEEPSEEK_R1_MODELS)
+def test_a_text_only_model_that_reads_pdfs_adds_the_document_wrapper_once_per_pdf(model: str):
+    """Bedrock wraps each PDF R1 reads in about 46 tokens: on 2026-12-08 Converse billed us.deepseek.r1-v1:0 59 for
+    a prompt with one scanned page and 13 for the same prompt with no document."""
+    prompt: Final = {"type": "text", "text": "Summarize this document in one word."}
+    without_pdf: Final = _count_user_content([prompt], model)
+    blank_pdf: Final = _as_pdf_document(_pdf_base64(("",)))
+
+    assert _count_user_content([prompt, blank_pdf], model) - without_pdf == 46
+    assert _count_user_content([prompt, blank_pdf, blank_pdf], model) - without_pdf == 92
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "blank_page_cost"),
+    [
+        ({"supports_pdf_input": True, "supports_vision": False}, 0),
+        ({"supports_pdf_input": True}, 1534),
+        ({"supports_pdf_input": True, "supports_vision": True}, 1534),
+        ({"supports_vision": False}, 1534),
+        ({"supports_pdf_input": False, "supports_vision": False}, 1534),
+    ],
+    ids=["reads-pdfs-sees-no-images", "reads-pdfs", "reads-pdfs-and-images", "sees-no-images", "reads-neither"],
+)
+def test_only_a_model_stated_to_read_pdfs_but_see_no_images_prices_pages_as_text(
+    monkeypatch: pytest.MonkeyPatch, capabilities: Mapping[str, bool], blank_page_cost: int
+):
+    monkeypatch.setitem(litellm.model_cost, "my-pdf-model", {"litellm_provider": "bedrock", **capabilities})
+
+    assert _pdf_cost("bedrock/my-pdf-model", _pdf_base64(("",))) == blank_page_cost
+
+
 def test_messages_reach_token_count_prices_pdf_pages_like_token_counter():
     from litellm.litellm_core_utils.token_counter import messages_reach_token_count
 
@@ -3794,6 +3849,16 @@ def test_repricing_inline_pdfs_for_openai_moves_each_occurrence_by_its_page_pric
 
     assert inline_pdf_token_delta("", once, "openai") == 13 - 2 * 1534
     assert inline_pdf_token_delta("", twice, "openai") == 2 * (13 - 2 * 1534)
+
+
+def test_repricing_inline_pdfs_as_text_drops_each_page_image_and_adds_the_document_wrapper():
+    document: Final = _document(_pdf_base64((_REVENUE_LINE, "")))
+    once: Final = [{"role": "user", "content": [document]}]
+    twice: Final = [{"role": "user", "content": [document, document]}]
+
+    assert inline_pdf_token_delta("", once, "text") == 46 - 2 * 1534
+    assert inline_pdf_token_delta("", twice, "text") == 2 * (46 - 2 * 1534)
+    assert inline_pdf_token_delta(_BEDROCK_DEEPSEEK_R1_MODELS[0], once, "claude") == 2 * 1534 - 46
 
 
 def _web_fetch_of(document: Mapping[str, object]) -> dict[str, object]:

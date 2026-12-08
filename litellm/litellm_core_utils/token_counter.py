@@ -45,6 +45,7 @@ from litellm.constants import (
     PDF_DATA_URL_PREFIX,
     PDF_MAX_FORM_XOBJECT_DEPTH,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
+    TEXT_READ_PDF_DOCUMENT_TOKENS,
     TIKTOKEN_ENCODE_CHUNK_SIZE_CHARS,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TOKEN_COUNTER_MAX_EXACT_CHARS,
@@ -800,7 +801,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -974,7 +975,9 @@ def _is_openai_or_azure_model(model: str) -> bool:
 
 
 def pdf_page_pricing(model: str | None) -> PdfPagePricing:
-    return "openai" if _is_openai_or_azure_model(model or "") else "claude"
+    if _is_openai_or_azure_model(model or ""):
+        return "openai"
+    return "text" if _reads_pdf_pages_as_text(model or "") else "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,11 +995,19 @@ def message_count_framing(model: str) -> MessageCountFraming:
     )
 
 
-def reads_pdf_pages(model: str) -> bool:
+def _stated_capability(model: str, capability: str) -> object:
     segments: Final = model.split("/")
     names: Final = ("/".join(segments[start:]) for start in range(len(segments)))
-    stated: Final = (_cost_map_entry(name).get("supports_pdf_input") for name in names)
-    return next((support for support in stated if support is not None), False) is True
+    stated: Final = (_cost_map_entry(name).get(capability) for name in names)
+    return next((support for support in stated if support is not None), None)
+
+
+def reads_pdf_pages(model: str) -> bool:
+    return _stated_capability(model, "supports_pdf_input") is True
+
+
+def _reads_pdf_pages_as_text(model: str) -> bool:
+    return reads_pdf_pages(model) and _stated_capability(model, "supports_vision") is False
 
 
 def token_counter(
@@ -1869,6 +1880,12 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _openai_pdf_page_tokens(page, count_function)
         case "claude":
             return _claude_pdf_page_tokens(page, count_function)
+        case "text":
+            return count_function(page.extract_text() or "")
+
+
+def _pdf_document_framing_tokens(pdf_pricing: PdfPagePricing) -> int:
+    return TEXT_READ_PDF_DOCUMENT_TOKENS if pdf_pricing == "text" else 0
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -1905,7 +1922,12 @@ def _count_inline_pdf_tokens(
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
-    return _pdf_or_none(lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages))
+    return _pdf_or_none(
+        lambda: (
+            sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
+            + _pdf_document_framing_tokens(pdf_pricing)
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1941,12 +1963,16 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return page.text_tokens + OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS if page.has_text else 0
         case "openai" | "claude":
             return _read_claude_page_tokens(page)
+        case "text":
+            return page.text_tokens
 
 
 def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
     if pages is None or pdf_pricing == "single_image":
         return None
-    return _pdf_or_none(lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages))
+    return _pdf_or_none(
+        lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages) + _pdf_document_framing_tokens(pdf_pricing)
+    )
 
 
 def _inline_pdf_prices(
