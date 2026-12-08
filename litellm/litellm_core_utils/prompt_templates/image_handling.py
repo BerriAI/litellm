@@ -444,6 +444,12 @@ def _remote_urls_to_inline(
     return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
 
 
+def has_remote_media(messages: Sequence[AllMessageValues]) -> bool:
+    return bool(_remote_urls_to_inline(messages, inline_every_remote_url)) or any(
+        map(_has_remote_file_data, _message_parts(messages))
+    )
+
+
 def _message_parts(messages: Iterable[AllMessageValues]) -> Iterator[object]:
     return chain.from_iterable(_content_parts(message) for message in messages)
 
@@ -451,6 +457,11 @@ def _message_parts(messages: Iterable[AllMessageValues]) -> Iterator[object]:
 def _file_of_file_part(part: object) -> Mapping[str, object] | None:
     fields: Final = _as_mapping(part)
     return _as_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+
+
+def _has_remote_file_data(part: object) -> bool:
+    file: Final = _file_of_file_part(part)
+    return file is not None and _remote_url(file.get("file_data")) is not None
 
 
 def _file_id_url(part: object, url_starts: tuple[str, ...]) -> str | None:
