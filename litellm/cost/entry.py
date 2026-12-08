@@ -503,21 +503,32 @@ def completion_cost(
             raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
         )
 
-        has_model_candidate: Final = any(candidate is not None for candidate, _ in potential_model_names)
         response_carries_usage: Final = _response_carries_usage(completion_response)
         route: Final = cost_route(call_type)
         match route:
             case A2ARoute():
-                if response_carries_usage:
-                    _read_usage_once_per_candidate(completion_response, len(potential_model_names))
-                if not has_model_candidate and not response_carries_usage:
-                    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+                _raise_unless_a_candidate_reaches_its_flat_fee(
+                    completion_response,
+                    potential_model_names,
+                    custom_llm_provider,
+                    messages,
+                    prompt,
+                    completion,
+                    litellm_logging_obj,
+                    requires_model=False,
+                )
                 return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
             case McpRoute():
-                if response_carries_usage:
-                    _read_usage_once_per_candidate(completion_response, len(potential_model_names))
-                if not has_model_candidate:
-                    raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+                _raise_unless_a_candidate_reaches_its_flat_fee(
+                    completion_response,
+                    potential_model_names,
+                    custom_llm_provider,
+                    messages,
+                    prompt,
+                    completion,
+                    litellm_logging_obj,
+                    requires_model=True,
+                )
                 return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
             case SearchRoute():
                 search_candidates: Final = _cost_candidates(
@@ -580,7 +591,7 @@ def completion_cost(
                 if verbose_logger.isEnabledFor(logging.DEBUG):
                     verbose_logger.debug("selected model name for cost calculation: %s", model)
 
-                if response_carries_usage:
+                if _response_carries_usage(completion_response):
                     token_counts = response_token_counts(completion_response)
                     prompt_tokens = token_counts.prompt_tokens
                     completion_tokens = token_counts.completion_tokens
@@ -869,15 +880,58 @@ def _estimated_prompt_usage(
     )
 
 
-def _read_usage_once_per_candidate(completion_response: object, candidate_count: int) -> None:
-    for attempt in range(candidate_count):
-        try:
+def _flat_fee_candidate_error(
+    completion_response: object,
+    model: str | None,
+    messages: Sequence[object],
+    prompt: str,
+    completion: str | list[str] | None,
+    litellm_logging_obj: LitellmLoggingObject | None,
+    *,
+    requires_model: bool,
+) -> Exception | None:
+    try:
+        if _response_carries_usage(completion_response):
             response_token_counts(completion_response)
-        except Exception:  # noqa: BLE001  # a first read can normalize the usage and fail, so each candidate reads again
-            if attempt == candidate_count - 1:
-                raise
         else:
+            if model is None:
+                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+            if len(messages) > 0:
+                token_counter(model=model, messages=messages)
+            elif len(prompt) > 0:
+                token_counter(model=model, text=prompt)
+            token_counter(model=model, text=completion)
+        if requires_model and model is None:
+            raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+    except Exception as e:  # noqa: BLE001  # a failing candidate gives way to the next one, whatever it raised
+        return e
+    return None
+
+
+def _raise_unless_a_candidate_reaches_its_flat_fee(
+    completion_response: object,
+    potential_model_names: tuple[tuple[str | None, str | None], ...],
+    custom_llm_provider: str | None,
+    messages: Sequence[object],
+    prompt: str,
+    completion: str | list[str] | None,
+    litellm_logging_obj: LitellmLoggingObject | None,
+    *,
+    requires_model: bool,
+) -> None:
+    candidates: Final = (
+        *potential_model_names,
+        *ai21_catalog_candidates(potential_model_names, custom_llm_provider, completion_response),
+    )
+    for idx, (model, _) in enumerate(candidates):
+        error = _flat_fee_candidate_error(
+            completion_response, model, messages, prompt, completion, litellm_logging_obj, requires_model=requires_model
+        )
+        if error is None:
             return
+        if idx == len(candidates) - 1 or (idx == len(potential_model_names) - 1 and custom_llm_provider != "ai21_chat"):
+            raise error
+    raise Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
 
 
 _ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[str, object])
