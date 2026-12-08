@@ -2,6 +2,7 @@
 Test RunwayML text-to-speech transformation
 """
 
+import socket
 from collections.abc import Iterator
 from typing import Final
 
@@ -10,6 +11,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.url_utils import SSRFError
 from litellm.llms.runwayml.text_to_speech.transformation import (
     RunwayMLTextToSpeechConfig,
 )
@@ -21,6 +23,17 @@ def httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     litellm.in_memory_llm_clients_cache.flush_cache()
     yield
     litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.fixture(autouse=True)
+def audio_storage_resolves_to_a_public_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    resolve: Final = socket.getaddrinfo
+    public: Final = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443))]
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: public if host == "storage.example.com" else resolve(host, *args, **kwargs),
+    )
 
 
 @pytest.mark.asyncio
@@ -143,3 +156,97 @@ def test_runwayml_native_voice_passthrough():
         assert "runwayml_voice" in mapped_params
         assert mapped_params["runwayml_voice"]["type"] == "runway-preset"
         assert mapped_params["runwayml_voice"]["presetId"] == runway_voice
+
+
+def test_speech_polls_the_configured_api_base_when_the_task_creation_is_redirected(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    poll: Final = _mock_runwayml_task_on(respx_mock, "https://gateway.example.com")
+    respx_mock.post("https://gateway.example.com/v1/text_to_speech").mock(
+        return_value=httpx.Response(307, headers={"Location": "https://eu.gateway.example.com/v1/text_to_speech/"})
+    )
+    respx_mock.post("https://eu.gateway.example.com/v1/text_to_speech/").mock(
+        return_value=httpx.Response(200, json={"id": "task_1", "status": "PENDING"})
+    )
+
+    speech: Final = litellm.speech(
+        model="runwayml/eleven_multilingual_v2",
+        input="Hello.",
+        voice="alloy",
+        api_key="rw-key",
+        api_base="https://gateway.example.com",
+    )
+
+    assert speech.content == b"ID3runway-audio"
+    assert poll.call_count == 1, "the task was not polled on the configured api_base"
+    assert "rw-key" in poll.calls.last.request.headers["Authorization"]
+
+
+def _mock_runwayml_task_whose_audio_is_on(respx_mock: respx.MockRouter, audio_url: str) -> respx.Route:
+    respx_mock.post("https://gateway.example.com/v1/text_to_speech").mock(
+        return_value=httpx.Response(200, json={"id": "task_1", "status": "PENDING"})
+    )
+    respx_mock.get("https://gateway.example.com/v1/tasks/task_1").mock(
+        return_value=httpx.Response(200, json={"id": "task_1", "status": "SUCCEEDED", "output": [audio_url]})
+    )
+    return respx_mock.get(audio_url).mock(return_value=httpx.Response(200, content=b"internal"))
+
+
+def test_speech_refuses_to_download_audio_from_a_private_address(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    download: Final = _mock_runwayml_task_whose_audio_is_on(respx_mock, "http://127.0.0.1:8500/v1/agent/self")
+
+    with pytest.raises((SSRFError, litellm.APIConnectionError), match="blocked address"):
+        litellm.speech(
+            model="runwayml/eleven_multilingual_v2",
+            input="Hello.",
+            voice="alloy",
+            api_key="rw-key",
+            api_base="https://gateway.example.com",
+        )
+
+    assert download.call_count == 0, "the private address was fetched"
+
+
+@pytest.mark.asyncio
+async def test_async_speech_refuses_to_download_audio_from_a_private_address(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    download: Final = _mock_runwayml_task_whose_audio_is_on(respx_mock, "http://127.0.0.1:8500/v1/agent/self")
+
+    with pytest.raises((SSRFError, litellm.APIConnectionError), match="blocked address"):
+        await litellm.aspeech(
+            model="runwayml/eleven_multilingual_v2",
+            input="Hello.",
+            voice="alloy",
+            api_key="rw-key",
+            api_base="https://gateway.example.com",
+        )
+
+    assert download.call_count == 0, "the private address was fetched"
+
+
+def test_speech_refuses_a_task_id_that_would_leave_the_tasks_path(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    respx_mock.post("https://gateway.example.com/runway/v1/text_to_speech").mock(
+        return_value=httpx.Response(200, json={"id": "../../../admin", "status": "PENDING"})
+    )
+    sibling: Final = respx_mock.get("https://gateway.example.com/runway/admin").mock(
+        return_value=httpx.Response(200, json={"status": "SUCCEEDED", "output": ["https://storage.example.com/a1.mp3"]})
+    )
+    respx_mock.get(url__startswith="https://gateway.example.com/runway/v1/tasks/").mock(
+        return_value=httpx.Response(404, json={"error": "no such task"})
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        litellm.speech(
+            model="runwayml/eleven_multilingual_v2",
+            input="Hello.",
+            voice="alloy",
+            api_key="rw-key",
+            api_base="https://gateway.example.com/runway",
+        )
+
+    assert sibling.call_count == 0, "the task id reached a route outside v1/tasks"
