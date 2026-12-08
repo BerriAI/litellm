@@ -3,9 +3,10 @@
 Test to verify the Google GenAI generate_content adapter functionality
 """
 import json
+import time
 import unittest
 from collections.abc import AsyncIterator, Sequence
-from itertools import chain
+from itertools import chain, islice, product
 from typing import Final
 
 import pytest
@@ -2228,6 +2229,34 @@ def test_client_ids_differing_only_in_characters_claude_rejects_reach_claude_as_
     assert len(set(tool_use_ids)) == 2
     assert sorted(tool_result_ids) == sorted(tool_use_ids)
     assert result_by_call == {"get_weather": '{"temp_c": 18}', "get_time": '{"time": "14:05"}'}
+
+
+def _id_allocation_cost(call_count: int) -> float:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": "x" + "".join(marks), "name": "f", "args": {}}}
+                for marks in islice(product(".:", repeat=12), call_count)
+            ],
+        },
+    ]
+
+    def once() -> float:
+        started: Final = time.perf_counter()
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+        elapsed: Final = time.perf_counter() - started
+        assert len(set(_anthropic_tool_pairs(messages)[0])) == call_count
+        return elapsed
+
+    return min(once() for _ in range(3))
+
+
+def test_client_ids_that_clean_to_one_claude_id_cost_linear_time_to_number() -> None:
+    growth: Final = _id_allocation_cost(2000) / _id_allocation_cost(500)
+
+    assert growth < 9, f"cost grew {growth:.1f}x for 4x the calls"
 
 
 def test_text_entry_between_two_result_entries_goes_after_both_results() -> None:
