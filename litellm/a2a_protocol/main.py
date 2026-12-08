@@ -24,7 +24,7 @@ from litellm.a2a_protocol.streaming_iterator import A2AStreamingIterator
 from litellm.a2a_protocol.utils import A2ARequestUtils
 from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs, require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
@@ -167,7 +167,7 @@ def _agent_request_headers(
     trace_id: str,
     agent_id: str | None,
     agent_extra_headers: Mapping[str, str] | None,
-    metadata: object,
+    parent_span: object,
 ) -> dict[str, str]:
     headers: Final = {
         "X-LiteLLM-Trace-Id": trace_id,
@@ -178,7 +178,6 @@ def _agent_request_headers(
         from litellm.integrations.otel.plumbing.context import inject_trace_context
     except ImportError:
         return headers
-    parent_span: Final = metadata.get("litellm_parent_otel_span") if isinstance(metadata, Mapping) else None
     return inject_trace_context(headers, parent_span=parent_span)
 
 
@@ -553,7 +552,9 @@ async def asend_message(
         if api_base is None:
             raise ValueError("Either a2a_client or api_base is required for standard A2A flow")
         trace_id = trace_id or str(uuid.uuid4())
-        extra_headers: Final = _agent_request_headers(trace_id, agent_id, agent_extra_headers, kwargs.get("metadata"))
+        extra_headers: Final = _agent_request_headers(
+            trace_id, agent_id, agent_extra_headers, get_parent_otel_span_from_kwargs(kwargs)
+        )
         a2a_client = await create_a2a_client(
             base_url=api_base,
             extra_headers=extra_headers,
@@ -790,7 +791,9 @@ async def asend_message_streaming(
             raise ValueError("Either a2a_client or api_base is required for standard A2A flow")
         logging_trace_id: Final = getattr(logging_obj, "litellm_trace_id", None) if logging_obj else None
         trace_id: Final = logging_trace_id or (str(request.id) if request.id else str(uuid.uuid4()))
-        extra_headers: Final = _agent_request_headers(trace_id, agent_id, agent_extra_headers, metadata)
+        extra_headers: Final = _agent_request_headers(
+            trace_id, agent_id, agent_extra_headers, get_parent_otel_span_from_kwargs({"metadata": metadata})
+        )
         a2a_client = await create_a2a_client(
             base_url=api_base,
             extra_headers=extra_headers,
