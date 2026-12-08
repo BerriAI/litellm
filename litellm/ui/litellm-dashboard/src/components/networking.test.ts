@@ -191,6 +191,32 @@ describe("modelInfoCall", () => {
   });
 });
 
+describe("modelHubCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it.each([
+    ["scopes the listing to the given team", "team-1", "team-1"],
+    ["sends no team scope without a team", undefined, null],
+  ])("%s", async (_name, teamId, expected) => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelHubCall("token", teamId);
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/model_group/info");
+    expect(parsed.searchParams.get("team_id")).toBe(expected);
+  });
+});
+
 describe("createGuardrailCall", () => {
   let currentFetch: typeof global.fetch;
 
