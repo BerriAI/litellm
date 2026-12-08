@@ -6353,7 +6353,7 @@ async def _batch_resolve_access_group_resources(
     all_access_group_ids: Sequence[str],
 ) -> "Mapping[str, prisma_models.LiteLLM_AccessGroupTable]":
     """
-    Batch-fetch access groups in a single DB query and return them keyed by
+    Batch-fetch access groups and return them keyed by
     access_group_id. Missing/invalid groups are silently omitted.
     """
     from litellm.proxy.proxy_server import prisma_client as _prisma_client
@@ -6852,7 +6852,7 @@ async def list_team_v2(
         sorted_teams, use_deleted_table, keys_count_by_team=keys_count_by_team
     )
 
-    # Resolve resources inherited from access groups (single batch query)
+    # Resolve resources inherited from access groups in batches
     if not use_deleted_table:
         team_items_with_ag: Final = [t for t in team_list if isinstance(t, TeamListItem) and t.access_group_ids]
         if team_items_with_ag:

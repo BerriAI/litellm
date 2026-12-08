@@ -2409,8 +2409,8 @@ async def _check_project_key_limits(
     """
     Validate that key's models and budget respect its project's limits.
 
-    - Key models must be a subset of project models, except the all-team-models / all-proxy-models
-      sentinels, which inherit a parent scope and are narrowed by the project at request time
+    - Concrete key models must be allowed by the project, including its inherited team scope.
+      Key sentinels inherit a parent scope and are narrowed by the project at request time.
     - Key max_budget must be <= project max_budget
     """
     project_obj: Final = await get_project_object(
@@ -2425,16 +2425,41 @@ async def _check_project_key_limits(
             detail={"error": f"Project not found, project_id={project_id}"},
         )
 
-    # Validate key models are a subset of project models
     if data.models and len(project_obj.models) > 0:
-        for m in as_object_list(data.models) or ():
-            if m not in project_obj.models and m not in _INHERITED_MODEL_SENTINELS:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": f"Model '{m}' not in project's allowed models. Project allowed models={project_obj.models}. Project: {project_id}"
-                    },
-                )
+        from litellm.proxy.proxy_server import llm_router
+
+        remaining_models: Final = [
+            m
+            for m in (as_object_list(data.models) or ())
+            if m not in project_obj.models and m not in _INHERITED_MODEL_SENTINELS
+        ]
+        team: Final = (
+            await get_team_object(
+                team_id=project_obj.team_id,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+            )
+            if remaining_models
+            and project_obj.team_id is not None
+            and SpecialModelNames.all_team_models.value in project_obj.models
+            else None
+        )
+        for m in remaining_models:
+            if team is not None and isinstance(m, str):
+                try:
+                    await can_team_access_model(
+                        model=m, team_object=team, llm_router=llm_router, prisma_client=prisma_client
+                    )
+                except ModelAccessDeniedProxyException:
+                    pass
+                else:
+                    continue
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": f"Model '{m}' not in project's allowed models. Project allowed models={project_obj.models}. Project: {project_id}"
+                },
+            )
 
     # Validate key max_budget <= project max_budget
     project_max_budget = None

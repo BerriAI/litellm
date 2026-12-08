@@ -12,6 +12,7 @@ Endpoints for /project operations
 
 import json
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -26,7 +27,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_checks import delete_cached_project_object
+from litellm.proxy.auth.auth_checks import delete_cached_project_object, model_matches_any_wildcard_pattern_in_list
 from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
@@ -245,29 +246,31 @@ async def _validate_team_exists(
 
 async def _team_access_group_model_names(
     team: LiteLLM_TeamTable, project_models: Sequence[str] | None, prisma_client: PrismaClient
-) -> frozenset[str]:
+) -> tuple[str, ...]:
     team_models: Final = team.models or ()
     if (
         not team.access_group_ids
         or not team_models
         or SpecialModelNames.all_proxy_models.value in team_models
         or not any(
-            model != SpecialModelNames.all_team_models.value and model not in team_models
+            model != SpecialModelNames.all_team_models.value
+            and model not in team_models
+            and not model_matches_any_wildcard_pattern_in_list(model, team_models)
             for model in (project_models or ())
         )
     ):
-        return frozenset()
+        return ()
     groups: Final = await AccessGroupRepository(prisma_client, use_writer=True).find_by_access_group_ids(
         team.access_group_ids
     )
-    return frozenset(model for group in groups.values() for model in group.access_model_names or ())
+    return tuple(chain.from_iterable(group.access_model_names or () for group in groups.values()))
 
 
 def _check_team_project_limits(
     team_object: LiteLLM_TeamTable,
     data: NewProjectRequest | UpdateProjectRequest,
     *,
-    access_group_models: frozenset[str] = frozenset(),
+    access_group_models: Sequence[str] = (),
 ) -> None:
     """
     Check that project limits respect its parent Team's limits.
@@ -315,6 +318,8 @@ def _check_team_project_limits(
                     m != SpecialModelNames.all_team_models.value
                     and m not in team_models
                     and m not in access_group_models
+                    and not model_matches_any_wildcard_pattern_in_list(m, team_models)
+                    and not model_matches_any_wildcard_pattern_in_list(m, access_group_models)
                 ):
                     raise HTTPException(
                         status_code=400,
@@ -742,13 +747,6 @@ async def new_project(
             (await _validate_team_exists(team_id=data.team_id, prisma_client=prisma_client)).model_dump()
         )
 
-        # Validate project limits against team limits
-        _check_team_project_limits(
-            team_object=team_object,
-            data=data,
-            access_group_models=await _team_access_group_model_names(team_object, data.models, prisma_client),
-        )
-
         # Check if user has permission to create projects for this team
         # only team admins can create projects for their team
         has_permission = await _check_user_permission_for_project(
@@ -766,6 +764,11 @@ async def new_project(
                     "error": f"Only admins or team admins can create projects. Your role is {user_api_key_dict.user_role}"
                 },
             )
+        _check_team_project_limits(
+            team_object=team_object,
+            data=data,
+            access_group_models=await _team_access_group_model_names(team_object, data.models, prisma_client),
+        )
         await _check_project_batch_limits(
             data=data,
             existing_metadata=None,

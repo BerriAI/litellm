@@ -1875,22 +1875,6 @@ async def test_new_project_checks_permission_before_reading_the_quota_setting(mo
 
 
 @pytest.mark.asyncio
-async def test_new_project_validates_team_model_limits_before_checking_permission(monkeypatch: pytest.MonkeyPatch):
-    from litellm_enterprise.proxy.management_endpoints import project_endpoints as pe
-
-    _enforced_new_project_mocks(monkeypatch, team_models=["no-default-models"], llm_router=None)
-    permission_check = mock.AsyncMock(return_value=False)
-    monkeypatch.setattr(pe, "_check_user_permission_for_project", permission_check)
-
-    with pytest.raises(ProxyException) as exc_info:
-        await _run_new_project(NewProjectRequest(team_id="test-team", models=["outside-model"]))
-
-    assert exc_info.value.code == "400"
-    assert "Model 'outside-model' not in team's allowed models" in str(exc_info.value.message)
-    permission_check.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_new_project_quota_policy_ignores_model_entries_for_a_team_model_name(monkeypatch: pytest.MonkeyPatch):
     router: Final = litellm.Router(
         model_list=[
