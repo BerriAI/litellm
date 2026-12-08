@@ -676,3 +676,79 @@ async def test_tripo_failed_task_create_is_logged_under_the_tripo_task_model(mon
 
     assert status_code == 400
     assert failures.models == ["tripo/task"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [
+    b'{"model":"v3.0-20250812","prompt":"a chair"}',
+    b'{"prompt":"a chair"}',
+])
+async def test_tripo_model_rate_limit_counts_calls_under_the_deployment(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    import httpx
+    from starlette.requests import Request
+    from starlette.types import Message
+
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import native_parallel_request_limiter
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import resolve_pass_through_request_timeout
+    from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import PassthroughEndpointRouter
+    from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
+    from litellm.types.llms.custom_http import httpxSpecialProvider
+
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [native_parallel_request_limiter(limiter), limiter])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    router: Final = litellm.Router(model_list=[{
+        "model_name": "tripo-limited",
+        "litellm_params": {
+            "model": "tripo/task", "custom_llm_provider": "tripo", "api_key": "test-key",
+            "api_base": "https://openapi.tripo3d.ai/v3", "use_in_pass_through": True,
+        },
+    }])
+    forwarded: Final[list[object]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(request.content))
+        return httpx.Response(200, json={"code": 0, "data": {"task_id": "t"}}, request=request)
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    def tripo_request() -> Request:
+        return Request({
+            "type": "http", "method": "POST", "path": "/tripo/v3/generation/text-to-model",
+            "headers": [(b"content-type", b"application/json")], "query_string": b"",
+            "scheme": "http", "server": ("test", 80),
+        }, receive=receive)
+
+    key: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-tripo-limited"), models=["tripo-limited"],
+        metadata={"model_rpm_limit": {"tripo-limited": 1}},
+    )
+    credentials_router: Final = PassthroughEndpointRouter(llm_router_getter=lambda: router)
+    handler: Final = get_async_httpx_client(
+        httpxSpecialProvider.PassThroughEndpoint,
+        params={"timeout": resolve_pass_through_request_timeout(None)},
+    )
+    cache_key: Final = next(key for key, value in litellm.in_memory_llm_clients_cache.cache_dict.items() if value is handler)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        monkeypatch.setitem(litellm.in_memory_llm_clients_cache.cache_dict, cache_key, SimpleNamespace(client=client))
+        first: Final = await endpoints.tripo_proxy_route(
+            endpoint="v3/generation/text-to-model", request=tripo_request(),
+            user_api_key_dict=key, credentials_router=credentials_router,
+        )
+        with pytest.raises(ProxyRateLimitError):
+            await endpoints.tripo_proxy_route(
+                endpoint="v3/generation/text-to-model", request=tripo_request(),
+                user_api_key_dict=key, credentials_router=credentials_router,
+            )
+
+    assert first.status_code == 200
+    assert forwarded == [json.loads(body)]

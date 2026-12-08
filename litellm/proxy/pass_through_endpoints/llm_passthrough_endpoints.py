@@ -1004,6 +1004,7 @@ async def tripo_proxy_route(
         stream=False,
         body_controls_stream=False,
         logged_model=TRIPO_COST_MAP_KEY,
+        access_model=credentials.model_name,
         upstream_headers_filter=lambda headers: {
             **{key: value for key, value in headers.items() if key.lower() != "authorization"},
             "Authorization": authorization,

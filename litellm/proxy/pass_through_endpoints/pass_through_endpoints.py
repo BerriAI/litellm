@@ -238,6 +238,7 @@ from .upstream_usage_headers import (
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -1626,6 +1627,38 @@ def _tripo_rate_limit_with_caller_headers(
     )
 
 
+def _with_access_model(body: Mapping[str, object], access_model: str | None) -> Mapping[str, object]:
+    return body if access_model is None else {**body, "model": access_model}
+
+
+async def _pre_call_hooked_body(
+    proxy_logging_obj: "ProxyLogging",
+    request: Request,
+    body: Mapping[str, object],
+    client_body: Mapping[str, object],
+    access_model: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    endpoint_type: EndpointType,
+    llm_router: litellm.Router | None,
+) -> Mapping[str, object]:
+    hooked: Final = TypeAdapter(Mapping[str, object]).validate_python(
+        await proxy_logging_obj.pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            data=dict(_with_access_model(body, access_model)),
+            call_type="pass_through_endpoint",
+            endpoint_type=endpoint_type,
+        )
+    )
+    _check_customer_passthrough_model_access(request, hooked, user_api_key_dict, llm_router)
+    if access_model is None:
+        return hooked
+    return {
+        key: client_body["model"] if key == "model" else value
+        for key, value in hooked.items()
+        if key != "model" or "model" in client_body
+    }
+
+
 def _passthrough_model(logged_model: str | None, parsed_body: Mapping[str, object] | None) -> str:
     body_model: Final = parsed_body.get("model") if parsed_body is not None else None
     return logged_model or (str(body_model) if body_model else "unknown")
@@ -1746,6 +1779,7 @@ async def pass_through_request(
     body_controls_stream: bool = True,
     logged_model: str | None = None,
     follow_redirects: bool | None = None,
+    access_model: str | None = None,
 ) -> Response:
     """
     Pass through endpoint handler, makes the httpx request for pass-through endpoints and ensures logging hooks are called
@@ -1777,6 +1811,8 @@ async def pass_through_request(
         body_controls_stream: Let a JSON body's stream field override the stream argument
         logged_model: Model the request is logged and billed under, in place of the body's model
         follow_redirects: Override the HTTP client's redirect behavior
+        access_model: Model the customer model checks, pre-call hooks and rate limits read in place of the body's
+            model, which is still forwarded as the client sent it
     """
     from litellm.exceptions import ModifyResponseException
     from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1848,7 +1884,9 @@ async def pass_through_request(
         )
         _parsed_body = dict(client_body.body)
 
-        customer_request: Final = await _customer_passthrough_request_auth(request, client_body.body, user_api_key_dict)
+        customer_request: Final = await _customer_passthrough_request_auth(
+            request, _with_access_model(client_body.body, access_model), user_api_key_dict
+        )
         user_api_key_dict = customer_request.auth  # rebind-ok: customer scopes stay request-local
 
         ### COLLECT GUARDRAILS FOR PASSTHROUGH ENDPOINT ###
@@ -1911,14 +1949,17 @@ async def pass_through_request(
         _check_opaque_content(raw_response)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-        _parsed_body = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=_parsed_body,
-            call_type="pass_through_endpoint",
-            endpoint_type=endpoint_type,
-        )
-        _check_customer_passthrough_model_access(
-            request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
+        _parsed_body = dict(
+            await _pre_call_hooked_body(
+                proxy_logging_obj,
+                request,
+                cast(Mapping[str, object], _parsed_body),  # cast-ok: the guarded JSON body
+                client_body.body,
+                access_model,
+                user_api_key_dict,
+                endpoint_type,
+                llm_router,
+            )
         )
         if custom_llm_provider in ("laya", "bespoke"):
             hook_body: Final = TypeAdapter(dict[str, object]).validate_python(_parsed_body)
