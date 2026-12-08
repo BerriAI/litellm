@@ -17831,6 +17831,7 @@ def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_kee
         b"\nevent: message_start\n",
         b"event: message\n",
         b"event:\n",
+        b"event: ping\nevent: message_start\n",
     ],
     ids=[
         "no-space-after-colon",
@@ -17840,6 +17841,7 @@ def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_kee
         "leading-empty-line",
         "default-event-name",
         "empty-event-name",
+        "last-event-line-wins",
     ],
 )
 async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(
@@ -17871,21 +17873,23 @@ async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "retry_ping",
+    "retry_keepalive",
     [
         b"id: 7\n" + _anthropic_messages_ping_chunk(),
         b": note\n" + _anthropic_messages_ping_chunk(),
         b'data: {"type": "ping"}\n\n',
+        b"retry: 3000\n\n",
+        b"id: 7\n\n",
     ],
-    ids=["ping-id-line-first", "ping-comment-line-first", "ping-data-only"],
+    ids=["ping-id-line-first", "ping-comment-line-first", "ping-data-only", "retry-field-only", "id-field-only"],
 )
 @pytest.mark.parametrize(
     "retry_event_lines",
     [b"event: message_start\n", b""],
     ids=["start-with-event-line", "start-data-only"],
 )
-async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_behind_a_ping_in_any_sse_spelling(
-    retry_ping: bytes, retry_event_lines: bytes
+async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_behind_a_keepalive_in_any_sse_spelling(
+    retry_keepalive: bytes, retry_event_lines: bytes
 ):
     retry_message_start: Final = retry_event_lines + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START.removeprefix(
         b"event: message_start\n"
@@ -17895,7 +17899,7 @@ async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own
             _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
         ),
         _anthropic_messages_answers(
-            retry_ping,
+            retry_keepalive,
             retry_message_start,
             _anthropic_messages_content_chunk("A"),
             _ANTHROPIC_MESSAGES_MESSAGE_STOP,
@@ -17906,7 +17910,7 @@ async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own
 
     assert b"".join([chunk async for chunk in stream]) == (
         _anthropic_messages_message_start_chunk()
-        + retry_ping
+        + retry_keepalive
         + _anthropic_messages_content_chunk("A")
         + _ANTHROPIC_MESSAGES_MESSAGE_STOP
     )
