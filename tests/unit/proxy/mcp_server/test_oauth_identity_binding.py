@@ -12,6 +12,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import HTTPException
+from jwt.algorithms import ECAlgorithm
 from pydantic import ValidationError
 
 from litellm.proxy.mcp_server.oauth_identity_binding import (
@@ -22,7 +23,7 @@ from litellm.proxy.mcp_server.oauth_identity_binding import (
     _fetch_issuer_jwks,
     _load_caller_principal,
     _load_stored_refresh_token,
-    _select_signing_key,
+    _select_signing_keys,
     current_binding_proof,
     enforce_oauth_identity_binding,
 )
@@ -166,10 +167,10 @@ async def test_discover_jwks_url_rejects_missing_provider_uri():
 def test_select_signing_key_returns_matching_key_or_rejection():
     token: Final = _sign_id_token({"email": "alice@example.com", "email_verified": True})
 
-    selected: Final = _select_signing_key(token, [_PUBLIC_JWK])
-    rejected: Final = _select_signing_key(token, [])
+    selected: Final = _select_signing_keys(token, [_PUBLIC_JWK])
+    rejected: Final = _select_signing_keys(token, [])
 
-    assert selected.__class__.__name__ == "PyJWK"
+    assert [key.key_id for key in selected] == [KID]
     assert rejected.code == "oauth_identity_binding_failed"
 
 
@@ -890,3 +891,150 @@ async def test_every_binding_policy_field_still_invalidates_the_stored_proof(cha
 
     assert await credential_binding_matches(binding, "alice", "srv-1", credential, load_alice)
     assert not await credential_binding_matches(edited, "alice", "srv-1", credential, load_alice)
+
+
+_SECOND_RSA_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_UNPINNED_RSA_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_EC_KEY: Final = ec.generate_private_key(ec.SECP256R1())
+
+
+def _public_jwk(private_key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey, kid: str = KID) -> dict[str, object]:
+    algorithm: Final = jwt.algorithms.RSAAlgorithm if isinstance(private_key, rsa.RSAPrivateKey) else ECAlgorithm
+    return {**algorithm.to_jwk(private_key.public_key(), as_dict=True), "kid": kid}
+
+
+def _token_signed_by(
+    private_key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey, kid: str | None = KID, **claims: object
+) -> str:
+    now: Final = int(time.time())
+    payload: Final = {
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "exp": now + 300,
+        "iat": now,
+        "nonce": "test-nonce",
+        "sub": "user-a",
+        **claims,
+    }
+    algorithm: Final = "RS256" if isinstance(private_key, rsa.RSAPrivateKey) else "ES256"
+    return jwt.encode(payload, private_key, algorithm=algorithm, headers={"kid": kid} if kid else None)
+
+
+async def _sign_in_outcome(token: str, keys: list[dict[str, object]], source: str) -> str:
+    """``accepted``, or the refusal's status, code and description, for keys pinned inline or served at ``jwks_url``."""
+    jwks_url: Final = f"https://idp.example.com/jwks-{secrets.token_hex(8)}"
+    response: Final = MagicMock()
+    response.json.return_value = {"keys": keys}
+    issuer: Final = MagicMock()
+    issuer.get = AsyncMock(return_value=response)
+    policy: Final = {"jwks": {"keys": keys}} if source == "pinned" else {"jwks_url": jwks_url}
+    with patch(  # test-quality-ok: no HTTP dependency injection seam exists for JWKS fetching
+        "litellm.proxy.mcp_server.oauth_identity_binding.get_async_httpx_client",
+        return_value=issuer,
+    ):
+        try:
+            proof: Final = await enforce_oauth_identity_binding(
+                server=_server(principal_claim="sub", caller_field="user_id", **policy),
+                token_response={"access_token": "at", "id_token": token},
+                litellm_user_id="user-a",
+                grant_type="authorization_code",
+                expected_nonce="test-nonce",
+                refresh_ownership=None,
+            )
+        except HTTPException as refused:
+            return f"{refused.status_code} {refused.detail['error']}: {refused.detail['error_description']}"
+    assert proof
+    return "accepted"
+
+
+_KEY_SOURCES: Final = pytest.mark.parametrize("source", ["pinned", "jwks_url"])
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+async def test_keys_sharing_a_kid_are_each_tried_and_an_unlisted_key_is_refused_like_a_single_wrong_key(source):
+    both: Final = [_public_jwk(_PRIVATE_KEY), _public_jwk(_SECOND_RSA_KEY)]
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], source
+    )
+
+    assert await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), both, source) == "accepted"
+    assert await _sign_in_outcome(_token_signed_by(_SECOND_RSA_KEY), both, source) == "accepted"
+    assert single_wrong_key.startswith("403 oauth_identity_binding_failed: ")
+    assert await _sign_in_outcome(_token_signed_by(_UNPINNED_RSA_KEY), both, source) == single_wrong_key
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+@pytest.mark.parametrize("signer", [_PRIVATE_KEY, _EC_KEY], ids=["rs256-token", "es256-token"])
+@pytest.mark.parametrize("ec_first", [False, True])
+async def test_keys_of_different_types_sharing_a_kid_verify_the_token_their_type_can(source, signer, ec_first):
+    keys: Final = [_public_jwk(_PRIVATE_KEY), _public_jwk(_EC_KEY)]
+
+    assert await _sign_in_outcome(_token_signed_by(signer), keys[::-1] if ec_first else keys, source) == "accepted"
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+async def test_no_key_sharing_the_kid_fits_the_token_is_refused_like_a_single_wrong_key(source):
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], source
+    )
+    two_ec_keys: Final = [_public_jwk(_EC_KEY), _public_jwk(ec.generate_private_key(ec.SECP256R1()))]
+
+    assert await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), two_ec_keys, source) == single_wrong_key
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+async def test_a_key_that_verifies_the_signature_decides_the_outcome_before_later_keys_sharing_its_kid(source):
+    another_audience: Final = _token_signed_by(_PRIVATE_KEY, aud="another-client")
+    alone: Final = await _sign_in_outcome(another_audience, [_public_jwk(_PRIVATE_KEY)], source)
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], source
+    )
+
+    followed_by_other_keys: Final = await _sign_in_outcome(
+        another_audience, [_public_jwk(_PRIVATE_KEY), _public_jwk(_EC_KEY), _public_jwk(_SECOND_RSA_KEY)], source
+    )
+
+    assert alone not in ("accepted", single_wrong_key)
+    assert followed_by_other_keys == alone
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+async def test_token_without_a_kid_is_checked_against_the_first_key_only(source):
+    keys: Final = [_public_jwk(_PRIVATE_KEY), _public_jwk(_SECOND_RSA_KEY)]
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], source
+    )
+
+    assert await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY, kid=None), keys, source) == "accepted"
+    assert await _sign_in_outcome(_token_signed_by(_SECOND_RSA_KEY, kid=None), keys, source) == single_wrong_key
+
+
+@pytest.mark.asyncio
+@_KEY_SOURCES
+async def test_keys_with_distinct_kids_only_verify_tokens_naming_their_own_kid(source):
+    keys: Final = [_public_jwk(_PRIVATE_KEY, "first"), _public_jwk(_SECOND_RSA_KEY, "second")]
+    single_wrong_key: Final = await _sign_in_outcome(
+        _token_signed_by(_UNPINNED_RSA_KEY), [_public_jwk(_PRIVATE_KEY)], source
+    )
+
+    assert await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY, "first"), keys, source) == "accepted"
+    assert await _sign_in_outcome(_token_signed_by(_SECOND_RSA_KEY, "second"), keys, source) == "accepted"
+    assert await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY, "second"), keys, source) == single_wrong_key
+    assert "not found in the issuer's JWKS" in await _sign_in_outcome(
+        _token_signed_by(_PRIVATE_KEY, "retired"), keys, source
+    )
+
+
+@pytest.mark.asyncio
+async def test_fetched_key_that_cannot_be_loaded_does_not_hide_a_usable_key_sharing_its_kid():
+    unusable: Final = {"kty": "RSA", "kid": KID, "e": "AQAB"}
+
+    assert (
+        await _sign_in_outcome(_token_signed_by(_PRIVATE_KEY), [unusable, _public_jwk(_PRIVATE_KEY)], "jwks_url")
+        == "accepted"
+    )

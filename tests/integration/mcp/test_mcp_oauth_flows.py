@@ -3268,14 +3268,10 @@ def test_rotating_pinned_inline_jwks_keeps_bound_credentials_and_retires_the_rem
         assert refreshed.status_code == 200, refreshed.text
         assert refreshed.json()["access_token"] != issued.json()["access_token"]
 
-        with_retired_key: Final = rig.sign_in(
-            gateway, latecomer, _ScriptedIdToken(retired, rig.claims(latecomer_id))
-        )
+        with_retired_key: Final = rig.sign_in(gateway, latecomer, _ScriptedIdToken(retired, rig.claims(latecomer_id)))
         assert with_retired_key.status_code == 403, with_retired_key.text
         assert _user_credential_row_count(latecomer_id, rig.identity) == 0
-        with_current_key: Final = rig.sign_in(
-            gateway, latecomer, _ScriptedIdToken(current, rig.claims(latecomer_id))
-        )
+        with_current_key: Final = rig.sign_in(gateway, latecomer, _ScriptedIdToken(current, rig.claims(latecomer_id)))
         assert with_current_key.status_code == 200, with_current_key.text
         assert rig.key_requests() == ()
 
@@ -3296,3 +3292,35 @@ def test_rotating_pinned_inline_jwks_keeps_bound_credentials_and_retires_the_rem
         after_policy_change: Final = call_tool(gateway, key, rig.identity, f"{rig.alias}-add", ADD)
         assert after_policy_change.status_code == 401, after_policy_change.text
         assert tool_calls(rig.peer.drain()) == ()
+
+
+def test_pinned_inline_jwks_sharing_a_kid_are_all_tried_while_both_are_pinned(gateway: Gateway) -> None:
+    outgoing: Final = _id_token_key("fixed-kid")
+    incoming: Final = _id_token_key("fixed-kid")
+    with gateway.scenario() as scenario, _pinned_keys_rig(gateway, scenario, (outgoing, incoming)) as rig:
+        first_id, first = rig.granted_user(scenario)
+        second_id, second = rig.granted_user(scenario)
+        third_id, third = rig.granted_user(scenario)
+        rig.auth.drain()
+
+        with_outgoing: Final = rig.sign_in(gateway, first, _ScriptedIdToken(outgoing, rig.claims(first_id)))
+        with_incoming: Final = rig.sign_in(gateway, second, _ScriptedIdToken(incoming, rig.claims(second_id)))
+
+        assert with_outgoing.status_code == 200, with_outgoing.text
+        assert with_incoming.status_code == 200, with_incoming.text
+        assert rig.key_requests() == ()
+
+        narrowed: Final = gateway.request(
+            "PUT",
+            "/v1/mcp/server",
+            {
+                "server_id": rig.identity,
+                "oauth_identity_binding": {**rig.binding, "jwks": {"keys": [incoming.public_jwk]}},
+            },
+        )
+        assert narrowed.status_code == 202, narrowed.text
+        refused: Final = rig.sign_in(gateway, third, _ScriptedIdToken(outgoing, rig.claims(third_id)))
+        assert refused.status_code == 403, refused.text
+        assert _user_credential_row_count(third_id, rig.identity) == 0
+        assert rig.sign_in(gateway, third, _ScriptedIdToken(incoming, rig.claims(third_id))).status_code == 200
+        assert rig.key_requests() == ()
