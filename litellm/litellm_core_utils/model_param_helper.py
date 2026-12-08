@@ -155,6 +155,22 @@ class ModelParamHelper:
         combined_kwargs = combined_kwargs.difference(exclude_kwargs)
         return combined_kwargs
 
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def get_image_only_llm_api_params() -> frozenset[str]:
+        """
+        Gets the image generation and image edit params that no other call type accepts
+        """
+        return ModelParamHelper._get_litellm_supported_image_kwargs().difference(
+            ModelParamHelper._get_litellm_supported_chat_completion_kwargs(),
+            ModelParamHelper._get_litellm_supported_text_completion_kwargs(),
+            ModelParamHelper._get_litellm_supported_embedding_kwargs(),
+            ModelParamHelper._get_litellm_supported_transcription_kwargs(),
+            ModelParamHelper._get_litellm_supported_rerank_kwargs(),
+            ModelParamHelper._get_litellm_supported_responses_api_kwargs(),
+            ModelParamHelper._get_litellm_supported_anthropic_messages_kwargs(),
+        )
+
     _get_all_llm_api_params = get_all_llm_api_params
 
     @staticmethod
