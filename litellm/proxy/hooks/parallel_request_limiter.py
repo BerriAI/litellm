@@ -221,9 +221,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         self._clock: Final = clock
         # Native sockets can outlive the legacy cache's TTL.
         self._global_websocket_slots: Final[set[str]] = set()  # mutable-ok: tracks sockets until they close
-        self._key_websocket_slots: Final[
+        self._key_websocket_slots: Final[  # mutable-ok: tracks each socket's opening bucket by key and slot
             dict[str, dict[str, str]]
-        ] = {}  # mutable-ok: tracks each socket's opening bucket
+        ] = {}
 
     def print_verbose(self, print_statement: object) -> None:
         try:
@@ -283,7 +283,11 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             await self._publish_local_admission(values_to_update_in_cache, user_api_key_dict)
         return new_val
 
-    async def _publish_local_admission(self, values: list[tuple[str, object]], auth: UserAPIKeyAuth) -> None:
+    async def _publish_local_admission(
+        self,
+        values: list[tuple[str, object]],  # mutable-ok: the same admission batch is extended by the caller
+        auth: UserAPIKeyAuth,
+    ) -> None:
         await self.internal_usage_cache.async_batch_set_cache(
             cache_list=values, ttl=60, litellm_parent_otel_span=auth.parent_otel_span, local_only=True
         )
@@ -583,7 +587,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         auth: UserAPIKeyAuth,
         slot: str | None,
         scopes: tuple[_RateLimitScope, ...],
-        values: list[tuple[str, object]],
+        values: list[tuple[str, object]],  # mutable-ok: the same admission batch is forwarded to the cache
     ) -> str | None:
         if slot is None:
             return None
