@@ -615,19 +615,27 @@ async def _resolve_latest_alias_before_jwt_auth(
 async def _first_callable_model(
     candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
 ) -> str:
+    for candidate in candidates[:-1]:
+        if await is_model_allowed_for_key(candidate, valid_token, llm_router):
+            return candidate
+    return candidates[-1]
+
+
+async def is_model_allowed_for_key(
+    model: str, user_api_key_dict: UserAPIKeyAuth, llm_router: litellm.Router | None
+) -> bool:
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    for candidate in candidates[:-1]:
-        try:
-            await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
-            await can_agent_call_model(
-                candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
-            )
-            await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
-        except (ProxyException, HTTPException):
-            continue
-        return candidate
-    return candidates[-1]
+    try:
+        await can_key_call_resolved_model(model, None, user_api_key_dict, llm_router)
+        await can_agent_call_model(
+            model, user_api_key_dict, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+        )
+        if llm_router is not None:
+            await _can_personal_key_owner_call_model(model, user_api_key_dict, llm_router)
+    except (HTTPException, ProxyException):
+        return False
+    return True
 
 
 async def _can_personal_key_owner_call_model(
