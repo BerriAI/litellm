@@ -382,11 +382,12 @@ async def _drop_connection(_: asyncio.StreamReader, writer: asyncio.StreamWriter
 
 
 @pytest.mark.asyncio
-async def test_native_outage_passes_the_db_unavailable_gate() -> None:
+async def test_refused_connection_is_unavailable_and_safe_to_requeue() -> None:
     error: Final = await _native_failure("postgresql://litellm@127.0.0.1:1/proxy?pool_timeout=1")
 
     assert error.kind == "unreachable"
     assert PrismaDBExceptionHandler.is_database_connection_error(error)
+    assert db_write_failure_is_requeue_safe(error)
 
 
 @pytest.mark.asyncio

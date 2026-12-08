@@ -109,14 +109,14 @@ struct FailFastPool {
 }
 
 impl FailFastPool {
-    async fn acquire(&self) -> Result<Connection, sqlx::Error> {
+    async fn acquire(&self) -> Result<Connection, Error> {
         let Some(watch) = &self.watch else {
-            return self.pool.acquire().await;
+            return self.pool.acquire().await.map_err(Error::from);
         };
         tokio::select! {
             biased;
-            acquired = self.pool.acquire() => acquired,
-            failure = watch.wait_for_failure() => Err(sqlx::Error::Io(failure)),
+            acquired = self.pool.acquire() => acquired.map_err(Error::from),
+            failure = watch.wait_for_failure() => Err(Error::ConnectProbe(failure)),
         }
     }
 }
@@ -177,7 +177,7 @@ impl Side {
         if result.is_err() {
             self.breaker.record_failure(Failure::Hard, Instant::now());
         }
-        Ok(result?)
+        result
     }
 }
 
@@ -645,7 +645,8 @@ mod tests {
             .err()
             .ok_or("a server that never answers handed out a connection")?;
 
-        assert_eq!(Error::from(error).kind(), ErrorKind::Unreachable);
+        assert_eq!(error.kind(), ErrorKind::Unreachable);
+        assert!(error.is_requeue_safe());
         assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }
