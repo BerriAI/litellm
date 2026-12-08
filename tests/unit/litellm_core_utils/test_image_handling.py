@@ -1105,3 +1105,28 @@ def test_reading_only_the_media_type_does_not_copy_a_large_payload(read_header: 
         tracemalloc.stop()
 
     assert peak < 64_000
+
+
+@pytest.mark.parametrize(
+    "media_type, expected",
+    [
+        ("application/pdf", True),
+        ("application/pdf;name=" + "a" * 95, True),
+        ("application/pdf;name=" + "a" * 96, False),
+        ("image/png", False),
+    ],
+)
+def test_is_pdf_base64_source_reads_only_a_header_the_strict_reader_accepts(media_type: str, expected: bool) -> None:
+    assert image_handling.is_pdf_base64_source(media_type) is expected
+
+
+def test_is_pdf_base64_source_does_not_copy_a_huge_media_type() -> None:
+    media_type: Final = "application/pdf;" + "a" * 8_000_000
+    tracemalloc.start()
+    try:
+        image_handling.is_pdf_base64_source(media_type)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 64_000
