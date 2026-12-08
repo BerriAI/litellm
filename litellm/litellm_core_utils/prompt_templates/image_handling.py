@@ -378,7 +378,7 @@ def is_pdf_data_uri(data: str) -> bool:
 
 
 def is_pdf_base64_source(media_type: str) -> bool:
-    if len(media_type) > MAX_DATA_URI_HEADER_CHARS - len("data:;base64"):
+    if len(media_type) > MAX_DATA_URI_HEADER_CHARS - len("data:;base64") or "," in media_type:
         return False
     return is_pdf_data_uri(f"data:{media_type};base64,")
 
