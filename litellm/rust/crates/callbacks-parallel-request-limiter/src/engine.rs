@@ -817,36 +817,9 @@ impl Engine {
             });
         }
         if self.store.has_redis() {
-            return match self
+            return self
                 .acquire_in_redis(gauges, slot_id, slot_ttl, ctx.policy)
-                .await
-            {
-                Err(error) => {
-                    self.unverifiable(ctx.policy, "parallel_acquire_script", &error)?;
-                    tracing::warn!(
-                        "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
-                    );
-                    let now = self.now();
-                    let _guard = self.store.memory_guard();
-                    Ok(self.acquire_in_memory(gauges, slot_id, now))
-                }
-                Ok(Err(refused)) => Ok(Response::over(refused)),
-                Ok(Ok(counts)) => {
-                    let statuses = gauges
-                        .iter()
-                        .zip(counts)
-                        .map(|(gauge, in_flight)| {
-                            self.set_local(
-                                Entry::Gauge(gauge.scope.clone()),
-                                Local::Number(Number::Int(in_flight)),
-                                Some(slot_ttl),
-                            );
-                            gauge_status(gauge, in_flight, Code::Ok)
-                        })
-                        .collect();
-                    Ok(Response::ok(statuses))
-                }
-            };
+                .await;
         }
         let now = self.now();
         let _guard = self.store.memory_guard();
@@ -881,19 +854,20 @@ impl Engine {
         Ok(counts)
     }
 
-    /// Takes a slot on every gauge, one cluster slot at a time. When a later slot's gauge is full
-    /// or its script fails, the slots already taken are given back first, so a refused request
-    /// holds none. The outer error is a failed script, the inner one the gauge that was full.
+    /// Takes a slot on every gauge, one cluster slot at a time. Only the gauges of a slot whose
+    /// script fails fall back to memory, as windows do, so a healthy slot still holds across pods.
+    /// A refused request gives back every slot it already took.
     async fn acquire_in_redis(
         &self,
         gauges: &[GaugeSpec],
         slot_id: &str,
         slot_ttl: Duration,
         policy: Policy,
-    ) -> Result<Result<Vec<i64>, Status>, Failure> {
+    ) -> Result<Response, Unverifiable> {
         let scopes: Vec<Scope> = gauges.iter().map(|gauge| gauge.scope.clone()).collect();
-        let mut counts = vec![0; gauges.len()];
-        let mut taken: Vec<Scope> = Vec::new();
+        let mut statuses: Vec<Option<Status>> = vec![None; gauges.len()];
+        let mut in_redis: Vec<(usize, i64)> = Vec::new();
+        let mut in_memory: Vec<Scope> = Vec::new();
         for group in self.slot_groups(&scopes, policy) {
             let specs: Vec<Gauge> = group
                 .iter()
@@ -912,42 +886,85 @@ impl Engine {
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
             };
-            match reply {
+            let refused = match reply {
                 Ok(AcquireReply::Acquired(group_counts)) => {
-                    for (&index, in_flight) in group.iter().zip(group_counts) {
-                        counts[index] = in_flight;
-                    }
-                    taken.extend(specs.into_iter().map(|spec| spec.scope));
+                    in_redis.extend(group.iter().copied().zip(group_counts));
+                    None
                 }
                 Ok(AcquireReply::OverLimit {
                     index, in_flight, ..
-                }) => {
-                    self.give_back(taken, slot_id, policy).await;
-                    return Ok(Err(gauge_status(
-                        &gauges[group[index]],
-                        in_flight,
-                        Code::OverLimit,
-                    )));
-                }
-                Err(error) => {
-                    self.give_back(taken, slot_id, policy).await;
-                    return Err(error);
-                }
+                }) => Some(Ok(gauge_status(
+                    &gauges[group[index]],
+                    in_flight,
+                    Code::OverLimit,
+                ))),
+                Err(error) => match self.unverifiable(policy, "parallel_acquire_script", &error) {
+                    Err(unverifiable) => Some(Err(unverifiable)),
+                    Ok(()) => {
+                        tracing::warn!(
+                            "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
+                        );
+                        let members: Vec<GaugeSpec> =
+                            group.iter().map(|&index| gauges[index].clone()).collect();
+                        let local = {
+                            let _guard = self.store.memory_guard();
+                            self.acquire_in_memory(&members, slot_id, self.now())
+                        };
+                        if local.is_over() {
+                            local.statuses.into_iter().next().map(Ok)
+                        } else {
+                            for (&index, status) in group.iter().zip(local.statuses) {
+                                statuses[index] = Some(status);
+                            }
+                            in_memory.extend(specs.into_iter().map(|spec| spec.scope));
+                            None
+                        }
+                    }
+                },
+            };
+            if let Some(refused) = refused {
+                let taken = in_redis
+                    .iter()
+                    .map(|&(index, _)| gauges[index].scope.clone())
+                    .collect();
+                self.give_back(taken, in_memory, slot_id, policy).await;
+                return refused.map(Response::over);
             }
         }
-        Ok(Ok(counts))
+        for (index, in_flight) in in_redis {
+            self.set_local(
+                Entry::Gauge(gauges[index].scope.clone()),
+                Local::Number(Number::Int(in_flight)),
+                Some(slot_ttl),
+            );
+            statuses[index] = Some(gauge_status(&gauges[index], in_flight, Code::Ok));
+        }
+        Ok(Response::ok(statuses.into_iter().flatten().collect()))
     }
 
-    async fn give_back(&self, gauges: Vec<Scope>, slot_id: &str, policy: Policy) {
-        if gauges.is_empty() {
-            return;
+    async fn give_back(
+        &self,
+        in_redis: Vec<Scope>,
+        in_memory: Vec<Scope>,
+        slot_id: &str,
+        policy: Policy,
+    ) {
+        if !in_redis.is_empty() {
+            self.release_slots(&SlotAcquisition {
+                slot_id: slot_id.to_owned(),
+                gauges: in_redis,
+                force_grouping: policy.force_grouping,
+            })
+            .await;
         }
-        self.release_slots(&SlotAcquisition {
-            slot_id: slot_id.to_owned(),
-            gauges,
-            force_grouping: policy.force_grouping,
-        })
-        .await;
+        if !in_memory.is_empty() {
+            self.release_in_memory(&SlotAcquisition {
+                slot_id: slot_id.to_owned(),
+                gauges: in_memory,
+                force_grouping: policy.force_grouping,
+            })
+            .await;
+        }
     }
 
     fn acquire_in_memory(&self, gauges: &[GaugeSpec], slot_id: &str, now: f64) -> Response {

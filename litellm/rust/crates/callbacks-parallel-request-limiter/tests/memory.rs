@@ -1169,3 +1169,53 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
         Some("100".to_owned())
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_failing_team_slot_group_leaves_the_key_slot_held_in_redis_for_other_pods() {
+    let server = RedisServer::start().await.unwrap();
+    let client = client_of(&server);
+    client
+        .send(commands::eval::<i64>(
+            &Script::new("return redis.call('RPUSH', KEYS[1], 'not a sorted set')"),
+            &["{team:t}:max_parallel_requests"],
+            Vec::<String>::new(),
+        ))
+        .await
+        .unwrap();
+    let pod = || {
+        let remote = Remote {
+            client: client.clone(),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(false, |_| RateLimits::new(Some(remote), None))
+    };
+    let ((first, store, _), (second, _, _)) = (pod(), pod());
+    let key_and_team = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 1}},
+        {"key": "team", "value": "t", "rate_limit": {"max_parallel_requests": 5}},
+    ]));
+    let gauges: Vec<Scope> = key_and_team.iter().map(Descriptor::scope).collect();
+    assert_eq!(store.slot_groups(&gauges, true).len(), 2);
+    let forced = || PreCallFacts {
+        policy: PolicyFacts {
+            force_grouping: true,
+            ..PolicyFacts::default()
+        },
+        ..facts(key_and_team.clone(), None)
+    };
+
+    assert_eq!(
+        first
+            .pre_call(&LimiterState::default(), forced(), None)
+            .await,
+        None
+    );
+    let refused: Abort = second
+        .pre_call(&LimiterState::default(), forced(), None)
+        .await
+        .expect("the key's one slot is held in Redis by the first pod");
+
+    assert_eq!(refused.status, 429);
+    assert!(refused.message.contains("api_key"), "{}", refused.message);
+}
