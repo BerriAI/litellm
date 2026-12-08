@@ -45,13 +45,16 @@ pub(crate) async fn caller<H: AuthHost>(
     let agent = host.managed_agent(&Value::Object(claims.0.clone())).await?;
     if let Some(agent) = agent {
         let kind = CallerKind::ManagedAgent(agent.mode);
-        let scopes = match agent.mode {
-            AgentMode::Autonomous => Vec::new(),
-            AgentMode::Delegated => claims::scopes(claims)?,
+        let (rbac_role, scopes) = match agent.mode {
+            AgentMode::Autonomous => (None, Vec::new()),
+            AgentMode::Delegated => (
+                claims::rbac_role(claims, settings)?,
+                claims::scopes(claims)?,
+            ),
         };
         return Ok(Caller {
             kind,
-            rbac_role: None,
+            rbac_role,
             scopes,
             agent_id: Some(agent.agent_id.clone()),
             agent: Some(agent),
