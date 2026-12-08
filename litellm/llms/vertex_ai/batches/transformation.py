@@ -116,6 +116,10 @@ class NativeVertexBatchRowStats:
     completion_cost: float
 
 
+def usage_reports_negative_tokens(usage: Usage) -> bool:
+    return min(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) < 0
+
+
 def _native_vertex_row_usage(
     response_body: Mapping[str, object],
     calculate_usage: Callable[[GenerateContentResponseBody], Usage],
@@ -171,7 +175,7 @@ def native_vertex_batch_row_stats(
     if response_body is None:
         return None
     usage: Final = _native_vertex_row_usage(response_body, calculate_usage)
-    if usage is None:
+    if usage is None or usage_reports_negative_tokens(usage):
         return None
     total_tokens: Final = usage.total_tokens or (usage.prompt_tokens + usage.completion_tokens)
     model: Final = native_vertex_batch_row_model(row, model_name)
