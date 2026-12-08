@@ -64,6 +64,10 @@ class DeepinfraRerankConfig(BaseRerankConfig):
     Deepinfra Rerank - Follows the same Spec as Cohere Rerank
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._client_side_top_n: int | None = None
+
     def get_complete_url(
         self,
         api_base: str | None,
@@ -153,6 +157,8 @@ class DeepinfraRerankConfig(BaseRerankConfig):
                     optional_rerank_params["instruction"] = v
                 elif k == "webhook" and v is not None:
                     optional_rerank_params["webhook"] = v
+        if top_n is not None:
+            optional_rerank_params["top_n"] = top_n
         return OptionalRerankParams(**optional_rerank_params)
 
     def transform_rerank_request(
@@ -162,10 +168,14 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         headers: Mapping[str, object],
         litellm_params: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
-        # Convert OptionalRerankParams to dict as expected by parent class
         if optional_rerank_params is None:
             return {}
-        return dict(optional_rerank_params)
+        top_n: Final = optional_rerank_params.get("top_n")
+        if top_n is not None:
+            if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
+                raise BaseLLMException(status_code=400, message=f"top_n must be a positive integer, got: {top_n!r}")
+            self._client_side_top_n = top_n
+        return {k: v for k, v in optional_rerank_params.items() if k != "top_n"}
 
     def transform_rerank_response(
         self,
@@ -195,10 +205,11 @@ class DeepinfraRerankConfig(BaseRerankConfig):
             tokens_generated: Final = inference_status.get("tokens_generated", 0)
             tokens_input: Final = inference_status.get("tokens_input", 0)
 
-            # Create RerankResponse
-            results: Final[list[RerankResponseResult]] = []
-            for i, score in enumerate(scores):
-                results.append(RerankResponseResult(index=i, relevance_score=float(score)))
+            results: Final[list[RerankResponseResult]] = sorted(
+                (RerankResponseResult(index=i, relevance_score=float(score)) for i, score in enumerate(scores)),
+                key=lambda result: result["relevance_score"],
+                reverse=True,
+            )[: self._client_side_top_n]
 
             # Create metadata for the response
             tokens: Final = RerankTokens(
@@ -261,7 +272,7 @@ class DeepinfraRerankConfig(BaseRerankConfig):
         return input_cost_per_token * total_tokens, 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
-        return ["query", "documents"]
+        return ["query", "documents", "top_n"]
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers

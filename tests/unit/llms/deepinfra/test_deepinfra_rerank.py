@@ -340,3 +340,81 @@ def test_deepinfra_rerank_minimal_response(mock_post):
     # Should have default values for missing fields
     assert response.meta["tokens"]["input_tokens"] == 0  # Default when missing
     assert response._hidden_params["status"] == "unknown"  # Default when missing
+
+
+def _deepinfra_scores_response(scores: list[float]) -> MagicMock:
+    body = {"scores": scores, "input_tokens": 20}
+    mock_response = MagicMock()
+    mock_response.json = lambda: body
+    mock_response.status_code = 200
+    mock_response.headers = {"content-type": "application/json"}
+    mock_response.text = json.dumps(body)
+    return mock_response
+
+
+@pytest.mark.parametrize(
+    ("top_n", "expected"),
+    [
+        pytest.param(None, [(1, 0.95), (3, 0.8), (2, 0.4), (0, 0.01)], id="no_top_n_returns_all_sorted"),
+        pytest.param(2, [(1, 0.95), (3, 0.8)], id="top_n_keeps_most_relevant"),
+        pytest.param(1, [(1, 0.95)], id="top_n_one"),
+        pytest.param(10, [(1, 0.95), (3, 0.8), (2, 0.4), (0, 0.01)], id="top_n_above_document_count"),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post")
+@patch("litellm.llms.custom_httpx.http_handler.HTTPHandler.post")
+def test_deepinfra_rerank_sorts_by_relevance_and_applies_top_n(
+    mock_sync_post, mock_async_post, sync_mode, top_n, expected
+):
+    mock_post = mock_sync_post if sync_mode else mock_async_post
+    mock_post.return_value = _deepinfra_scores_response([0.01, 0.95, 0.40, 0.80])
+    call = litellm.rerank if sync_mode else litellm.arerank
+    pending = call(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="capital of France",
+        documents=["doc0", "doc1", "doc2", "doc3"],
+        top_n=top_n,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+    )
+    response = pending if sync_mode else asyncio.run(pending)
+
+    assert [(r["index"], r["relevance_score"]) for r in response.results] == expected
+    assert json.loads(mock_post.call_args.kwargs["data"]) == {
+        "queries": ["capital of France"] * 4,
+        "documents": ["doc0", "doc1", "doc2", "doc3"],
+    }
+
+
+@patch("litellm.llms.custom_httpx.http_handler.HTTPHandler.post")
+def test_deepinfra_rerank_keeps_input_order_for_tied_scores(mock_post):
+    mock_post.return_value = _deepinfra_scores_response([0.5, 0.9, 0.5, 0.5])
+
+    response = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2", "doc3"],
+        top_n=3,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+    )
+
+    assert [r["index"] for r in response.results] == [1, 0, 2]
+
+
+@pytest.mark.parametrize("top_n", [0, -1])
+@patch("litellm.llms.custom_httpx.http_handler.HTTPHandler.post")
+def test_deepinfra_rerank_rejects_non_positive_top_n_before_calling_provider(mock_post, top_n):
+    with pytest.raises(litellm.BadRequestError, match="top_n must be a positive integer") as exc_info:
+        litellm.rerank(
+            model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+            query="q",
+            documents=["doc0", "doc1"],
+            top_n=top_n,
+            api_key="test_key",
+            api_base="https://api.deepinfra.com",
+        )
+
+    assert exc_info.value.status_code == 400
+    mock_post.assert_not_called()
