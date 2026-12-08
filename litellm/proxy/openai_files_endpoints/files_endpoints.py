@@ -44,7 +44,7 @@ import litellm
 from litellm import CreateFileRequest, get_secret_str
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
-from litellm.integrations.custom_guardrail import guardrail_entry_names, merged_guardrail_entries
+from litellm.integrations.custom_guardrail import guardrail_entry_names
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, should_replace_model_in_jsonl
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
@@ -59,6 +59,11 @@ from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_ST
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
 from litellm.proxy._types import *
+from litellm.proxy.auth.auth_checks import (
+    get_team_object,
+    requests_guardrail_modification,
+    require_guardrail_modification_permission,
+)
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
@@ -379,6 +384,9 @@ async def _scan_batch_upload(
 
 
 MAX_FILE_UPLOAD_TARGET_MODELS: Final = 32
+MAX_FILE_UPLOAD_GUARDRAILS: Final = 32
+MAX_FILE_UPLOAD_GUARDRAIL_NAME_CHARS: Final = 128
+MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS: Final = 2048
 _OBJECT_SEQUENCE_ADAPTER: Final = TypeAdapter(Sequence[object])
 _STR_MAPPING_ADAPTER: Final = TypeAdapter(Mapping[str, str])
 
@@ -413,15 +421,89 @@ def _resolve_upload_selector_model_name(
     return registry.resolve(selector, kind="group")
 
 
+async def _upload_team_object(user_api_key_dict: UserAPIKeyAuth) -> LiteLLM_TeamTable | None:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    team_id: Final = user_api_key_dict.team_id
+    team_meta: Final = as_str_mapping(user_api_key_dict.team_metadata)
+    team_from_key: Final = (
+        LiteLLM_TeamTable(
+            team_id=team_id or "",
+            metadata=dict(team_meta) if team_meta is not None else None,
+        )
+        if team_id is not None or team_meta is not None
+        else None
+    )
+    if team_id is None or team_id == UI_TEAM_ID:
+        return team_from_key if team_meta is not None else None
+    if prisma_client is None:
+        return team_from_key
+    try:
+        return await get_team_object(
+            team_id=team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return team_from_key
+        raise
+
+
+async def _enforce_multipart_guardrail_permissions(
+    raw_metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    if not raw_metadata:
+        return
+    if (
+        "policies" in raw_metadata
+        or "guardrail_config" in raw_metadata
+        or requests_guardrail_modification({"litellm_metadata": raw_metadata})
+    ):
+        require_guardrail_modification_permission(await _upload_team_object(user_api_key_dict))
+
+
+def _raise_multipart_guardrail_bounds_error() -> NoReturn:
+    raise ProxyException(
+        message=(
+            f"Multipart litellm_metadata[guardrails] supports at most {MAX_FILE_UPLOAD_GUARDRAILS} "
+            f"guardrail names ({MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS} characters total)."
+        ),
+        type="invalid_request_error",
+        param="litellm_metadata",
+        code=400,
+    )
+
+
+def _validate_multipart_guardrail_bounds(names: tuple[str, ...]) -> Sequence[str] | None:
+    if not names:
+        return None
+    total_chars: Final = sum(len(name) for name in names)
+    if (
+        len(names) > MAX_FILE_UPLOAD_GUARDRAILS
+        or total_chars > MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS
+        or any(len(name) > MAX_FILE_UPLOAD_GUARDRAIL_NAME_CHARS for name in names)
+    ):
+        _raise_multipart_guardrail_bounds_error()
+    return list(names)
+
+
 def _sanitize_multipart_guardrails(raw_guardrails: object) -> Sequence[str] | None:
     if isinstance(raw_guardrails, str):
+        if len(raw_guardrails) > MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS:
+            _raise_multipart_guardrail_bounds_error()
         names: Final = tuple(part.strip() for part in raw_guardrails.split(","))
         cleaned: Final = tuple(dict.fromkeys(name for name in names if name))
-        return list(cleaned) if cleaned else None
+        return _validate_multipart_guardrail_bounds(cleaned)
     mapping_guardrails: Final = as_str_mapping(raw_guardrails)
     if mapping_guardrails is not None:
         if not mapping_guardrails:
             return None
+        if len(mapping_guardrails) > MAX_FILE_UPLOAD_GUARDRAILS:
+            _raise_multipart_guardrail_bounds_error()
         try:
             indexed: Final = _STR_MAPPING_ADAPTER.validate_python(mapping_guardrails, strict=True)
         except ValidationError as exc:
@@ -431,7 +513,7 @@ def _sanitize_multipart_guardrails(raw_guardrails: object) -> Sequence[str] | No
                 param="litellm_metadata",
                 code=400,
             ) from exc
-        if not all(key.isdigit() for key in indexed):
+        if not all(key.isdigit() and len(key) <= 6 for key in indexed):
             raise ProxyException(
                 message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
                 type="invalid_request_error",
@@ -440,7 +522,7 @@ def _sanitize_multipart_guardrails(raw_guardrails: object) -> Sequence[str] | No
             )
         ordered: Final = tuple(indexed[key].strip() for key in sorted(indexed, key=int))
         deduped: Final = tuple(dict.fromkeys(name for name in ordered if name))
-        return list(deduped) if deduped else None
+        return _validate_multipart_guardrail_bounds(deduped)
     raise ProxyException(
         message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
         type="invalid_request_error",
@@ -452,7 +534,16 @@ def _sanitize_multipart_guardrails(raw_guardrails: object) -> Sequence[str] | No
 def _sanitize_multipart_litellm_metadata(
     raw_metadata: Mapping[str, object] | None,
 ) -> Mapping[str, object] | None:
-    if not raw_metadata or "guardrails" not in raw_metadata:
+    if not raw_metadata:
+        return raw_metadata
+    if "guardrail_config" in raw_metadata:
+        raise ProxyException(
+            message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+            type="invalid_request_error",
+            param="litellm_metadata",
+            code=400,
+        )
+    if "guardrails" not in raw_metadata:
         return raw_metadata
     without_guardrails: Final = {key: value for key, value in raw_metadata.items() if key != "guardrails"}
     guardrail_names: Final = _sanitize_multipart_guardrails(raw_metadata.get("guardrails"))
@@ -491,6 +582,37 @@ def _validated_guardrail_entries(raw_entries: object) -> tuple[object, ...]:
     return tuple(item for item in normalized if item is not None)
 
 
+def _settings_names_for_entry(entry: object) -> frozenset[str]:
+    mapping_entry: Final = as_str_mapping(entry)
+    if mapping_entry is None:
+        return frozenset()
+    return frozenset(guardrail_entry_names(dict(mapping_entry)))
+
+
+def _merge_validated_guardrail_lists(
+    primary_entries: tuple[object, ...],
+    secondary_entries: tuple[object, ...],
+) -> Sequence[object]:
+    all_entries: Final = (*primary_entries, *secondary_entries)
+    if not all_entries:
+        return ()
+    settings_per_entry: Final = tuple(_settings_names_for_entry(entry) for entry in all_entries)
+    named_with_settings: Final = frozenset[str]().union(*settings_per_entry)
+    seen_plain: Final = set[str]()
+    seen_settings: Final = set[str]()
+    merged: Final = list[object]()
+    for entry, entry_settings in zip(all_entries, settings_per_entry):
+        if isinstance(entry, str):
+            if entry in named_with_settings or entry in seen_plain:
+                continue
+            seen_plain.add(entry)
+            merged.append(entry)
+        elif entry_settings and not (entry_settings <= seen_settings):
+            seen_settings.update(entry_settings)
+            merged.append(entry)
+    return tuple(merged)
+
+
 def _merge_upload_request_metadata(
     litellm_meta: Mapping[str, object] | None,
     hook_meta: Mapping[str, object] | None,
@@ -500,12 +622,12 @@ def _merge_upload_request_metadata(
     primary: Final = litellm_meta or EMPTY_MAPPING
     secondary: Final = hook_meta or EMPTY_MAPPING
     merged: Final = {**secondary, **primary}
-    combined_guardrails: Final = merged_guardrail_entries(
+    combined_guardrails: Final = _merge_validated_guardrail_lists(
         _validated_guardrail_entries(primary.get("guardrails")),
         _validated_guardrail_entries(secondary.get("guardrails")),
     )
     if combined_guardrails:
-        return {**merged, "guardrails": combined_guardrails}
+        return {**merged, "guardrails": list(combined_guardrails)}
     if "guardrails" in merged:
         return {key: value for key, value in merged.items() if key != "guardrails"}
     return merged
@@ -1041,8 +1163,10 @@ async def create_file(
         expires_after: FileExpiresAfter | None = None
         form_data_raw: Final = await request.form()
         form_data_dict: Final[Mapping[str, object]] = dict(form_data_raw)
+        raw_litellm_metadata: Final = extract_nested_form_metadata(form_data=form_data_dict, prefix="litellm_metadata[")
+        await _enforce_multipart_guardrail_permissions(raw_litellm_metadata, user_api_key_dict)
         extracted_litellm_metadata: Final[Mapping[str, object] | None] = _sanitize_multipart_litellm_metadata(
-            extract_nested_form_metadata(form_data=form_data_dict, prefix="litellm_metadata[")
+            raw_litellm_metadata
         )
         expires_after_anchor: Final = form_data_raw.get("expires_after[anchor]")
         expires_after_seconds_str: Final = form_data_raw.get("expires_after[seconds]")

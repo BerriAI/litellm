@@ -6759,6 +6759,34 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
         assert rejected_settings.status_code == 400, rejected_settings.text
         assert rejected_settings.json()["error"]["param"] == "litellm_metadata"
 
+        too_many_guardrails: Final = ",".join(f"g-{idx}" for idx in range(fe.MAX_FILE_UPLOAD_GUARDRAILS + 1))
+        rejected_count: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
+            data={
+                "purpose": "batch",
+                "model": "gpt-3.5-turbo-id",
+                "litellm_metadata[guardrails]": too_many_guardrails,
+            },
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert rejected_count.status_code == 400, rejected_count.text
+        assert rejected_count.json()["error"]["param"] == "litellm_metadata"
+
+        oversized_guardrails: Final = "g" * (fe.MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS + 1)
+        rejected_size: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
+            data={
+                "purpose": "batch",
+                "model": "gpt-3.5-turbo-id",
+                "litellm_metadata[guardrails]": oversized_guardrails,
+            },
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert rejected_size.status_code == 400, rejected_size.text
+        assert rejected_size.json()["error"]["param"] == "litellm_metadata"
+
         response: Final = client.post(
             "/v1/files",
             files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
@@ -6783,14 +6811,38 @@ def test_batch_upload_hook_selected_guardrail_not_suppressed_by_empty_client_lit
             },
             headers={"Authorization": "Bearer <PROXY_KEY>"},
         )
+        assert combined_response.status_code == 200, combined_response.text
+        assert b"leak" not in uploaded["body"]
+        assert b"secret" not in uploaded["body"]
+        assert b"***" in uploaded["body"]
+        assert b"###" in uploaded["body"]
+
+        monkeypatch.setitem(
+            app.dependency_overrides,
+            ps.user_api_key_auth,
+            lambda: UserAPIKeyAuth(
+                api_key="<PROXY_KEY>",
+                user_role=LitellmUserRoles.CUSTOMER,
+                user_id="team-member",
+                team_id="restricted-team",
+                team_metadata={"guardrails": {"modify_guardrails": False}},
+            ),
+        )
+        forbidden_team_response: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", batch_line, "application/jsonl")},
+            data={
+                "purpose": "batch",
+                "model": "gpt-3.5-turbo-id",
+                "litellm_metadata[guardrails][0]": "client-named-redactor",
+            },
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
-    assert combined_response.status_code == 200, combined_response.text
-    assert b"leak" not in uploaded["body"]
-    assert b"secret" not in uploaded["body"]
-    assert b"***" in uploaded["body"]
-    assert b"###" in uploaded["body"]
+    assert forbidden_team_response.status_code == 403, forbidden_team_response.text
+    assert "permission to modify guardrails" in forbidden_team_response.text
 
 
 @pytest.mark.parametrize(
