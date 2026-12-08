@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     llama_2_chat_pt,
     make_valid_bedrock_tool_name,
     map_system_message_pt,
+    missing_tool_result_message,
     ollama_pt,
     parse_mime_type,
     prompt_factory,
@@ -6450,6 +6451,41 @@ def test_sanitize_messages_cost_grows_linearly_with_the_number_of_answered_tool_
     growth: Final = _sanitize_seconds(4000) / _sanitize_seconds(1000)
 
     assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the tool answers"
+
+
+def _repair_seconds(unanswered: int) -> float:
+    tool_calls: Final = [
+        {"id": f"call_{index}", "type": "function", "function": {"name": f"tool_{index}", "arguments": "{}"}}
+        for index in range(unanswered)
+    ]
+    messages: Final = (
+        {"role": "user", "content": "Weather everywhere?"},
+        {"role": "assistant", "content": None, "tool_calls": tool_calls},
+        {"role": "user", "content": "And now?"},
+    )
+    expected_results: Final = [
+        missing_tool_result_message(f"call_{index}", f"tool_{index}") for index in range(unanswered)
+    ]
+
+    def once() -> float:
+        started: Final = time.perf_counter()
+        sanitized: Final = sanitize_messages_for_tool_calling(list(messages))
+        elapsed: Final = time.perf_counter() - started
+        assert (*sanitized[:2], sanitized[-1]) == messages
+        assert sorted(sanitized[2:-1], key=str) == sorted(expected_results, key=str)
+        return elapsed
+
+    return min(once() for _ in range(3))
+
+
+def test_sanitize_messages_cost_grows_linearly_with_the_number_of_unanswered_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    growth: Final = _repair_seconds(4000) / _repair_seconds(500)
+
+    assert growth < 24.0, f"cost grew {growth:.1f}x for 8x the unanswered tool calls"
 
 
 def test_anthropic_messages_pt_file_block_preserves_cache_control():
