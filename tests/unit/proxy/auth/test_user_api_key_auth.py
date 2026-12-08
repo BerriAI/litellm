@@ -3500,6 +3500,47 @@ async def test_refused_request_is_attributed_to_the_key_only_when_its_scope_refu
 
 
 @pytest.mark.asyncio
+async def test_personal_identity_from_custom_auth_is_held_to_its_scope_as_an_internal_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    identity: Final = UserAPIKeyAuth(
+        api_key="sk-custom-personal",
+        user_id="custom-owner",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        allowed_scope="personal",
+    )
+    monkeypatch.setattr(server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(server, "prisma_client", None)
+    monkeypatch.setattr(server, "llm_router", None)
+    monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=identity))
+
+    async def authenticate(path: str) -> UserAPIKeyAuth:
+        return await user_api_key_auth_builder(
+            request=StarletteRequest({"type": "http", "method": "GET", "path": path, "headers": []}),
+            api_key="Bearer sk-custom-personal",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+
+    served: Final = await authenticate("/key/info")
+    with pytest.raises(ProxyException) as refused:
+        await authenticate("/key/list")
+
+    assert (served.user_role, served.user_id, served.allowed_scope) == (
+        LitellmUserRoles.INTERNAL_USER,
+        "custom-owner",
+        "personal",
+    )
+    assert (refused.value.code, refused.value.param) == ("403", "allowed_scope")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", [False, True])
 @pytest.mark.parametrize("cached_team", [False, True])
 @pytest.mark.parametrize("last_refreshed_at", [None, 1])

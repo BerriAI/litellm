@@ -7388,6 +7388,29 @@ class TestMCPDcrBridgeDelegateAdmission:
 
         assert exc_info.value.status_code == 403
 
+    async def test_envelope_for_personal_scoped_key_is_rejected_403(self):
+        """A personal key cannot call MCP routes, so an envelope minted under it is refused like the key itself."""
+        envelope = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        with (
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            self._patch_key_reload(return_value=self._reloaded_key(allowed_scope="personal")),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            with pytest.raises(HTTPException) as exc_info:
+                await MCPRequestHandler.process_mcp_request(scope)
+
+        assert (exc_info.value.status_code, exc_info.value.detail) == (
+            403,
+            "a personal key cannot call POST /mcp/bridge_delegate_server",
+        )
+
     async def test_envelope_rejected_by_proxy_wide_pre_db_gates_403(self):
         """The envelope arm runs the same proxy-wide pre-DB gates user_api_key_auth applies before any
         key lookup (request size, body safety, IP allowlist, general_settings route allowlist). Here

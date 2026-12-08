@@ -71,18 +71,22 @@ def owner_with_scope_permissions(key: UserAPIKeyAuth, owner: LiteLLM_UserTable |
     return owner.model_copy(update={"user_role": LitellmUserRoles.INTERNAL_USER.value})
 
 
+def key_scope_denial(
+    key: UserAPIKeyAuth, route: str, method: str | None, query_string: bytes, is_impersonating: bool
+) -> str | None:
+    if key.token is None or key.is_session_token or key.allowed_scope is None:
+        return None
+    if is_impersonating:
+        return "a personal key cannot impersonate a user"
+    if key.allowed_scope != PERSONAL_KEY_SCOPE:
+        return f"key scope {key.allowed_scope!r} is not served by this proxy"
+    return personal_scope_denial(route, method, QueryParams(query_string), key)
+
+
 def enforce_key_scope(
     key: UserAPIKeyAuth, route: str, method: str | None, query_string: bytes, is_impersonating: bool
 ) -> UserAPIKeyAuth:
-    if key.token is None or key.is_session_token or key.allowed_scope is None:
-        return key
-    denial: Final = (
-        "a personal key cannot impersonate a user"
-        if is_impersonating
-        else f"key scope {key.allowed_scope!r} is not served by this proxy"
-        if key.allowed_scope != PERSONAL_KEY_SCOPE
-        else personal_scope_denial(route, method, QueryParams(query_string), key)
-    )
+    denial: Final = key_scope_denial(key, route, method, query_string, is_impersonating)
     if denial is not None:
         raise ProxyException(
             message=denial,

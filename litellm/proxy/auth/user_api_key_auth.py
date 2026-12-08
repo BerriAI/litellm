@@ -2355,7 +2355,19 @@ async def user_api_key_auth_builder(
                 else None
             )
         if isinstance(custom, UserAPIKeyAuth):
-            return await _custom_auth_identity(custom, request, request_data, route, parent_otel_span)
+            return await _custom_auth_identity(
+                enforce_key_scope(
+                    with_scope_permissions(custom),
+                    route,
+                    RouteChecks.get_request_method(request=request),
+                    request.scope.get("query_string", b""),
+                    False,
+                ),
+                request,
+                request_data,
+                route,
+                parent_otel_span,
+            )
         handed_key: Final = isinstance(custom, str)
         if isinstance(custom, str):
             api_key = custom  # rebind-ok: custom auth handed back the key to authenticate with

@@ -165,6 +165,18 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
+        if valid_token.allowed_scope is not None:
+            from litellm.proxy.auth.key_scope import key_scope_denial  # noqa: PLC0415  # key_scope imports this module
+
+            scope_denial: Final = key_scope_denial(
+                valid_token,
+                route,
+                RouteChecks.get_request_method(request=request),
+                request.scope.get("query_string", b"") if request is not None else b"",
+                False,
+            )
+            if scope_denial is not None:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=scope_denial)
         if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
             return True
         return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)

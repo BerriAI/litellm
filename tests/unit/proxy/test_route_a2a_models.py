@@ -1428,11 +1428,7 @@ async def test_personal_scoped_admin_key_needs_agent_access_like_an_internal_use
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-    from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
-        AgentRequestHandler,
-        RestrictedAgentAccess,
-    )
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 
     registry = Mock()
     registry.get_agent_by_id = Mock(return_value=None)
@@ -1446,11 +1442,6 @@ async def test_personal_scoped_admin_key_needs_agent_access_like_an_internal_use
     )
     completion = AsyncMock(return_value={"id": "agent-answer"})
     monkeypatch.setattr(proxy_server, "prisma_client", None)
-    monkeypatch.setattr(
-        AgentRequestHandler,
-        "get_allowed_agents_for_key",
-        AsyncMock(return_value=RestrictedAgentAccess(frozenset({"another-agent-id"}))),
-    )
     monkeypatch.setattr("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry", registry)
     monkeypatch.setattr(litellm, "acompletion", completion)
 
@@ -1459,7 +1450,15 @@ async def test_personal_scoped_admin_key_needs_agent_access_like_an_internal_use
             await route_a2a_agent_request(
                 {"model": "a2a/reports-agent", "messages": [{"role": "user", "content": "Hello"}]},
                 "acompletion",
-                UserAPIKeyAuth(api_key="key", user_id="owner", user_role=role, allowed_scope=allowed_scope),
+                UserAPIKeyAuth(
+                    api_key="key",
+                    user_id="owner",
+                    user_role=role,
+                    allowed_scope=allowed_scope,
+                    object_permission=LiteLLM_ObjectPermissionTable(
+                        object_permission_id="other-agent-only", agents=["another-agent-id"]
+                    ),
+                ),
             )
         except HTTPException as refusal:
             return refusal.status_code
