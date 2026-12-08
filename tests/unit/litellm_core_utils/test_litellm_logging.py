@@ -149,6 +149,53 @@ def test_free_usage_uses_deployment_metadata_prices(metadata_key: str) -> None:
     assert obj.is_usage_explicitly_free(response) is True
 
 
+@pytest.mark.parametrize(("base_rate", "transport_rate"), [(0.0, 0.01), (0.01, 0.0)])
+def test_free_usage_uses_explicit_base_models_own_catalog_rates(
+    monkeypatch: pytest.MonkeyPatch, base_rate: float, transport_rate: float
+) -> None:
+    base_model: Final = "zai/test-cross-provider-base"
+    served_model: Final = "test-cross-provider-transport"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        base_model,
+        {
+            "litellm_provider": "zai",
+            "mode": "chat",
+            "input_cost_per_token": base_rate,
+            "output_cost_per_token": base_rate,
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        served_model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": transport_rate,
+            "output_cost_per_token": transport_rate,
+        },
+    )
+    obj: Final = Logging(
+        model=served_model,
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="cross-provider-free",
+        function_id="test",
+    )
+    obj.update_environment_variables(
+        model=served_model,
+        user="",
+        optional_params={},
+        litellm_params={"base_model": base_model},
+        custom_llm_provider="openai",
+    )
+    response: Final = ModelResponse(model=served_model, usage=Usage(prompt_tokens=10, completion_tokens=5))
+
+    assert obj.is_usage_explicitly_free(response) is (base_rate == 0.0)
+
+
 @pytest.mark.parametrize("pricing_source", ("model_info", "token_rates"))
 @pytest.mark.parametrize("rate", (0.0, 0.001))
 @pytest.mark.parametrize("calculation_failed", (False, True))

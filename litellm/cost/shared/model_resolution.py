@@ -607,10 +607,19 @@ def pricing_entry_for_cost_calc(
         )
         selected_entry: Final[Mapping[str, object]] = bedrock_model_info
         return key, MappingProxyType({name: value for name, value in selected_entry.items() if name in declared_keys})
-    candidates: Final = (selected_model, _get_response_model(completion_response), model)
+    selected_provider: Final = (
+        base_model_pricing_provider(selected_model, custom_llm_provider) or custom_llm_provider
+        if selected_model is not None and base_model_for_pricing(base_model) is not None and custom_pricing is not True
+        else custom_llm_provider
+    )
+    candidates: Final = (
+        (selected_model, selected_provider),
+        (_get_response_model(completion_response), custom_llm_provider),
+        (model, custom_llm_provider),
+    )
     api_base: Final = request_api_base(litellm_logging_obj, response_api_base(completion_response))
     api_key: Final = request_api_key(litellm_logging_obj)
-    lookups: Final = (cost_map_model_info(name, custom_llm_provider, api_base, api_key) for name in candidates if name)
+    lookups: Final = (cost_map_model_info(name, provider, api_base, api_key) for name, provider in candidates if name)
     resolved: Final = next(
         (info for info in lookups if info),
         None,
