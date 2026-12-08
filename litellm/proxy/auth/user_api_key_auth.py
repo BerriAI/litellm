@@ -2268,6 +2268,16 @@ async def _custom_auth(
     return _custom_auth_token_for_this_request(await user_custom_auth(request=request, api_key=api_key))
 
 
+def _should_enforce_custom_auth_key_models() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    settings: Final = general_settings_view()
+    return bool(
+        settings.get("custom_auth_run_common_checks", False)
+        and settings.get("custom_auth_enforce_key_models", True) is not False
+    )
+
+
 async def _custom_auth_identity(
     token: UserAPIKeyAuth,
     request: Request,
@@ -2275,6 +2285,9 @@ async def _custom_auth_identity(
     route: str,
     parent_otel_span: Span | None,
 ) -> UserAPIKeyAuth:
+    if not getattr(litellm, "enable_post_custom_auth_checks", False) and _should_enforce_custom_auth_key_models():
+        await normalize_model_for_auth(request_data, token, request, route)
+        request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
     validated: Final = (
         await _run_post_custom_auth_checks(
             valid_token=token,
@@ -4258,7 +4271,8 @@ async def _run_post_custom_auth_checks(
 
     if general_settings.get("custom_auth_run_common_checks", False):
         await normalize_model_for_auth(request_data, valid_token, request, route)
-        request.state.requires_key_model_check = True  # rebind-ok: defer until central grants
+        enforce: Final = _should_enforce_custom_auth_key_models()
+        request.state.requires_key_model_check = enforce  # rebind-ok: defer until central grants
     else:
         await _resolve_latest_alias_model(request_data, valid_token, request, route)
 
