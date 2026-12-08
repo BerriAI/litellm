@@ -496,11 +496,6 @@ class TestBedrockMantleSamplingParams:
             ("openai.gpt-5.6-luna", "low", False),
             ("us-gov-west-1/openai.gpt-5.4", None, True),
             ("us-gov-west-1/openai.gpt-5.6-luna", None, False),
-            ("openai.gpt-daybreak-blue-5.6-sol", "medium", False),
-            ("openai.gpt-daybreak-blue-6-sol", None, False),
-            ("us-east-1/openai.gpt-daybreak-blue-6-luna", None, False),
-            ("openai.gpt-7", None, False),
-            ("us-east-1/openai.gpt-7-mini", "medium", False),
         ],
     )
     def test_top_p_and_temperature_follow_the_resolved_effort(self, local_cost_map, model, effort, survives):

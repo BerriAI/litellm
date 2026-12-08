@@ -28,17 +28,17 @@ from litellm.llms.bedrock_mantle.common_utils import (
     BedrockMantleAuthMixin,
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
-    mantle_takes_gpt_reasoning_request_shape,
     mantle_url_region,
     resolve_mantle_region,
     with_values_gemma_4_accepts,
 )
 from litellm.llms.mistral.common_utils import with_mistral_tool_call_ids
-from litellm.llms.openai.chat.gpt_reasoning_transformation import get_effort_level
+from litellm.llms.openai.chat.gpt_reasoning_transformation import get_effort_level, is_gpt_reasoning_series_name
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse
+from litellm.utils import declared_requires_max_completion_tokens
 
 from ...base_llm.chat.transformation import BaseLLMException
 from ...bedrock.common_utils import BedrockError
@@ -229,7 +229,7 @@ class BedrockMantleChatConfig(BedrockMantleAuthMixin, OpenAILikeChatConfig):
         extra_params: Final = tuple(
             param
             for param, supported in (
-                ("verbosity", mantle_takes_gpt_reasoning_request_shape(model)),
+                ("verbosity", is_gpt_reasoning_series_name(model)),
                 ("reasoning_effort", self._supports_reasoning(model)),
             )
             if supported and param not in base_params
@@ -244,7 +244,8 @@ class BedrockMantleChatConfig(BedrockMantleAuthMixin, OpenAILikeChatConfig):
         drop_params: bool,
         replace_max_completion_tokens_with_max_tokens: bool = True,
     ) -> dict[str, object]:  # mutable-ok: OpenAILikeChatConfig.map_openai_params signature
-        gpt_reasoning_model: Final = mantle_takes_gpt_reasoning_request_shape(model)
+        declared_rename: Final = declared_requires_max_completion_tokens(model, self.custom_llm_provider)
+        gpt_reasoning_model: Final = is_gpt_reasoning_series_name(model) if declared_rename is None else declared_rename
         mapped_params: Final[dict[str, object]] = super().map_openai_params(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # OpenAILikeChatConfig types its params and result as bare dicts  # mutable-ok: parent returns a dict
             non_default_params,
             optional_params,

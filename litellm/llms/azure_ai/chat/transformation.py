@@ -3,7 +3,7 @@ import enum
 import re
 from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Final, cast
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import quote
 
 import httpx
@@ -63,6 +63,7 @@ from litellm.types.utils import ModelResponse, ModelResponseStream, ProviderFiel
 from litellm.utils import (
     add_path_to_api_base,
     catalog_with_runtime_registrations,
+    declared_requires_max_completion_tokens,
     has_catalog_entry,
     supports_tool_choice,
 )
@@ -194,8 +195,6 @@ class AzureAIChatCompletionResponseIterator(OpenAIChatCompletionResponseIterator
 
 
 class AzureAIGPT5Config(OpenAIGPT5Config):
-    MODEL_MAP_PROVIDER: ClassVar[str] = "azure_ai"
-
     @classmethod
     def _model_map_lookup_name(cls, model: str) -> str:
         """Normalise a Foundry routing name to its cost-map key, when the map has one.
@@ -365,6 +364,14 @@ class AzureAIStudioConfig(OpenAIConfig):
         return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
     @staticmethod
+    def _renames_max_tokens(model: str, base_model: str | None) -> bool:
+        shape_model: Final = (
+            model if base_model is None or has_catalog_entry(model, "azure_ai") else base_model.rsplit("/", 1)[-1]
+        )
+        declared: Final = declared_requires_max_completion_tokens(shape_model, "azure_ai")
+        return "gpt-5-chat" in model.rsplit("/", 1)[-1] if declared is None else declared
+
+    @staticmethod
     def raise_if_base_model_bridge_would_drop_a_param(
         optional_params: Mapping[str, object], *, model: str, base_model: str | None, drop_params: bool
     ) -> None:
@@ -450,7 +457,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             ),
             **foundry_effort,
         }
-        if "gpt-5-chat" not in model.rsplit("/", 1)[-1] or "max_tokens" not in mapped_params:
+        if "max_tokens" not in mapped_params or not self._renames_max_tokens(model, base_model):
             return mapped_params
         return {
             **{param: value for param, value in mapped_params.items() if param != "max_tokens"},

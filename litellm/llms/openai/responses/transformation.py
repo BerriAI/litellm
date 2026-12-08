@@ -46,7 +46,7 @@ from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
-    is_gpt_reasoning_series_model,
+    is_gpt_reasoning_series_name,
     is_openai_chat_latest_model,
     refused_reasoning_effort_warning,
     unsupported_reasoning_effort_message,
@@ -434,7 +434,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         parts: Final = model.split("/")
         if len(parts) > 1 and parts[0] not in ("openai",):
             return False
-        return is_gpt_reasoning_series_model(model)
+        return is_gpt_reasoning_series_name(model)
+
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return None
 
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
@@ -609,9 +612,10 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 )
 
         lookup_name: Final = self._model_map_lookup_name(model)
-        if self._is_gpt_5_model(model=model) or (
+        gpt_reasoning_family: Final = self._is_gpt_5_model(model=lookup_name) or (
             self.custom_llm_provider == LlmProviders.OPENAI and is_openai_chat_latest_model(lookup_name)
-        ):
+        )
+        if gpt_reasoning_family:
             reasoning: Final = params.get("reasoning") or {}
             requested_effort: Final = reasoning.get("effort") if isinstance(reasoning, dict) else None
             if (
@@ -640,6 +644,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                     params["reasoning"] = remaining
                 else:
                     params.pop("reasoning", None)
+
+        declared_sampling_params: Final = self._declared_sampling_params(model)
+        if gpt_reasoning_family if declared_sampling_params is None else not declared_sampling_params:
             forwarded_reasoning: Final = params.get("reasoning")
             effort: Final = forwarded_reasoning.get("effort") if isinstance(forwarded_reasoning, dict) else None
             supports_none: Final = self._supports_reasoning_effort_none(model=lookup_name)

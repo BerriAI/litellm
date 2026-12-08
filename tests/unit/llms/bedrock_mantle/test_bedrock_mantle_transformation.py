@@ -296,12 +296,11 @@ class TestBedrockMantleConfig:
         assert "max_tokens" in params
         assert "verbosity" not in params
 
-    @pytest.mark.parametrize("model", ["openai.gpt-5.6-sol", "openai.gpt-7", "openai.gpt-daybreak-blue-6-sol"])
-    def test_verbosity_passes_through_for_gpt_5_models(self, model: str):
+    def test_verbosity_passes_through_for_gpt_5_models(self):
         cfg = BedrockMantleChatConfig()
-        assert "verbosity" in cfg.get_supported_openai_params(model)
+        assert "verbosity" in cfg.get_supported_openai_params("openai.gpt-5.6-sol")
         optional_params = litellm.get_optional_params(
-            model=model,
+            model="openai.gpt-5.6-sol",
             custom_llm_provider="bedrock_mantle",
             verbosity="low",
             drop_params=False,
@@ -309,16 +308,7 @@ class TestBedrockMantleConfig:
         assert optional_params["verbosity"] == "low"
 
     @pytest.mark.parametrize(
-        "model",
-        [
-            "openai.gpt-5.6-terra",
-            "us-gov-west-1/openai.gpt-5.6-terra",
-            "openai.gpt-6-sol",
-            "openai.gpt-7",
-            "us-east-1/openai.gpt-7-mini",
-            "openai.gpt-daybreak-blue-6-sol",
-            "us-east-1/openai.gpt-daybreak-blue-6-luna",
-        ],
+        "model", ["openai.gpt-5.6-terra", "us-gov-west-1/openai.gpt-5.6-terra", "openai.gpt-6-sol"]
     )
     @pytest.mark.parametrize("limit_param", ["max_tokens", "max_completion_tokens"])
     def test_gpt_reasoning_series_output_limit_is_sent_as_max_completion_tokens(
@@ -1809,3 +1799,11 @@ def test_a_mantle_credential_source_outage_stays_a_retryable_500(monkeypatch: py
         exception_type(model="openai.gpt-6-sol", original_exception=signing.value, custom_llm_provider="bedrock_mantle")
 
     assert mapped.value.status_code == 500
+
+
+def test_a_listed_gpt_name_spelled_in_capitals_sends_max_tokens_as_max_completion_tokens() -> None:
+    optional_params: Final = litellm.get_optional_params(
+        model="OPENAI.GPT-5.5", custom_llm_provider="bedrock_mantle", max_tokens=1000
+    )
+    assert optional_params["max_completion_tokens"] == 1000
+    assert "max_tokens" not in optional_params

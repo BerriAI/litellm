@@ -66,6 +66,7 @@ from litellm.utils import (
     CustomStreamWrapper,
     ProviderConfigManager,
     convert_to_model_response_object,
+    declared_requires_max_completion_tokens,
     get_base_model_from_metadata,
 )
 
@@ -321,8 +322,20 @@ class OpenAIConfig(BaseConfig):
                 drop_params=drop_params,
             )
 
+        renames_max_tokens: Final = (
+            type(self) is OpenAIConfig
+            and "max_tokens" in non_default_params
+            and declared_requires_max_completion_tokens(model, "openai") is True
+        )
         return self._gpt_config_for_model(model).map_openai_params(
-            non_default_params=non_default_params,
+            non_default_params=(
+                {
+                    "max_completion_tokens": non_default_params["max_tokens"],
+                    **{param: value for param, value in non_default_params.items() if param != "max_tokens"},
+                }
+                if renames_max_tokens
+                else non_default_params
+            ),
             optional_params=optional_params,
             model=model,
             drop_params=drop_params,

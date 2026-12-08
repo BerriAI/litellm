@@ -13,6 +13,7 @@ from openai.types.responses.response_compaction_item import ResponseCompactionIt
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
@@ -22,7 +23,9 @@ from litellm.llms.bedrock.responses.transformation import BedrockOpenAIResponses
 from litellm.llms.bedrock_mantle.responses.transformation import BedrockMantleResponsesAPIConfig
 from litellm.llms.hosted_vllm.responses.transformation import HostedVLLMResponsesAPIConfig
 from litellm.llms.litellm_proxy.responses.transformation import LiteLLMProxyResponsesAPIConfig
+from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.perplexity.responses.transformation import PerplexityResponsesConfig
 from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -2413,8 +2416,6 @@ class TestResponsesSurfaceSharesTheEffortRule:
             ("gpt-5.6-terra", "medium", False),
             ("gpt-6-astra", None, False),
             ("gpt-6-astra", "low", False),
-            ("gpt-7", None, False),
-            ("gpt-7-mini", "medium", False),
         ],
     )
     def test_temperature_follows_the_resolved_effort(
@@ -5522,3 +5523,89 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
     )
 
     assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
+
+
+def _mapped_sampling_params(config: OpenAIResponsesAPIConfig, model: str) -> dict[str, object]:
+    return dict(
+        config.map_openai_params_for_deployment(
+            ResponsesAPIOptionalRequestParams(temperature=0.5, top_p=0.9), model, True, declared_reasoning_efforts=None
+        )
+    )
+
+
+class _SamplingParamsDeclaredSupported(OpenAIResponsesAPIConfig):
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return True
+
+
+class _SamplingParamsDeclaredUnsupported(OpenAIResponsesAPIConfig):
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return False
+
+
+def test_a_declared_sampling_answer_outranks_the_gpt_family_name_on_responses() -> None:
+    assert _mapped_sampling_params(OpenAIResponsesAPIConfig(), "gpt-5") == {}
+    assert _mapped_sampling_params(_SamplingParamsDeclaredSupported(), "gpt-5") == {"temperature": 0.5, "top_p": 0.9}
+    assert _mapped_sampling_params(OpenAIResponsesAPIConfig(), "my-model") == {"temperature": 0.5, "top_p": 0.9}
+    assert _mapped_sampling_params(_SamplingParamsDeclaredUnsupported(), "my-model") == {}
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AzureOpenAIResponsesAPIConfig(), "GPT-6.1-SOL", id="azure"),
+        pytest.param(AzureAIResponsesAPIConfig(), "GPT-6.1-SOL", id="foundry"),
+        pytest.param(BedrockMantleResponsesAPIConfig(), "OPENAI.GPT-5.5", id="mantle"),
+    ],
+)
+def test_azure_foundry_and_mantle_read_the_sampling_answer_from_the_model_list_row(
+    config: OpenAIResponsesAPIConfig, model: str
+) -> None:
+    assert not is_gpt_reasoning_series_name(model)
+    assert _mapped_sampling_params(config, model) == {}
+
+
+def test_a_provider_that_carries_the_sampling_flag_for_another_reader_keeps_forwarding_temperature() -> None:
+    model: Final = "google/gemini-3.6-flash"
+    assert GetModelCostMap.loaded_model_cost_map()[f"perplexity/{model}"]["supports_sampling_params"] is False
+    assert _mapped_sampling_params(PerplexityResponsesConfig(), model) == {"temperature": 0.5, "top_p": 0.9}
+
+
+class _AzureResponsesNameCheckOnly(AzureOpenAIResponsesAPIConfig):
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return None
+
+
+class _FoundryResponsesNameCheckOnly(AzureAIResponsesAPIConfig):
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return None
+
+
+class _MantleResponsesNameCheckOnly(BedrockMantleResponsesAPIConfig):
+    def _declared_sampling_params(self, model: str) -> bool | None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("provider", "config", "name_check_only"),
+    [
+        ("azure", AzureOpenAIResponsesAPIConfig(), _AzureResponsesNameCheckOnly()),
+        ("azure_ai", AzureAIResponsesAPIConfig(), _FoundryResponsesNameCheckOnly()),
+        ("bedrock_mantle", BedrockMantleResponsesAPIConfig(), _MantleResponsesNameCheckOnly()),
+    ],
+)
+def test_the_sampling_flag_gives_every_listed_gpt_5_and_gpt_6_name_the_answer_its_name_already_gave(
+    provider: str, config: OpenAIResponsesAPIConfig, name_check_only: OpenAIResponsesAPIConfig
+) -> None:
+    listed: Final = tuple(
+        key.removeprefix(f"{provider}/")
+        for key, row in GetModelCostMap.loaded_model_cost_map().items()
+        if row.get("litellm_provider") == provider and row.get("mode") in ("chat", "responses")
+    )
+    family: Final = tuple(name for name in listed if is_gpt_reasoning_series_name(name))
+    assert len(family) > 10
+    assert [
+        name
+        for name in family
+        if _mapped_sampling_params(config, name) != _mapped_sampling_params(name_check_only, name)
+    ] == []

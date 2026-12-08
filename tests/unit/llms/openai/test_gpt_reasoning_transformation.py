@@ -8,7 +8,9 @@ import pytest
 import litellm
 import litellm.main as litellm_main
 from litellm import Router
-from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, get_model_cost_map
+from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
+from litellm.llms.azure_ai.chat.transformation import AzureAIGPT5Config
 from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
 from litellm.llms.openai.openai import OpenAIConfig
 from litellm.utils import (
@@ -1801,45 +1803,119 @@ def test_a_reasoning_effort_the_level_gate_forwards_logs_no_drop_warning(caplog:
     assert not [record for record in caplog.records if "reasoning_effort" in record.getMessage()]
 
 
-_OUTPUT_LIMIT_AND_SAMPLING: Final = ("max_tokens", "max_completion_tokens", "temperature")
-
-
-@pytest.mark.parametrize("model", ["gpt-7", "gpt-7-mini", "gpt-9.2-pro", "ft:gpt-7:org:custom:id"])
-def test_a_gpt_generation_newer_than_any_row_takes_the_gpt5_request_shape(model: str):
-    params: Final = litellm.get_optional_params(
-        model=model,
-        custom_llm_provider="openai",
-        max_tokens=10,
-        temperature=0.2,
-        reasoning_effort="low",
-        drop_params=True,
-    )
-    assert {param: params[param] for param in _OUTPUT_LIMIT_AND_SAMPLING if param in params} == {
-        "max_completion_tokens": 10
-    }
-    assert params["reasoning_effort"] == "low"
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-7", "openai/gpt-7", "gpt-7-mini", "gpt-8", "gpt-9-pro", "gpt-7-chat-latest", "ft:gpt-7:org:custom:id"],
+)
+def test_a_gpt_name_the_name_check_does_not_know_sends_max_tokens_as_max_completion_tokens(model: str):
+    params: Final = litellm.get_optional_params(model=model, custom_llm_provider="openai", max_tokens=100, stop=["END"])
+    assert params["max_completion_tokens"] == 100
+    assert "max_tokens" not in params
+    assert params["stop"] == ["END"]
 
 
 @pytest.mark.parametrize(
-    ("model", "takes_the_gpt5_shape", "sent"),
+    "model", ["gpt-4o", "gpt-10", "gpt-35-turbo", "gpt-5-chat-latest", "gpt-chat-latest", "o9-mini"]
+)
+def test_a_name_outside_the_gpt_5_to_9_id_shape_keeps_max_tokens(model: str):
+    params: Final = litellm.get_optional_params(model=model, custom_llm_provider="openai", max_tokens=100)
+    assert params["max_tokens"] == 100
+    assert "max_completion_tokens" not in params
+
+
+class _ModelListAnswersEverything(OpenAIGPT5Config):
+    @classmethod
+    def _declared_flag(cls, model: str, key: str) -> bool | None:
+        return True
+
+    @classmethod
+    def _declared_max_tokens_rename(cls, model: str) -> bool | None:
+        return False
+
+
+def test_model_list_answers_outrank_the_gpt_5_family_defaults():
+    def mapped(config: OpenAIGPT5Config) -> dict[str, object]:
+        return config.map_openai_params(
+            non_default_params={
+                "max_tokens": 100,
+                "stop": ["END"],
+                "logit_bias": {"1": 1},
+                "top_p": 0.5,
+                "temperature": 0.2,
+            },
+            optional_params={},
+            model="gpt-5",
+            drop_params=True,
+        )
+
+    assert mapped(OpenAIGPT5Config()) == {"max_completion_tokens": 100}
+    assert mapped(_ModelListAnswersEverything()) == {
+        "max_tokens": 100,
+        "stop": ["END"],
+        "logit_bias": {"1": 1},
+        "top_p": 0.5,
+        "temperature": 0.2,
+    }
+
+
+class _NameCheckOnly:
+    @classmethod
+    def _declared_flag(cls, model: str, key: str) -> bool | None:
+        return None
+
+    @classmethod
+    def _declared_max_tokens_rename(cls, model: str) -> bool | None:
+        return None
+
+
+class _OpenAINameCheckOnly(_NameCheckOnly, OpenAIGPT5Config):
+    pass
+
+
+class _AzureNameCheckOnly(_NameCheckOnly, AzureOpenAIGPT5Config):
+    pass
+
+
+class _FoundryNameCheckOnly(_NameCheckOnly, AzureAIGPT5Config):
+    pass
+
+
+def _chat_answers(config: OpenAIGPT5Config, model: str) -> tuple[list[str], dict[str, object]]:
+    return (
+        sorted(config.get_supported_openai_params(model)),
+        config.map_openai_params(
+            non_default_params={
+                "max_tokens": 100,
+                "stop": ["END"],
+                "logit_bias": {"1": 1},
+                "top_p": 0.5,
+                "temperature": 0.2,
+                "logprobs": True,
+                "top_logprobs": 2,
+            },
+            optional_params={},
+            model=model,
+            drop_params=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "config", "name_check_only"),
     [
-        ("my-gpt-5-gateway", False, {"max_tokens": 10, "temperature": 0.2}),
-        ("house-reasoner", True, {"max_completion_tokens": 10}),
+        ("openai", OpenAIGPT5Config(), _OpenAINameCheckOnly()),
+        ("azure", AzureOpenAIGPT5Config(), _AzureNameCheckOnly()),
+        ("azure_ai", AzureAIGPT5Config(), _FoundryNameCheckOnly()),
     ],
 )
-def test_a_registered_row_decides_the_request_shape_whatever_the_model_is_named(
-    model: str, takes_the_gpt5_shape: bool, sent: Mapping[str, object]
+def test_model_list_flags_give_every_listed_gpt_5_and_gpt_6_name_the_answer_its_name_already_gave(
+    provider: str, config: OpenAIGPT5Config, name_check_only: OpenAIGPT5Config
 ):
-    litellm.register_model(
-        {
-            model: {
-                "litellm_provider": "openai",
-                "mode": "chat",
-                "supports_gpt_reasoning_request_shape": takes_the_gpt5_shape,
-            }
-        }
+    listed: Final = tuple(
+        key.removeprefix(f"{provider}/")
+        for key, row in GetModelCostMap.loaded_model_cost_map().items()
+        if row.get("litellm_provider") == provider and row.get("mode") in ("chat", "responses")
     )
-    params: Final = litellm.get_optional_params(
-        model=model, custom_llm_provider="openai", max_tokens=10, temperature=0.2, drop_params=True
-    )
-    assert {param: params[param] for param in _OUTPUT_LIMIT_AND_SAMPLING if param in params} == sent
+    family: Final = tuple(name for name in listed if config.is_model_gpt_5_model(name))
+    assert len(family) > 10
+    assert [name for name in family if _chat_answers(config, name) != _chat_answers(name_check_only, name)] == []

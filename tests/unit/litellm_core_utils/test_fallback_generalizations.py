@@ -1002,7 +1002,7 @@ def test_shipped_rules_flag_unmapped_openai_reasoning_families(shipped_cost_map)
         "openai/codex-mini-latest-2027",
     ):
         assert model not in litellm.model_cost, model
-        assert match_capability_generalizations(model) == {"supports_reasoning": True}, model
+        assert match_capability_generalizations(model)["supports_reasoning"] is True, model
     info = litellm.get_model_info("gpt-5.7-nova", custom_llm_provider="openai")
     assert info["litellm_provider"] == "openai"
     assert info["supports_reasoning"] is True
@@ -1026,12 +1026,39 @@ def test_shipped_openai_reasoning_rule_skips_non_reasoning_gpt_ids(shipped_cost_
         "azure/gpt-35-turbo-0125-custom",
         "github_copilot/gpt-41-copilot-new",
     ):
-        assert match_capability_generalizations(model) is None, model
+        assert "supports_reasoning" not in (match_capability_generalizations(model) or {}), model
 
 
 def test_shipped_openai_reasoning_rule_matches_only_openai(shipped_cost_map):
-    assert match_fill_missing_generalizations("gpt-5.4", "openai") == {"supports_reasoning": True}
+    assert match_fill_missing_generalizations("gpt-5.4", "openai")["supports_reasoning"] is True
     assert match_fill_missing_generalizations("gpt-5.4", "openrouter") is None
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-7", "openai/gpt-7-mini", "azure/gpt-8", "gpt-9-pro", "gpt-5.7-nova", "ft:gpt-7:org::abc"],
+)
+def test_shipped_rule_sends_max_tokens_as_max_completion_tokens_for_unmapped_gpt_5_to_9_ids(
+    shipped_cost_map, model: str
+):
+    assert model not in litellm.model_cost
+    assert match_capability_generalizations(model)["requires_max_completion_tokens"] is True
+    assert litellm.get_model_info(model.removeprefix("azure/"))["requires_max_completion_tokens"] is True
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-4o", "gpt-10", "gpt-35-turbo", "gpt-5-chat-latest", "azure/gpt-5-chat", "o5-mini", "my-gpt-7-deployment"],
+)
+def test_shipped_max_completion_tokens_rule_skips_ids_outside_the_gpt_5_to_9_shape(shipped_cost_map, model: str):
+    assert "requires_max_completion_tokens" not in (match_capability_generalizations(model) or {})
+
+
+def test_shipped_max_completion_tokens_rule_fills_only_openai_azure_and_foundry_rows(shipped_cost_map):
+    for provider in ("openai", "azure", "azure_ai"):
+        assert match_fill_missing_generalizations("gpt-5.4", provider)["requires_max_completion_tokens"] is True
+    for provider in ("bedrock_mantle", "openrouter", "github_copilot"):
+        assert "requires_max_completion_tokens" not in (match_fill_missing_generalizations("gpt-5.4", provider) or {})
 
 
 def test_shipped_claude_thinking_rules_backfill_only_anthropic(shipped_cost_map):
