@@ -15,7 +15,7 @@ from integration._support.vertex import service_account_json
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
 
-_BACKEND: Final = "gemini-4-carbon"
+_BACKEND: Final = "gemini-2.5-flash"
 _API_KEY: Final = "synthetic-gemini-key"
 _PROJECT: Final = "scripted-project"
 _LOCATION: Final = "us-central1"

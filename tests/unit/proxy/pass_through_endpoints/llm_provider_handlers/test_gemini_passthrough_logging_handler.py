@@ -17,6 +17,8 @@ from litellm.proxy.openai_files_endpoints.common_utils import get_model_id_from_
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.gemini_passthrough_logging_handler import (
     GeminiPassthroughLoggingHandler,
 )
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
@@ -445,7 +447,8 @@ class TestGeminiPassthroughLoggingHandler:
         assert mock_logging_obj.model_call_details["custom_llm_provider"] == "gemini"
 
 
-def test_gemini_passthrough_keeps_usage_on_a_malformed_empty_reply() -> None:
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "non-streamed"])
+def test_gemini_passthrough_bills_a_malformed_empty_reply(local_model_cost_map: None, stream: bool) -> None:
     model: Final = "gemini-2.5-flash"
     started: Final = datetime(2026, 1, 1)
     body: Final = {
@@ -455,19 +458,38 @@ def test_gemini_passthrough_keeps_usage_on_a_malformed_empty_reply() -> None:
     logging_obj: Final = LiteLLMLoggingObj(
         model=model,
         messages=[{"role": "user", "content": "Hello"}],
-        stream=False,
+        stream=stream,
         call_type="pass_through_endpoint",
         start_time=started,
         litellm_call_id="gemini-malformed-call",
         function_id="gemini-malformed-function",
     )
     logging_obj.update_environment_variables(litellm_params={}, optional_params={}, model=model)
+    url_base: Final = f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
+    expected_cost: Final = 10 * 0.30e-6 + 8 * 2.50e-6
+    if stream:
+        url: Final = f"{url_base}:streamGenerateContent?alt=sse"
+        asyncio.run(
+            PassThroughStreamingHandler.route_streaming_logging_to_handler(
+                litellm_logging_obj=logging_obj,
+                passthrough_success_handler_obj=PassThroughEndpointLogging(),
+                url_route=url,
+                request_body={},
+                endpoint_type=HttpPassThroughEndpointHelpers.get_endpoint_type(url),
+                start_time=started,
+                raw_bytes=[f"data: {json.dumps(body)}\n\n".encode()],
+                end_time=started,
+            )
+        )
+        assert logging_obj.model_call_details["response_cost"] == pytest.approx(expected_cost)
+        return
+
     response: Final = httpx.Response(200, json=body)
     converted: Final = GeminiPassthroughLoggingHandler.gemini_passthrough_handler(
         httpx_response=response,
         response_body=body,
         logging_obj=logging_obj,
-        url_route=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        url_route=f"{url_base}:generateContent",
         result=response.text,
         start_time=started,
         end_time=started,
@@ -478,7 +500,7 @@ def test_gemini_passthrough_keeps_usage_on_a_malformed_empty_reply() -> None:
     result: Final = converted["result"]
     assert isinstance(result, litellm.ModelResponse)
     assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (10, 8, 18)
-    assert converted["kwargs"]["response_cost"] > 0
+    assert converted["kwargs"]["response_cost"] == pytest.approx(expected_cost)
 
 
 def test_build_complete_streaming_response_assembles_gemini_sse_chunks():

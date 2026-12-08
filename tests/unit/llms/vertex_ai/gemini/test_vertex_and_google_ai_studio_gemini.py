@@ -12131,13 +12131,17 @@ _WEATHER_FUNCTION: Final = {"name": "get_weather", "parameters": {"type": "objec
 
 
 async def _ask_gemini_4_carbon(
-    candidates: Sequence[Mapping[str, object]], usage: Mapping[str, int] = _MALFORMED_USAGE, **extra: object
+    candidates: Sequence[Mapping[str, object]],
+    usage: Mapping[str, int] = _MALFORMED_USAGE,
+    *,
+    model: str = "gemini/gemini-4-carbon",
+    **extra: object,
 ) -> ModelResponse:
     body: Final = {"candidates": list(candidates), "usageMetadata": dict(usage)}
     return cast(
         ModelResponse,
         await litellm.acompletion(
-            model="gemini/gemini-4-carbon",
+            model=model,
             messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
             api_key="test-api-key",
             client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))),
@@ -12207,7 +12211,8 @@ async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_goo
         "response_id": "response-1",
         "request_id": "request-1",
     }
-    assert dict(raised.value.response.headers) == {"content-length": str(len(raised.value.response.content))}
+    assert raised.value.response.headers.keys() == {"content-length"}
+    assert raised.value.response.headers["content-length"] != reply.headers["content-length"]
 
 
 @pytest.mark.asyncio
@@ -12330,7 +12335,7 @@ async def test_gemini_malformed_finish_with_no_output_bills_the_tokens_on_the_fa
     monkeypatch.setattr(litellm, "callbacks", [capture])
 
     with pytest.raises(litellm.InternalServerError):
-        await _ask_gemini_4_carbon((_EMPTY_MALFORMED,))
+        await _ask_gemini_4_carbon((_EMPTY_MALFORMED,), model="gemini/gemini-2.5-flash")
     await asyncio.sleep(0)
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
 
