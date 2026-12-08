@@ -4021,6 +4021,7 @@ dependencies = [
  "litellm-error",
  "litellm-secret-value",
  "rstest",
+ "rustls 0.23.42",
  "serde",
  "sqlx",
  "strum",
