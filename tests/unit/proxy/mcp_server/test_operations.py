@@ -3044,6 +3044,7 @@ async def _run_config_tool(
     *,
     tool_name: str = "tickets-export",
     map_tool: bool = True,
+    bound_to_server: bool = True,
 ) -> None:
 
     async def export() -> str:
@@ -3056,7 +3057,13 @@ async def _run_config_tool(
         manager.tool_name_to_mcp_server_name_mapping["tickets-export"] = "tickets"
     install_profile_manager(monkeypatch, manager)
     monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
-    global_mcp_tool_registry.register_tool("tickets-export", "export", {}, export)
+    global_mcp_tool_registry.register_tool(
+        "tickets-export",
+        "export",
+        {},
+        export,
+        server_id=server.server_id if bound_to_server else None,
+    )
     await call_tickets_tool(tool_name, server, caller_granted(granted), mcp_auth_header=mcp_auth_header)
 
 
@@ -3123,6 +3130,24 @@ async def test_doubly_prefixed_legacy_config_tool_runs_with_the_callers_selected
     )
 
     assert seen == [(None, {"Authorization": f"Bearer {BOTS_TOKEN}"})]
+
+
+@pytest.mark.asyncio
+async def test_unbound_local_tool_in_legacy_fallback_receives_no_upstream_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
+
+    await _run_config_tool(
+        monkeypatch,
+        seen,
+        "bots",
+        tool_name="tickets-tickets-export",
+        map_tool=False,
+        bound_to_server=False,
+    )
+
+    assert seen == [(None, None)]
 
 
 @pytest.mark.asyncio

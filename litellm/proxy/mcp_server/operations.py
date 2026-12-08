@@ -2714,16 +2714,20 @@ async def _execute_mcp_tool(
         if "arguments" in hook_result:
             arguments = hook_result["arguments"]  # pyright: ignore[reportAny]  # hook returns untyped args
 
-        response = await _dispatch_local_mcp_tool(
-            tool_name=original_tool_name,
-            arguments=arguments,
-            mcp_server=effective_prefix_server,
-            user_api_key_auth=user_api_key_auth,
-            mcp_auth_header=mcp_auth_header,
-            mcp_server_auth_headers=mcp_server_auth_headers,
-            oauth2_headers=oauth2_headers,
-            raw_headers=raw_headers,
-            wire_compat=wire_compat,
+        response = (
+            await _dispatch_local_mcp_tool(
+                tool_name=original_tool_name,
+                arguments=arguments,
+                mcp_server=effective_prefix_server,
+                user_api_key_auth=user_api_key_auth,
+                mcp_auth_header=mcp_auth_header,
+                mcp_server_auth_headers=mcp_server_auth_headers,
+                oauth2_headers=oauth2_headers,
+                raw_headers=raw_headers,
+                wire_compat=wire_compat,
+            )
+            if registered_local_tool.server_id == prefix_server.server_id
+            else await _handle_local_mcp_tool(original_tool_name, arguments, wire_compat)
         )
 
     converted: Final = to_call_tool_result(response, wire_compat)
