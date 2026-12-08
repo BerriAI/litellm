@@ -133,14 +133,15 @@ vi.mock("@/components/team/TeamMemberTab", () => ({
       <button
         type="button"
         onClick={() => {
-          setSelectedEditMember({
+          const member = {
             user_id: "dev-example",
             user_email: "dev@example.com",
             role: "user",
             allowed_ai_tools: teamData.team_memberships.find(
               (member: TeamData["team_memberships"][number]) => member.user_id === "dev-example",
             )?.allowed_ai_tools,
-          });
+          };
+          setSelectedEditMember(member);
           setIsEditMemberModalVisible(true);
         }}
       >

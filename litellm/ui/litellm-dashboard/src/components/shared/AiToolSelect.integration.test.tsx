@@ -2,7 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { aiToolById } from "./aiTools";
-import { AI_TOOL_SELECT } from "./aiToolSelect";
+import { AI_TOOL_SELECT } from "./AiToolSelect";
 import { MultiSelect } from "./MultiSelect";
 
 it("shows the tool's logo both in the options and on its selected chip", async () => {

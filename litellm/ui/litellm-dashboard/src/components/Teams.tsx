@@ -7,7 +7,7 @@ import AvailableTeamsPanel from "@/components/team/AvailableTeamsPanel";
 import TeamInfoView from "@/components/team/TeamInfo";
 import TeamSSOSettings from "@/components/TeamSSOSettings";
 import { isProxyAdminRole } from "@/utils/roles";
-import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
+import { AI_TOOL_SELECT } from "@/components/shared/AiToolSelect";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input as UIInput } from "@/components/ui/input";

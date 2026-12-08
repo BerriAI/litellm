@@ -13,7 +13,7 @@ import MCPToolPermissions from "@/components/mcp_server_management/MCPToolPermis
 import type { ObjectPermission } from "@/components/object_permission_types";
 import SkillSelector from "@/components/skills/SkillSelector";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
+import { AI_TOOL_SELECT } from "@/components/shared/AiToolSelect";
 import { FieldGroup } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { SemanticCacheJsonControls } from "@/components/shared/SemanticCacheControls";

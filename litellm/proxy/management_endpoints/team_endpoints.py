@@ -4288,6 +4288,17 @@ async def team_member_delete(
     return existing_team_row
 
 
+async def _check_restricted_membership_removal(
+    member_tx: _MemberDeleteTx, team_id: str, user_ids: frozenset[str], caller: UserAPIKeyAuth
+) -> None:
+    if user_ids and caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+        memberships: Final = await member_tx.litellm_teammembership.find_many(
+            where={"team_id": team_id, "user_id": {"in": sorted(user_ids)}}
+        )
+        if any(membership.allowed_ai_tools for membership in memberships):
+            raise HTTPException(status_code=403, detail="Only proxy admins can remove members with allowed AI tools.")
+
+
 async def _team_member_delete(
     data: TeamMemberDeleteRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -4384,14 +4395,7 @@ async def _team_member_delete(
         if not removed_team_members and not stale_user_rows:
             raise UserNotInTeamError()
 
-        if user_ids_to_delete and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-            memberships: Final = await member_tx.litellm_teammembership.find_many(
-                where={"team_id": data.team_id, "user_id": {"in": sorted(user_ids_to_delete)}}
-            )
-            if any(membership.allowed_ai_tools for membership in memberships):
-                raise HTTPException(
-                    status_code=403, detail="Only proxy admins can remove members with allowed AI tools."
-                )
+        await _check_restricted_membership_removal(member_tx, data.team_id, user_ids_to_delete, user_api_key_dict)
 
         ## DELETE KEYS CREATED BY USER FOR THIS TEAM
         # Fetch keys before deletion so their audit records can be persisted alongside the delete.

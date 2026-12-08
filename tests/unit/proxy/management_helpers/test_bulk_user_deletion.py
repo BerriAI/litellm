@@ -50,6 +50,7 @@ class _UserRow(BaseModel):
     user_id: str
     user_email: str | None = None
     teams: list[str] = []
+    allowed_ai_tools: tuple[str, ...] = ()
 
 
 class _Record(BaseModel):
@@ -828,9 +829,13 @@ async def test_bulk_member_delete_does_not_let_team_admin_remove_a_restricted_me
 
 
 @pytest.mark.asyncio
-async def test_user_delete_leaves_keys_intact_when_membership_policy_rejects_the_batch(monkeypatch):
+@pytest.mark.parametrize("policy_level", ["user", "member"])
+async def test_user_delete_leaves_keys_intact_when_ai_tool_policy_rejects_the_batch(monkeypatch, policy_level):
+    restricted_user = _user("restricted", "b")
+    if policy_level == "user":
+        restricted_user = restricted_user.model_copy(update={"allowed_ai_tools": ("claude-code",)})
     prisma = _FakePrisma(
-        users=[_user("unrestricted", "a"), _user("restricted", "b")],
+        users=[_user("unrestricted", "a"), restricted_user],
         teams=[_team("a", "unrestricted"), _team("b", "restricted")],
         tokens=[
             {"user_id": "unrestricted", "team_id": "a", "token": "team-key"},
@@ -842,7 +847,11 @@ async def test_user_delete_leaves_keys_intact_when_membership_policy_rejects_the
             {"organization_id": "org", "user_id": "unrestricted"},
         ],
     )
-    restricted = {"team_id": "b", "user_id": "restricted", "allowed_ai_tools": ["claude-code"]}
+    restricted = {
+        "team_id": "b",
+        "user_id": "restricted",
+        "allowed_ai_tools": ["claude-code"] if policy_level == "member" else [],
+    }
     prisma.db.litellm_teammembership.rows.append(restricted)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
 
@@ -854,6 +863,9 @@ async def test_user_delete_leaves_keys_intact_when_membership_policy_rejects_the
         )
 
     assert exc.value.problem.status == 403
+    protected_resource = "users" if policy_level == "user" else "members"
+    action = "delete" if policy_level == "user" else "remove"
+    assert exc.value.problem.detail == f"Only proxy admins can {action} {protected_resource} with allowed AI tools."
     assert {key["token"] for key in prisma.db.litellm_verificationtoken.rows} == {"team-key", "personal-key"}
     assert prisma.db.litellm_deletedverificationtoken.rows == []
     assert set(prisma.db.litellm_usertable.rows) == {"unrestricted", "restricted"}

@@ -2934,7 +2934,7 @@ async def delete_user(
                 continue
             target_org_ids_by_user.setdefault(m.user_id, set()).add(m.organization_id)
 
-    audit_before: Final[dict[str, str]] = {}
+    audit_before: Final[dict[str, str]] = {}  # mutable-ok: collect pre-delete snapshots for post-commit audit
     for user_id in data.user_ids:
         user_row = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
 
@@ -2971,35 +2971,34 @@ async def delete_user(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
         litellm_changed_by=litellm_changed_by,
-        user_keys="delete",
+        user_keys="delete_without_archive",
     )
     if isinstance(deleted_users, str):
         raise HTTPException(status_code=500, detail={"error": deleted_users})
 
-    if deleted_users:
-        for deleted_user_id, before_value in audit_before.items():
-            _ = asyncio.create_task(
-                create_audit_log_for_update(
-                    request_data=with_audit_actor(
-                        LiteLLM_AuditLogs(
-                            id=str(uuid.uuid4()),
-                            updated_at=datetime.now(timezone.utc),
-                            changed_by=get_audit_log_changed_by(
-                                litellm_changed_by=litellm_changed_by,
-                                user_api_key_dict=user_api_key_dict,
-                                litellm_proxy_admin_name=litellm_proxy_admin_name,
-                            ),
-                            changed_by_api_key=user_api_key_dict.api_key,
-                            table_name=LitellmTableNames.USER_TABLE_NAME,
-                            object_id=deleted_user_id,
-                            action="deleted",
-                            updated_values="{}",
-                            before_value=before_value,
+    for deleted_user_id, before_value in audit_before.items() if deleted_users else ():
+        _ = asyncio.create_task(
+            create_audit_log_for_update(
+                request_data=with_audit_actor(
+                    LiteLLM_AuditLogs(
+                        id=str(uuid.uuid4()),
+                        updated_at=datetime.now(timezone.utc),
+                        changed_by=get_audit_log_changed_by(
+                            litellm_changed_by=litellm_changed_by,
+                            user_api_key_dict=user_api_key_dict,
+                            litellm_proxy_admin_name=litellm_proxy_admin_name,
                         ),
-                        user_api_key_dict,
-                    )
+                        changed_by_api_key=user_api_key_dict.api_key,
+                        table_name=LitellmTableNames.USER_TABLE_NAME,
+                        object_id=deleted_user_id,
+                        action="deleted",
+                        updated_values="{}",
+                        before_value=before_value,
+                    ),
+                    user_api_key_dict,
                 )
             )
+        )
 
     return deleted_users
 

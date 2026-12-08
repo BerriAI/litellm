@@ -47,7 +47,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { FormField } from "@/components/shared/form/FormField";
 import { labelWithDocsHint, labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
+import { AI_TOOL_SELECT } from "@/components/shared/AiToolSelect";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
