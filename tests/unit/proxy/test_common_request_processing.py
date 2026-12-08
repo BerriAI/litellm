@@ -8080,6 +8080,35 @@ class TestCancelOnDisconnect:
         assert result is model_response
         assert not upstream_cancelled.is_set()
 
+    @pytest.mark.parametrize(
+        ("cancel_on_disconnect", "keeps_reading"),
+        [(False, True), (True, False), ("true", False)],
+    )
+    async def test_stream_lifetime_follows_cancel_setting(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object, keeps_reading: bool
+    ) -> None:
+        retained: Final = asyncio.Event()
+
+        class DrainableResponse(litellm.ModelResponse):
+            def outlive_consumer_until_settled(self) -> None:
+                retained.set()
+
+            async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+                return False
+
+        async def llm_call() -> DrainableResponse:
+            return DrainableResponse()
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings={"cancel_on_disconnect": cancel_on_disconnect},
+            llm_call=llm_call,
+            request=self._request([]),
+            process_in_python=True,
+        )
+
+        assert retained.is_set() is keeps_reading
+
     async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch):
         upstream_cancelled = asyncio.Event()
 

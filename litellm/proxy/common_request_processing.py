@@ -4464,6 +4464,7 @@ class ProxyBaseLLMRequestProcessing:
             self.data["contents"] = contents
 
         try:
+            cancel_on_disconnect: Final = bool(general_settings.get("cancel_on_disconnect"))
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             llm_call: Final = await route_request(
@@ -4479,7 +4480,7 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        if general_settings.get("cancel_on_disconnect", False):
+                        if cancel_on_disconnect:
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -4496,7 +4497,7 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
+        reads_on: Final = read_stream_on_after_disconnect and not cancel_on_disconnect
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 
