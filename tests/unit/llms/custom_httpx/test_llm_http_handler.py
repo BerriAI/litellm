@@ -6451,10 +6451,12 @@ def _follow_up_failed(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fixed_margin", [0.0, 0.001], ids=["without a fixed margin", "with a fixed margin"])
 async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_both_rounds(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fixed_margin: float
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"hosted_vllm": {"fixed_amount": fixed_margin}})
     monkeypatch.setattr(litellm, "callbacks", [_ToolFollowUpLoop()])
     logging_obj: Final = _request_logging_obj(_SuccessRowRecorder(), "failed-tool-follow-up")
     vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_follow_up_failed)
@@ -6467,9 +6469,10 @@ async def test_a_tool_follow_up_the_provider_failed_raises_once_and_bills_both_r
     assert isinstance(billed_usage, litellm.Usage)
     assert vllm.call_count == 2
     assert billed_usage.total_tokens == _ANSWER_USAGE["total_tokens"] + _FAILED_ATTEMPT_USAGE["total_tokens"]
-    assert failure_row["response_cost"] == pytest.approx(
-        _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE)
-    )
+    both_rounds: Final = _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE) + fixed_margin
+    assert failure_row["response_cost"] == pytest.approx(both_rounds)
+    assert logging_obj.cost_breakdown is not None
+    assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(both_rounds)
 
 
 class _TwoToolFollowUpsLoop(_ToolFollowUpLoop):
@@ -6506,10 +6509,12 @@ def _second_follow_up_failed(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fixed_margin", [0.0, 0.001], ids=["without a fixed margin", "with a fixed margin"])
 async def test_a_third_round_the_provider_failed_bills_every_round_before_it(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fixed_margin: float
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"hosted_vllm": {"fixed_amount": fixed_margin}})
     monkeypatch.setattr(litellm, "callbacks", [_TwoToolFollowUpsLoop()])
     logging_obj: Final = _request_logging_obj(_SuccessRowRecorder(), "failed-third-round")
     vllm: Final = respx_mock.route(host="fake-vllm.test").mock(side_effect=_second_follow_up_failed)
@@ -6522,9 +6527,10 @@ async def test_a_third_round_the_provider_failed_bills_every_round_before_it(
     assert isinstance(billed_usage, litellm.Usage)
     assert vllm.call_count == 3
     assert billed_usage.total_tokens == 2 * _ANSWER_USAGE["total_tokens"] + _FAILED_ATTEMPT_USAGE["total_tokens"]
-    assert failure_row["response_cost"] == pytest.approx(
-        2 * _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE)
-    )
+    every_round: Final = 2 * _attempt_cost(_ANSWER_USAGE) + _attempt_cost(_FAILED_ATTEMPT_USAGE) + fixed_margin
+    assert failure_row["response_cost"] == pytest.approx(every_round)
+    assert logging_obj.cost_breakdown is not None
+    assert logging_obj.cost_breakdown["total_cost"] == pytest.approx(every_round)
 
 
 @pytest.mark.asyncio

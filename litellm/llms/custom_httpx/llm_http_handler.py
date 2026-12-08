@@ -39,7 +39,6 @@ import litellm.types.utils
 from litellm._logging import redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import aload_beta_headers_config, update_headers_with_filtered_beta
 from litellm.constants import MAX_FILE_LIST_LIMIT, REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES
-from litellm.cost_calculator import BaseTokenUsageProcessor
 from litellm.exceptions import with_provider_reply
 from litellm.files.types import FileContentStreamingResult
 from litellm.images.retries import async_retried, retried
@@ -138,10 +137,11 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     ResponsesWsFrameCheck,
     SyncResponsesAPIStreamingIterator,
+    bill_of_every_round,
     carry_failed_response_bill,
     checked_responses_api_response,
     failed_response_bill,
-    response_usage_and_cost,
+    response_bill,
 )
 from litellm.types.containers.main import (
     ContainerFileListResponse,
@@ -6035,16 +6035,12 @@ class BaseLLMHTTPHandler:
     def _raise_a_failed_followup(error: Exception, response: object, logging_obj: "LiteLLMLoggingObj") -> None:
         if not is_failed_response(error):
             return
-        first_round: Final = (
-            response_usage_and_cost(response, logging_obj) if isinstance(response, ResponsesAPIResponse) else None
+        every_round: Final = bill_of_every_round(
+            response_bill(response, logging_obj) if isinstance(response, ResponsesAPIResponse) else None,
+            failed_response_bill(error),
         )
-        billed_rounds: Final = tuple(bill for bill in (first_round, failed_response_bill(error)) if bill is not None)
-        if billed_rounds:
-            every_round: Final = (
-                BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in billed_rounds]),
-                sum(cost for _, cost in billed_rounds),
-            )
-            logging_obj.record_partial_usage_for_failure(*every_round)
+        if every_round is not None:
+            logging_obj.record_billed_rounds_for_failure(every_round)
             carry_failed_response_bill(error, every_round)
         mark_agentic_followup_failure(error)
         raise error

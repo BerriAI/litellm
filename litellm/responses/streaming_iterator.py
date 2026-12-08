@@ -29,6 +29,7 @@ from litellm.constants import (
     RESPONSES_API_UNCLAIMED_STREAM_CLOSE_GRACE_SECONDS,
     STREAM_SSE_DONE_STRING,
 )
+from litellm.cost_calculator import BaseTokenUsageProcessor
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
 from litellm.litellm_core_utils.agentic_followup_failure import mark_failed_response
 from litellm.litellm_core_utils.asyncify import run_async_function
@@ -364,9 +365,9 @@ def failed_response_exception(
 ) -> Exception | None:
     if response.status != "failed":
         return None
-    usage_and_cost: Final = response_usage_and_cost(response, logging_obj)
-    if usage_and_cost is not None:
-        logging_obj.record_partial_usage_for_failure(*usage_and_cost)
+    bill: Final = response_bill(response, logging_obj)
+    if bill is not None:
+        logging_obj.record_partial_usage_for_failure(bill.usage, bill.cost)
     error: Final = _event_field(response, "error")
     failure: Final = _map_stream_error_to_exception(
         error if error is not None else {"message": "The provider reported a failed response"},
@@ -375,21 +376,23 @@ def failed_response_exception(
         headers=headers,
     )
     mark_failed_response(failure)
-    if usage_and_cost is not None:
-        carry_failed_response_bill(failure, usage_and_cost)
+    if bill is not None:
+        carry_failed_response_bill(failure, bill)
     return failure
 
 
-def carry_failed_response_bill(error: BaseException, bill: tuple[Usage, float]) -> None:
+def response_bill(response: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObj) -> BilledRoundsSpend | None:
+    usage_and_cost: Final = response_usage_and_cost(response, logging_obj)
+    return None if usage_and_cost is None else BilledRoundsSpend(*usage_and_cost, logging_obj.cost_breakdown)
+
+
+def carry_failed_response_bill(error: BaseException, bill: BilledRoundsSpend) -> None:
     setattr(error, _FAILED_RESPONSE_BILL_ATTRIBUTE, bill)
 
 
-def failed_response_bill(error: BaseException) -> tuple[Usage, float] | None:
-    match getattr(error, _FAILED_RESPONSE_BILL_ATTRIBUTE, None):
-        case (Usage() as usage, int() | float() as cost):
-            return usage, float(cost)
-        case _:
-            return None
+def failed_response_bill(error: BaseException) -> BilledRoundsSpend | None:
+    bill: Final = getattr(error, _FAILED_RESPONSE_BILL_ATTRIBUTE, None)
+    return bill if isinstance(bill, BilledRoundsSpend) else None
 
 
 def checked_responses_api_response(
@@ -1908,6 +1911,21 @@ def _summed_cost_entry(key: str, primary: Mapping[str, object], fallback: Mappin
     return _summed_count(primary.get(key), fallback.get(key))
 
 
+def _breakdowns_summed(first: CostBreakdown, final: CostBreakdown, repeated_fixed_margin: float) -> CostBreakdown:
+    first_entries: Final = _STR_KEYED.validate_python(first)
+    final_entries: Final = _STR_KEYED.validate_python(final)
+    keys: Final = (*first_entries, *(key for key in final_entries if key not in first_entries))
+    summed: Final = MappingProxyType({key: _summed_cost_entry(key, first_entries, final_entries) for key in keys})
+    charged_once: Final = MappingProxyType(
+        {
+            key: total - repeated_fixed_margin
+            for key in _TOTALS_WITH_FIXED_MARGIN
+            if isinstance(total := summed.get(key), float)
+        }
+    )
+    return _COST_BREAKDOWN.validate_python({**summed, **charged_once})
+
+
 def _cost_breakdown_of_both_deployments(primary: PricedPartial, fallback: PricedPartial) -> CostBreakdown | None:
     if not primary.priced:
         return fallback.breakdown
@@ -1915,15 +1933,25 @@ def _cost_breakdown_of_both_deployments(primary: PricedPartial, fallback: Priced
         return primary.breakdown
     if primary.breakdown is None or fallback.breakdown is None or primary.breakdown is fallback.breakdown:
         return None
-    first: Final = _STR_KEYED.validate_python(primary.breakdown)
-    final: Final = _STR_KEYED.validate_python(fallback.breakdown)
-    keys: Final = (*first, *(key for key in final if key not in first))
-    summed: Final = MappingProxyType({key: _summed_cost_entry(key, first, final) for key in keys})
-    primary_fee: Final = _primary_fixed_margin(primary, fallback)
-    charged_once: Final = MappingProxyType(
-        {key: total - primary_fee for key in _TOTALS_WITH_FIXED_MARGIN if isinstance(total := summed.get(key), float)}
+    return _breakdowns_summed(primary.breakdown, fallback.breakdown, _primary_fixed_margin(primary, fallback))
+
+
+def bill_of_every_round(first: BilledRoundsSpend | None, later: BilledRoundsSpend | None) -> BilledRoundsSpend | None:
+    if first is None or later is None:
+        return later if first is None else first
+    return _bill_of_both_rounds(first, later)
+
+
+def _bill_of_both_rounds(first: BilledRoundsSpend, final: BilledRoundsSpend) -> BilledRoundsSpend:
+    usage: Final = BaseTokenUsageProcessor.combine_usage_objects([first.usage, final.usage])
+    if first.cost_breakdown is None or final.cost_breakdown is None:
+        return BilledRoundsSpend(usage, first.cost + final.cost, None)
+    repeated_fixed_margin: Final = first.cost_breakdown.get("margin_fixed_amount", 0.0)
+    return BilledRoundsSpend(
+        usage,
+        first.cost + final.cost - repeated_fixed_margin,
+        _breakdowns_summed(first.cost_breakdown, final.cost_breakdown, repeated_fixed_margin),
     )
-    return _COST_BREAKDOWN.validate_python({**summed, **charged_once})
 
 
 def _billed_at(event: ResponseIncompleteEvent, usage: ResponseAPIUsage | None, cost: float) -> ResponseIncompleteEvent:

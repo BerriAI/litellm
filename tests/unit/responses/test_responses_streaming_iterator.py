@@ -22,6 +22,7 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import thread_pool_executor as thread_pool_executor_module
 from litellm.responses import streaming_iterator as responses_streaming_iterator_module
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
@@ -643,6 +644,8 @@ def test_a_failed_round_billed_a_whole_number_cost_still_reaches_the_next_round(
     usage: Final = litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
     failure: Final = RuntimeError("upstream crashed")
 
-    responses_streaming_iterator_module.carry_failed_response_bill(failure, (usage, 3))
+    responses_streaming_iterator_module.carry_failed_response_bill(failure, BilledRoundsSpend(usage, 3, None))
 
-    assert responses_streaming_iterator_module.failed_response_bill(failure) == (usage, 3.0)
+    carried: Final = responses_streaming_iterator_module.failed_response_bill(failure)
+    assert carried is not None
+    assert (carried.usage, carried.cost) == (usage, 3)
