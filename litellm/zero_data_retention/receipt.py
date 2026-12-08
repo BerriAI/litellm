@@ -19,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 _RECORD: Final = TypeAdapter(dict[str, object])
 _DIGEST_KEY: Final = "litellm.zdr.outbound_digest"
@@ -40,6 +41,7 @@ class RetentionReceipt:
     controls: str
     outbound_sha256: str
     timestamp: str
+    scope: str = "outbound_request_controls"
 
 
 class RetentionReceiptSigner:
@@ -113,6 +115,11 @@ def capturing_outbound_request() -> bool:
     return _CAPTURE.get() is not None
 
 
+def outbound_retention_controls() -> str | None:
+    state: Final = _CAPTURE.get()
+    return None if state is None else state.controls
+
+
 @contextmanager
 def capture_outbound_request(controls: str | None) -> Generator[_ReceiptCapture | None]:
     state: Final = _ReceiptCapture(controls) if controls is not None else None
@@ -144,40 +151,57 @@ async def hash_retention_request(request: httpx.Request) -> None:
     state: Final = _CAPTURE.get()
     if state is None:
         return
+
+    def refuse(reason: str) -> BadRequestError:
+        return BadRequestError(
+            message=f"Zero Data Retention: {reason}", model="", llm_provider=state.controls.partition(":")[0]
+        )
+
     if state.controls.endswith(":no-explicit-cache-or-grounding"):
-        _reject_vertex_outbound_cache(request, state.controls.partition(":")[0])
+        _reject_vertex_outbound_retention(request, state.controls.partition(":")[0])
     if request.method != "POST" or not isinstance(request.stream, httpx.AsyncByteStream):
-        return
+        raise refuse("cannot verify this outbound request")
     if state.controls == "elevenlabs:enable_logging=false" and request.url.params.get_list("enable_logging") != [
         "false"
     ]:
-        return
+        raise refuse("outbound request must set enable_logging=false")
     try:
         content: Final = request.content
     except httpx.RequestNotRead:
         if state.controls.endswith(":store=false"):
-            return
+            raise refuse("cannot verify store=false in the outbound request body") from None
         stream: Final = _HashingStream(request.stream, str(request.url).encode())
         request.stream = stream  # rebind-ok: HTTPX consumes this stream to transmit multipart content
         request.extensions[_DIGEST_KEY] = stream  # rebind-ok: associate evidence with this specific outbound request
         return
     if state.controls.endswith(":store=false"):
-        try:
-            body: Final = _RECORD.validate_json(content)
-        except ValidationError:
-            return
-        if body.get("store") is not False:
-            return
+        _require_store_false(content, state.controls.partition(":")[0])
     url: Final = str(request.url).encode()
     digest: Final = hashlib.sha256(len(url).to_bytes(8, "big") + url)
     digest.update(content)
     request.extensions[_DIGEST_KEY] = digest.hexdigest()  # rebind-ok: associate evidence with this outbound request
 
 
-def _reject_vertex_outbound_cache(request: httpx.Request, provider: str) -> None:
+def _require_store_false(content: bytes, provider: str) -> None:
+    try:
+        body: Final = _RECORD.validate_json(content)
+    except ValidationError:
+        raise BadRequestError(
+            message="Zero Data Retention: cannot verify store=false in the outbound request body",
+            model="",
+            llm_provider=provider,
+        ) from None
+    if body.get("store") is not False:
+        raise BadRequestError(
+            message="Zero Data Retention: outbound request must set store=false", model="", llm_provider=provider
+        )
+
+
+def _reject_vertex_outbound_retention(request: httpx.Request, provider: str) -> None:
     try:
         if "cachedContents" not in request.url.path.split("/") and (
-            request.method != "POST" or "cachedContent" not in _RECORD.validate_json(request.content)
+            request.method != "POST"
+            or not ZeroDataRetentionPolicy.has_vertex_retention_feature(_RECORD.validate_json(request.content))
         ):
             return
     except (httpx.RequestNotRead, ValidationError):
@@ -185,7 +209,9 @@ def _reject_vertex_outbound_cache(request: httpx.Request, provider: str) -> None
             message="Zero Data Retention: could not verify the outbound request body", model="", llm_provider=provider
         ) from None
     raise BadRequestError(
-        message="Zero Data Retention: explicit context caching is not supported", model="", llm_provider=provider
+        message="Zero Data Retention: explicit context caching and Google Search or Maps grounding are not supported",
+        model="",
+        llm_provider=provider,
     )
 
 

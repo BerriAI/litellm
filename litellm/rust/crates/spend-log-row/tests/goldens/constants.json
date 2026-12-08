@@ -1,5 +1,7 @@
 {
  "SpendLogsMetadata": [
+  "zdr",
+  "zdr_controls",
   "user_api_key_customer_org_id",
   "user_api_key_app_id",
   "user_api_key_app_group_id",

@@ -1243,6 +1243,7 @@ from litellm.types.utils import (
     StandardLoggingPayload,
 )
 from litellm.utils import add_custom_logger_callback_to_specific_event
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 try:
     from litellm._version import version
@@ -15002,6 +15003,8 @@ async def create_assistant(
 
     API Reference docs - https://platform.openai.com/docs/api-reference/assistants/createAssistant
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data = {}  # ensure data always dict
     try:
@@ -15155,6 +15158,8 @@ async def create_threads(
 
     API Reference - https://platform.openai.com/docs/api-reference/threads/createThread
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data: dict[str, object] = {}
     try:
@@ -15304,6 +15309,8 @@ async def add_messages(
 
     API Reference - https://platform.openai.com/docs/api-reference/messages/createMessage
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data: dict[str, object] = {}
     try:
@@ -15454,6 +15461,8 @@ async def run_thread(
 
     API Reference: https://platform.openai.com/docs/api-reference/runs/createRun
     """
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     global proxy_logging_obj
     data: dict[str, object] = {}
     try:

@@ -5321,6 +5321,26 @@ class _Driver:
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
         request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
+        import litellm
+
+        self._zdr_required = self._zdr_required or ZeroDataRetentionPolicy.requires_enforcement(
+            litellm.zdr is True, params
+        )
+        logging_obj: Final = self._request.get("litellm_logging_obj")
+        if self._zdr_required:
+            from litellm.litellm_core_utils.litellm_logging import Logging
+
+            if isinstance(logging_obj, Logging) and logging_obj.zdr_controls is None:
+                logging_obj.zdr_controls = ""
+        if self._zdr_required and (
+            ZeroDataRetentionPolicy.has_destination_override(self._request)
+            or ZeroDataRetentionPolicy.has_destination_override(request)
+        ):
+            raise litellm.BadRequestError(
+                message="Zero Data Retention requires a configured deployment without request destination overrides",
+                model=requested,
+                llm_provider=None,
+            )
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
@@ -5330,6 +5350,7 @@ class _Driver:
             requested=requested,
             fallback_model_group=shape.fallback_model_group,
             authenticated=self._request,
+            zdr_required=self._zdr_required,
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
         shaped: Final = shape_attempt_kwargs(call.kwargs, deployment)
@@ -5348,10 +5369,8 @@ class _Driver:
     def _apply_zdr(self, call: AttemptCall, deployment_params: Mapping[str, object]) -> None:
         import litellm
         from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider, inferred_provider
+        from litellm.litellm_core_utils.litellm_logging import Logging
 
-        self._zdr_required = self._zdr_required or ZeroDataRetentionPolicy.requires_enforcement(
-            litellm.zdr is True, deployment_params
-        )
         if not self._zdr_required:
             return
         configured_model: Final = deployment_params.get("model")
@@ -5379,6 +5398,9 @@ class _Driver:
             kwargs if isinstance(call_id, str) else {**kwargs, "litellm_call_id": str(uuid.uuid4())}
         )
         call.zdr_control = control  # rebind-ok: the attempt carries evidence to its response
+        logging_obj: Final = call.kwargs.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            logging_obj.zdr_controls = control
 
     def _configured_cache_lock(self) -> Mapping[str, object] | None:
         """The lock of the deployment a failed stream ran on, for its recovery call, else of every

@@ -18,8 +18,47 @@ _ZDR_ROUTES: Final = frozenset(
         "agenerate_content_stream",
     }
 )
+_DESTINATION_OVERRIDES: Final = frozenset(
+    {
+        "api_base",
+        "base_url",
+        "api_key",
+        "custom_llm_provider",
+        "client",
+        "user_config",
+        "azure_endpoint",
+        "azure_deployment",
+        "vertex_project",
+        "vertex_location",
+        "vertex_credentials",
+        "vertex_ai_project",
+        "vertex_ai_location",
+        "vertex_ai_credentials",
+        "vertex_ai_endpoint",
+        "aws_region_name",
+        "aws_bedrock_runtime_endpoint",
+        "aws_bedrock_control_plane_endpoint",
+        "aws_bedrock_project_id",
+        "base_endpoint",
+        "endpoint_url",
+        "deployment_url",
+        "sagemaker_base_url",
+        "workspace_id",
+        "aws_workspace_id",
+        "anthropic_workspace_id",
+        "anthropic-workspace-id",
+    }
+)
 _VERTEX_RETENTION_FIELDS: Final = frozenset(
-    {"cachedcontent", "googlesearch", "googlesearchretrieval", "googlemaps", "websearchoptions"}
+    {
+        "cachedcontent",
+        "enterprisewebsearch",
+        "googlemaps",
+        "googlesearch",
+        "googlesearchretrieval",
+        "retrieval",
+        "websearchoptions",
+    }
 )
 _VERTEX_REQUEST_FIELDS: Final = frozenset(
     {"tools", "tool_config", "toolConfig", "config", "generation_config", "generationConfig"}
@@ -35,14 +74,16 @@ def _has_vertex_retention_feature(value: object) -> bool:
     pending: Final[list[object]] = [value]  # mutable-ok: traverse nested request data without recursion
     seen: Final[set[int]] = set()  # mutable-ok: track visited containers to avoid cycles
     while pending:
-        node: Final = pending.pop()
+        node = pending.pop()
         if id(node) in seen:
             continue
         seen.add(id(node))
-        mapping: Final = as_str_mapping(node)
+        mapping = as_str_mapping(node)
         if mapping is not None:
             if any(
-                item is not None and _normalized_field(key) in _VERTEX_RETENTION_FIELDS for key, item in mapping.items()
+                (item is not None and _normalized_field(key) in _VERTEX_RETENTION_FIELDS)
+                or (key == "type" and item in ("web_search", "web_search_preview"))
+                for key, item in mapping.items()
             ):
                 return True
             pending.extend(mapping.values())
@@ -54,10 +95,23 @@ def _has_vertex_retention_feature(value: object) -> bool:
 
 
 class ZeroDataRetentionPolicy:
+    has_vertex_retention_feature = staticmethod(_has_vertex_retention_feature)
     PASSTHROUGH_REFUSAL: Final = (
         "Zero Data Retention does not support provider pass-through; use a supported routed endpoint."
     )
     UPLOAD_REFUSAL: Final = "Zero Data Retention does not support file uploads or batch creation."
+    RESOURCE_CREATION_REFUSAL: Final = "Zero Data Retention does not support creating provider resources."
+    BACKGROUND_REFUSAL: Final = "Zero Data Retention: background responses are not supported"
+
+    @staticmethod
+    def has_destination_override(request: Mapping[str, object]) -> bool:
+        extra: Final = as_str_mapping(request.get("extra_body")) or {}
+        return any(request.get(key) is not None or extra.get(key) is not None for key in _DESTINATION_OVERRIDES)
+
+    @staticmethod
+    def requests_background(request: Mapping[str, object]) -> bool:
+        extra: Final = as_str_mapping(request.get("extra_body")) or {}
+        return request.get("background") is True or extra.get("background") is True
 
     @staticmethod
     def requires_enforcement(gateway: bool, deployment: Mapping[str, object]) -> bool:
@@ -88,8 +142,7 @@ class ZeroDataRetentionPolicy:
             if any(body.get("prompt_cache_retention") not in (None, "in_memory") for body in (request, extra)):
                 raise refuse("non-default prompt_cache_retention is not supported")
             if any(
-                body.get("background") is True
-                or any(body.get(key) is not None for key in ("conversation", "previous_response_id"))
+                any(body.get(key) is not None for key in ("conversation", "previous_response_id"))
                 for body in (request, extra)
             ):
                 raise refuse("background and stored conversation state are not supported")
@@ -124,6 +177,10 @@ class ZeroDataRetentionPolicy:
         model: str,
         route: str,
     ) -> tuple[Mapping[str, object], str]:
+        if ZeroDataRetentionPolicy.requests_background(request):
+            raise BadRequestError(
+                message=ZeroDataRetentionPolicy.BACKGROUND_REFUSAL, model=model, llm_provider=provider
+            )
         overrides, control = ZeroDataRetentionPolicy._provider_controls(
             request=request, deployment=deployment, provider=provider, model=model, route=route
         )

@@ -3363,6 +3363,71 @@ def test_has_run_logging_alias_marks_logging_complete(
     assert logging_obj.should_run_logging(event_type="async_success") is stream
 
 
+class _RetentionLogRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events = asyncio.Queue()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.events.put_nowait((kwargs, response_obj))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.events.put_nowait((kwargs, response_obj))
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.events.put_nowait((kwargs, response_obj))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.events.put_nowait((kwargs, response_obj))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ("sync_success", "async_success", "async_failure", "sync_failure", "stream"))
+async def test_zdr_callbacks_get_redacted_copies_with_spend_metadata(monkeypatch, event):
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _get_spend_logs_metadata
+    from litellm.zero_data_retention.receipt import capture_outbound_request
+
+    recorder = _RetentionLogRecorder()
+    monkeypatch.setattr(litellm, "success_callback", [recorder] if event.startswith("sync") else [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [] if event.startswith("sync") else [recorder])
+    monkeypatch.setattr(litellm, "failure_callback", [recorder] if event.startswith("sync") else [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [] if event.startswith("sync") else [recorder])
+    start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    model = "gpt-4o"
+    with capture_outbound_request("openai:store=false"):
+        log = LitellmLogging(
+            model=model, messages=[{"role": "user", "content": "private prompt"}], stream=event == "stream",
+            call_type="completion" if event.startswith("sync") else "acompletion", start_time=start,
+            litellm_call_id="zdr-call", function_id="fn",
+        )
+    log.update_environment_variables(model=model, user="", optional_params={}, litellm_params={})
+    log.model_call_details.update({"original_response": "private response", "input": "private prompt"})
+    response = ModelResponse(
+        id="zdr-response", model=model,
+        choices=[{"message": {"role": "assistant", "content": "private response"}}],
+        usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+    )
+    if event == "sync_success":
+        log.success_handler(response, start_time=start, end_time=start)
+    elif event == "sync_failure":
+        log.failure_handler(ValueError("private response"), "private prompt", start, start)
+    elif event == "async_failure":
+        await log.async_failure_handler(ValueError("private response"), "private prompt", start, start)
+    else:
+        await log.async_success_handler(response, start_time=start, end_time=start)
+
+    details, result = recorder.events.get_nowait()
+    assert "private prompt" not in repr(details)
+    assert "private response" not in repr((details, result))
+    assert (details["model"], details["litellm_call_id"]) == (model, "zdr-call")
+    assert log.model_call_details["input"] == "private prompt"
+    assert response.choices[0].message.content == "private response"
+    spend = _get_spend_logs_metadata(details["litellm_params"]["metadata"])
+    assert (spend["zdr"], spend["zdr_controls"]) == (True, "openai:store=false")
+    if "failure" not in event:
+        assert (result.id, result.usage.total_tokens) == ("zdr-response", 5)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])

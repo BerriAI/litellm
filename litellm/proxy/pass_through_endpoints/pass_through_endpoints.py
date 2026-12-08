@@ -3562,6 +3562,8 @@ async def _relay_client_frame(
     ledger: _WebsocketTurnLedger,
 ) -> _ForwardClientFrame | _RefuseClientFrame:
     verdict: Final = await _client_frame_verdict(websocket, checked_frame, gate)
+    if await refuse_zdr_websocket(websocket, accept=False):
+        return _ZDR_RELAY_REFUSAL
     match verdict:
         case _RefuseClientFrame(refusal=refusal):
             await refuse_websocket(websocket, refusal)
@@ -3571,6 +3573,13 @@ async def _relay_client_frame(
         case _ForwardClientFrame():
             await upstream_ws.send(forwarded_frame)
     return verdict
+
+
+_ZDR_RELAY_REFUSAL: Final = _RefuseClientFrame(
+    refusal=WebsocketFrameModelRefused(
+        message=ZeroDataRetentionPolicy.PASSTHROUGH_REFUSAL, error_type="invalid_request_error"
+    )
+)
 
 
 _UNDECODABLE_BINARY_CLIENT_FRAME: Final = _RefuseClientFrame(

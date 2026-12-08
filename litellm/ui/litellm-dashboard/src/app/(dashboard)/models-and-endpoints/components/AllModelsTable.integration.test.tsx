@@ -1,11 +1,12 @@
 import { OnChangeFn, PaginationState } from "@tanstack/react-table";
-import { render, screen } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { ModelData } from "@/components/model_dashboard/types";
 
+import { renderWithProviders } from "../../../../../tests/test-utils";
 import { AllModelsTable } from "./AllModelsTable";
 
 const makeModel = (overrides: Partial<ModelData> = {}): ModelData =>
@@ -91,7 +92,7 @@ describe("AllModelsTable pagination", () => {
       );
     }
 
-    render(<Harness />);
+    renderWithProviders(<Harness />);
 
     await user.click(screen.getByTestId("pagination-page-size"));
     await user.click(await screen.findByRole("option", { name: "100" }));

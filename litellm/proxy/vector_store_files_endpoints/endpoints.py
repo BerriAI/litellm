@@ -5,7 +5,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, cast
 
 import openai
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
@@ -51,6 +51,7 @@ from litellm.types.vector_store_files import (
 )
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_store_files.main import aretrieve as vector_store_file_aretrieve
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -761,6 +762,9 @@ async def vector_store_file_create(
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
+
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,

@@ -2911,6 +2911,23 @@ class ModelManagementAuthChecks:
     """
 
     @staticmethod
+    def _require_proxy_admin_for_zdr_attestation(
+        model_params: Deployment,
+        incoming_params: Mapping[str, object] | None,
+        role: str | None,
+        operation: Literal["create", "update"] | None,
+    ) -> None:
+        if operation is None or role == LitellmUserRoles.PROXY_ADMIN:
+            return
+        incoming: Final = incoming_params or {}
+        if incoming.get("zdr") is True or (
+            model_params.litellm_params.zdr is True and incoming.get("zdr") is not False
+        ):
+            raise HTTPException(
+                status_code=403, detail="Only a proxy admin can set or retain a deployment ZDR attestation."
+            )
+
+    @staticmethod
     def can_user_make_team_model_call(
         team_id: str,
         user_api_key_dict: UserAPIKeyAuth,
@@ -3121,6 +3138,9 @@ class ModelManagementAuthChecks:
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
         ):
             raise HTTPException(status_code=403, detail="View-only users cannot manage models.")
+        ModelManagementAuthChecks._require_proxy_admin_for_zdr_attestation(
+            model_params, incoming_params, user_api_key_dict.user_role, member_operation
+        )
         ModelManagementAuthChecks._reject_team_inline_api_key_secret_reference(
             model_params=model_params, incoming_params=incoming_params, incoming_model_params=incoming_model_params
         )

@@ -11,6 +11,7 @@ from typing import (
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.constants import VECTOR_STORE_CALLER_METADATA_KWARG
 from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
     LiteLLM_ManagedVectorStore,
@@ -42,6 +43,7 @@ from litellm.vector_stores.fallbacks import vector_store_fallback_context
 from litellm.vector_stores.search_query import store_search_params, with_caller_query_params
 from litellm.vector_stores.utils import VectorStoreWriteBody, callers_metadata_snapshot
 from litellm.vector_stores.vector_store_registry import VectorStoreIndexRegistry
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 if TYPE_CHECKING:
     from litellm import Router
@@ -320,6 +322,8 @@ async def vector_store_create(
         version,
     )
 
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     data: Final = await read_request_body(request=request)
     data[VECTOR_STORE_CALLER_METADATA_KWARG] = callers_metadata_snapshot(
         await read_raw_json_body(request), VectorStoreWriteBody.model_validate(data)

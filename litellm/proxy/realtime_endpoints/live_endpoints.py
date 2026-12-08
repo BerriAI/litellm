@@ -12,6 +12,7 @@ from fastapi import status as http_status
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
@@ -30,6 +31,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
 from litellm.proxy.realtime_endpoints.sideband import join_sideband, webrtc_calls_are_metered
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
 from litellm.types.llms.custom_http import httpxSpecialProvider
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 router: Final = APIRouter()
 
@@ -183,6 +185,8 @@ async def create_live_session(
         version,
     )
 
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.RESOURCE_CREATION_REFUSAL)
     requested: Final = await _requested_session(request)
     if requested is None:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="session.model is required")

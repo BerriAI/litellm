@@ -9277,6 +9277,39 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    async def test_team_admin_cannot_establish_or_retain_deployment_zdr(self, endpoint: str) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._plain_row({"zdr": True, "api_base": "https://verified.example"})
+        database, actor = self._team_admin_setup(row)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(api_base="https://unverified.example"),
+            model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+        )
+        operation: Final = (
+            add_new_model(
+                Deployment(
+                    model_name="team-model",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-4o-mini", zdr=True),
+                    model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+                ),
+                actor,
+            )
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor)
+            if endpoint == "patch"
+            else update_model(request, actor)
+        )
+        with self._environment(database, row), pytest.raises((HTTPException, ProxyException)) as denied:
+            await operation
+        exception: Final = denied.value
+        assert str(exception.status_code if isinstance(exception, HTTPException) else exception.code) == "403"
+        assert "Only a proxy admin can set or retain a deployment ZDR attestation" in str(exception)
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     @pytest.mark.parametrize("change_config", [False, True])
     async def test_team_admin_unrelated_updates_preserve_stored_environment_references(

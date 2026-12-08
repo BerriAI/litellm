@@ -4108,6 +4108,8 @@ class SpendLogsRouterMetadata(TypedDict):
 
 
 class SpendLogsMetadata(TypedDict):
+    zdr: ReadOnly[NotRequired[bool]]
+    zdr_controls: ReadOnly[NotRequired[str | None]]
     user_api_key_customer_org_id: ReadOnly[NotRequired[str | None]]
     user_api_key_app_id: ReadOnly[NotRequired[str | None]]
     user_api_key_app_group_id: ReadOnly[NotRequired[str | None]]

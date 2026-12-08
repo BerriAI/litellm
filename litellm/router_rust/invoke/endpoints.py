@@ -990,6 +990,7 @@ def attempt_call(
     requested: str,
     fallback_model_group: str | None = None,
     authenticated: Mapping[str, object] | None = None,
+    zdr_required: bool = False,
 ) -> AttemptCall:
     """``authenticated`` is the request before a fallback's own params went over it, the only place the
     virtual key's cache controls are read from."""
@@ -1004,6 +1005,7 @@ def attempt_call(
         group=group,
         requested=requested,
         fallback_model_group=fallback_model_group,
+        zdr_required=zdr_required,
     )
     return dataclasses.replace(call, ignored_cache_controls=ignored) if ignored else call
 
@@ -1017,6 +1019,7 @@ def _attempt_call(
     group: str,
     requested: str,
     fallback_model_group: str | None = None,
+    zdr_required: bool = False,
 ) -> AttemptCall:
     """The host call for one attempt of ``plan`` against ``deployment``: the request (as the attempt
     helper receives it), shaped for the deployment and merged with its litellm params."""
@@ -1038,7 +1041,7 @@ def _attempt_call(
                 deployment_params_with_request_reasoning_override(data, kwargs)
             )
             silent_model = params.pop("silent_model", None)  # rebind-ok: rebound as the Python router rebinds it
-            start_silent_experiments(core, plan, silent_model, named.get("messages"), kwargs)
+            start_silent_experiments(core, plan, None if zdr_required else silent_model, named.get("messages"), kwargs)
             if "messages" in named:
                 kwargs.setdefault("messages", named["messages"])
             update_kwargs_with_deployment(

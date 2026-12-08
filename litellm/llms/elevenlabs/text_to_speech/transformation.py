@@ -118,7 +118,7 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
     def map_openai_params(
         self,
         model: str,
-        optional_params: dict[str, object],
+        optional_params: Mapping[str, object],
         voice: str | Mapping[str, object] | None = None,
         drop_params: bool = False,
         kwargs: dict[str, object] | None = None,

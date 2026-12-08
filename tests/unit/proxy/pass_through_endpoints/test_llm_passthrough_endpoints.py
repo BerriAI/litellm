@@ -97,6 +97,41 @@ def test_global_zdr_rejects_uploads(path: str, monkeypatch: pytest.MonkeyPatch) 
     assert response.json() == {"detail": "Zero Data Retention does not support file uploads or batch creation."}
 
 
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/rag/ingest", {"file_url": "https://example.com/document.pdf"}),
+        ("/v1/vector_stores", {"name": "private", "target_model_names": ["model"]}),
+        ("/v1/vector_stores/example/files", {"file_id": "example"}),
+        ("/v1/fine_tuning/jobs", {"training_file": "example", "model": "model"}),
+        ("/v1/assistants", {}),
+        ("/v1/threads", {}),
+        ("/v1/threads/example/messages", {}),
+        ("/v1/threads/example/runs", {}),
+        ("/v1/live/sessions", {}),
+    ],
+)
+def test_global_zdr_rejects_provider_resource_creation(
+    path: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
+    from litellm.proxy.rag_endpoints.endpoints import router as rag_router
+    from litellm.proxy.realtime_endpoints.live_endpoints import router as live_router
+    from litellm.proxy.vector_store_endpoints.endpoints import router as vector_store_router
+    from litellm.proxy.vector_store_files_endpoints.endpoints import router as vector_store_files_router
+
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    app: Final = FastAPI()
+    for router in (
+        fine_tuning_router, rag_router, vector_store_router, vector_store_files_router, proxy_server.router, live_router
+    ):
+        app.include_router(router)
+    response: Final = TestClient(app).post(path, json=body)
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "Zero Data Retention does not support creating provider resources."}
+
+
 def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
     monkeypatch.setitem(proxy_server.general_settings, "enable_oauth2_auth", True)
     token = uuid4().hex

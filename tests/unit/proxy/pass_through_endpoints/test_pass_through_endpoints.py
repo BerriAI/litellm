@@ -8524,6 +8524,23 @@ async def _relay_client_frames(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binary", [False, True])
+async def test_websocket_relay_closes_when_zdr_turns_on(monkeypatch: pytest.MonkeyPatch, binary: bool) -> None:
+    monkeypatch.setattr("litellm.zdr", False)
+    first: Final = '{"type":"input_audio_buffer.clear"}'
+    second: Final = '{"type":"session.update","session":{"model":"gpt-realtime-2.1"}}'
+
+    class EnablesZdr(RecordingFrameModelGate):
+        async def __call__(self, websocket: object, model: str, /) -> WebsocketFrameModelVerdict:
+            monkeypatch.setattr("litellm.zdr", True)
+            return await super().__call__(websocket, model)
+
+    relayed: Final = await _relay_client_frames([first, second.encode() if binary else second], EnablesZdr())
+    assert relayed.upstream.send.await_args_list == [call(first)]
+    assert relayed.client.close.await_args_list[0].kwargs["code"] == 1008
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "frame, expected_model",
     [

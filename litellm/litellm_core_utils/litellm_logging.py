@@ -18,7 +18,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
@@ -201,11 +201,13 @@ from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
+    perform_redaction,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
     redacted_response_obj_for_custom_logger,
     redacted_standard_logging_payload,
+    retention_callback_details,
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.served_output_texts import (
@@ -935,6 +937,18 @@ _HOOK_DERIVED_FIELDS: Final[Mapping[Hook, Mapping[Field, FieldSource]]] = Mappin
 def _logging_fields(
     hook: Hook, kwargs: object, args: HookArgs | None, owner: "Logging | None"
 ) -> Mapping[Field, object]:
+    if owner is not None and owner.zdr_controls is not None:
+        safe_owner: Final = owner.retention_callback_view()
+        return with_sources(
+            KwargsFields(safe_owner.model_call_details, LOGGING_KEYS),
+            _HOOK_DERIVED_FIELDS.get(hook, NO_SOURCES),
+            replace(
+                args or HookArgs(),
+                request=safe_owner.model_call_details,
+                result=perform_redaction({}, args.result) if args is not None else None,
+                logging_obj=safe_owner,
+            ),
+        )
     return with_sources(
         KwargsFields(kwargs, LOGGING_KEYS),
         _HOOK_DERIVED_FIELDS.get(hook, NO_SOURCES),
@@ -1199,6 +1213,16 @@ class Logging(LiteLLMLoggingBaseClass):
     def _model_call_details_view(self) -> Mapping[str, object]:
         return self.model_call_details
 
+    def retention_callback_view(self) -> "Logging":
+        controls: Final = self.zdr_controls
+        if controls is None:
+            return self
+        view: Final = copy.copy(self)
+        view.model_call_details = retention_callback_details(self._model_call_details_view, controls)
+        view.messages = view.model_call_details["messages"]
+        view.litellm_params = view.model_call_details.get("litellm_params", {})
+        return view
+
     @property
     def _litellm_params_view(self) -> Mapping[str, object]:
         params: Final[object] = self.litellm_params
@@ -1381,6 +1405,10 @@ class Logging(LiteLLMLoggingBaseClass):
             "applied_guardrails": applied_guardrails,
             "model": model,
         }
+
+        from litellm.zero_data_retention.receipt import outbound_retention_controls
+
+        self.zdr_controls: str | None = outbound_retention_controls()
 
         # Set by proxy request handlers to defer spend-log fire until after
         # post_call guardrails have run; the @client decorator then stores the
@@ -2314,7 +2342,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if getattr(self, "logger_fn", None) and callable(self.logger_fn):
                 try:
                     self.logger_fn(
-                        self.model_call_details
+                        self.retention_callback_view().model_call_details
                     )  # Expectation: any logger function passed in by the user should accept a dict object
                 except Exception as e:
                     verbose_logger.exception(
@@ -2340,7 +2368,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 Hook.provider_request_sent,
                 self._input_callbacks(),
                 self.model_call_details,
-                self._log_provider_request_sent,
+                self.retention_callback_view()._log_provider_request_sent,
+                owner=self if self.zdr_controls is not None else None,
             )
         except Exception as e:
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
@@ -2517,7 +2546,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if getattr(self, "logger_fn", None) and callable(self.logger_fn):
                 try:
                     self.logger_fn(
-                        self.model_call_details
+                        self.retention_callback_view().model_call_details
                     )  # Expectation: any logger function passed in by the user should accept a dict object
                 except Exception as e:
                     verbose_logger.exception(
@@ -2533,7 +2562,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 Hook.provider_response_received,
                 self._input_callbacks(),
                 self.model_call_details,
-                self._log_provider_response_received,
+                self.retention_callback_view()._log_provider_response_received,
+                owner=self if self.zdr_controls is not None else None,
             )
         except Exception as e:
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
@@ -3569,7 +3599,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     if not attempt.should_run_callback(callback, params, "async_failure_handler"):
                         continue
                     await callback.async_log_failed_attempt(
-                        kwargs=attempt.model_call_details,
+                        kwargs=attempt.retention_callback_view().model_call_details,
                         start_time=attempt_start,
                         end_time=attempt_end,
                     )
@@ -4826,7 +4856,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 if callback_logging_payload is not None or shared_logging_payload is None
                 else shared_logging_payload.copy()
             )
-            call_details: Final[dict[str, object]] = (  # mutable-ok: legacy loggers take a plain dict
+            live_details: Final[dict[str, object]] = (  # mutable-ok: legacy loggers take a plain dict
                 self.model_call_details
                 if not for_async_request
                 else (
@@ -4834,6 +4864,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     if isolated_logging_payload is None
                     else {**self.model_call_details, "standard_logging_object": isolated_logging_payload}
                 )
+            )
+            zdr_controls: Final = self.zdr_controls
+            call_details: Final = (
+                retention_callback_details(live_details, zdr_controls) if zdr_controls is not None else live_details
             )
             callbacks: Final = self.get_combined_callback_list(
                 dynamic_success_callbacks=self.dynamic_success_callbacks,
@@ -4848,7 +4882,9 @@ class Logging(LiteLLMLoggingBaseClass):
             logs_mid_stream_chunk: Final = isinstance(result, ModelResponseStream) and not ends_stream
             ## REDACT MESSAGES ##
             result = _REDACTED_RESULT.validate_python(
-                redact_message_input_output_from_logging(
+                perform_redaction({}, result)
+                if self.zdr_controls is not None
+                else redact_message_input_output_from_logging(
                     model_call_details=call_details,
                     result=result,
                 )
@@ -4875,8 +4911,8 @@ class Logging(LiteLLMLoggingBaseClass):
             run: Final = _SyncSuccessRun(
                 call_details=prepared.details,
                 result=prepared.result,
-                kwargs=kwargs,
-                litellm_params=litellm_params,
+                kwargs=kwargs if zdr_controls is None else prepared.details,
+                litellm_params=litellm_params if zdr_controls is None else prepared.details.get("litellm_params", {}),
                 start_time=start_time,
                 end_time=end_time,
                 complete_streaming_response=complete_streaming_response,
@@ -4944,7 +4980,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 result=prepared.result,
                 call_type=self.call_type,
             )
-        if not for_async_request:
+        if not for_async_request and self.zdr_controls is None:
             self.model_call_details = prepared.details
         return kwargs_patch(before, prepared.details)
 
@@ -5514,7 +5550,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         result = _REDACTED_RESULT.validate_python(
-            redact_message_input_output_from_logging(
+            perform_redaction({}, result)
+            if self.zdr_controls is not None
+            else redact_message_input_output_from_logging(
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
                 result=result,
             )
@@ -5524,12 +5562,15 @@ class Logging(LiteLLMLoggingBaseClass):
 
         hook_callbacks: Final = tuple(dict.fromkeys((*callbacks, *delivery_callbacks)))
         include_v2: Final = self.stream is not True or delivers_final_stream_log
-        prepared: Final = _LogHookRun(details=self.model_call_details, result=self._with_full_tool_names(result))
+        callback_view: Final = self.retention_callback_view()
+        prepared: Final = _LogHookRun(
+            details=callback_view.model_call_details, result=self._with_full_tool_names(result)
+        )
         await _run_callbacks(
             Hook.log_prepare,
             hook_callbacks,
-            self.model_call_details,
-            functools.partial(self._async_logging_hook_start, prepared),
+            prepared.details,
+            functools.partial(callback_view._async_logging_hook_start, prepared),
             include_v2=include_v2,
             owner=self,
             args=HookArgs(
@@ -5546,8 +5587,10 @@ class Logging(LiteLLMLoggingBaseClass):
 
         await _deliver_attempt_ended(
             delivery_callbacks,
-            self.model_call_details,
-            functools.partial(self._deliver_async_success, result, start_time, end_time, delivers_final_stream_log),
+            callback_view.model_call_details,
+            functools.partial(
+                callback_view._deliver_async_success, result, start_time, end_time, delivers_final_stream_log
+            ),
             include_v2,
             self,
             HookArgs(
@@ -5682,7 +5725,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
                         model_call_details=(
                             self._model_call_details_with_request_messages()
-                            if callback.exempt_from_message_redaction()
+                            if self.zdr_controls is None and callback.exempt_from_message_redaction()
                             else self.model_call_details
                         )
                     ),
@@ -6059,7 +6102,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 Hook.attempt_ended,
                 callbacks,
                 self.model_call_details,
-                functools.partial(self._deliver_sync_failure, run),
+                functools.partial(self.retention_callback_view()._deliver_sync_failure, run),
                 include_v2=self.claim_v2_failure(not (for_async_request or async_handler_follows)),
                 owner=self,
                 args=HookArgs(
@@ -6076,12 +6119,14 @@ class Logging(LiteLLMLoggingBaseClass):
             )
 
     def _deliver_sync_failure(self, run: _FailureRun, callback: object, _kwargs: object) -> None:
-        exception: Final = run.exception
-        traceback_exception: Final = run.traceback_exception
+        exception: Final = run.exception if self.zdr_controls is None else Exception("Provider request failed")
+        traceback_exception: Final = run.traceback_exception if self.zdr_controls is None else ""
         result: Final = run.result
         start_time: Final = run.start_time
         end_time: Final = run.end_time
-        litellm_params: Final = run.litellm_params
+        litellm_params: Final = (
+            run.litellm_params if self.zdr_controls is None else self._model_call_details_view.get("litellm_params", {})
+        )
         is_sync_request: Final = run.is_sync_request
         for_async_request: Final = run.for_async_request
         try:
@@ -6278,7 +6323,7 @@ class Logging(LiteLLMLoggingBaseClass):
             callbacks,
             self.model_call_details,
             functools.partial(
-                self._deliver_async_failure,
+                self.retention_callback_view()._deliver_async_failure,
                 start_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
                 end_time,  # pyright: ignore[reportUnknownArgumentType]  # untyped failure helper
             ),

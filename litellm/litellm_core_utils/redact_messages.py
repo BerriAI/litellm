@@ -1146,6 +1146,74 @@ def perform_redaction(
         return _result
 
 
+def retention_callback_details(
+    details: Mapping[str, object], controls: str
+) -> dict[str, object]:  # mutable-ok: legacy callbacks receive a mutable kwargs copy
+    result: Final = {
+        key: value
+        for key, value in details.items()
+        if key
+        not in {
+            "additional_args",
+            "original_response",
+            "raw_request_typed_dict",
+            "raw_response",
+            "optional_params",
+            "response",
+            "exception",
+            "traceback_exception",
+            SERVED_OUTPUT_TEXTS_KEY,
+            "litellm_logging_obj",
+        }
+    }
+    for key in ("complete_streaming_response", "async_complete_streaming_response", "complete_response"):
+        if result.get(key) is not None:
+            result[key] = perform_redaction({}, result[key])
+    payload: Final = _as_mapping(result.pop("standard_logging_object", None))
+    perform_redaction(result, None, redact_streaming_responses=False)
+    if payload is not None:
+        result["standard_logging_object"] = {
+            **{
+                key: value
+                for key, value in payload.items()
+                if key
+                not in {
+                    "messages",
+                    "response",
+                    "error_str",
+                    "error_information",
+                    "model_parameters",
+                    "guardrail_information",
+                    "standard_built_in_tools_params",
+                }
+            },
+            "messages": None,
+            "response": None,
+            "model_parameters": {},
+            "guardrail_information": None,
+            "standard_built_in_tools_params": None,
+            "error_str": None,
+            "error_information": None,
+        }
+    params: Final = _as_mapping(result.get("litellm_params"))
+    safe_params: Final = redacted_litellm_params(params or {})
+    safe_params.pop("proxy_server_request", None)
+    stamp: Final = {"zdr": True, "zdr_controls": controls or None}
+    for field in ("metadata", "litellm_metadata"):
+        metadata: Final = _as_mapping(safe_params.get(field))
+        if metadata is not None or field == "metadata":
+            safe_params[field] = {
+                **{
+                    key: value
+                    for key, value in (metadata or {}).items()
+                    if key not in {"raw_request", "raw_response", "proxy_server_request", "hidden_params"}
+                },
+                **stamp,
+            }
+    result["litellm_params"] = safe_params
+    return result
+
+
 def should_redact_message_logging(model_call_details: dict) -> bool:
     """
     Determine if message logging should be redacted.

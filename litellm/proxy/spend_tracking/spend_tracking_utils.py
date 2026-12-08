@@ -362,7 +362,12 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     customer_metadata: Final = _CUSTOMER_METADATA_ADAPTER.validate_python(metadata)
     clean_metadata: Final = SpendLogsMetadata(
         **MappingProxyType(
-            {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
+            {
+                key: metadata.get(key)
+                for key in SpendLogsMetadata.__annotations__
+                if key not in _STAMPED_METADATA_KEYS
+                and (key not in {"zdr", "zdr_controls"} or metadata.get("zdr") is True)
+            }
         ),
         agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
@@ -1489,6 +1494,8 @@ def should_store_prompts_and_responses_in_spend_logs(metadata: Mapping[str, obje
     from litellm.proxy.proxy_server import general_settings
     from litellm.secret_managers.main import get_secret_bool
 
+    if metadata is not None and metadata.get("zdr") is True:
+        return False
     if metadata is not None and any(
         _disables_prompt_storage(metadata.get(field)) for field in _TENANT_PROMPT_STORAGE_FIELDS
     ):

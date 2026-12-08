@@ -991,8 +991,7 @@ async def route_request(
     """
     enforce_total_timeout_scope(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     if litellm.zdr is True and (
-        not ZeroDataRetentionPolicy.supports_route(route_type)
-        or any(key in data for key in ("user_config", "api_key", "api_base", "custom_llm_provider"))
+        not ZeroDataRetentionPolicy.supports_route(route_type) or ZeroDataRetentionPolicy.has_destination_override(data)
     ):
         raise HTTPException(
             status_code=400, detail="Zero Data Retention requires a supported endpoint and a configured deployment"

@@ -503,6 +503,11 @@ pub(crate) fn build(
 
     let mut clean = Dict::default();
     for field in SPEND_LOGS_METADATA_FIELDS {
+        if matches!(field, "zdr" | "zdr_controls")
+            && !is_true(get_or_none(&persisted_metadata, "zdr"))
+        {
+            continue;
+        }
         if !STAMPED_METADATA_KEYS.contains(&field) {
             clean.set(field, get_or_none(&persisted_metadata, field).clone());
         }

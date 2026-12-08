@@ -54,7 +54,11 @@ from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_t
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.types.llms.custom_http import *
-from litellm.zero_data_retention.receipt import accept_retention_response, hash_retention_request
+from litellm.zero_data_retention.receipt import (
+    accept_retention_response,
+    capturing_outbound_request,
+    hash_retention_request,
+)
 
 if TYPE_CHECKING:
     from botocore.awsrequest import HTTPHeaders
@@ -900,6 +904,7 @@ class AsyncHTTPHandler:
         self.follow_redirects = follow_redirects
         self.http2 = http2
         self._owns_client = client is None
+        self._capture_retention = capturing_outbound_request()
         self._keeps_callers_client = client is not None
         self._client = (
             self.create_client(
@@ -936,11 +941,15 @@ class AsyncHTTPHandler:
         ssl_verify: VerifyTypes | None = None,
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient:
-        hooks: Final = {
-            **(event_hooks or {}),
-            "request": [*(event_hooks or {}).get("request", []), hash_retention_request],
-            "response": [accept_retention_response, *(event_hooks or {}).get("response", [])],
-        }
+        hooks: Final = (
+            {
+                **(event_hooks or {}),
+                "request": [*(event_hooks or {}).get("request", []), hash_retention_request],
+                "response": [accept_retention_response, *(event_hooks or {}).get("response", [])],
+            }
+            if self._capture_retention
+            else event_hooks
+        )
         if self.transport is not None:
             return httpx.AsyncClient(
                 transport=self.transport,
@@ -2233,7 +2242,8 @@ def get_async_httpx_client(
             except Exception:
                 pass
 
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + llm_provider
+    cache_prefix: Final = "async_httpx_zdr_client" if capturing_outbound_request() else "async_httpx_client"
+    _cache_key_name: Final = cache_prefix + _params_key_name + llm_provider
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.
