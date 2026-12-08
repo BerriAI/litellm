@@ -533,12 +533,12 @@ def _user(text: str) -> Mapping[str, JsonValue]:
 
 def _call_part(call_id: str | None = None, index: int = 0) -> Mapping[str, JsonValue]:
     call: Final = {"name": _TOOL, "args": dict(_args(index)), **({"id": call_id} if call_id else {})}
-    return {"function_call": call, **({"thoughtSignature": _SKIP_SIGNATURE} if call_id else {})}
+    return {"functionCall": call, **({"thoughtSignature": _SKIP_SIGNATURE} if call_id else {})}
 
 
 def _result_part(response: JsonValue, call_id: str | None = None) -> Mapping[str, JsonValue]:
     result: Final = {"name": _TOOL, "response": response, **({"id": call_id} if call_id else {})}
-    return {"function_response": result}
+    return {"functionResponse": result}
 
 
 def _expected_body(endpoint: Endpoint, *responses: JsonValue) -> Mapping[str, JsonValue]:

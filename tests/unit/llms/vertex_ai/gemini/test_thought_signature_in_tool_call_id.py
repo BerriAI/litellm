@@ -190,7 +190,7 @@ def test_convert_to_gemini_with_embedded_signature():
 
     # Verify thought signature is extracted and sent to Gemini
     assert len(gemini_parts) == 1
-    assert "function_call" in gemini_parts[0]
+    assert "functionCall" in gemini_parts[0]
     assert "thoughtSignature" in gemini_parts[0]
     assert gemini_parts[0]["thoughtSignature"] == test_signature
 
@@ -413,7 +413,7 @@ def _is_bounded(tool_call_id: object) -> bool:
 def _replayed_signatures(sent_body: _GeminiRequestBody) -> list[object]:
     model_turns: Final = [turn for turn in sent_body["contents"] if turn["role"] == "model"]
     model_parts: Final = chain.from_iterable(turn["parts"] for turn in model_turns)
-    return [part["thoughtSignature"] for part in model_parts if "function_call" in part]
+    return [part["thoughtSignature"] for part in model_parts if "functionCall" in part]
 
 
 def _returned_tool_calls(
@@ -526,8 +526,8 @@ def test_tool_result_with_bare_id_matches_call_whose_id_the_client_re_signed():
         sent_body: Final = json.loads(route.calls.last.request.content)
 
     parts: Final = list(chain.from_iterable(turn["parts"] for turn in sent_body["contents"]))
-    function_calls: Final = [part for part in parts if "function_call" in part]
-    function_responses: Final = [part["function_response"] for part in parts if "function_response" in part]
+    function_calls: Final = [part for part in parts if "functionCall" in part]
+    function_responses: Final = [part["functionResponse"] for part in parts if "functionResponse" in part]
     assert [part["thoughtSignature"] for part in function_calls] == [LONG_SIGNATURE]
     assert [response["name"] for response in function_responses] == ["get_weather"]
 
@@ -904,5 +904,5 @@ def test_tool_results_keep_their_own_names_when_tool_call_ids_share_a_prefix(too
         sent_body: Final = json.loads(route.calls.last.request.content)
 
     parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
-    sent_names: Final = [part["function_response"]["name"] for part in parts if "function_response" in part]
+    sent_names: Final = [part["functionResponse"]["name"] for part in parts if "functionResponse" in part]
     assert sent_names == ["get_weather", "get_time"]

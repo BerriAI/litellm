@@ -106,7 +106,7 @@ def test_tool_files_api_reference_is_nested_file_data(version: str) -> None:
         "role": "user",
         "parts": [
             {
-                "function_response": {
+                "functionResponse": {
                     "id": "call_media",
                     "name": "get_media",
                     "response": {"ok": True},
@@ -149,7 +149,7 @@ def test_gemini_tool_file_media_uses_cost_map_flags(
     expected: Final = (
         [
             {
-                "function_response": {
+                "functionResponse": {
                     "id": "call_report",
                     "name": "get_report",
                     "response": {"content": ""},
@@ -160,7 +160,7 @@ def test_gemini_tool_file_media_uses_cost_map_flags(
         if nested_media
         else [
             {
-                "function_response": {
+                "functionResponse": {
                     "id": "call_report",
                     "name": "get_report",
                     "response": {"content": ""},
@@ -200,7 +200,7 @@ def test_vertex_media_uses_its_own_cost_map_flags(monkeypatch: pytest.MonkeyPatc
     file_part: Final = {"inline_data": {"data": "JVBERg==", "mime_type": "application/pdf"}}
     assert result[0]["parts"] == [file_part, {"text": " "}]
     assert result[-1]["parts"] == [
-        {"function_response": {"id": "call_report", "name": "get_report", "response": {"content": ""}}},
+        {"functionResponse": {"id": "call_report", "name": "get_report", "response": {"content": ""}}},
         file_part,
     ]
 
@@ -263,7 +263,7 @@ def test_chat_tool_file_inspection_preserves_nested_selection(
     result = GoogleAIStudioGeminiConfig()._transform_messages(messages, model="gemini-4-argon")
     assert result[-1]["parts"] == [
         {
-            "function_response": {
+            "functionResponse": {
                 "id": "call_media",
                 "name": "get_media",
                 "response": {"content": ""},
@@ -325,7 +325,7 @@ def test_responses_media_reaches_each_gemini_role(role: str) -> None:
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "id": "call_media",
                         "name": "get_media",
                         "response": {"ok": True},
@@ -393,7 +393,7 @@ def test_input_audio_slice_reaches_gemini(role: str, audio_part: dict[str, objec
         if role == "user"
         else [
             {
-                "function_response": {
+                "functionResponse": {
                     "id": "call_media",
                     "name": "get_media",
                     "response": {"content": ""},
@@ -626,7 +626,7 @@ def test_tool_result_audio_slice_reaches_gemini_and_is_dropped_on_vertex_under_d
     audio: Final = {"inline_data": {"data": "c291bmQ=", "mime_type": "audio/mpeg"}}
     assert result[-1]["parts"] == [
         {
-            "function_response": {
+            "functionResponse": {
                 "id": "call_media",
                 "name": "get_media",
                 "response": {"content": ""},
@@ -721,7 +721,7 @@ def test_responses_video_content_layers_reach_gemini(role: str) -> None:
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "id": "call_media",
                         "name": "get_media",
                         "response": {"ok": True},
@@ -815,7 +815,7 @@ def test_responses_slice_fields_reach_gemini(role: str, media: dict[str, object]
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "id": "call_media",
                         "name": "get_media",
                         "response": {"ok": True},
@@ -925,7 +925,7 @@ def test_tool_uri_policy_follows_provider_and_model_placement(
     assert result[-1]["parts"] == (
         [
             {
-                "function_response": {
+                "functionResponse": {
                     **response,
                     "id": "call_media",
                     "parts": [file if provider.startswith("vertex") else clip],
@@ -933,7 +933,7 @@ def test_tool_uri_policy_follows_provider_and_model_placement(
             }
         ]
         if nested
-        else [{"function_response": response}, clip]
+        else [{"functionResponse": response}, clip]
     )
 
 
@@ -1480,12 +1480,12 @@ def test_thought_signature_preservation_in_conversion():
 
     # Verify thought signature is preserved in first function call part
     assert len(gemini_parts) == 2
-    assert "function_call" in gemini_parts[0]
+    assert "functionCall" in gemini_parts[0]
     assert "thoughtSignature" in gemini_parts[0]
     assert gemini_parts[0]["thoughtSignature"] == test_signature
 
     # Verify second function call part does not have thought signature
-    assert "function_call" in gemini_parts[1]
+    assert "functionCall" in gemini_parts[1]
     assert "thoughtSignature" not in gemini_parts[1]
 
 
@@ -1616,7 +1616,7 @@ def test_dummy_signature_added_for_gemini_3_conversation_history():
 
     # Verify dummy signature is added
     assert len(gemini_parts) == 1
-    assert "function_call" in gemini_parts[0]
+    assert "functionCall" in gemini_parts[0]
     assert "thoughtSignature" in gemini_parts[0]
 
     # Verify it's the expected dummy signature (base64 encoded "skip_thought_signature_validator")
@@ -1657,7 +1657,7 @@ def test_dummy_signature_not_added_for_gemini_2_5():
 
     # Verify no dummy signature is added for non-gemini-3 models
     assert len(gemini_parts) == 1
-    assert "function_call" in gemini_parts[0]
+    assert "functionCall" in gemini_parts[0]
     assert "thoughtSignature" not in gemini_parts[0]
 
 
@@ -1702,7 +1702,7 @@ def test_tuned_endpoint_unsigned_tool_call_follows_base_model(
     )
 
     parts: Final = tuple(chain.from_iterable(content["parts"] for content in contents))
-    assert tuple(part.get("thoughtSignature") for part in parts if "function_call" in part) == (expected_signature,)
+    assert tuple(part.get("thoughtSignature") for part in parts if "functionCall" in part) == (expected_signature,)
 
 
 def test_dummy_signature_not_added_when_signature_exists():
@@ -1740,7 +1740,7 @@ def test_dummy_signature_not_added_when_signature_exists():
 
     # Verify real signature is preserved, not replaced with dummy
     assert len(gemini_parts) == 1
-    assert "function_call" in gemini_parts[0]
+    assert "functionCall" in gemini_parts[0]
     assert "thoughtSignature" in gemini_parts[0]
     assert gemini_parts[0]["thoughtSignature"] == real_signature
 
@@ -1771,7 +1771,7 @@ def test_dummy_signature_with_function_call_mode():
 
     # Verify dummy signature is added
     assert len(gemini_parts) == 1
-    assert "function_call" in gemini_parts[0]
+    assert "functionCall" in gemini_parts[0]
     assert "thoughtSignature" in gemini_parts[0]
 
     # Verify it's the expected dummy signature
@@ -2574,9 +2574,9 @@ def test_convert_tool_response_with_base64_image():
     assert isinstance(result, list), "Should return a parts list when media is present"
     assert len(result) == 1, "Should return one function_response part"
     result_part = result[0]
-    assert "function_response" in result_part
+    assert "functionResponse" in result_part
     assert "inline_data" not in result_part
-    function_response = result_part["function_response"]
+    function_response = result_part["functionResponse"]
     assert function_response["name"] == "click_at"
     assert "response" in function_response
     # Verify JSON response is parsed correctly
@@ -2679,7 +2679,7 @@ def test_gemini_history_places_tool_media_for_model(
     assert contents[-2] == {
         "role": "user",
         "parts": [
-            {"function_response": function_response},
+            {"functionResponse": function_response},
             *([] if nested else media_parts),
         ],
     }
@@ -2716,8 +2716,8 @@ def test_convert_tool_response_text_only():
     assert not isinstance(result, list), "Should return single part when no image"
 
     # Check function_response exists
-    assert "function_response" in result
-    function_response = result["function_response"]
+    assert "functionResponse" in result
+    function_response = result["functionResponse"]
     assert function_response["name"] == "wait_5_seconds"
     # Verify JSON response is parsed correctly
     assert "status" in function_response["response"]
@@ -3004,9 +3004,9 @@ def test_convert_tool_response_with_pdf_file():
     assert isinstance(result, list), "Should return a parts list when media is present"
     assert len(result) == 1, "Should return one function_response part"
     result_part = result[0]
-    assert "function_response" in result_part
+    assert "functionResponse" in result_part
     assert "inline_data" not in result_part
-    function_response = result_part["function_response"]
+    function_response = result_part["functionResponse"]
     assert function_response["name"] == "analyze_document"
     assert "response" in function_response
     # Verify JSON response is parsed correctly
@@ -3054,7 +3054,7 @@ def test_convert_tool_response_with_input_file_type():
     # Check inline_data is nested under functionResponse.parts.
     assert isinstance(result, list), "Should return a parts list when media is present"
     assert len(result) == 1, "Should return one function_response part"
-    function_response = result[0]["function_response"]
+    function_response = result[0]["functionResponse"]
     assert (
         function_response["parts"][0]["inline_data"]["mime_type"] == "application/pdf"
     )
@@ -3091,7 +3091,7 @@ def test_convert_tool_response_with_nested_file_object():
     # Check inline_data is nested under functionResponse.parts.
     assert isinstance(result, list), "Should return a parts list when media is present"
     assert len(result) == 1, "Should return one function_response part"
-    function_response = result[0]["function_response"]
+    function_response = result[0]["functionResponse"]
     inline_data: BlobType = function_response["parts"][0]["inline_data"]
     assert "data" in inline_data
     assert "mime_type" in inline_data
@@ -3343,11 +3343,11 @@ def test_function_response_has_user_role():
 
     assert contents[0]["role"] == "user"
     assert contents[1]["role"] == "model"
-    assert "function_call" in contents[1]["parts"][0]
+    assert "functionCall" in contents[1]["parts"][0]
 
     # The critical assertion: function response must have role="user"
     assert contents[2]["role"] == "user"
-    assert "function_response" in contents[2]["parts"][0]
+    assert "functionResponse" in contents[2]["parts"][0]
 
 
 def test_multi_turn_function_calling_roles():
@@ -3419,7 +3419,7 @@ def test_multi_turn_function_calling_roles():
     # Verify the function response blocks specifically have role="user"
     for i, content in enumerate(contents):
         for part in content["parts"]:
-            if "function_response" in part:
+            if "functionResponse" in part:
                 assert content["role"] == "user", (
                     f"Content block {i} with function_response has role='{content['role']}', expected 'user'"
                 )
@@ -3490,7 +3490,7 @@ def test_gemini_thought_signature_preservation_real_response():
     assert (
         parts_out[0]["thoughtSignature"] == "mock_signature_from_text_part"
     )
-    assert "function_call" in parts_out[1]
+    assert "functionCall" in parts_out[1]
     assert "thoughtSignature" not in parts_out[1]
 
 
@@ -3525,7 +3525,7 @@ def test_gemini_thought_signature_deduplication_assumed_response():
     assert len(parts_out) == 2
     assert "text" in parts_out[0]
     assert "thoughtSignature" not in parts_out[0]
-    assert "function_call" in parts_out[1]
+    assert "functionCall" in parts_out[1]
     assert parts_out[1]["thoughtSignature"] == "mock_signature_63k"
 
 
@@ -3583,7 +3583,7 @@ def test_gemini_thought_signature_pure_tool_call():
     assert "parts" in converted[0]
     parts_out = converted[0]["parts"]
     assert len(parts_out) == 1
-    assert "function_call" in parts_out[0]
+    assert "functionCall" in parts_out[0]
     assert parts_out[0]["thoughtSignature"] == "pure_tool_signature"
 
 
@@ -3611,7 +3611,7 @@ def test_gemini_distinct_text_and_tool_signatures_are_both_preserved():
 
     assert parts[0]["text"] == "Some analysis."
     assert parts[0]["thoughtSignature"] == "text_signature"
-    assert "function_call" in parts[1]
+    assert "functionCall" in parts[1]
     assert parts[1]["thoughtSignature"] == "tool_signature"
 
 
@@ -3642,7 +3642,7 @@ def test_gemini_25_text_signature_survives_replay_to_gemini_3():
 
     assert parts[0]["text"] == "I will list the directory."
     assert parts[0]["thoughtSignature"] == "real_25_signature"
-    assert "function_call" in parts[1]
+    assert "functionCall" in parts[1]
     assert parts[1]["thoughtSignature"] == get_dummy_thought_signature()
 
 
@@ -3685,7 +3685,7 @@ def test_gemini_function_call_signature_round_trip_no_duplicate():
     signatures = [p["thoughtSignature"] for p in parts if "thoughtSignature" in p]
     assert signatures == ["signature_from_function_call"]
     assert "thoughtSignature" not in parts[0]
-    assert "function_call" in parts[1]
+    assert "functionCall" in parts[1]
 
 
 def test_gemini_server_side_tool_signature_not_duplicated_on_text():
@@ -3753,8 +3753,8 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
     inline: Final = {"inline_data": {"data": base64.b64encode(WHITE_PNG).decode(), "mime_type": "image/png"}}
     response: Final = {"name": "type_text_at", "response": {"url": "https://example.com"}}
     assert result == (
-        [{"function_response": {**response, "parts": [inline]}}] if nested else
-        [{"function_response": response}, {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}]
+        [{"functionResponse": {**response, "parts": [inline]}}] if nested else
+        [{"functionResponse": response}, {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}]
     )
 
 
@@ -3865,7 +3865,7 @@ def test_anthropic_messages_history_replays_to_gemini_without_claude_signature()
     signatures: Final = [part["thoughtSignature"] for part in parts if "thoughtSignature" in part]
     assert signatures == [get_dummy_thought_signature()]
     assert [part for part in parts if part.get("text") == thinking] == [{"thought": True, "text": thinking}]
-    assert next(part for part in parts if "function_call" in part)["thoughtSignature"] == get_dummy_thought_signature()
+    assert next(part for part in parts if "functionCall" in part)["thoughtSignature"] == get_dummy_thought_signature()
 
 
 def _generated_image(data: str, thought_signature: str | None = None) -> Mapping[str, object]:
@@ -3883,7 +3883,7 @@ def _part_label(part: PartType) -> str:
         return part["text"]
     if "inline_data" in part:
         return part["inline_data"]["data"]
-    return part["function_call"]["name"]
+    return part["functionCall"]["name"]
 
 
 def _model_turn_signatures(
@@ -4295,11 +4295,11 @@ def _assistant_calling(*tool_calls: Mapping[str, object]) -> Mapping[str, object
 
 
 def _function_call_parts(parts: Sequence[PartType]) -> Sequence[PartType]:
-    return [part for part in parts if "function_call" in part]
+    return [part for part in parts if "functionCall" in part]
 
 
 def _function_response_parts(parts: Sequence[PartType]) -> Sequence[PartType]:
-    return [part for part in parts if "function_response" in part]
+    return [part for part in parts if "functionResponse" in part]
 
 
 @pytest.mark.parametrize(
@@ -4338,15 +4338,15 @@ def test_gemini_2_keeps_identical_calls_with_distinct_ids(assistant_messages: Se
 
     contents: Final = gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
 
-    get_time: Final = {"function_call": {"name": "get_time", "args": {}}}
+    get_time: Final = {"functionCall": {"name": "get_time", "args": {}}}
     assert contents == [
         {"role": "user", "parts": [{"text": "What time is it? Ask twice."}]},
         {"role": "model", "parts": [get_time, get_time]},
         {
             "role": "user",
             "parts": [
-                {"function_response": {"name": "get_time", "response": {"content": "12:00"}}},
-                {"function_response": {"name": "get_time", "response": {"content": "12:01"}}},
+                {"functionResponse": {"name": "get_time", "response": {"content": "12:00"}}},
+                {"functionResponse": {"name": "get_time", "response": {"content": "12:01"}}},
             ],
         },
     ], f"each tool call id must keep its own functionCall, got {contents}"
@@ -4367,12 +4367,12 @@ def test_responses_api_parallel_identical_calls_reach_gemini_2_as_separate_funct
     )
 
     assert _function_call_parts(parts) == [
-        {"function_call": {"name": "get_time", "args": {}}},
-        {"function_call": {"name": "get_time", "args": {}}},
+        {"functionCall": {"name": "get_time", "args": {}}},
+        {"functionCall": {"name": "get_time", "args": {}}},
     ], f"expected one functionCall per Responses function_call item, got {parts}"
     assert _function_response_parts(parts) == [
-        {"function_response": {"name": "get_time", "response": {"content": "12:00"}}},
-        {"function_response": {"name": "get_time", "response": {"content": "12:01"}}},
+        {"functionResponse": {"name": "get_time", "response": {"content": "12:00"}}},
+        {"functionResponse": {"name": "get_time", "response": {"content": "12:01"}}},
     ], f"expected the two outputs in order, got {parts}"
 
 
@@ -4388,12 +4388,12 @@ def test_gemini_3_keeps_identical_parallel_calls_with_their_ids_and_signature() 
     parts: Final = _parts_of(gemini_convert_messages_with_history(messages=messages, model="gemini-3.8-flash"))
 
     assert _function_call_parts(parts) == [
-        {"function_call": {"name": "get_time", "args": {}, "id": "call_1"}, "thoughtSignature": "c2lnX2E="},
-        {"function_call": {"name": "get_time", "args": {}, "id": "call_2"}},
+        {"functionCall": {"name": "get_time", "args": {}, "id": "call_1"}, "thoughtSignature": "c2lnX2E="},
+        {"functionCall": {"name": "get_time", "args": {}, "id": "call_2"}},
     ], f"the signature must stay on the first call only, got {parts}"
     assert _function_response_parts(parts) == [
-        {"function_response": {"name": "get_time", "response": {"content": "12:00"}, "id": "call_1"}},
-        {"function_response": {"name": "get_time", "response": {"content": "12:01"}, "id": "call_2"}},
+        {"functionResponse": {"name": "get_time", "response": {"content": "12:00"}, "id": "call_1"}},
+        {"functionResponse": {"name": "get_time", "response": {"content": "12:01"}, "id": "call_2"}},
     ], f"expected both responses with their ids, got {parts}"
 
 
@@ -4458,7 +4458,7 @@ def test_gemini_2_dedup_of_calls_without_a_new_id_is_unchanged(
 
     assert contents == [
         {"role": "user", "parts": [{"text": "What time is it?"}]},
-        {"role": "model", "parts": [{"function_call": {"name": name, "args": {}}} for name in expected_call_names]},
+        {"role": "model", "parts": [{"functionCall": {"name": name, "args": {}}} for name in expected_call_names]},
     ], f"calls that repeat a seen id or carry no id keep the existing dedup, got {contents}"
 
 
@@ -4475,19 +4475,19 @@ def _placeholder_signature() -> str:
         pytest.param(
             "gemini-2.5-flash",
             ("call_x__thought__c2lnMQ==", "call_x__thought__c2lnMg=="),
-            [{"function_call": {"name": "get_time", "args": {}}, "thoughtSignature": "c2lnMQ=="}],
+            [{"functionCall": {"name": "get_time", "args": {}}, "thoughtSignature": "c2lnMQ=="}],
             id="gemini-2.5 same id with two embedded signatures",
         ),
         pytest.param(
             "gemini-3.8-flash",
             ("call_x__thought__c2lnMQ==", "call_x__thought__c2lnMg=="),
-            [{"function_call": {"name": "get_time", "args": {}, "id": "call_x"}, "thoughtSignature": "c2lnMQ=="}],
+            [{"functionCall": {"name": "get_time", "args": {}, "id": "call_x"}, "thoughtSignature": "c2lnMQ=="}],
             id="gemini-3 same id with two embedded signatures",
         ),
         pytest.param(
             "gemini-2.5-flash",
             ("call_x", "call_x__thought__c2lnMQ=="),
-            [{"function_call": {"name": "get_time", "args": {}}}],
+            [{"functionCall": {"name": "get_time", "args": {}}}],
             id="gemini-2.5 plain id then its signed form",
         ),
         pytest.param(
@@ -4495,7 +4495,7 @@ def _placeholder_signature() -> str:
             ("call_x", "call_x__thought__c2lnMQ=="),
             [
                 {
-                    "function_call": {"name": "get_time", "args": {}, "id": "call_x"},
+                    "functionCall": {"name": "get_time", "args": {}, "id": "call_x"},
                     "thoughtSignature": _placeholder_signature(),
                 }
             ],
@@ -4505,8 +4505,8 @@ def _placeholder_signature() -> str:
             "gemini-2.5-flash",
             ("call_a__thought__c2lnMQ==", "call_b__thought__c2lnMg=="),
             [
-                {"function_call": {"name": "get_time", "args": {}}, "thoughtSignature": "c2lnMQ=="},
-                {"function_call": {"name": "get_time", "args": {}}, "thoughtSignature": "c2lnMg=="},
+                {"functionCall": {"name": "get_time", "args": {}}, "thoughtSignature": "c2lnMQ=="},
+                {"functionCall": {"name": "get_time", "args": {}}, "thoughtSignature": "c2lnMg=="},
             ],
             id="gemini-2.5 distinct ids with embedded signatures",
         ),
@@ -4514,8 +4514,8 @@ def _placeholder_signature() -> str:
             "gemini-3.8-flash",
             ("call_a__thought__c2lnMQ==", "call_b__thought__c2lnMg=="),
             [
-                {"function_call": {"name": "get_time", "args": {}, "id": "call_a"}, "thoughtSignature": "c2lnMQ=="},
-                {"function_call": {"name": "get_time", "args": {}, "id": "call_b"}, "thoughtSignature": "c2lnMg=="},
+                {"functionCall": {"name": "get_time", "args": {}, "id": "call_a"}, "thoughtSignature": "c2lnMQ=="},
+                {"functionCall": {"name": "get_time", "args": {}, "id": "call_b"}, "thoughtSignature": "c2lnMg=="},
             ],
             id="gemini-3 distinct ids with embedded signatures",
         ),

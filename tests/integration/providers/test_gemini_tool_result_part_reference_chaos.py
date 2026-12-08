@@ -182,7 +182,7 @@ def _function_response(request: Request) -> Mapping[str, JsonValue]:
     assert isinstance(last, dict) and isinstance(last["parts"], list), last
     (part,) = last["parts"]
     assert isinstance(part, dict), part
-    found: Final = part["function_response"]
+    found: Final = part["functionResponse"]
     assert isinstance(found, dict), part
     return found
 

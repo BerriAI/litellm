@@ -520,7 +520,7 @@ GEMINI_2_5_FLASH_REQUEST: Final = with_thinking_config(
                 "parts": [
                     {"text": "I will locate the quantity validation and its tests."},
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "search_files",
                             "args": {"query": "quantity", "paths": ["shop/", "tests/"]},
                         }
@@ -531,7 +531,7 @@ GEMINI_2_5_FLASH_REQUEST: Final = with_thinking_config(
                 "role": "user",
                 "parts": [
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "search_files",
                             "response": {
                                 "matches": [

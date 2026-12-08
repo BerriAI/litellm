@@ -919,7 +919,7 @@ def test_a_url_less_video_url_part_in_any_role_is_a_bad_request_instead_of_a_sil
             "tool",
             {
                 "role": "user",
-                "parts": [{"function_response": {"name": "find_clip", "response": {"ok": True}, "id": "call_1"}}],
+                "parts": [{"functionResponse": {"name": "find_clip", "response": {"ok": True}, "id": "call_1"}}],
             },
             None,
             id="tool",
@@ -1054,7 +1054,7 @@ def test_an_empty_user_message_after_tool_results_gets_no_blank_user_turn(
         [{"role": "user", "content": "Weather in Paris?"}, _WEATHER_TOOL_CALL, _WEATHER_TOOL_RESULT, empty_user_message]
     )
 
-    assert [tuple(part) for part in contents[2]["parts"]] == [("function_response",)]
+    assert [tuple(part) for part in contents[2]["parts"]] == [("functionResponse",)]
     assert {"text": " "} not in _all_parts(contents)
 
 
@@ -1097,7 +1097,7 @@ def test_tool_call_arguments_gemini_cannot_use_are_dropped_when_drop_params_is_s
         messages, litellm_params={"drop_params": True}, custom_llm_provider="gemini"
     )
 
-    assert contents[1]["parts"] == [{"function_call": {"name": "get_weather", "args": {}}}]
+    assert contents[1]["parts"] == [{"functionCall": {"name": "get_weather", "args": {}}}]
 
 
 def test_gemini_completion_reports_a_tool_call_it_cannot_convert_as_a_gemini_bad_request() -> None:
@@ -1430,8 +1430,8 @@ def test_a_system_message_between_a_tool_call_and_its_result_goes_after_the_func
     contents: Final = body["contents"]
     assert "system_instruction" not in body
     assert [content["role"] for content in contents] == ["user", "model", "user", "user"]
-    assert contents[1]["parts"][0]["function_call"]["name"] == "get_weather"
-    assert contents[2]["parts"][0]["function_response"]["response"] == {"content": "72F"}
+    assert contents[1]["parts"][0]["functionCall"]["name"] == "get_weather"
+    assert contents[2]["parts"][0]["functionResponse"]["response"] == {"content": "72F"}
     assert contents[3]["parts"] == [{"text": CONVERTED_SYSTEM_NOTE}, {"text": "Tool results are authoritative."}]
 
 
@@ -1454,7 +1454,7 @@ def test_reminders_between_parallel_tool_results_go_after_the_last_function_resp
 
     contents: Final = body["contents"]
     assert [content["role"] for content in contents] == ["user", "model", "user", "user"]
-    assert [part["function_response"]["name"] for part in contents[2]["parts"]] == ["get_weather", "get_time"]
+    assert [part["functionResponse"]["name"] for part in contents[2]["parts"]] == ["get_weather", "get_time"]
     assert contents[3]["parts"] == [
         {"text": CONVERTED_SYSTEM_NOTE},
         {"text": "reminder 1"},
@@ -1498,13 +1498,13 @@ def test_tool_results_answer_calls_from_every_assistant_message_merged_into_one_
     contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model=model)
 
     assert [content["role"] for content in contents] == ["user", "model", "user"]
-    calls: Final = [part for part in contents[1]["parts"] if "function_call" in part]
-    assert [call["function_call"]["name"] for call in calls] == ["get_weather", "get_time"]
+    calls: Final = [part for part in contents[1]["parts"] if "functionCall" in part]
+    assert [call["functionCall"]["name"] for call in calls] == ["get_weather", "get_time"]
     assert calls[0]["thoughtSignature"] == signature
     assert calls[1].get("thoughtSignature") != signature
-    responses: Final = [part["function_response"] for part in contents[2]["parts"]]
+    responses: Final = [part["functionResponse"] for part in contents[2]["parts"]]
     assert [response["name"] for response in responses] == ["get_weather", "get_time"]
-    assert [response.get("id") for response in responses] == [call["function_call"].get("id") for call in calls]
+    assert [response.get("id") for response in responses] == [call["functionCall"].get("id") for call in calls]
 
 
 def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> None:
@@ -1529,6 +1529,59 @@ def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> No
 
     with pytest.raises(Exception, match="Missing corresponding tool call"):
         transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-3.8-flash")
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(
+            [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_weather",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_weather", "content": '{"temp_c": 20}'},
+            ],
+            id="tool_calls",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "function_call": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                },
+                {"role": "function", "name": "get_weather", "content": '{"temp_c": 20}'},
+            ],
+            id="legacy_function_call",
+        ),
+    ],
+)
+def test_gemini_convert_messages_with_history_uses_camel_case_function_parts(
+    history: list[dict[str, object]],
+) -> None:
+    contents: Final = transformation.gemini_convert_messages_with_history(
+        messages=history,
+        model="gemini-2.5-flash",
+    )
+
+    model_part: Final = contents[1]["parts"][0]
+    tool_part: Final = contents[2]["parts"][0]
+    assert "functionCall" in model_part
+    assert "function_call" not in model_part
+    assert model_part["functionCall"] == {"name": "get_weather", "args": {"city": "Paris"}}
+    assert "functionResponse" in tool_part
+    assert "function_response" not in tool_part
+    assert tool_part["functionResponse"] == {"name": "get_weather", "response": {"temp_c": 20}}
 
 
 SPEECH_TTS_MODEL: Final = "gemini-speech-style-tts"

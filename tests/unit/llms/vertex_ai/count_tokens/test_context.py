@@ -267,8 +267,8 @@ async def test_anthropic_documents_images_and_tool_turns_become_gemini_parts(
                 {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}},
             ],
         },
-        {"role": "model", "parts": [{"function_call": {"name": "lookup", "args": {"query": "x"}}}]},
-        {"role": "user", "parts": [{"function_response": {"name": "lookup", "response": {"content": "42"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"query": "x"}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"content": "42"}}}]},
     ]
 
 

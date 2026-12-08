@@ -1782,8 +1782,8 @@ async def _tool_names_sent_to_gemini(
 
     declarations: Final = chain.from_iterable(tool["function_declarations"] for tool in sent_body["tools"])
     parts: Final = list(chain.from_iterable(turn["parts"] for turn in sent_body["contents"]))
-    called: Final = [part["function_call"]["name"] for part in parts if "function_call" in part]
-    answered: Final = [part["function_response"]["name"] for part in parts if "function_response" in part]
+    called: Final = [part["functionCall"]["name"] for part in parts if "functionCall" in part]
+    answered: Final = [part["functionResponse"]["name"] for part in parts if "functionResponse" in part]
     return SentToolNamesOnGemini(
         declared=[declaration["name"] for declaration in declarations],
         called=[name for name in called if name != CLIENT_TOOL_SEARCH_FUNCTION_NAME],

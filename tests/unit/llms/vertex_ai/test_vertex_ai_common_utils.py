@@ -263,10 +263,10 @@ async def test_vertex_gemini_count_leaves_out_a_numeric_tool_result_text_when_th
     assert result.total_tokens == 37
     assert _JSON_BODY.validate_json(peer.requests[0].content)["contents"] == [
         {"role": "user", "parts": [{"text": "What is the weather in Paris?"}]},
-        {"role": "model", "parts": [{"function_call": {"name": "get_weather", "args": {"city": "Paris"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}]},
         {
             "role": "user",
-            "parts": [{"function_response": {"name": "get_weather", "response": {"content": "partly cloudy"}}}],
+            "parts": [{"functionResponse": {"name": "get_weather", "response": {"content": "partly cloudy"}}}],
         },
     ]
 

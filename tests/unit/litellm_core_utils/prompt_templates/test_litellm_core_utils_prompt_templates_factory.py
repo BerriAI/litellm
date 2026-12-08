@@ -256,7 +256,7 @@ def _get_gemini_function_response_inline_data_parts(result):
     assert len(result) == 1, "multimodal function responses should stay in one part"
     function_response_part = result[0]
     assert "inline_data" not in function_response_part, "inline_data should be nested under function_response.parts"
-    function_response = function_response_part["function_response"]
+    function_response = function_response_part["functionResponse"]
     nested_parts = function_response["parts"]
     return [part["inline_data"] for part in nested_parts if "inline_data" in part]
 
@@ -2425,8 +2425,8 @@ def test_convert_to_gemini_tool_call_invoke_tolerates_null_truncated_and_bytes_a
     }
     parts: Final = convert_to_gemini_tool_call_invoke(message)
     assert len(parts) == 1
-    assert parts[0]["function_call"]["name"] == "get_weather"
-    assert parts[0]["function_call"]["args"] == expected_args
+    assert parts[0]["functionCall"]["name"] == "get_weather"
+    assert parts[0]["functionCall"]["args"] == expected_args
 
 
 @pytest.mark.parametrize(
@@ -2501,7 +2501,7 @@ def test_convert_to_gemini_tool_call_invoke_drops_unusable_arguments_under_drop_
         else {"role": "assistant", "content": None, "function_call": function}
     )
     parts: Final = convert_to_gemini_tool_call_invoke(message, drop_params=True)
-    assert parts == [{"function_call": {"name": "get_weather", "args": {}}}]
+    assert parts == [{"functionCall": {"name": "get_weather", "args": {}}}]
 
 
 @pytest.mark.asyncio
@@ -2704,7 +2704,7 @@ def test_gemini_tool_media_preserves_inline_payload_precedence_and_mime(
     # Nested inlineData contract checked 2026-10-26: https://ai.google.dev/api/generate-content#FunctionResponsePart
     assert result == [
         {
-            "function_response": {
+            "functionResponse": {
                 "name": "get_media",
                 "response": {"ok": True},
                 "parts": [{"inline_data": {"data": "c291bmQ=", "mime_type": mime_type}}],
@@ -2731,7 +2731,7 @@ def test_gemini_tool_media_keeps_vertex_reference_when_inline_data_is_absent(
 
     assert delivered == [
         {
-            "function_response": {
+            "functionResponse": {
                 "name": "get_media",
                 "response": {"content": ""},
                 "parts": [{"file_data": {"file_uri": reference, "mime_type": "image/png"}}],
@@ -2752,7 +2752,7 @@ def test_gemini_tool_media_fetch_failure_preserves_tool_text() -> None:
     with respx.mock as router:
         router.get("https://8.8.8.8/unavailable.png").respond(404)
         result: Final = convert_to_gemini_tool_call_result(message, None, custom_llm_provider="gemini")
-    assert result == {"function_response": {"name": "lookup", "response": {"ok": True}}}
+    assert result == {"functionResponse": {"name": "lookup", "response": {"ok": True}}}
 
 
 def _tool_result_with(part: Mapping[str, object]) -> ChatCompletionToolMessage:
@@ -2787,7 +2787,7 @@ def test_gemini_tool_result_video_that_fails_to_download_is_a_bad_request_unless
         )
 
     assert excinfo.value.llm_provider == custom_llm_provider
-    assert dropped == {"function_response": {"name": "find_clip", "response": {"ok": True}}}
+    assert dropped == {"functionResponse": {"name": "find_clip", "response": {"ok": True}}}
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
@@ -2822,7 +2822,7 @@ def test_dropped_tool_result_media_keeps_its_signed_link_out_of_the_logs(
             message, None, custom_llm_provider="gemini", drop_params=drop_params
         )
 
-    assert dropped == {"function_response": {"name": "find_clip", "response": {"ok": True}}}
+    assert dropped == {"functionResponse": {"name": "find_clip", "response": {"ok": True}}}
     assert caplog.records
     assert signature not in caplog.text
 
@@ -2855,7 +2855,7 @@ def test_gemini_tool_result_media_served_as_octet_stream_keeps_its_real_type(
 
     assert delivered == [
         {
-            "function_response": {
+            "functionResponse": {
                 "name": "find_clip",
                 "response": {"ok": True},
                 "parts": [{"inline_data": {"data": base64.b64encode(body).decode(), "mime_type": mime_type}}],
@@ -2883,7 +2883,7 @@ def test_gemini_tool_result_youtube_video_reaches_vertex_by_reference() -> None:
 
     assert delivered == [
         {
-            "function_response": {
+            "functionResponse": {
                 "name": "find_clip",
                 "response": {"ok": True},
                 "parts": [{"file_data": {"mime_type": "video/mp4", "file_uri": _YOUTUBE_LINK}}],
@@ -2910,7 +2910,7 @@ def test_drop_params_drops_a_youtube_link_from_an_ai_studio_tool_result(part: di
             _tool_result_with(part), None, custom_llm_provider="gemini", drop_params=True
         )
 
-    assert delivered == {"function_response": {"name": "find_clip", "response": {"ok": True}}}
+    assert delivered == {"functionResponse": {"name": "find_clip", "response": {"ok": True}}}
 
 
 _CLIP_WITH_SETTINGS_RESULT: Final = {
@@ -2943,7 +2943,7 @@ def test_gemini_tool_result_video_carries_its_detail_and_metadata_into_the_funct
 
     assert delivered == [
         {
-            "function_response": {
+            "functionResponse": {
                 "name": "find_clip",
                 "response": {"ok": True},
                 "parts": [
@@ -3141,7 +3141,7 @@ def test_vertex_tool_result_media_settings_that_change_nothing_are_sent_without_
         _tool_result_with(media), None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash"
     )
 
-    assert delivered == [{"function_response": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
+    assert delivered == [{"functionResponse": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
 
 
 @_VERTEX_IGNORED_SETTINGS
@@ -3152,7 +3152,7 @@ def test_drop_params_sends_vertex_tool_result_media_without_its_settings(
         result, None, custom_llm_provider="vertex_ai", model="gemini-3.8-flash", drop_params=True
     )
 
-    assert delivered == [{"function_response": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
+    assert delivered == [{"functionResponse": {"name": "find_clip", "response": {"ok": True}, "parts": [kept]}}]
 
 
 _CLIP_WITH_SLICE_AND_LAYERS: Final = {
@@ -3189,7 +3189,7 @@ def test_drop_params_keeps_the_offsets_vertex_honors_on_tool_result_media_beside
     )
 
     assert delivered == [
-        {"function_response": {"name": "find_clip", "response": {"ok": True}}},
+        {"functionResponse": {"name": "find_clip", "response": {"ok": True}}},
         {**_INLINE_CLIP, "video_metadata": {"startOffset": "5s", "endOffset": "30s"}},
     ]
 
@@ -3206,7 +3206,7 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
         model="gemini-3.8-flash",
     )
 
-    assert delivered[0]["function_response"]["parts"] == [
+    assert delivered[0]["functionResponse"]["parts"] == [
         {
             "inline_data": {"data": "iVBORw0KGgo=", "mime_type": "image/png"},
             "media_resolution": {"level": "MEDIA_RESOLUTION_LOW"},
@@ -3237,7 +3237,7 @@ def test_gemini_tool_result_video_url_linking_a_web_page_is_a_bad_request_instea
         )
 
     assert excinfo.value.llm_provider == custom_llm_provider
-    assert dropped == {"function_response": {"name": "find_clip", "response": {"ok": True}}}
+    assert dropped == {"functionResponse": {"name": "find_clip", "response": {"ok": True}}}
 
 
 def test_gemini_tool_result_video_keeps_its_settings_beside_the_function_response() -> None:
@@ -3250,7 +3250,7 @@ def test_gemini_tool_result_video_keeps_its_settings_beside_the_function_respons
     )
 
     assert delivered == [
-        {"function_response": {"name": "find_clip", "response": {"ok": True}}},
+        {"functionResponse": {"name": "find_clip", "response": {"ok": True}}},
         {
             "inline_data": {"data": "AAAAGGZ0eXA=", "mime_type": "video/mp4"},
             "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"},
@@ -3473,7 +3473,7 @@ def test_convert_gemini_tool_result_wraps_output_containing_json_schema_ref():
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    function_response = result["function_response"]
+    function_response = result["functionResponse"]
     assert function_response["name"] == "inspect_schema"
     assert function_response["response"] == {"content": schema_json}
 
@@ -3491,7 +3491,7 @@ def test_convert_gemini_tool_result_wraps_deeply_nested_json_schema_ref():
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    function_response = result["function_response"]
+    function_response = result["functionResponse"]
     assert function_response["response"] == {"content": nested_json}
 
 
@@ -3505,7 +3505,7 @@ def test_convert_gemini_tool_result_wraps_non_schema_string_ref():
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    assert result["function_response"]["response"] == {"content": dbref_json}
+    assert result["functionResponse"]["response"] == {"content": dbref_json}
 
 
 def test_convert_gemini_tool_result_wraps_top_level_ref():
@@ -3518,7 +3518,7 @@ def test_convert_gemini_tool_result_wraps_top_level_ref():
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    assert result["function_response"]["response"] == {"content": root_ref_json}
+    assert result["functionResponse"]["response"] == {"content": root_ref_json}
 
 
 def _json_unicode_escape(text: str) -> str:
@@ -3539,7 +3539,7 @@ def test_convert_gemini_tool_result_wraps_unicode_escaped_ref_key(ref_key: str):
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    assert result["function_response"]["response"] == {"content": escaped_json}
+    assert result["functionResponse"]["response"] == {"content": escaped_json}
 
 
 @pytest.mark.parametrize(
@@ -3576,7 +3576,7 @@ def test_convert_gemini_tool_result_preserves_structured_passthrough_without_par
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    function_response = result["function_response"]
+    function_response = result["functionResponse"]
     assert function_response["name"] == "inspect_schema"
     assert function_response["response"] == json.loads(schema_json)
 
@@ -3590,7 +3590,7 @@ def test_convert_gemini_tool_result_malformed_json_still_wrapped_as_content():
         last_message_with_tool_calls=last_message_with_tool_calls,
     )
 
-    assert result["function_response"]["response"] == {"content": "{not valid json"}
+    assert result["functionResponse"]["response"] == {"content": "{not valid json"}
 
 
 def test_bedrock_tools_unpack_defs():
@@ -7470,7 +7470,7 @@ def test_convert_gemini_tool_call_result_answers_tool_reference_only_result():
         },
     )
 
-    assert result == {"function_response": {"name": "ToolSearch", "response": {"content": ""}}}
+    assert result == {"functionResponse": {"name": "ToolSearch", "response": {"content": ""}}}
 
 
 def test_convert_to_anthropic_tool_invoke_degrades_unpaired_server_tool_use():
