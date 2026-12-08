@@ -656,6 +656,8 @@ def test_partial_response_on_disconnect_bills_a_stream_that_relayed_only_reasoni
     assert incomplete_event is not None, "a stream cut after reasoning deltas must still be billed"
     usage: Final = incomplete_event.response.usage
     assert usage.output_tokens == litellm.token_counter(model="gpt-5.4-nano", text="".join(reasoning))
+    assert usage.output_tokens_details is not None, "the billed reasoning must be reported as reasoning tokens"
+    assert usage.output_tokens_details.reasoning_tokens == usage.output_tokens
     assert usage.input_tokens == litellm.token_counter(
         model="gpt-5.4-nano", messages=[{"role": "user", "content": "tell me a story"}]
     )
@@ -673,8 +675,12 @@ def test_partial_response_on_disconnect_bills_relayed_reasoning_on_top_of_the_re
     incomplete_event: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete_event is not None
-    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(
-        model="gpt-5.4-nano", text="Once upon a timeWeighing which fox story fits best."
+    usage: Final = incomplete_event.response.usage
+    reasoning_tokens: Final = litellm.token_counter(model="gpt-5.4-nano", text="Weighing which fox story fits best.")
+    assert usage.output_tokens_details is not None
+    assert usage.output_tokens_details.reasoning_tokens == reasoning_tokens
+    assert usage.output_tokens == reasoning_tokens + litellm.token_counter(
+        model="gpt-5.4-nano", text="Once upon a time"
     )
     assert incomplete_event.response.output[0].content[0].text == "Once upon a time"
 

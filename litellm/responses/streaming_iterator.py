@@ -92,6 +92,7 @@ from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
     ErrorEventError,
+    OutputTokensDetails,
     ResponseAPIUsage,
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
@@ -669,7 +670,7 @@ class BaseResponsesAPIStreamingIterator:
                                     self.model or "",
                                     self.request_data.get("input"),
                                     self.request_data,
-                                    self._billable_output_text,
+                                    self._generated_content + self._generated_tool_arguments,
                                     use_default_image_token_count=False,
                                 )
                                 if _estimate_wanted
@@ -1106,7 +1107,7 @@ class BaseResponsesAPIStreamingIterator:
 
     def _record_partial_usage_for_failure(self) -> None:
         if (
-            not self._billable_output_text
+            not self._relayed_billable_output
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1118,7 +1119,8 @@ class BaseResponsesAPIStreamingIterator:
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            self._billable_output_text,
+            self._generated_content + self._generated_tool_arguments,
+            generated_reasoning=self._generated_reasoning,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1211,8 +1213,11 @@ class BaseResponsesAPIStreamingIterator:
         return self._started_tool_call
 
     @property
-    def _billable_output_text(self) -> str:
-        return self._generated_content + self._generated_tool_arguments + self._generated_reasoning
+    def _relayed_billable_output(self) -> bool:
+        return bool(self._generated_content or self._generated_tool_arguments or self._generated_reasoning)
+
+    def record_relayed_reasoning(self, reasoning: str) -> None:
+        self._generated_reasoning += reasoning
 
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
@@ -1233,13 +1238,14 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not self._billable_output_text:
+        if reported is None and not self._relayed_billable_output:
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            self._billable_output_text,
+            self._generated_content + self._generated_tool_arguments,
+            generated_reasoning=self._generated_reasoning,
             use_default_image_token_count=False,
         )
         if usage is None:
@@ -2113,12 +2119,19 @@ def _string_tool_input_fix(chunk: Mapping[str, object]) -> Mapping[str, str]:
     return {field_name: "" if value is None else json.dumps(value, ensure_ascii=False)}
 
 
+def _response_token_count(model: str, text: str) -> int:
+    return litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
+        model=model, text=text, count_response_tokens=True
+    )
+
+
 def _estimate_usage_from_text(
     model: str,
     request_input: object,
     responses_api_request: Mapping[str, object],
     generated_text: str,
     *,
+    generated_reasoning: str = "",
     use_default_image_token_count: bool = False,
 ) -> ResponseAPIUsage:
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
@@ -2129,12 +2142,12 @@ def _estimate_usage_from_text(
     input_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, messages=messages, use_default_image_token_count=use_default_image_token_count
     )
-    output_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
-        model=model, text=generated_text, count_response_tokens=True
-    )
+    reasoning_tokens: Final = _response_token_count(model, generated_reasoning) if generated_reasoning else 0
+    output_tokens: Final = reasoning_tokens + _response_token_count(model, generated_text)
     return ResponseAPIUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=reasoning_tokens) if reasoning_tokens else None,
         total_tokens=input_tokens + output_tokens,
     )
 
@@ -2145,6 +2158,7 @@ def _estimate_usage_safely(
     responses_api_request: Mapping[str, object],
     generated_text: str,
     *,
+    generated_reasoning: str = "",
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
     if litellm.disable_token_counter is True:
@@ -2155,6 +2169,7 @@ def _estimate_usage_safely(
             request_input=request_input,
             responses_api_request=responses_api_request,
             generated_text=generated_text,
+            generated_reasoning=generated_reasoning,
             use_default_image_token_count=use_default_image_token_count,
         )
     except Exception as e:

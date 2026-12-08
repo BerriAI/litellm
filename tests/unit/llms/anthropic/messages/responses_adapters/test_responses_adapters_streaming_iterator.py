@@ -1518,6 +1518,44 @@ def test_a_disconnect_after_done_only_tool_calls_bills_the_arguments_the_client_
     assert billed_for_done_only == billed_for_deltas
 
 
+class _ProviderStreamThatHangsAfterAWholeReasoningItem(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        reasoning_item: Final = {
+            "type": "reasoning",
+            "id": "rs_whole",
+            "summary": [{"type": "summary_text", "text": "Weighing which fox story fits best."}],
+            "encrypted_content": None,
+        }
+        for event in (
+            _CREATED_TOOL_RESPONSE_EVENT,
+            {"type": "response.output_item.done", "sequence_number": 1, "output_index": 0, "item": reasoning_item},
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_after_a_whole_reasoning_item_bills_the_thinking_the_client_received() -> None:
+    upstream: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, stream=_ProviderStreamThatHangsAfterAWholeReasoningItem()),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_logging_obj_that_records_failures(_FailureRecorder()),
+        request_data={"model": "gpt-5.4-nano", "input": "tell me a story"},
+        custom_llm_provider="openai",
+    )
+    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    await _read_until_blocks_close(sse, 1)
+
+    partial: Final = sse.partial_response_on_disconnect()
+    await sse.aclose()
+
+    assert partial is not None, "thinking relayed from a whole reasoning item must still be billed"
+    assert partial.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
+
+
 def test_an_mcp_call_streams_as_its_tool_use_and_result_blocks_before_the_answer() -> None:
     call: Final = {
         "type": "mcp_call",
