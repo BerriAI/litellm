@@ -2,7 +2,9 @@
 windows and keys) live in the Rust ``litellm-budget-scopes`` crate. This module holds the models that cross the
 API and the calls into those rules."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Final
 from urllib.parse import unquote
@@ -63,18 +65,38 @@ class ScopeCounter(BaseModel):
         )
 
 
+_ADMITTED_SCOPE_COUNTERS: Final[ContextVar[tuple[str, tuple[ScopeCounter, ...]] | None]] = ContextVar(
+    "admitted_scope_counters", default=None
+)
+
+
+@contextmanager
+def scope_accounting_context(call_id: str, counters: tuple[ScopeCounter, ...]) -> Generator[None, None, None]:
+    """Carry admitted counters through local WebSocket settlement without adding callback metadata."""
+    token: Final = _ADMITTED_SCOPE_COUNTERS.set((call_id, counters))
+    try:
+        yield
+    finally:
+        _ADMITTED_SCOPE_COUNTERS.reset(token)
+
+
+def local_scope_counters(call_id: object) -> tuple[ScopeCounter, ...]:
+    admitted: Final = _ADMITTED_SCOPE_COUNTERS.get()
+    return admitted[1] if admitted is not None and admitted[0] == call_id else ()
+
+
 def scope_accounting_counters(kwargs: Mapping[str, object]) -> tuple["BudgetCounter", ...]:
     from litellm.proxy._types import UserAPIKeyAuth
 
+    local: Final = local_scope_counters(kwargs.get("litellm_call_id"))
+    if local:
+        return tuple(counter.for_accounting() for counter in local)
     params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
     for name in ("litellm_metadata", "metadata"):
         metadata = as_str_mapping(params.get(name)) or {}
         auth = metadata.get("user_api_key_auth")
         if isinstance(auth, UserAPIKeyAuth):
             return tuple(counter.for_accounting() for counter in auth.budget_scope_counters)
-        counters = metadata.get("user_api_key_scope_counters")
-        if isinstance(counters, tuple):
-            return tuple(counter.for_accounting() for counter in counters if isinstance(counter, ScopeCounter))
     return ()
 
 

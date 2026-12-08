@@ -8083,6 +8083,17 @@ async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypat
     )
 
 
+def test_soniox_refuses_a_deployment_with_its_own_guardrail() -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_deployment_matches_upstream
+    from litellm.types.router import DeploymentTypedDict
+
+    deployment: Final = cast(
+        DeploymentTypedDict,
+        {"model_name": "soniox-rt", "litellm_params": {"model": "soniox/stt-rt-v6", "guardrails": ["only-this-deployment"]}},
+    )
+    assert not _soniox_deployment_matches_upstream(deployment, "wss://provider.example", "test-key", None)
+
+
 @pytest.mark.parametrize(
     ("key_expiry_seconds", "jwt_expiry_seconds", "expected_seconds"),
     (
@@ -8121,15 +8132,29 @@ def test_configured_websocket_returns_the_handshake_error_without_following_redi
 
 
 @pytest.mark.asyncio
-async def test_configured_websocket_admission_uses_starlette_trace_header_precedence() -> None:
+async def test_configured_websocket_admission_uses_starlette_trace_header_precedence() -> None:  # test-quality-ok: spy at the header logging boundary
     socket: Final = _client_websocket(_pending_receive)
-    headers: Final = Headers(raw=[(b"x-litellm-trace-id", b"first-trace"), (b"x-litellm-trace-id", b"second-trace")])
+    headers: Final = Headers(
+        raw=[
+            (b"x-litellm-trace-id", b"first-trace"),
+            (b"x-litellm-trace-id", b"second-trace"),
+            (b"sec-websocket-protocol", b"openai-insecure-api-key.test-virtual-key"),
+        ]
+    )
     socket.headers = headers
 
     async def no_session() -> None:
         return None
 
-    with _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import redact_credential_headers
+
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.redact_credential_headers",
+            wraps=redact_credential_headers,
+        ) as redact,
+    ):
         await websocket_passthrough_request(
             websocket=socket,
             target="wss://provider.example/transcribe-websocket",
@@ -8144,6 +8169,7 @@ async def test_configured_websocket_admission_uses_starlette_trace_header_preced
     assert (
         proxy_logging.pre_call_hook.await_args.kwargs["data"]["metadata"]["session_id"] == headers["x-litellm-trace-id"]
     )
+    assert "sec-websocket-protocol" not in redact.call_args.args[0]
 
 
 @pytest.mark.parametrize("header", ["x-litellm-trace-id", "x-litellm-session-id"])
@@ -11787,7 +11813,7 @@ async def test_pass_through_request_leaves_cost_router_logger_working():
 
 
 @pytest.mark.parametrize("session_id", (None, "trace"))
-def test_passthrough_logging_keeps_budget_counters_without_the_auth_object(session_id: str | None) -> None:
+def test_passthrough_logging_metadata_omits_budget_counters_and_auth(session_id: str | None) -> None:
     from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, scope_accounting_counters
 
     scope: Final = ScopeCounter(
@@ -11817,7 +11843,8 @@ def test_passthrough_logging_keeps_budget_counters_without_the_auth_object(sessi
 
     metadata: Final = kwargs["litellm_params"]["metadata"]
     assert "user_api_key_auth" not in metadata
-    assert scope_accounting_counters(kwargs) == (scope.for_accounting(),)
+    assert "user_api_key_scope_counters" not in metadata
+    assert scope_accounting_counters(kwargs) == ()
     assert metadata.get("session_id") == session_id
 
 

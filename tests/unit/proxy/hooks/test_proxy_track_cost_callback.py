@@ -4229,7 +4229,7 @@ async def _spend_row_written_by(run) -> tuple[SpendLogsPayload, dict, tuple[str,
 
 @pytest.mark.asyncio
 async def test_spend_collector_keeps_soniox_scope_charges(socket_path: Path) -> None:
-    from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
+    from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, scope_accounting_context, scope_accounting_counters
 
     started: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     scope: Final = ScopeCounter(
@@ -4244,7 +4244,6 @@ async def test_spend_collector_keeps_soniox_scope_charges(socket_path: Path) -> 
     metadata: Final = kwargs["litellm_params"]["metadata"]
     kwargs["call_type"] = "pass_through_endpoint"
     del metadata["user_api_key_auth"]
-    metadata["user_api_key_scope_counters"] = (scope,)
 
     consumer: Final = SpendEventConsumer(run_spend_event)
     address: Final = UnixAddress(path=str(socket_path))
@@ -4254,15 +4253,18 @@ async def test_spend_collector_keeps_soniox_scope_charges(socket_path: Path) -> 
     )
 
     async def settle() -> None:
-        await ProxyDBLogger(producer).async_log_success_event(
-            kwargs, _offload_response(), started, started + timedelta(seconds=2)
-        )
+        with scope_accounting_context("call-1", (scope,)):
+            assert scope_accounting_counters({"litellm_call_id": "another-call"}) == ()
+            await ProxyDBLogger(producer).async_log_success_event(
+                kwargs, _offload_response(), started, started + timedelta(seconds=2)
+            )
         await producer.close(drain_timeout=5.0)
         server.close()
         assert await consumer.drain(timeout=5.0) == 0
 
     row, counted, _ = await _spend_row_written_by(settle)
     assert row["spend"] == 0.0125
+    assert "user_api_key_scope_counters" not in metadata
     assert counted.get("customer_counters") == (scope.for_accounting(),)
 
 

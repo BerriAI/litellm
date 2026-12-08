@@ -276,7 +276,15 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             assert denied_v6.value.response.status_code == 403
             assert setup_models.empty()
 
-            async with connect(endpoint, additional_headers={"Authorization": f"Bearer {alias_key}"}) as native:
+            with pytest.raises(InvalidStatus) as denied_default:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {alias_key}"}):
+                    pytest.fail("A v5-only key upgraded after v6 became the default")
+            assert denied_default.value.response.status_code == 403
+            assert setup_models.empty()
+
+            async with connect(
+                f"{endpoint}?model={alias}", additional_headers={"Authorization": f"Bearer {alias_key}"}
+            ) as native:
                 await native.send('{"model":"stt-rt-v5"}')
                 await native.send("")
                 assert await native.recv() == FINISHED
@@ -285,7 +293,7 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             tag: Final = f"soniox-budget-{uuid4().hex}"
             proxy.post("/tag/new", {"name": tag, "max_budget": 0.002})
             headers: Final = {"Authorization": f"Bearer {key}", "tags": tag, "x-litellm-tags": "soniox-v6"}
-            async with connect(f"{endpoint}?model={v6}", additional_headers=headers) as native:
+            async with connect(endpoint, additional_headers=headers) as native:
                 await native.send('{"model":"stt-rt-v6"}')
                 assert await setup_models.get() == "stt-rt-v6"
                 await asyncio.sleep(IDLE_SECONDS)

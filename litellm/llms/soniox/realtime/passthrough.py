@@ -46,6 +46,12 @@ def soniox_realtime_second_rate(model: str, deployment_rate: object = None) -> f
     return float(rate) if rate > 0 and isfinite(rate) else None
 
 
+def soniox_realtime_deprecation_date(model: str) -> str:
+    entry: Final = GetModelCostMap.loaded_model_cost_map().get(model, {})
+    deprecation_date: Final = entry.get("deprecation_date")
+    return deprecation_date if isinstance(deprecation_date, str) else ""
+
+
 class SonioxPassthroughSession:
     def __init__(
         self,
@@ -61,12 +67,13 @@ class SonioxPassthroughSession:
         fields: Final = _JSON_OBJECT.validate_json(config)
         if fields.get("model") != model.removeprefix("soniox/"):
             raise ValueError("Soniox setup model does not match the authorized deployment")
-        if fields.get("context") not in (None, {}) or fields.get("translation") is not None:
+        if fields.get("context") not in (None, "", {}) or fields.get("translation") is not None:
             raise ValueError("Soniox bills custom context and translation separately from stream time")
         agent_text_input: Final = fields.get("enable_agent_text_input")
         if agent_text_input is not None and agent_text_input is not False:
             raise ValueError("Soniox bills agent text separately from stream time")
-        self.initial_message: Final = SecretStr(json.dumps({**fields, "api_key": api_key}))
+        setup: Final = {key: value for key, value in fields.items() if key != "context" or value != ""}
+        self.initial_message: Final = SecretStr(json.dumps({**setup, "api_key": api_key}))
         self.max_client_message_bytes: Final = max_client_message_bytes
         self.deadline: Final = deadline
         self._clock: Final = clock

@@ -11,6 +11,11 @@ from litellm.llms.soniox.realtime.passthrough import (
 )
 
 
+def test_soniox_session_omits_empty_string_context() -> None:
+    session: Final = SonioxPassthroughSession('{"model":"stt-rt-v5","context":""}', "test-key", 0.001)
+    assert session.initial_message.get_secret_value() == '{"model": "stt-rt-v5", "api_key": "test-key"}'
+
+
 @pytest.mark.parametrize(
     "api_base", ["ws://speech.example.test/stream", "http://speech.example.test/stream", "wss:///"]
 )

@@ -196,6 +196,7 @@ from litellm.proxy.route_priority import (
     shadowed_by_builtin_claim,
 )
 from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+from litellm.proxy.spend_tracking.budget_scopes import scope_accounting_context
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.proxy.utils import normalize_route_for_root_path
 from litellm.repositories.team_repository import TeamRepository
@@ -877,8 +878,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
             _metadata["agent_id"] = user_api_key_dict.agent_id
-        if user_api_key_dict.request_route == "/soniox" and user_api_key_dict.budget_scope_counters:
-            _metadata["user_api_key_scope_counters"] = user_api_key_dict.budget_scope_counters
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
         # the post-call increment finds nothing and every passthrough request goes untracked and
@@ -3760,8 +3759,10 @@ async def websocket_passthrough_request(
 
     configured_key_header: Final = current_general_settings().get("litellm_key_header_name")
     request_headers: Final = dict(websocket.headers)
-    if prepare_session is not None and isinstance(configured_key_header, str):
-        request_headers.pop(configured_key_header.lower(), None)
+    if prepare_session is not None:
+        request_headers.pop("sec-websocket-protocol", None)
+        if isinstance(configured_key_header, str):
+            request_headers.pop(configured_key_header.lower(), None)
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
@@ -3879,25 +3880,35 @@ async def websocket_passthrough_request(
             key: value for key, value in call_kwargs.items() if key not in _EXPLICIT_SUCCESS_KWARGS
         }
         custom_llm_provider: Final = call_kwargs.get("custom_llm_provider")
-        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-            async_coroutine=socket_logging.tracked(
-                pass_through_endpoint_logging.pass_through_async_success_handler(
-                    httpx_response=MockWebSocketResponse(target),
-                    response_body=frames,
-                    url_route=endpoint or "",
-                    result="websocket_connection_successful",
-                    start_time=ledger.started,
-                    end_time=end_time,
-                    logging_obj=call_logging,
-                    cache_hit=False,
-                    request_body={},
-                    passthrough_logging_payload=logged_payload,
-                    custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
-                    finalize_before_dispatch=False,
-                    **success_kwargs,
-                )
+
+        def success_event() -> Coroutine[object, object, None]:
+            return pass_through_endpoint_logging.pass_through_async_success_handler(
+                httpx_response=MockWebSocketResponse(target),
+                response_body=frames,
+                url_route=endpoint or "",
+                result="websocket_connection_successful",
+                start_time=ledger.started,
+                end_time=end_time,
+                logging_obj=call_logging,
+                cache_hit=False,
+                request_body={},
+                passthrough_logging_payload=logged_payload,
+                custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+                finalize_before_dispatch=False,
+                **success_kwargs,
             )
+
+        async def scoped_success_event() -> None:
+            # Run inside the logging worker so the accounting context follows the queued callback.
+            with scope_accounting_context(litellm_call_id, user_api_key_dict.budget_scope_counters):
+                await success_event()
+
+        event: Final = (
+            scoped_success_event()
+            if configured_session is not None and user_api_key_dict.budget_scope_counters
+            else success_event()
         )
+        GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=socket_logging.tracked(event))
         bind_budget_reservation_to_callbacks(call_logging.litellm_params)
 
     def log_turn(lane: str | None, in_row: Callable[[Mapping[str, object]], bool]) -> None:

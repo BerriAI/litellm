@@ -28,7 +28,17 @@ from urllib.parse import quote, unquote
 
 import httpx
 import openai
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+    Security,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
@@ -109,9 +119,9 @@ from litellm.llms.openai.workload_identity import get_workload_identity_bearer_t
 from litellm.llms.oss_decision import OssDecisionProvider, oss_connection, validate_oss_request
 from litellm.llms.soniox.common_utils import get_soniox_api_key
 from litellm.llms.soniox.realtime.passthrough import (
-    SONIOX_REALTIME_REGISTRY_KEY,
     SonioxPassthroughSession,
     soniox_passthrough_url,
+    soniox_realtime_deprecation_date,
     soniox_realtime_second_rate,
 )
 from litellm.llms.vertex_ai.request_labels import (
@@ -4621,31 +4631,44 @@ class _SonioxAdmission:
     model_group: str
 
 
-def _soniox_default_group(llm_router: Router | None) -> str:
+def _soniox_default_group(llm_router: Router | None) -> str | None:
     if llm_router is None:
-        return SONIOX_REALTIME_REGISTRY_KEY
+        return None
     registry: Final = llm_router.registry()
-    backends: Final = tuple(
-        (row["model_name"], backend)
+    exact_names: Final = frozenset(
+        row["model_name"]
         for row in registry.deployments() or ()
-        if (backend := row["litellm_params"].get("model", "")).startswith("soniox/")
-        and _soniox_deployment_model_info(row).get("team_id") is None
-        and "*" not in row["model_name"]
-        and any(
-            named["litellm_params"].get("model") == backend
-            for named in registry.deployments(row["model_name"], source="named") or ()
-        )
+        if "*" not in row["model_name"] and _is_proxy_wide_soniox_deployment(row)
     )
-    groups: Final = frozenset(
-        name for name, backend in backends if backend == SONIOX_REALTIME_REGISTRY_KEY
-    ) or frozenset(name for name, backend in backends if soniox_realtime_second_rate(backend) is not None)
-    return next(iter(groups)) if len(groups) == 1 else SONIOX_REALTIME_REGISTRY_KEY
+    candidates: Final[list[tuple[str, str]]] = []
+    for name in exact_names:
+        for row in registry.deployments(name, source="named") or ():
+            if not _is_proxy_wide_soniox_deployment(row):
+                continue
+            params = row["litellm_params"]
+            backend = params.get("model", "")
+            if _soniox_deployment_rate(backend, params, _soniox_deployment_model_info(row)) is not None:
+                # A model without a retirement date takes precedence.
+                candidates.append((name, soniox_realtime_deprecation_date(backend) or "9999-12-31"))
+    if not candidates:
+        _soniox_refuse("no exact Soniox model group")
+        return None
+    current: Final = max(date for _, date in candidates)
+    groups: Final = frozenset(name for name, date in candidates if date == current)
+    if len(groups) != 1:
+        _soniox_refuse("multiple current model groups, specify the model query parameter")
+        return None
+    return next(iter(groups))
 
 
 async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
     from litellm.proxy.proxy_server import llm_router
 
     model_group: Final = websocket.query_params.get("model") or _soniox_default_group(llm_router)
+    if model_group is None:
+        raise WebSocketException(
+            code=1008, reason="Specify an eligible Soniox model group with the model query parameter"
+        )
     auth: Final = await user_api_key_auth_websocket_for_model(websocket, model=model_group, fixed_model=True)
     return _SonioxAdmission(auth, model_group)
 
@@ -4682,6 +4705,9 @@ def _soniox_deployment_matches_upstream(
 ) -> bool:
     params: Final = deployment["litellm_params"]
     raw_params: Final = as_str_mapping(params) or {}
+    if raw_params.get("guardrails"):
+        _soniox_refuse("deployment guardrails")
+        return False
     parallel_limit: Final = calculate_max_parallel_requests(
         max_parallel_requests=params.get("max_parallel_requests"),
         rpm=params.get("rpm"),
