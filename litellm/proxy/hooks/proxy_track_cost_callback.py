@@ -1158,8 +1158,9 @@ class _ProxyDBLogger(CustomLogger):
                     team_id,
                     end_user_id,
                 )
-                call_type: str | None = kwargs.get("call_type")
                 callback_fields: Final = _BATCH_CALLBACK_FIELDS.validate_python(kwargs)
+                raw_call_type: Final = callback_fields.get("call_type")
+                call_type: Final = raw_call_type if isinstance(raw_call_type, str) else None
                 only_pattern_tags: Final = unattributed_pattern_budget_tags(
                     callback_fields, call_metadata, end_user_id, call_type
                 )
@@ -1175,9 +1176,15 @@ class _ProxyDBLogger(CustomLogger):
                     ),
                     has_pattern_budget=bool(only_pattern_tags),
                 ):
-                    spend_kwargs: Final = (
-                        pattern_budget_spend_kwargs(callback_fields, only_pattern_tags) if only_pattern_tags else kwargs
+                    original_kwargs: Final = cast(  # cast-ok: the spend writer stamps the original callback dict
+                        dict[str, object], kwargs
                     )
+                    spend_kwargs: Final = (
+                        pattern_budget_spend_kwargs(callback_fields, only_pattern_tags)
+                        if only_pattern_tags
+                        else original_kwargs
+                    )
+                    spend_tags: Final = list(only_pattern_tags) if only_pattern_tags else tags
                     charged_cost: Final = await _charge_request_cost(
                         partial(
                             _update_database_and_spend_counters,
@@ -1191,7 +1198,7 @@ class _ProxyDBLogger(CustomLogger):
                             completion_response=completion_response,
                             start_time=start_time,
                             end_time=end_time,
-                            request_tags=list(only_pattern_tags) if only_pattern_tags else tags,
+                            request_tags=spend_tags,
                             model_access_groups=model_access_groups,
                             project_id=project_id,
                         ),
@@ -1212,7 +1219,7 @@ class _ProxyDBLogger(CustomLogger):
                             response_cost=charged_cost,
                             team_id=team_id,
                             parent_otel_span=parent_otel_span,
-                            tags=tags,
+                            tags=spend_tags,
                         )
                     )
 
@@ -1541,7 +1548,9 @@ def unattributed_pattern_budget_tags(
     )
 
 
-def pattern_budget_spend_kwargs(kwargs: Mapping[str, object], tags: tuple[str, ...]) -> dict[str, object]:
+def pattern_budget_spend_kwargs(
+    kwargs: Mapping[str, object], tags: tuple[str, ...]
+) -> dict[str, object]:  # mutable-ok: the Python spend writer stamps the ledger result on this dict
     params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
     tagged: Final = list(tags)
     metadata: Final = {

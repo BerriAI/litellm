@@ -3702,11 +3702,11 @@ async def _mcp_request_with_pattern_budget(
     settings: Final = general_settings_view()
     if not settings.get("request_pattern_tag_mappings"):
         return request
-    body: Final[dict[str, object]] = {
-        "method": "tools/call",
-        "params": params.model_dump(mode="json", by_alias=True, exclude_none=True),
-        "mcp_servers": tuple(mcp_servers or ()),
-    }
+    body: Final = dict[str, object](
+        method="tools/call",
+        params=params.model_dump(mode="json", by_alias=True, exclude_none=True),
+        mcp_servers=tuple(mcp_servers or ()),
+    )
     if is_zero_cost_mcp_tool_call("/mcp", body):
         return request
     headers: Final = Headers(raw=list(http_headers)) if http_headers is not None else request.headers

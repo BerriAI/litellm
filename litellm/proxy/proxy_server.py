@@ -17928,10 +17928,6 @@ class _SupportsCopy(Protocol):
     def copy(self) -> object: ...
 
 
-class _SupportsPop(Protocol):
-    def pop(self, key: str, default: object = None, /) -> object: ...
-
-
 class _SupportsLower(Protocol):
     def lower(self) -> object: ...
 
@@ -20357,6 +20353,9 @@ async def alerting_settings(
 
 
 #### EXPERIMENTAL QUEUING ####
+_QUEUE_BODY: Final = TypeAdapter(dict[str, object])
+
+
 @router.post(
     "/queue/chat/completions",
     tags=["experimental"],
@@ -20378,10 +20377,10 @@ async def async_queue_request(
     Now using a FastAPI background task + /chat/completions compatible endpoint
     """
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
-    request_body = {}
+    request_body = dict[str, object]()  # rebind-ok: failure hook needs a body even when parsing raises
     try:
-        request_body = await read_request_body(request=request)
-        data: Final = dict(_GENERAL_SETTINGS_VIEW.validate_python(request_body))
+        request_body = _QUEUE_BODY.validate_python(await read_request_body(request))  # rebind-ok: retain parsed input
+        data: Final = request_body.copy()
         requested_model: Final = _require_queued_chat_model(data)
         data.pop("_litellm_strip_stream_usage", None)
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
