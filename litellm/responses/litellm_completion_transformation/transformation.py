@@ -1091,8 +1091,7 @@ def _without_item_keys(input: str | ResponseInputParam, keys: frozenset[str]) ->
     )
 
 
-_TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call"})
-_CALL_ID_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {"function_call_output", "custom_tool_call_output"}
+_OUTPUT_ITEM_TYPES: Final = frozenset({"function_call_output", "custom_tool_call_output"})
 
 
 def _signed_tool_call_id_of(item: object) -> tuple[str, str] | None:
@@ -1102,24 +1101,50 @@ def _signed_tool_call_id_of(item: object) -> tuple[str, str] | None:
     return signed_tool_call_id(fields)
 
 
-def _with_signed_call_id(item: object, signed_ids: Mapping[str, str]) -> object:
+def _output_item_call_id(item: object) -> str | None:
     fields: Final = as_str_mapping(item)
     call_id: Final = fields.get("call_id") if fields is not None else None
-    if fields is None or fields.get("type") not in _CALL_ID_ITEM_TYPES or not isinstance(call_id, str):
+    if fields is None or fields.get("type") not in _OUTPUT_ITEM_TYPES or not isinstance(call_id, str):
+        return None
+    return call_id
+
+
+def _with_signed_call_id(
+    position: int, item: object, signed_ids: Mapping[str, str], signed_output_positions: Mapping[str, int]
+) -> object:
+    fields: Final = as_str_mapping(item)
+    own_signed_id: Final = _signed_tool_call_id_of(item)
+    if fields is None:
         return item
-    signed_id: Final = signed_ids.get(call_id)
-    return item if signed_id is None else {**fields, "call_id": signed_id}
+    if own_signed_id is not None:
+        return {**fields, "call_id": own_signed_id[1]}
+    output_call_id: Final = _output_item_call_id(item)
+    if output_call_id is None or signed_output_positions.get(output_call_id) != position:
+        return item
+    return {**fields, "call_id": signed_ids[output_call_id]}
 
 
 def _with_signed_call_ids(input: str | ResponseInputParam) -> str | ResponseInputParam:
-    """Gives each call, and its output, back the thought-signed id the call was made with."""
+    """Gives each signed call, and its first output, back the thought-signed id the call was made with."""
     if not isinstance(input, list):
         return input
     signed_ids: Final = MappingProxyType(dict(pair for pair in map(_signed_tool_call_id_of, input) if pair is not None))
     if not signed_ids:
         return input
-    return cast(  # cast-ok: the same input items, calls and outputs carrying their signed call ids
-        ResponseInputParam, [_with_signed_call_id(item, signed_ids) for item in input]
+    output_call_ids: Final = tuple(enumerate(map(_output_item_call_id, input)))
+    signed_output_positions: Final = MappingProxyType(
+        {
+            call_id: position
+            for position, call_id in reversed(output_call_ids)
+            if call_id is not None and call_id in signed_ids
+        }
+    )
+    return cast(  # cast-ok: the same input items, signed calls and their first outputs carrying their signed call ids
+        ResponseInputParam,
+        [
+            _with_signed_call_id(position, item, signed_ids, signed_output_positions)
+            for position, item in enumerate(input)
+        ],
     )
 
 

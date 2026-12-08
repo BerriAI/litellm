@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VertexGeminiConfig,
 )
+from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.llms.vertex_ai import HttpxPartType
 
@@ -734,6 +735,28 @@ def test_responses_function_call_sent_back_by_default_replays_its_thought_signat
     assert (replayed_signatures[0] == LONG_SIGNATURE) is client_keeps_item_id
     assert replayed_signatures[0]
     assert [response["name"] for response in function_responses] == ["get_weather"]
+
+
+def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_output():
+    signed_id: Final = encode_tool_call_id_with_signature("call_1", LONG_SIGNATURE)
+    unsigned_call: Final = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"}
+    output: Final = {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 21}'}
+
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input=[
+            {"role": "user", "content": USER_TURN["content"]},
+            {**unsigned_call, "id": f"fc_{signed_id}"},
+            output,
+            *[unsigned_call, output] * 3,
+        ],
+        responses_api_request={},
+    )
+
+    tool_calls: Final = chain.from_iterable(message.get("tool_calls") or () for message in messages)
+    call_ids: Final = [str(call["id"]) for call in tool_calls]
+    output_ids: Final = [str(message.get("tool_call_id")) for message in messages if message.get("role") == "tool"]
+    assert [LONG_SIGNATURE in call_id for call_id in call_ids] == [True, False, False, False]
+    assert [LONG_SIGNATURE in output_id for output_id in output_ids] == [True, False, False, False]
 
 
 @pytest.mark.parametrize("requested_value", ["false", "False", 0])
