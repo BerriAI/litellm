@@ -430,6 +430,8 @@ async def _forwards_subscription_oauth(
 ) -> bool:
     if request is None or not request.scope.get("headers"):
         return False
+    if route.startswith("/antigravity/code-assist/v1internal:"):
+        return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.proxy.litellm_pre_call_utils import (
         caller_alias_target,
@@ -700,6 +702,8 @@ async def _get_budget_counters(
     apply_user_budget_to_team_keys: bool = False,
 ) -> list[_BudgetCounter]:
     counters: Final[list[_BudgetCounter]] = []
+
+    counters.extend(counter.for_accounting() for counter in valid_token.budget_scope_counters)
 
     if valid_token.customer_hierarchy is not None:
         for scope in valid_token.customer_hierarchy.scopes:

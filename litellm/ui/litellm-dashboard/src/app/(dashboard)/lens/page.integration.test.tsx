@@ -57,13 +57,12 @@ function expectLensCredentials(iframe: HTMLIFrameElement, accessToken: string, h
       }),
     );
   });
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith(
-    {
-      channel: "litellm-lens:v1",
-      command: { type: "auth", accessToken, headerName },
-    },
-    window.location.origin,
+  const themeCalls = ["light", "dark"].map((theme) =>
+    JSON.stringify([{ channel: "litellm-lens:v1", command: { type: "theme", theme } }, window.location.origin]),
   );
+  expect(postMessage.mock.calls.filter((call) => !themeCalls.includes(JSON.stringify(call)))).toEqual([
+    [{ channel: "litellm-lens:v1", command: { type: "auth", accessToken, headerName } }, window.location.origin],
+  ]);
   const request = serviceRequests().at(-1);
   expect(request?.headers.get(headerName)).toBe(`Bearer ${accessToken}`);
   expect(request?.headers.get("Authorization")).toBeNull();
