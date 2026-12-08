@@ -754,14 +754,13 @@ class CheckBatchCost:
         ids. That batch is retired uncharged, since the spend log writer only drops a second row with the same id."""
         from litellm.proxy.openai_files_endpoints.common_utils import (
             batch_charged_under_any_id,
-            deployment_batch_provider,
+            deployment_batch_model_names,
         )
 
         billed_by_a_read: Final = await batch_charged_under_any_id(
             batch_id,
             job.unified_object_id,
-            self.llm_router,
-            deployment_batch_provider(self.llm_router, model_id),
+            deployment_batch_model_names(self.llm_router, model_id),
             self.prisma_client,
         )
         if not billed_by_a_read:

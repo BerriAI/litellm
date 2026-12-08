@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import json as json_module
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -268,11 +268,32 @@ def test_status_mapping(patched_boto3, bedrock_status, openai_status):
         assert batch.output_file_id is None
 
 
-def test_explicit_region_overrides_arn(patched_boto3):
-    _, boto_client_factory = patched_boto3
-    BedrockBatchesHandler.handle_model_invocation_job_status(batch_id=JOB_ARN, aws_region_name="eu-central-1")
-    _, kwargs = boto_client_factory.call_args
-    assert kwargs["region_name"] == "eu-central-1"
+@pytest.mark.parametrize(
+    "batch_id, expected_region",
+    [
+        pytest.param(JOB_ARN, "us-west-2", id="job_arn_is_read_in_its_own_region"),
+        pytest.param(JOB_ID, "eu-central-1", id="bare_job_id_uses_the_configured_region"),
+    ],
+)
+@pytest.mark.parametrize(
+    "call_job",
+    [
+        pytest.param(BedrockBatchesHandler.handle_model_invocation_job_status, id="status"),
+        pytest.param(BedrockBatchesHandler.cancel_batch, id="cancel"),
+    ],
+)
+def test_job_call_signs_for_the_region_that_holds_the_job(
+    patched_boto3: tuple[MagicMock, MagicMock],
+    call_job: Callable[..., object],
+    batch_id: str,
+    expected_region: str,
+) -> None:
+    fake_client, boto_client_factory = patched_boto3
+    fake_client.get_model_invocation_job.return_value = _fake_boto3_response(status="Stopping")
+
+    call_job(batch_id=batch_id, aws_region_name="eu-central-1")
+
+    assert {call.kwargs["region_name"] for call in boto_client_factory.call_args_list} == {expected_region}
 
 
 def test_failure_message_propagates(patched_boto3):
