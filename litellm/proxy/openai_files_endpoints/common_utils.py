@@ -27,6 +27,7 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.constants import MAX_FILE_LIST_LIMIT
+from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
@@ -42,6 +43,7 @@ from litellm.llms.gemini.files.utils import gemini_file_id
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -2103,6 +2105,9 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
+_COST_ROW_METADATA: Final = TypeAdapter(Mapping[str, object])
+
+
 async def recorded_unmanaged_batch_cost(
     batch_id: str, prisma_client: "PrismaClient | None"
 ) -> RecordedBatchCost | None:
@@ -2117,18 +2122,20 @@ async def recorded_unmanaged_batch_cost(
             "Could not read the cost row of batch %s, so its retrieve prices it: %s", batch_id, e
         )
         return None
-    is_full_charge_record: Final = (
-        cost_row is not None
-        and cost_row.call_type == CallTypes.aretrieve_batch.value
-        and cost_row.status == "success"
-        and cost_row.spend > 0
-        and cost_row.model != ""
-        and cost_row.total_tokens > 0
+    if cost_row is None or cost_row.call_type != CallTypes.aretrieve_batch.value or cost_row.status != "success":
+        return None
+    if cost_row.model == "" or cost_row.total_tokens <= 0:
+        return None
+    row_metadata: Final = _COST_ROW_METADATA.validate_python(cost_row.metadata or {})
+    batch_cost: Final = (
+        cost_row.spend
+        - customer_margin_share_of_spend(row_metadata, cost_row.spend)
+        - guardrail_share_of_spend(row_metadata, cost_row.spend)
     )
-    if cost_row is None or not is_full_charge_record:
+    if batch_cost <= 0:
         return None
     return RecordedBatchCost(
-        cost=cost_row.spend,
+        cost=batch_cost,
         model=cost_row.model,
         prompt_tokens=cost_row.prompt_tokens,
         completion_tokens=cost_row.completion_tokens,

@@ -1505,6 +1505,7 @@ def _cost_row(
     call_type: str = "aretrieve_batch",
     model: str = "gemini-2.5-flash",
     total_tokens: int = 38,
+    metadata: Mapping[str, object] | None = None,
 ) -> MagicMock:
     return MagicMock(
         spend=spend,
@@ -1514,24 +1515,44 @@ def _cost_row(
         prompt_tokens=20,
         completion_tokens=18,
         total_tokens=total_tokens,
+        metadata=metadata,
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("find_unique", "is_recorded"),
+    ("find_unique", "recorded_cost"),
     (
-        (AsyncMock(return_value=_cost_row(0.42)), True),
-        (AsyncMock(return_value=_cost_row(0.0)), False),
-        (AsyncMock(return_value=_cost_row(0.42, status="failure")), False),
-        (AsyncMock(return_value=_cost_row(0.42, call_type="acompletion")), False),
-        (AsyncMock(return_value=_cost_row(0.42, model="")), False),
-        (AsyncMock(return_value=_cost_row(0.42, total_tokens=0)), False),
-        (AsyncMock(return_value=None), False),
-        (AsyncMock(side_effect=RuntimeError("database unavailable")), False),
+        (AsyncMock(return_value=_cost_row(0.42)), 0.42),
+        (
+            AsyncMock(return_value=_cost_row(0.5, metadata={"cost_breakdown": {"customer_margin_amount": 0.08}})),
+            0.42,
+        ),
+        (
+            AsyncMock(
+                return_value=_cost_row(
+                    0.45, metadata={"guardrail_information": [{"guardrail_name": "pii", "guardrail_cost": 0.03}]}
+                )
+            ),
+            0.42,
+        ),
+        (
+            AsyncMock(return_value=_cost_row(0.08, metadata={"cost_breakdown": {"customer_margin_amount": 0.08}})),
+            None,
+        ),
+        (AsyncMock(return_value=_cost_row(0.0)), None),
+        (AsyncMock(return_value=_cost_row(0.42, status="failure")), None),
+        (AsyncMock(return_value=_cost_row(0.42, call_type="acompletion")), None),
+        (AsyncMock(return_value=_cost_row(0.42, model="")), None),
+        (AsyncMock(return_value=_cost_row(0.42, total_tokens=0)), None),
+        (AsyncMock(return_value=None), None),
+        (AsyncMock(side_effect=RuntimeError("database unavailable")), None),
     ),
     ids=(
         "charged_cost_row",
+        "charged_cost_row_with_a_customer_margin",
+        "charged_cost_row_with_the_guardrail_cost_of_its_retrieve",
+        "row_whose_whole_spend_is_a_surcharge",
         "free_row_of_a_poll_that_saw_the_batch_running",
         "failed_poll",
         "row_of_another_request",
@@ -1542,19 +1563,22 @@ def _cost_row(
     ),
 )
 async def test_an_unmanaged_batch_cost_is_recorded_only_once_its_cost_row_carries_a_charge(
-    find_unique: AsyncMock, is_recorded: bool
+    find_unique: AsyncMock, recorded_cost: float | None
 ):
     from litellm.batches.batch_utils import RecordedBatchCost
     from litellm.proxy.openai_files_endpoints.common_utils import recorded_unmanaged_batch_cost
 
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_spendlogs.find_unique = find_unique
-    charge: Final = RecordedBatchCost(
-        cost=0.42, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
-    )
 
-    assert await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client) == (
-        charge if is_recorded else None
+    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client)
+
+    assert (None if recorded is None else recorded.model_copy(update={"cost": round(recorded.cost, 9)})) == (
+        None
+        if recorded_cost is None
+        else RecordedBatchCost(
+            cost=recorded_cost, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
+        )
     )
     assert find_unique.await_args.kwargs == {"where": {"request_id": "8823717160934178816_batch_cost"}}
     assert await recorded_unmanaged_batch_cost("8823717160934178816", None) is None
