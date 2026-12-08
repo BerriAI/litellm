@@ -111,7 +111,7 @@ from litellm.types.llms.anthropic import (
     AnthropicThinkingParam,
     AnthropicWebSearchTool,
     AnthropicWebSearchUserLocation,
-    is_advisor_iteration,
+    advisor_iteration,
 )
 from litellm.types.llms.openai import (
     REASONING_EFFORT,
@@ -3397,7 +3397,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         cache_read_input_tokens: int = 0
         reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
         iterations: Final = (
-            tuple(it for it in reported_iterations if not is_advisor_iteration(it))
+            tuple(it for it in reported_iterations if advisor_iteration(it) is None)
             if reported_iterations
             else reported_iterations
         )

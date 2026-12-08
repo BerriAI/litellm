@@ -18,7 +18,7 @@ from litellm.cost.shared.utils import (
     get_web_search_requests_from_usage,
 )
 from litellm.exceptions import ModelNotMappedError
-from litellm.types.llms.anthropic import is_advisor_iteration
+from litellm.types.llms.anthropic import advisor_iteration
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -52,16 +52,7 @@ def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bo
     return not (isinstance(category, str) and category in _REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT)
 
 
-class _UsageIteration(TypedDict, total=False, extra_items=object):
-    type: ReadOnly[object]
-    model: ReadOnly[object]
-    input_tokens: ReadOnly[int | None]
-    output_tokens: ReadOnly[int | None]
-    cache_creation_input_tokens: ReadOnly[int | None]
-    cache_read_input_tokens: ReadOnly[int | None]
-
-
-_USAGE_ITERATIONS: Final[TypeAdapter[tuple[_UsageIteration, ...]]] = TypeAdapter(tuple[_UsageIteration, ...])
+_USAGE_ITERATIONS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]:
@@ -76,13 +67,13 @@ def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]
     inference_geo: Final = getattr(usage, "inference_geo", None)
     return tuple(
         (
-            model,
+            advisor["model"],
             litellm.AnthropicConfig().calculate_usage(
-                usage_object={**iteration, "inference_geo": inference_geo}, reasoning_content=None
+                usage_object={**advisor, "inference_geo": inference_geo}, reasoning_content=None
             ),
         )
-        for iteration in iterations
-        if is_advisor_iteration(iteration) and isinstance(model := iteration.get("model"), str)
+        for advisor in map(advisor_iteration, iterations)
+        if advisor is not None
     )
 
 

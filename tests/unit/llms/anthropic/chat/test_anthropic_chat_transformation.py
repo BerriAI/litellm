@@ -10224,6 +10224,28 @@ def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_
     )
 
 
+def test_advisor_iteration_with_an_unreadable_count_does_not_change_what_a_readable_one_is_billed():
+    executor: Final = "claude-sonnet-5-5"
+    readable: Final = {
+        "type": "advisor_message",
+        "model": "claude-opus-5-5",
+        "input_tokens": 1000,
+        "output_tokens": 500,
+    }
+    unreadable: Final = {**readable, "input_tokens": -1000}
+
+    def cost(*iterations: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": list(iterations)},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+        )
+
+    assert cost(readable, unreadable) == pytest.approx(cost(readable) + cost({**unreadable, "type": "message"}))
+
+
 def test_advisor_iteration_carries_the_regional_uplift_of_the_request():
     advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
     rows: Final = [
