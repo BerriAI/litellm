@@ -671,6 +671,7 @@ class BaseResponsesAPIStreamingIterator:
                                     self.request_data.get("input"),
                                     self.request_data,
                                     self._generated_content + self._generated_tool_arguments,
+                                    generated_reasoning=self._generated_reasoning,
                                     use_default_image_token_count=False,
                                 )
                                 if _estimate_wanted

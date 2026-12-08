@@ -685,6 +685,30 @@ def test_partial_response_on_disconnect_bills_relayed_reasoning_on_top_of_the_re
     assert incomplete_event.response.output[0].content[0].text == "Once upon a time"
 
 
+@pytest.mark.asyncio
+async def test_a_completed_stream_without_provider_usage_bills_the_relayed_reasoning_as_reasoning_tokens() -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    completed_without_usage: Final = {
+        "type": "response.completed",
+        "sequence_number": 9,
+        "response": {**_CREATED_RESPONSE_WITH_PRIORITY_TIER, "status": "completed"},
+    }
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", "Weighing which fox story fits best.", 1),
+        _text_delta("Once upon a time", 2),
+        completed_without_usage,
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    usage: Final = iterator.completed_response.response.usage
+    reasoning_tokens: Final = litellm.token_counter(model="gpt-5.4-nano", text="Weighing which fox story fits best.")
+    assert usage.output_tokens_details.reasoning_tokens == reasoning_tokens
+    assert usage.output_tokens == reasoning_tokens + litellm.token_counter(
+        model="gpt-5.4-nano", text="Once upon a time"
+    )
+
+
 class _UpstreamThatTimesOutAfterRelayingOnlyReasoning:
     headers: dict[str, str] = {}
 
