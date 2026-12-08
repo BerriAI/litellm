@@ -26,6 +26,8 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
     burst of sync callbacks slower than request arrival grows memory without
     bound. Logging is best-effort: once the cap is reached, new submissions
     are dropped with a rate-limited warning instead of queueing forever.
+    A submission the executor refuses, as it does once it or the interpreter
+    is shutting down, is dropped too, so logging never fails the call it logs.
     """
 
     def __init__(
@@ -52,6 +54,11 @@ class BoundedLoggingThreadPoolExecutor(ThreadPoolExecutor):
             return dropped_future
         try:
             future: Final = super().submit(fn, *args, **kwargs)
+        except RuntimeError:
+            self._pending_slots.release()
+            refused_future: Final[Future[_T]] = Future()
+            refused_future.cancel()
+            return refused_future
         except BaseException:
             self._pending_slots.release()
             raise

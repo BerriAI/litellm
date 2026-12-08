@@ -122,6 +122,17 @@ def test_each_drop_warning_counts_only_drops_since_the_last_one(caplog):
         pool.shutdown(wait=True)
 
 
+def test_submit_after_shutdown_drops_the_task_instead_of_raising() -> None:
+    ran: Final = threading.Event()
+    pool: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+    pool.shutdown(wait=True)
+
+    refused: Final = pool.submit(ran.set)
+
+    assert refused.cancelled()
+    assert not ran.is_set()
+
+
 def test_global_executor_is_bounded():
     assert isinstance(executor, BoundedLoggingThreadPoolExecutor)
     assert executor._max_pending_tasks == LOGGING_EXECUTOR_MAX_PENDING_TASKS

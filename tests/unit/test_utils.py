@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATUR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.litellm_core_utils.thread_pool_executor import BoundedLoggingThreadPoolExecutor
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
 from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
@@ -272,6 +273,19 @@ def test_non_ocr_wrapper_preserves_logging_executor_and_context(monkeypatch: pyt
         assert observed.empty()
     finally:
         marker.reset(token)
+
+
+def test_shut_down_logging_executor_does_not_fail_a_completed_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    shut_down: Final = BoundedLoggingThreadPoolExecutor(max_workers=1, max_pending_tasks=1)
+    shut_down.shutdown(wait=True)
+    monkeypatch.setattr("litellm.utils.executor", shut_down)
+
+    response: Final = litellm.completion(
+        model="gpt-6.2-sol", messages=[{"role": "user", "content": "hi"}], mock_response="pong"
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "pong"
 
 
 def test_get_utc_datetime_returns_current_aware_utc_time() -> None:
