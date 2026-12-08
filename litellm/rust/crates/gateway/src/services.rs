@@ -61,7 +61,7 @@ fn pre_call(services: &Services, took: Duration) {
     );
 }
 
-fn record(services: &Services, call: &ServiceCall<'_>) {
+fn record(services: &Services, call: &ServiceCall) {
     if let Err(error) = services.record(call) {
         tracing::warn!(service = ?call.service, %error, "recording a service call failed");
     }
