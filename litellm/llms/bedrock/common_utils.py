@@ -1394,6 +1394,39 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
 
 
+_BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
+
+
+def _bedrock_invoke_price_map_keys(model: str) -> tuple[str, ...]:
+    return (
+        model,
+        strip_bedrock_routing_prefix(model),
+        split_bedrock_region_path(model)[1],
+        get_bedrock_base_model(model),
+    )
+
+
+def _bedrock_invoke_body_flag_entries(model: str) -> tuple[Mapping[str, object], ...]:
+    from litellm.utils import get_bundled_model_cost_map
+
+    keys: Final = _bedrock_invoke_price_map_keys(model)
+    loaded: Final = tuple(entry for entry in map(_model_cost_entry, keys) if entry is not None)
+    if any(not _BEDROCK_INVOKE_BODY_FLAGS.isdisjoint(entry) for entry in loaded):
+        return loaded
+    bundled: Final = get_bundled_model_cost_map()
+    return tuple(entry for entry in map(bundled.get, keys) if entry is not None)
+
+
+def bedrock_invoke_takes_messages(model: str) -> bool:
+    entries: Final = _bedrock_invoke_body_flag_entries(model)
+    return not any(entry.get("supports_bedrock_invoke_messages") is False for entry in entries)
+
+
+def bedrock_invoke_takes_prompt(model: str) -> bool:
+    entries: Final = _bedrock_invoke_body_flag_entries(model)
+    return any(entry.get("supports_bedrock_invoke_prompt") is True for entry in entries)
+
+
 def bedrock_model_is_openai_gpt(model: str) -> bool:
     """A GPT-5.x or GPT-6.x id, never GPT-OSS: the families whose sampling params AWS ties to reasoning being off."""
     return _openai_gpt_version(model) is not None
@@ -1501,6 +1534,14 @@ def bedrock_route_for_request(
     return BedrockModelInfo.get_bedrock_route(
         model, MappingProxyType({key: value for key, value in request_params.items() if key not in dropped})
     )
+
+
+def is_bedrock_mantle_route(model: str) -> bool:
+    return "mantle/" in model and BedrockModelInfo.named_bedrock_route(model, None) == "mantle"
+
+
+def is_bedrock_mantle_model(model: str) -> bool:
+    return model.startswith("bedrock_mantle/") or is_bedrock_mantle_route(model)
 
 
 def strip_bedrock_throughput_suffix(model: str) -> str:
@@ -2452,6 +2493,48 @@ class BedrockModelInfo(BaseLLMModelInfo):
         return None
 
 
+_PROMPT_BODY_MISTRAL_MODELS: Final = (
+    "mistral.mistral-7b-instruct",
+    "mistral.mixtral-8x7b-instruct",
+    "mistral.mistral-small-2402",
+    "mistral.mistral-large-2402",
+    "mistral.mistral-large-2407",
+    "mistral.pixtral-large-2502",
+)
+
+
+def _bedrock_cost_map_flag(
+    model: str, flag: str, model_cost_entry: Callable[[str], Mapping[str, object] | None]
+) -> bool | None:
+    keys: Final = (f"bedrock/{model}", *_bedrock_model_info_candidates(model))
+    entries: Final = (model_cost_entry(key) for key in keys)
+    values: Final = (entry.get(flag) for entry in entries if entry is not None)
+    return next((value for value in values if isinstance(value, bool)), None)
+
+
+def bedrock_refuses_logit_bias(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    return _bedrock_cost_map_flag(model, "supports_logit_bias", model_cost_entry) is False
+
+
+_OWN_INVOKE_BODY_PROVIDERS: Final = ("anthropic.", "amazon.", "cohere.", "ai21.", "twelvelabs.")
+
+
+def invoke_takes_openai_chat_body(
+    model: str, model_cost_entry: Callable[[str], Mapping[str, object] | None] = _model_cost_entry
+) -> bool:
+    base_model: Final = get_bedrock_base_model(model)
+    if base_model.startswith(_OWN_INVOKE_BODY_PROVIDERS):
+        return False
+    flag: Final = _bedrock_cost_map_flag(model, "bedrock_invoke_takes_openai_chat_body", model_cost_entry)
+    if flag is not None:
+        return flag
+    if base_model.startswith("qwen."):
+        return True
+    return base_model.startswith("mistral.") and not base_model.startswith(_PROMPT_BODY_MISTRAL_MODELS)
+
+
 def get_bedrock_chat_config(model: str):
     """
     Helper function to get the appropriate Bedrock chat config based on model and route.
@@ -2495,6 +2578,13 @@ def get_bedrock_chat_config(model: str):
         )
 
         return AmazonMantleConfig()
+
+    if invoke_takes_openai_chat_body(model):
+        from litellm.llms.bedrock.chat.invoke_transformations.amazon_invoke_openai_chat_transformation import (
+            AmazonInvokeOpenAIChatConfig,
+        )
+
+        return AmazonInvokeOpenAIChatConfig()
 
     # Handle provider-specific configs
     if bedrock_invoke_provider == "amazon":
