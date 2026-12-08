@@ -72,7 +72,6 @@ def test_nscale_forwards_documented_tool_and_sampling_params():
         "seed": 7,
         "stream_options": {"include_usage": True},
         "reasoning_effort": "low",
-        "user": "end-user-1",
     }
 
     optional_params: Final = litellm.get_optional_params(
