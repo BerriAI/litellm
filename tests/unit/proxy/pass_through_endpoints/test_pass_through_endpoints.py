@@ -11733,10 +11733,20 @@ async def test_pass_through_request_leaves_cost_router_logger_working():
     assert not raised, f"cost router logger raised on the passthrough logging params: {raised[0].exc_info}"
 
 
-def test_passthrough_session_logging_keeps_the_counter_without_the_auth_object() -> None:
+@pytest.mark.parametrize("session_id", (None, "trace"))
+def test_passthrough_logging_keeps_budget_counters_without_the_auth_object(session_id: str | None) -> None:
     from litellm.litellm_core_utils.session_limits import session_limit_cache_key, snapshot_session_budget_counter
+    from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, scope_accounting_counters
 
-    auth: Final = UserAPIKeyAuth(api_key="hashed-key")
+    scope: Final = ScopeCounter(
+        counter_key="scope:billing",
+        entity_id="billing",
+        max_budget=10.0,
+        window_duration="1d",
+        window_start=datetime.fromisoformat("2026-01-01T00:00:00+00:00"),
+        reset_at=datetime.fromisoformat("2026-01-02T00:00:00+00:00"),
+    )
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,))
     request: Final = MagicMock(spec=Request)
     request.method = "GET"
     request.url = httpx.URL("http://localhost/soniox")
@@ -11750,12 +11760,16 @@ def test_passthrough_session_logging_keeps_the_counter_without_the_auth_object()
         logging_obj=MagicMock(),
         _parsed_body={},
         litellm_call_id="session-test",
-        websocket_session_id="trace",
+        websocket_session_id=session_id,
     )
 
     metadata: Final = kwargs["litellm_params"]["metadata"]
     assert "user_api_key_auth" not in metadata
-    assert snapshot_session_budget_counter(metadata) == session_limit_cache_key("session_budget", "trace", "spend", auth)
+    assert scope_accounting_counters(kwargs) == (scope.for_accounting(),)
+    expected_session_counter: Final = (
+        None if session_id is None else session_limit_cache_key("session_budget", session_id, "spend", auth)
+    )
+    assert snapshot_session_budget_counter(metadata) == expected_session_counter
 
 
 @pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])

@@ -891,8 +891,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             _metadata[SESSION_BUDGET_SETTLEMENT_KEY] = SessionBudgetSettlement(
                 session_limit_cache_key("session_budget", str(logged_session_id), "spend", user_api_key_dict)
             )
-            if user_api_key_dict.budget_scope_counters:
-                _metadata["user_api_key_scope_counters"] = user_api_key_dict.budget_scope_counters
+        if user_api_key_dict.budget_scope_counters:
+            _metadata["user_api_key_scope_counters"] = user_api_key_dict.budget_scope_counters
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
         # the post-call increment finds nothing and every passthrough request goes untracked and
