@@ -21,7 +21,10 @@ from litellm.constants import (
 )
 from litellm.integrations.additional_logging_utils import AdditionalLoggingUtils
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
-from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
+from litellm.litellm_core_utils.internal_call_metadata import (
+    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+    logged_event_key,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.azure.common_utils import get_azure_ad_token_from_entra_id
 from litellm.llms.custom_httpx.http_handler import (
@@ -59,6 +62,21 @@ def adls_safe_file_name(payload_id: str | None) -> str:
     if not name.startswith("resp_") and _DOT_OR_EMPTY_SEGMENTS.isdisjoint(unquote(name).split("/")):
         return f"{name}.json"
     return f"{name.translate(_ADLS_SAFE_NAME)}.json"
+
+
+def _payload_filed_under(request_id: str, content: bytes) -> dict[str, object] | None:  # mutable-ok: reader's return
+    """The log in `content` when the writer filed it under `request_id`, else None. Two ids can share one file
+    name, for example a `resp_` id and the same id with one more `=`, so the id the file records decides whose
+    file it is"""
+    payload: Final = _LOG_FILE_PAYLOAD.validate_json(content)
+    payload_id: Final = payload.get("id")
+    if isinstance(payload_id, str) and request_id in (
+        payload_id,
+        f"{payload_id}{BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}",
+    ):
+        return payload
+    verbose_logger.warning("AzureBlobStorageLogger: the log file found for %s records another id", request_id)
+    return None
 
 
 class _DataLakeFileDownload(Protocol):
@@ -435,7 +453,7 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
                 self._first_log_file(self._log_file_paths(request_id, start_time_utc)),
                 timeout=AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS,
             )
-            return None if content is None else _LOG_FILE_PAYLOAD.validate_json(content)
+            return None if content is None else _payload_filed_under(request_id, content)
         except ValidationError as e:
             # the error text quotes the file, so only its kind is logged
             verbose_logger.warning(

@@ -1059,6 +1059,48 @@ async def test_entra_reader_finds_the_undated_file_the_writer_made_for_the_same_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lookalike_id", ["resp_YWJj/ZA===", "resp_YWJj_ZA", "resp_YWJj/ZA"])
+async def test_entra_reader_never_returns_a_file_that_records_another_id(mock_env_vars, lookalike_id):
+    """The file name drops `=` and maps `/` to `_` for a `resp_` id, so these ids all name the file of
+    `resp_YWJj/ZA==`. Only the id the file records may read it."""
+    store: Final = _FakeEntraStore()
+    with (
+        patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+            "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+        ),
+        patch.object(azure_storage_module.verbose_logger, "warning") as warning,
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage({"id": "resp_YWJj/ZA==", "messages": "another's"})
+        found = await logger.get_request_response_payload(lookalike_id, None, None)
+
+    assert adls_safe_file_name(lookalike_id) == adls_safe_file_name("resp_YWJj/ZA==")
+    assert found is None
+    assert "another's" not in str(warning.call_args_list) and warning.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_entra_reader_returns_the_file_of_a_background_cost_row(mock_env_vars):
+    """A background response's cost row carries a suffix that the file's own id does not."""
+    store: Final = _FakeEntraStore()
+    payload: Final = {"id": "resp_YWJjZA", "messages": "settled in the background"}
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage(
+            payload, file_name=adls_safe_file_name("resp_YWJjZA_background_cost")
+        )
+        found = await logger.get_request_response_payload("resp_YWJjZA_background_cost", None, None)
+
+    assert found == payload
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("separator", ["#", "?"])
 async def test_entra_reader_never_reads_the_file_of_the_id_in_front_of_a_url_separator(mock_env_vars, separator):
     """An id like `other-id.json#x` must not open `other-id.json`, which is another request's file."""
