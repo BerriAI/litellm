@@ -5026,7 +5026,6 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
     earlier_chunks: tuple[ModelResponseStream, ...] = (),
     optional_params: Mapping[str, object] = _VLLM_ASKED_FOR_PROMPT_FIELDS,
     text_completion: bool = False,
-    cache_hit: bool = False,
 ) -> tuple[Mapping[str, object], object, ModelResponse | TextCompletionResponse]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -5080,9 +5079,9 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     for result in (*earlier_chunks, client_response):
         if is_async:
-            await logging_obj.async_success_handler(result=result, cache_hit=cache_hit)
+            await logging_obj.async_success_handler(result=result)
         else:
-            logging_obj.success_handler(result=result, cache_hit=cache_hit)
+            logging_obj.success_handler(result=result, cache_hit=False)
 
     assert len(logged) == 1
     return logged[0][0], logged[0][1], client_response
@@ -5171,53 +5170,105 @@ async def test_a_logging_only_guardrail_that_does_not_mask_keeps_vllm_prompt_fie
     assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("masks", [True, False])
-async def test_a_logging_only_guardrail_keeps_vllm_prompt_fields_on_a_cache_hit_only_when_it_does_not_mask(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, masks: bool
-) -> None:
-    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+async def _log_a_vllm_cache_hit(
+    monkeypatch: pytest.MonkeyPatch, cache: Cache, prompts: tuple[str, str], request_params: Mapping[str, object]
+) -> tuple[str, ModelResponse]:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
 
-    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
-        is_async,
-        stream,
-        masks,
-        {"role": "user", "content": f"My phone is {_VLLM_PHONE}"},
-        optional_params={},
-        cache_hit=True,
-    )
+    logged: Final[list[Mapping[str, object]]] = []
 
-    assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is not masks
-    assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is not masks
-    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time
+        ) -> None:
+            logged.append(kwargs)
 
+    class PhoneMaskingGuardrail(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            masks: Final = _VLLM_PHONE in json.dumps(kwargs.get("messages"), default=str)
+            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else kwargs), result
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_semantic_cache_hit_drops_vllm_prompt_fields_another_prompt_left_in_the_cache(
-    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool
-) -> None:
+    monkeypatch.setattr(litellm, "cache", cache)
     monkeypatch.setattr(
         litellm,
-        "cache",
-        Cache(type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8),
+        "callbacks",
+        [
+            PhoneMaskingGuardrail(guardrail_name="mask", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
     )
 
-    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
-        is_async,
-        stream,
-        False,
-        {"role": "user", "content": "What is my phone number?"},
-        optional_params={},
-        cache_hit=True,
+    async def logged_at_least(count: int) -> None:
+        while len(logged) < count:
+            await asyncio.sleep(0.01)
+
+    async def call(prompt: str, logged_after: int) -> ModelResponse:
+        response: Final = await litellm.acompletion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B",
+            messages=[{"role": "user", "content": prompt}],
+            mock_response=ModelResponse(
+                choices=[{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop", "index": 0}],
+                prompt_token_ids=[151644, 872],
+                prompt_text=f"<|im_start|>user\n{prompt}",
+            ),
+            caching=True,
+            **request_params,
+        )
+        await asyncio.wait_for(logged_at_least(logged_after), timeout=10.0)
+        assert isinstance(response, ModelResponse)
+        return response
+
+    await call(prompts[0], 1)
+    client_hit: Final = await call(prompts[1], 2)
+
+    assert [kwargs.get("cache_hit") for kwargs in logged] == [None, True]
+    standard_logging_object: Final = logged[1]["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    return json.dumps(standard_logging_object["response"], default=str), client_hit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [f"My phone is {_VLLM_PHONE}", "Name one primary color"])
+async def test_an_exact_cache_hit_keeps_vllm_prompt_fields_only_when_the_logging_only_guardrail_masks_nothing(
+    monkeypatch: pytest.MonkeyPatch, prompt: str
+) -> None:
+    logged_hit, client_hit = await _log_a_vllm_cache_hit(
+        monkeypatch, Cache(type=LiteLLMCacheType.LOCAL), (prompt, prompt), {}
     )
 
-    assert _VLLM_PHONE not in json.dumps(logged_response, default=str)
-    assert _VLLM_PHONE not in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)
-    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+    masked: Final = _VLLM_PHONE in prompt
+    assert ("prompt_token_ids" in logged_hit) is not masked
+    assert _VLLM_PHONE not in logged_hit
+    assert getattr(client_hit, "prompt_token_ids") == [151644, 872]
+
+
+def _cache_keyed_by_a_custom_function() -> tuple[Cache, Mapping[str, object]]:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.get_cache_key = lambda **_: "shared"
+    return cache, {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "keyed_cache",
+    [lambda: (Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": "shared"}), _cache_keyed_by_a_custom_function],
+    ids=["caller-cache-key", "custom-get-cache-key"],
+)
+async def test_a_cache_hit_under_a_key_not_hashed_from_the_prompt_drops_another_prompts_vllm_prompt_fields(
+    monkeypatch: pytest.MonkeyPatch, keyed_cache: Callable[[], tuple[Cache, Mapping[str, object]]]
+) -> None:
+    cache, request_params = keyed_cache()
+
+    logged_hit, client_hit = await _log_a_vllm_cache_hit(
+        monkeypatch, cache, (f"My phone is {_VLLM_PHONE}", "Name one primary color"), request_params
+    )
+
+    assert _VLLM_PHONE in str(getattr(client_hit, "prompt_text"))
+    assert _VLLM_PHONE not in logged_hit
+    assert "prompt_token_ids" not in logged_hit
 
 
 @pytest.mark.asyncio

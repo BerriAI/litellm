@@ -1742,6 +1742,7 @@ class LLMCachingHandler:
             litellm_params["preset_cache_key"] = (
                 self.preset_cache_key or litellm.cache.get_preset_cache_key_from_kwargs(**request_kwargs)
             )
+            litellm_params["cache_key_derived_from_request"] = litellm.cache.derives_key_from_request(request_kwargs)
         else:
             litellm_params["preset_cache_key"] = None
 

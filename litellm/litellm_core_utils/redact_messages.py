@@ -723,18 +723,26 @@ def _requests_prompt_derived_fields(model_call_details: Mapping[str, object]) ->
     return _sets_prompt_field_param(optional_params) or _sets_prompt_field_param(extra_body)
 
 
-def _semantic_cache_is_on() -> bool:
-    cache: Final = litellm.cache
-    return cache is not None and cache.is_semantic_cache()
+def _cache_hit_keyed_by_this_request(model_call_details: Mapping[str, object]) -> bool:
+    litellm_params: Final = _as_mapping(model_call_details.get("litellm_params")) or {}
+    return litellm_params.get("cache_key_derived_from_request") is True
 
 
-def _may_carry_prompt_derived_fields(model_call_details: Mapping[str, object]) -> bool:
-    exact_cache_hit: Final = model_call_details.get("cache_hit") is True and not _semantic_cache_is_on()
-    return exact_cache_hit or _requests_prompt_derived_fields(model_call_details)
+def _logs_carry_prompt_derived_fields(model_call_details: Mapping[str, object], result: object) -> bool:
+    return _carries_prompt_derived_fields(result) or bool(
+        _logged_entries_without_prompt_derived_fields(model_call_details)
+    )
+
+
+def _may_carry_prompt_derived_fields(model_call_details: Mapping[str, object], result: object) -> bool:
+    return _requests_prompt_derived_fields(model_call_details) or (
+        _cache_hit_keyed_by_this_request(model_call_details)
+        and _logs_carry_prompt_derived_fields(model_call_details, result)
+    )
 
 
 def logged_content_fingerprint(model_call_details: Mapping[str, object], result: object) -> bytes | None:
-    if not _may_carry_prompt_derived_fields(model_call_details):
+    if not _may_carry_prompt_derived_fields(model_call_details, result):
         return None
     try:
         return to_json((model_call_details.get("messages"), result), fallback=repr)

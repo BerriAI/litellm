@@ -725,6 +725,14 @@ class Cache:
 
     is_semantic_cache: Final = _is_semantic_cache
 
+    def derives_key_from_request(self, request_kwargs: Mapping[str, object]) -> bool:
+        return (
+            not self.is_semantic_cache()
+            and "cache_key" not in request_kwargs
+            and "get_cache_key" not in vars(self)
+            and type(self).get_cache_key is Cache.get_cache_key
+        )
+
     def _semantic_cache_scope_fields(self) -> tuple[str, ...]:
         if self.semantic_cache_scope == SemanticCacheScope.END_USER:
             return (*self._SEMANTIC_CACHE_TENANT_SCOPE_FIELDS, self._SEMANTIC_CACHE_END_USER_SCOPE_FIELD)

@@ -368,6 +368,36 @@ def test_semantic_cache_key_still_separates_models_and_params():
     ) != cache.get_cache_key(model="gpt-4o-mini", messages=messages, temperature=1, metadata=dict(tenant))
 
 
+class _CacheWithItsOwnKeys(Cache):
+    def get_cache_key(self, **kwargs: object) -> str:
+        return "shared"
+
+
+def _cache_with_a_custom_key_function() -> Cache:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.get_cache_key = lambda **_: "shared"
+    return cache
+
+
+@pytest.mark.parametrize(
+    ("make_cache", "request_kwargs", "derived"),
+    [
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {}, True),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": "shared"}, False),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": None}, False),
+        (_cache_with_a_custom_key_function, {}, False),
+        (lambda: _CacheWithItsOwnKeys(type=LiteLLMCacheType.LOCAL), {}, False),
+        (_semantic_cache, {}, False),
+    ],
+    ids=["own-hash", "caller-key", "caller-none-key", "custom-key-function", "subclass-key", "semantic"],
+)
+def test_only_litellms_exact_hash_derives_the_cache_key_from_the_request(
+    make_cache: Callable[[], Cache], request_kwargs: Mapping[str, object], derived: bool
+) -> None:
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "a"}], **request_kwargs}
+    assert make_cache().derives_key_from_request(request) is derived
+
+
 def test_exact_cache_key_still_includes_prompt():
     cache = Cache(type=LiteLLMCacheType.LOCAL)
     key_a = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "a"}])
