@@ -41,6 +41,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     relayable_raised_headers,
 )
+from litellm.proxy.hooks.parallel_request_limiter_v3 import pass_parallel_slot_to_realtime_session
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
@@ -453,11 +454,9 @@ async def _start_realtime_billing_sideband(
     False when the sideband could not join the call."""
     from litellm.proxy.proxy_server import (
         _route_realtime_websocket_session,  # pyright: ignore[reportPrivateUsage]  # the WebSocket session route owns realtime metering
-        proxy_logging_obj,
     )
 
-    # The sideband is admitted as the call itself, so the offer gives up its parallel slot rather than hold a second
-    await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(caller_auth)
+    pass_parallel_slot_to_realtime_session()
     path: Final = "/v1/realtime/translations" if is_translation else "/v1/realtime"
     return await join_sideband(
         path,

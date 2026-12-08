@@ -2006,8 +2006,84 @@ def test_realtime_calls_meter_the_call_on_a_sideband_for_the_key_that_minted_the
     assert started == expected_sidebands
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
+class _MeteredCall:
+    """A WebRTC offer admitted by the real limiter, whose metering sideband is admitted the way the proxy's is."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, limits: Mapping[str, int], limited_scope: RateLimitScope):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.realtime_endpoints import sideband
+
+        self.cache: Final = DualCache()
+        self.limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(self.cache))
+        self.caller: Final = UserAPIKeyAuth(api_key="caller-key-hash", user_id="owner-1", **limits)
+        self.limited_scope: Final = limited_scope
+        self.hung_up: Final = asyncio.Event()
+        self.session_fails: Final = asyncio.Event()
+        self.ended: Final[asyncio.Future[None]] = asyncio.get_running_loop().create_future()
+        self.refused_while_handing_over: int | None = None
+        self.tasks: Final[set[asyncio.Task[object]]] = set()
+        monkeypatch.setattr(sideband, "_SIDEBAND_TASKS", self.tasks)
+        monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", self._metering_session)
+        monkeypatch.setattr(
+            proxy_server,
+            "proxy_logging_obj",
+            MagicMock(_arelease_max_parallel_requests_on_disconnect=self.release),
+        )
+
+    async def release(self, auth: UserAPIKeyAuth) -> None:
+        await self.limiter.async_release_max_parallel_requests_on_disconnect(auth)
+
+    async def admit(self, call_type: str, **request_fields: object) -> int | None:
+        try:
+            await self.limiter.async_pre_call_hook(
+                user_api_key_dict=self.caller.model_copy(),
+                cache=self.cache,
+                data={"model": "gpt-realtime", **request_fields},
+                call_type=call_type,
+            )
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    async def admit_as_another_request(self, call_type: str) -> int | None:
+        return await asyncio.create_task(self.admit(call_type), context=contextvars.Context())
+
+    def slots_held(self) -> int:
+        held: Final = self.limiter.rate_limits.local((self.limited_scope.gauge,))[0]
+        return len(held) if isinstance(held, dict) else int(held or 0)
+
+    async def _metering_session(self, client: SidebandClientWebSocket, auth: UserAPIKeyAuth, **_route: object) -> None:
+        from litellm.proxy import proxy_server
+
+        self.refused_while_handing_over = await self.admit_as_another_request("arealtime_calls")
+        try:
+            if await self.admit("_arealtime") is not None:
+                await client.send_text(json.dumps({"type": "error", "error": {"message": "refused"}}))
+                return
+            await client.send_text(json.dumps({"type": "session.created"}))
+            _ = await asyncio.wait(
+                {asyncio.ensure_future(self.hung_up.wait()), asyncio.ensure_future(self.session_fails.wait())},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self.session_fails.is_set():
+                raise RuntimeError("the provider dropped the session")
+        finally:
+            await proxy_server._release_realtime_max_parallel_slot(auth)
+            self.ended.set_result(None)
+
+    async def start(self) -> bool:
+        assert await self.admit("arealtime_calls") is None
+        return await self.start_sideband()
+
+    async def start_sideband(self) -> bool:
+        from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
+
+        return await realtime_endpoints._start_realtime_billing_sideband(
+            call_id="rtc_abc", model="gpt-realtime", caller_auth=self.caller, deployment_id=None
+        )
+
+
+_CAPPED_CALLERS: Final = pytest.mark.parametrize(
     ("limits", "limited_scope"),
     [
         ({"max_parallel_requests": 1}, RateLimitScope("api_key", "caller-key-hash")),
@@ -2015,74 +2091,76 @@ def test_realtime_calls_meter_the_call_on_a_sideband_for_the_key_that_minted_the
     ],
     ids=["key-cap", "owner-cap"],
 )
+
+
+@pytest.mark.asyncio
+@_CAPPED_CALLERS
+@pytest.mark.parametrize("ending", ["hung up", "provider error", "cancelled"])
 async def test_a_metered_call_holds_one_parallel_slot_from_its_offer_until_its_sideband_ends(
-    monkeypatch: pytest.MonkeyPatch, limits: dict[str, int], limited_scope: RateLimitScope
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, int], limited_scope: RateLimitScope, ending: str
 ) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
+    call: Final = _MeteredCall(monkeypatch, limits, limited_scope)
 
-    cache: Final = DualCache()
-    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(cache))
-    caller: Final = UserAPIKeyAuth(api_key="caller-key-hash", user_id="owner-1", **limits)
-    hung_up: Final = asyncio.Event()
-    ended: Final[asyncio.Future[None]] = asyncio.get_running_loop().create_future()
-
-    async def _admit(auth: UserAPIKeyAuth, call_type: str) -> None:
-        await limiter.async_pre_call_hook(
-            user_api_key_dict=auth, cache=cache, data={"model": "gpt-realtime"}, call_type=call_type
-        )
-
-    def _slots_held() -> int:
-        held: Final = limiter.rate_limits.local((limited_scope.gauge,))[0]
-        return len(held) if isinstance(held, dict) else int(held or 0)
-
-    async def _metering_session(client: SidebandClientWebSocket, auth: UserAPIKeyAuth, **_route: object) -> None:
-        try:
-            await _admit(auth, "_arealtime")
-        except HTTPException as refusal:
-            await client.send_text(json.dumps({"type": "error", "error": {"message": str(refusal.detail)}}))
-            return
-        await client.send_text(json.dumps({"type": "session.created"}))
-        await hung_up.wait()
-        await client.send_text(json.dumps({"type": "session.closed"}))
-        await limiter.async_release_max_parallel_requests_on_disconnect(auth)
-        ended.set_result(None)
-
-    monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _metering_session)
-    monkeypatch.setattr(
-        proxy_server,
-        "proxy_logging_obj",
-        MagicMock(arelease_max_parallel_requests_on_disconnect=limiter.async_release_max_parallel_requests_on_disconnect),
-    )
-
-    async def _offer_while_the_call_runs() -> int | None:
-        try:
-            await _admit(caller.model_copy(), "arealtime_calls")
-        except HTTPException as refusal:
-            return refusal.status_code
-        return None
-
-    offer: Final[dict[str, object]] = {"model": "gpt-realtime"}  # mutable-ok: the limiter stamps the call id into it
-    await limiter.async_pre_call_hook(user_api_key_dict=caller, cache=cache, data=offer, call_type="arealtime_calls")
-    metered: Final = await realtime_endpoints._start_realtime_billing_sideband(
-        call_id="rtc_abc", model="gpt-realtime", caller_auth=caller, deployment_id=None
-    )
-    await limiter.async_log_success_event(
-        kwargs={
-            "litellm_call_id": offer["litellm_call_id"],
-            "standard_logging_object": {"metadata": {"user_api_key_hash": caller.api_key}},
-        },
-        response_obj=None,
-        start_time=None,
-        end_time=None,
-    )
+    metered: Final = await call.start()
 
     assert metered is True, "the call's own sideband was refused for the slot its offer holds"
-    assert _slots_held() == 1
-    assert await asyncio.create_task(_offer_while_the_call_runs(), context=contextvars.Context()) == 429
-    hung_up.set()
-    await asyncio.wait_for(ended, 5)
-    assert _slots_held() == 0
+    assert call.refused_while_handing_over == 429, "another request took the slot while the call handed it over"
+    assert call.slots_held() == 1
+    assert await call.admit_as_another_request("arealtime_calls") == 429
+    assert await call.admit_as_another_request("_arealtime") == 429
+    if ending == "hung up":
+        call.hung_up.set()
+    elif ending == "provider error":
+        call.session_fails.set()
+    else:
+        for task in call.tasks:
+            _ = task.cancel()
+    await asyncio.wait_for(call.ended, 5)
+    assert call.slots_held() == 0
+    assert await call.admit_as_another_request("arealtime_calls") is None
+
+
+@pytest.mark.asyncio
+@_CAPPED_CALLERS
+async def test_a_metered_call_refused_at_its_sideband_gives_its_parallel_slot_back(
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, int], limited_scope: RateLimitScope
+) -> None:
+    call: Final = _MeteredCall(monkeypatch, {**limits, "rpm_limit": 1}, limited_scope)
+
+    metered: Final = await call.start()
+
+    assert call.refused_while_handing_over == 429
+    assert metered is False, "the sideband was let in past the key's requests per minute"
+    await asyncio.wait_for(call.ended, 5)
+    assert call.slots_held() == 0
+
+
+@pytest.mark.asyncio
+@_CAPPED_CALLERS
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {},
+        {"takes_over_request_slot": True, "nested": True, "parallel_slot_passes_to_realtime_session": True},
+        {"metadata": {"takes_over_request_slot": True}, "litellm_metadata": {"takes_over_request_slot": True}},
+    ],
+    ids=["plain", "claims-the-slot-in-its-body", "claims-the-slot-in-its-metadata"],
+)
+async def test_only_the_proxys_own_sideband_keeps_the_slot_of_the_request_that_started_it(
+    monkeypatch: pytest.MonkeyPatch,
+    limits: dict[str, int],
+    limited_scope: RateLimitScope,
+    request_fields: dict[str, object],
+) -> None:
+    call: Final = _MeteredCall(monkeypatch, limits, limited_scope)
+
+    assert await call.admit("arealtime_calls") is None
+    assert await call.admit("_arealtime", **request_fields) == 429
+    assert call.slots_held() == 1
+
+    assert await call.start_sideband() is True
+    assert await call.admit("_arealtime", **request_fields) == 429, "a second session rode the sideband's hand-over"
+    assert call.slots_held() == 1
 
 
 @pytest.mark.parametrize(

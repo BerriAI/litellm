@@ -812,6 +812,7 @@ class RequestRateLimiterStash:
     rate_limit_response: RateLimitResponse | None = None
     parallel_slot: ParallelSlotAcquisition | None = None
     parallel_slot_reused_at: datetime | None = None
+    parallel_slot_passes_to_realtime_session: bool = False
     parallel_slot_release_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     reserved_tokens: int = 0
     reserved_model: RateLimitedModel | None = None
@@ -908,6 +909,13 @@ def mark_parallel_slot_reused_by_tool_calls() -> None:
     stash: Final = get_request_stash()
     if stash is not None:
         stash.parallel_slot_reused_at = datetime.now()  # noqa: DTZ005  # naive like the logged end_time it is compared with
+
+
+def pass_parallel_slot_to_realtime_session() -> None:
+    """Let the realtime session the request starts next keep the request's slot instead of taking a second one."""
+    stash: Final = get_request_stash()
+    if stash is not None:
+        stash.parallel_slot_passes_to_realtime_session = True
 
 
 def _ended_before_slot_reuse(ended_at: datetime | None, reused_at: datetime | None) -> bool:
