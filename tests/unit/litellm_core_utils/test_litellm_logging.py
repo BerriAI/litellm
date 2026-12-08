@@ -12047,33 +12047,88 @@ def test_litellm_logging_no_log_param(monkeypatch, disable_no_log_param):
     assert should_run_managed_files_callback is True
 
 
-def test_billed_stream_failure_callback_keys_distinguish_custom_instances_and_ordinary_registrations(
+@pytest.mark.asyncio
+async def test_billed_stream_refusal_delivers_once_per_meter_and_keeps_ordinary_callbacks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    class RefusalLogging(Logging):
+        @staticmethod
+        def _billed_stream_failure_callback_key(
+            callback: str | Callable[..., object] | CustomLogger, index: int
+        ) -> tuple[int] | int | type[CustomLogger]:
+            # Call through to the real selector for the static logging coverage check.
+            return Logging._billed_stream_failure_callback_key(callback, index)
+
     class CustomMeter(OpenMeterLogger):
         pass
 
+    ordinary_calls: Final[list[object]] = []
+
+    class OrdinaryLogger(CustomLogger):
+        async def async_log_failure_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            ordinary_calls.append(kwargs.get("litellm_call_id"))
+
     monkeypatch.setenv("OPENMETER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
+    monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
     builtin_meter: Final = OpenMeterLogger()
     other_builtin_meter: Final = OpenMeterLogger()
     custom_meter: Final = CustomMeter()
     other_custom_meter: Final = CustomMeter()
-    ordinary_logger: Final = CustomLogger()
+    ordinary_logger: Final = OrdinaryLogger()
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [other_builtin_meter, custom_meter, other_custom_meter])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [builtin_meter, custom_meter, ordinary_logger, ordinary_logger])
+    when: Final = datetime_unit_test(2026, 1, 1)
+    request: Final = RefusalLogging(
+        model="claude-haiku-5-5",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=when,
+        litellm_call_id="refused-stream",
+        function_id="test",
+    )
+    request.model_call_details.update({"user": "meter-user", "stream_guardrail_refused": True})
+    request.refuse_stream_success()
+    request.record_partial_usage_for_failure(Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17), 0.002)
+    sent: Final[list[tuple[str, object]]] = []
 
-    builtin_key: Final = Logging._billed_stream_failure_callback_key(builtin_meter, 0)
-    custom_key: Final = Logging._billed_stream_failure_callback_key(custom_meter, 2)
+    def receive(event: httpx.Request) -> httpx.Response:
+        sent.append((event.headers["x-test-meter"], json.loads(event.content)["data"]))
+        return httpx.Response(200, json={})
 
-    assert builtin_key == Logging._billed_stream_failure_callback_key(other_builtin_meter, 1)
-    assert custom_key == Logging._billed_stream_failure_callback_key(custom_meter, 3)
-    assert len(
-        {
-            builtin_key,
-            custom_key,
-            Logging._billed_stream_failure_callback_key(other_custom_meter, 4),
-            Logging._billed_stream_failure_callback_key(ordinary_logger, 5),
-            Logging._billed_stream_failure_callback_key(ordinary_logger, 6),
-        }
-    ) == 5
+    async with contextlib.AsyncExitStack() as resources:
+        for name, meter in (
+            ("builtin-failure", builtin_meter),
+            ("builtin-success", other_builtin_meter),
+            ("custom-repeated", custom_meter),
+            ("custom-distinct", other_custom_meter),
+        ):
+            client = await resources.enter_async_context(
+                httpx.AsyncClient(transport=httpx.MockTransport(receive), headers={"x-test-meter": name})
+            )
+            meter.async_http_handler = AsyncHTTPHandler(client=client)
+        await request.async_failure_handler(RuntimeError("blocked"), "", when, when)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    usage: Final = {
+        "model": "claude-haiku-5-5",
+        "cost": 0.002,
+        "prompt_tokens": 12,
+        "completion_tokens": 5,
+        "total_tokens": 17,
+    }
+    assert sorted(sent, key=lambda event: event[0]) == [
+        ("builtin-failure", usage),
+        ("custom-distinct", usage),
+        ("custom-repeated", usage),
+    ]
+    assert ordinary_calls == ["refused-stream", "refused-stream"]
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
