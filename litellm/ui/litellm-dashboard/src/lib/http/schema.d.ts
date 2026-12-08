@@ -29728,7 +29728,7 @@ export interface components {
         };
         /**
          * Artifact
-         * @description ``shared_with`` is filled only for someone who may change the sharing.
+         * @description ``team_id`` and ``shared_with`` are filled only for someone who may change the sharing.
          */
         Artifact: {
             /** Artifact Id */
