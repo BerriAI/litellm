@@ -7,6 +7,7 @@ import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain, product
 from types import MappingProxyType
 from typing import Final, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, cast
 
@@ -18,6 +19,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
+from litellm.litellm_core_utils.llm_cost_calc.utils import get_billed_token_rates, is_active_scheduled_price_window
 from litellm.proxy._types import (
     Litellm_EntityType,
     LiteLLM_TeamMembership,
@@ -45,6 +47,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.router import Router
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentTypedDict
+from litellm.types.utils import ModelInfo, Usage
 
 
 @dataclass
@@ -1398,7 +1401,7 @@ def _input_cost_for_cost_info(
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if isinstance(tiered_pricing, list) and tiered_pricing:
         tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
-        if tier is not None:
+        if tier is not None and ("_registered_output_by_tier" not in tier or "input_cost_per_token" in tier):
             return estimated_input_tokens * tier_rate(tier, "input_cost_per_token")
     input_cost_per_token: Final = _to_float(model_info.get("input_cost_per_token"))
     if input_cost_per_token is None:
@@ -1458,36 +1461,88 @@ def _max_cost_for_cost_info(
 
     output_multiplier: Final = _get_output_multiplier(request_body=request_body)
     tiered_pricing: Final = model_info.get("tiered_pricing")
-    if isinstance(tiered_pricing, list) and tiered_pricing:
-        tier: Final = select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens)
-        if tier is not None:
-            output_rate = max(
-                tier_rate(tier, "output_cost_per_token"),
-                tier_rate(tier, "output_cost_per_reasoning_token"),
-            )
-            return (estimated_input_tokens * tier_rate(tier, "input_cost_per_token")) + (
-                output_tokens * output_multiplier * output_rate
-            )
+    tier: Final = (
+        cast(  # cast-ok: price table keys are strings and values stay unchecked
+            dict[str, object] | None,
+            select_tier_for_input(tiered_pricing=tiered_pricing, input_tokens=estimated_input_tokens),
+        )
+        if isinstance(tiered_pricing, list) and tiered_pricing
+        else None
+    )
+    if (tier is not None and "_registered_output_by_tier" in tier) or is_active_scheduled_price_window(
+        model_info.get("off_peak_pricing")
+    ):
+        return _scheduled_cost_estimate(
+            cast(Mapping[str, object], request_body),  # cast-ok: JSON request with unvalidated values
+            model,
+            model_info,
+            estimated_input_tokens,
+            output_tokens * output_multiplier,
+        )
+    if tier is not None:
+        tier_output_rate: Final = max(
+            tier_rate(tier, "output_cost_per_token"), tier_rate(tier, "output_cost_per_reasoning_token")
+        )
+        return (
+            estimated_input_tokens * tier_rate(tier, "input_cost_per_token")
+            + output_tokens * output_multiplier * tier_output_rate
+        )
 
-    input_cost_per_token: Final = _to_float(model_info.get("input_cost_per_token"))
-    output_cost_per_token: Final = _to_float(model_info.get("output_cost_per_token"))
-    output_cost_per_reasoning_token: Final = _to_float(model_info.get("output_cost_per_reasoning_token"))
-    cost = 0.0
-    if input_cost_per_token is not None:
-        cost += estimated_input_tokens * input_cost_per_token
-    elif estimated_input_tokens > 0:
+    input_rate: Final = _to_float(model_info.get("input_cost_per_token"))
+    output_rate: Final = _to_float(model_info.get("output_cost_per_token"))
+    reasoning_rate: Final = _to_float(model_info.get("output_cost_per_reasoning_token"))
+    if input_rate is None and estimated_input_tokens > 0:
         return None
-
-    # The reasoning-token share is unknown before the request runs, so reserve every
-    # output token at the higher of the standard and reasoning rates to avoid
-    # under-reserving reasoning-heavy requests.
-    output_rate = max(output_cost_per_token or 0.0, output_cost_per_reasoning_token or 0.0)
-    if output_cost_per_token is not None or output_cost_per_reasoning_token is not None:
-        cost += output_tokens * output_multiplier * output_rate
-    elif output_tokens > 0:
+    if output_rate is None and reasoning_rate is None and output_tokens > 0:
         return None
+    return estimated_input_tokens * (input_rate or 0.0) + output_tokens * output_multiplier * max(
+        output_rate or 0.0, reasoning_rate or 0.0
+    )
 
-    return cost
+
+def _scheduled_cost_estimate(
+    request_body: Mapping[str, object],
+    model: str,
+    model_info: Mapping[str, object],
+    input_tokens: int,
+    output_tokens: int,
+) -> float | None:
+    requested_tier: Final = request_body.get("service_tier") or model_info.get("_deployment_service_tier")
+    service_tier: Final = requested_tier if isinstance(requested_tier, str) else None
+    provider: Final = model_info.get("litellm_provider")
+    # A Flex request can be served at the default tier, which billing then uses.
+    tiers: Final = (
+        (service_tier, None) if service_tier is not None and service_tier.lower() == "flex" else (service_tier,)
+    )
+    usage: Final = Usage(
+        prompt_tokens=input_tokens, completion_tokens=output_tokens, total_tokens=input_tokens + output_tokens
+    )
+    # Billing uses completion time, so the window can close after admission.
+    prices: Final = cast(ModelInfo, model_info)  # cast-ok: pricing comes from model info or its Router projection
+    price_tables: Final[tuple[ModelInfo, ...]] = (
+        (prices, {**prices, "off_peak_pricing": None})
+        if is_active_scheduled_price_window(prices.get("off_peak_pricing"))
+        else (prices,)
+    )
+    quotes: Final = (
+        get_billed_token_rates(
+            model=model,
+            custom_llm_provider=provider if isinstance(provider, str) else None,
+            usage=usage,
+            service_tier=tier,
+            model_info=price_table,
+        )
+        for tier, price_table in product(tiers, price_tables)
+    )
+    return max(
+        (
+            input_tokens * rates.input_cost_per_token
+            + output_tokens * max(rates.output_cost_per_token, rates.output_cost_per_reasoning_token)
+            for rates in quotes
+            if rates is not None
+        ),
+        default=None,
+    )
 
 
 def _estimate_image_generation_cost(
@@ -1547,55 +1602,57 @@ def _get_model_cost_infos(
 
     Reservation runs before routing, so the deployment that will serve the request
     is unknown. Rather than guess, we estimate the cost against every eligible
-    pricing shape in the group (the group's flat rates plus each deployment's
-    tiered table) and let the caller reserve the maximum, so a cheaper sibling
-    deployment can never leave the request under-reserved.
+    pricing shape in the group and let the caller reserve the maximum. Scheduled
+    overrides use their deployment's own rates because rates from different
+    deployments can produce a quote higher than anything the group can bill.
     """
     try:
         base: Final = _get_model_cost_info(model=model, llm_router=llm_router)
         if base is None:
             return []
-        tiered_tables: Final = _get_deployment_tiered_pricing_tables(model=model, llm_router=llm_router)
+        return _get_routed_cost_infos(model=model, llm_router=llm_router, base=base)
     except Exception:
         verbose_proxy_logger.debug(
             "Unable to load model cost info for budget reservation",
             exc_info=True,
         )
         return []
-    if not tiered_tables:
-        return [base]
-    return [base, *({**base, "tiered_pricing": table} for table in tiered_tables)]
 
 
-def _deployment_tiered_pricing_table(
+def _deployment_cost_infos(
     deployment: DeploymentTypedDict,
     llm_router: Router,
-) -> Sequence[Mapping[str, object]] | None:
+    base: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
     model_id: Final = _get_value(_get_value(deployment, "model_info"), "id")
-    backend_model: Final = _get_value(_get_value(deployment, "litellm_params"), "model")
+    params: Final = _get_value(deployment, "litellm_params")
+    backend_model: Final = _get_value(params, "model")
     if not isinstance(model_id, str) or not isinstance(backend_model, str):
-        return None
+        return (base,)
     deployment_model_info: Final = llm_router.cached_deployment_model_info(model_id, backend_model)
     if deployment_model_info is None:
-        return None
+        return (base,)
     tiered_pricing: Final = deployment_model_info.get("tiered_pricing")
-    if isinstance(tiered_pricing, list) and tiered_pricing:
-        return tiered_pricing
-    return None
+    if is_active_scheduled_price_window(deployment_model_info.get("off_peak_pricing")) or (
+        tiered_pricing and any("_registered_output_by_tier" in tier for tier in tiered_pricing)
+    ):
+        return ({**deployment_model_info, "_deployment_service_tier": _get_value(params, "service_tier")},)
+    return (base, {**base, "tiered_pricing": tiered_pricing}) if tiered_pricing else (base,)
 
 
-def _get_deployment_tiered_pricing_tables(
+def _get_routed_cost_infos(
     model: str,
     llm_router: Router | None,
-) -> Sequence[Sequence[Mapping[str, object]]]:
+    base: Mapping[str, object],
+) -> Sequence[Mapping[str, object]]:
     if llm_router is None:
-        return []
+        return (base,)
     deployments: Final = llm_router.get_model_list(model_name=model) or []
-    return [
-        table
-        for deployment in deployments
-        if (table := _deployment_tiered_pricing_table(deployment, llm_router)) is not None
-    ]
+    deployment_infos: Final = (_deployment_cost_infos(deployment, llm_router, base) for deployment in deployments)
+    candidates: Final = tuple(chain.from_iterable(deployment_infos))
+    if not candidates or any(prices is base for prices in candidates):
+        return [base, *(prices for prices in candidates if prices is not base)]
+    return candidates
 
 
 def _get_request_models(

@@ -193,6 +193,7 @@ from litellm.router_utils.routing_groups import parse_routing_groups
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
+    CallTypes,
     CountContextManagement,
     ModelResponse,
     ModelResponseStream,
@@ -363,6 +364,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drop_params_flag,
     drops_unsupported_params,
+    finite_cost,
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
     iter_items,
@@ -1803,6 +1805,12 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
         try:
             async with AsyncExitStack() as admin_mcp_stack:
+                from litellm.proxy.pass_through_endpoints.llm_provider_handlers.fal_ai_job_settlement import (
+                    fal_ai_job_settlement,
+                )
+
+                if prisma_client is not None:
+                    await admin_mcp_stack.enter_async_context(fal_ai_job_settlement.lifespan())
                 try:
                     admin_mcp_stack.enter_context(GracefulShutdownManager.capture_sigterm())
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
@@ -13006,7 +13014,8 @@ async def audio_speech(
         model_id: Final = hidden_params.get("model_id", None) or ""
         cache_key: Final = hidden_params.get("cache_key", None) or ""
         api_base: Final = hidden_params.get("api_base", None) or ""
-        response_cost: Final = hidden_params.get("response_cost", None) or ""
+        speech_cost: Final = finite_cost(hidden_params.get("response_cost"))
+        response_cost: Final = "" if speech_cost is None else speech_cost
         response_call_id: Final = hidden_params.get("litellm_call_id", None) or ""
 
         custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
@@ -14767,6 +14776,17 @@ def _model_and_provider(deployment: _TokenCountDeployment) -> tuple[str | None, 
     return _non_empty_str(params.get("model")), _non_empty_str(params.get("custom_llm_provider"))
 
 
+def _messages_unsigned_for_every_target(
+    messages: Sequence[Mapping[str, object]], targets: tuple[_TokenCountDeployment, ...]
+) -> Sequence[object] | None:
+    unsigned: Final = (
+        messages_without_foreign_thought_signatures(CallTypes.acompletion.value, model, messages, provider)
+        for model, provider in map(_model_and_provider, targets)
+    )
+    first: Final = next(unsigned, None)
+    return None if first is None or any(stripped is None for stripped in unsigned) else first
+
+
 def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
@@ -14776,9 +14796,7 @@ def _counted_request_messages(
     if messages is None:
         return None
     if messages_format != "anthropic":
-        unsigned: Final = messages_without_foreign_thought_signatures(
-            messages, lambda: map(_model_and_provider, targets)
-        )
+        unsigned: Final = _messages_unsigned_for_every_target(messages, targets)
         return list(messages) if unsigned is None else _COUNTED_MESSAGES.validate_python(unsigned)
     user_text_error: Final = None if drops else non_string_user_text_error(messages)
     if user_text_error is not None:

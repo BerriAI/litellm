@@ -50,6 +50,8 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
 from litellm.utils import (
+    catalog_has_registration_row,
+    declares_foreign_provider,
     exception_type,
     filter_out_litellm_params,
     get_litellm_params,
@@ -167,6 +169,7 @@ from litellm.types.utils import (
     BaseUrlRoutingHint,
     CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
+    ModelInfo,
     ModelResponseStream,
     ProviderRoutingHints,
     RawRequestTypedDict,
@@ -1285,15 +1288,15 @@ def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
 def _build_custom_pricing_entry(
     custom_llm_provider: str,
     kwargs: dict,
-    model_info: dict | None = None,
-) -> dict:
+    model_info: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Build a complete model cost entry from kwargs and model_info.
 
     Collects all CustomPricingLiteLLMParams fields present in kwargs and
     merges metadata from model_info (mode, supports_prompt_caching, max_tokens)
     so that register_model() receives the full pricing configuration.
     """
-    entry: Final[dict] = {"litellm_provider": custom_llm_provider}
+    entry: Final[dict[str, object]] = {"litellm_provider": custom_llm_provider}
 
     for field_name in CustomPricingLiteLLMParams.model_fields:
         value = kwargs.get(field_name)
@@ -1302,13 +1305,13 @@ def _build_custom_pricing_entry(
 
     if model_info and isinstance(model_info, dict):
         for key in ("mode", "supports_prompt_caching", "max_tokens"):
-            if key in model_info and model_info[key] is not None:
-                entry.setdefault(key, model_info[key])
+            if key not in entry and model_info.get(key) is not None:
+                entry[key] = model_info[key]
 
     return entry
 
 
-def _get_router_deployment_id(kwargs: dict) -> str | None:
+def _get_router_deployment_id(kwargs: Mapping[str, object]) -> str | None:
     for metadata_key in ("litellm_metadata", "metadata"):
         metadata = kwargs.get(metadata_key) or {}
         if not isinstance(metadata, dict):
@@ -1326,7 +1329,7 @@ def register_custom_pricing_for_request(
     model: str,
     custom_llm_provider: str,
     kwargs: dict,
-    model_info: dict | None,
+    model_info: Mapping[str, object] | None,
 ) -> None:
     """Register per-request custom pricing in litellm.model_cost.
 
@@ -1337,6 +1340,8 @@ def register_custom_pricing_for_request(
     pricing overrides (e.g. a zero-cost wildcard) from clobbering built-in
     pricing used by sibling deployments of the same backend model. Direct SDK
     calls keep the legacy behavior of registering the shared key with pricing.
+    A deployment naming another provider leaves the shared key alone when the
+    catalog has its model, and its id entry keeps the provider it names.
     """
     entry: Final = _build_custom_pricing_entry(
         custom_llm_provider=custom_llm_provider,
@@ -1348,6 +1353,18 @@ def register_custom_pricing_for_request(
     if deployment_id is None:
         litellm.register_model({shared_key: entry}, persist_across_reloads=False)
         return
+    if (
+        model_info is not None
+        and declares_foreign_provider(model_info, model, custom_llm_provider)
+        and catalog_has_registration_row(shared_key, custom_llm_provider)
+    ):
+        litellm.register_model(
+            {deployment_id: {**entry, "litellm_provider": model_info["litellm_provider"]}},
+            persist_across_reloads=False,
+            warning_display_name=shared_key,
+            custom_llm_provider=custom_llm_provider,
+        )
+        return
     litellm.register_model(
         {
             deployment_id: entry,
@@ -1357,6 +1374,44 @@ def register_custom_pricing_for_request(
         warning_display_name=shared_key,
         custom_llm_provider=custom_llm_provider,
     )
+
+
+def _scheduled_sdk_model_info(model: str, provider: str, kwargs: Mapping[str, object]) -> ModelInfo | None:
+    # The pricing override uses the shared token calculator. Dedicated provider
+    # calculators can bill citation tokens, request fees or provider-reported spend.
+    if provider not in ("openai", "vertex_ai", "vertex_ai_beta"):
+        return None
+    if _get_router_deployment_id(kwargs) is not None:
+        return None
+    if kwargs.get("output_cost_per_token") is None:
+        return None
+    model_info: Final = get_model_info(model=model, custom_llm_provider=provider)
+    if provider == "vertex_ai" and any(
+        price is not None and (key.endswith("_above_128k_tokens") or "_cost_per_character" in key)
+        for key, price in model_info.items()
+    ):
+        return None
+    tiers: Final = model_info.get("tiered_pricing") or []
+    if not any(tier.get("_registered_output_by_tier") for tier in tiers):
+        return None
+    # Keep normal tier billing, including cache and reasoning rates, while the
+    # request's own output rate overrides inherited exact service-tier text.
+    return {
+        **model_info,
+        "tiered_pricing": [
+            {
+                **tier,
+                "_registered_output_by_tier": {
+                    key: rate
+                    for key, rate in _MODEL_INFO_ADAPTER.validate_python(
+                        tier.get("_registered_output_by_tier") or {}
+                    ).items()
+                    if not key.startswith("output_cost_per_token_") or kwargs.get(key) is not None
+                },
+            }
+            for tier in tiers
+        ],
+    }
 
 
 def _dispatch_metadata(ctx: CompletionDispatchContext) -> Mapping[str, object] | None:
@@ -3167,8 +3222,15 @@ def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
     messages: Final = ctx.messages
     model = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
     provider_config: Final = ctx.provider_config
+    dispatched_params: Final = cast(  # cast-ok: CompletionDispatchContext declares optional_params as a bare dict
+        "dict[str, object]", ctx.optional_params
+    )
+    optional_params: Final = (
+        provider_config.with_extra_body_strict_tools(dispatched_params)
+        if isinstance(provider_config, litellm.CohereV2ChatConfig)
+        else dispatched_params
+    )
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -5917,6 +5979,8 @@ def completion(
                 kwargs=kwargs,
                 model_info=model_info,
             )
+            request_fields: Final = cast(Mapping[str, object], kwargs)  # cast-ok: keyword names are strings
+            logging.scheduled_sdk_price_entry = _scheduled_sdk_model_info(model, custom_llm_provider, request_fields)
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict = {}
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
@@ -6144,6 +6208,7 @@ def completion(
                     *OPENAI_WIF_KWARGS_KEYS,
                     *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                     "github_copilot_auth_type",
+                    "litellm_credential_name",
                     "github_copilot_host",
                     "github_copilot_user_session",
                     PROVIDER_AFFINITY_HEADER_KWARG_KEY,
