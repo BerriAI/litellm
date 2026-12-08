@@ -805,13 +805,23 @@ def test_lemonade_context_window_error_mapping():
     assert excinfo.value.model == model
 
 
-def test_openai_compatible_422_echoing_a_rate_limit_phrase_is_not_a_rate_limit():
+@pytest.mark.parametrize(
+    "echoed_text",
+    [
+        "get_rate_limit",
+        "Request too large",
+        "A timeout occurred",
+        "The server had an error processing your request.",
+        "Web server is returning an unknown error",
+    ],
+)
+def test_openai_compatible_422_is_a_bad_request_whatever_text_it_echoes(echoed_text):
     original_exception = OpenAIError(
         status_code=422,
         message=(
             '{"detail":[{"type":"string_type","loc":["body","tools",0,"function","description"],'
             '"msg":"Input should be a valid string","input":5}],'
-            '"echo":{"tools":[{"function":{"name":"get_rate_limit","description":5}}]}}'
+            f'"echo":{{"tools":[{{"function":{{"name":"{echoed_text}","description":5}}}}]}}}}'
         ),
         headers={},
     )
@@ -823,7 +833,7 @@ def test_openai_compatible_422_echoing_a_rate_limit_phrase_is_not_a_rate_limit()
             custom_llm_provider="litellm_proxy",
         )
 
-    assert not isinstance(excinfo.value, litellm.RateLimitError)
+    assert type(excinfo.value) is litellm.BadRequestError
     assert excinfo.value.status_code == 422
 
 

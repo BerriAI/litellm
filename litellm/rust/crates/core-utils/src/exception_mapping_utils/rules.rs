@@ -40,6 +40,9 @@ static RATE_LIMIT_PHRASE: LazyLock<Regex> =
 
 /// `ExceptionCheckers.is_error_str_rate_limit`.
 pub(super) fn is_rate_limit(error_str: &str, status: Option<u16>) -> bool {
+    if status == Some(422) {
+        return false;
+    }
     if STANDALONE_429.is_match(error_str).unwrap_or(false) && matches!(status, None | Some(429)) {
         return true;
     }
@@ -126,6 +129,7 @@ mod tests {
     #[case::phrase_hyphenated("rate-limit", None, true)]
     #[case::service_tier("Service tier capacity exceeded", None, true)]
     #[case::unrelated("rejected", Some(429), false)]
+    #[case::phrase_echoed_by_a_422("get_rate_limit", Some(422), false)]
     fn rate_limit_detection(
         #[case] text: &str,
         #[case] status: Option<u16>,

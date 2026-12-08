@@ -505,6 +505,15 @@ def _map_openai_exception(
             response=response,
             litellm_debug_info=extra_information,
         )
+    elif getattr(original_exception, "status_code", None) == 422:
+        raise BadRequestError(
+            message=f"{exception_provider} - {message}",
+            model=model,
+            llm_provider=custom_llm_provider,
+            response=response,
+            litellm_debug_info=extra_information,
+            body=body,
+        )
     elif custom_llm_provider == "github_copilot" and "model_not_supported" in error_str:
         from litellm.llms.github_copilot.per_user_auth import (
             github_copilot_account_in_use,
@@ -695,15 +704,6 @@ def _map_openai_exception(
                 llm_provider=custom_llm_provider,
                 litellm_debug_info=extra_information,
                 response=_upstream_reply(response, original_exception.status_code),
-            )
-        elif original_exception.status_code == 422:
-            raise BadRequestError(
-                message=f"{exception_provider} - {message}",
-                model=model,
-                llm_provider=custom_llm_provider,
-                response=response,
-                litellm_debug_info=extra_information,
-                body=body,
             )
         elif original_exception.status_code == 429:
             raise RateLimitError(

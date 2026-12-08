@@ -14,6 +14,10 @@ pub(super) const RULES: &[Rule] = &[
         PublicError::ContextWindowExceeded,
     ),
     Rule::new(
+        |mapping| mapping.status == Some(422),
+        PublicError::BadRequest,
+    ),
+    Rule::new(
         |mapping| {
             mapping.error_str.contains("invalid_request_error")
                 && mapping.error_str.contains("model_not_found")
@@ -131,6 +135,16 @@ mod tests {
     )]
     fn each_text_rule_claims_its_marker(#[case] text: &str, #[case] expected: PublicError) {
         assert_eq!(classified(Some(400), text), Some(expected));
+    }
+
+    #[rstest::rstest]
+    #[case::rate_limit_phrase("get_rate_limit")]
+    #[case::request_too_large("Request too large")]
+    #[case::timeout_occurred("A timeout occurred")]
+    #[case::server_had_an_error("The server had an error processing your request.")]
+    #[case::unknown_server_error("Web server is returning an unknown error")]
+    fn a_422_is_a_bad_request_whatever_text_it_echoes(#[case] text: &str) {
+        assert_eq!(classified(Some(422), text), Some(PublicError::BadRequest));
     }
 
     #[rstest::rstest]
