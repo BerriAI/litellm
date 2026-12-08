@@ -1000,6 +1000,30 @@ async def test_a_page_in_a_bucket_the_gateway_no_longer_uses_cannot_be_read_and_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moved_to", [db_settings(), settings()], ids=["the database", "an S3 bucket"])
+async def test_a_page_left_in_azure_is_refused_as_unreachable_once_the_gateway_stores_pages_elsewhere(
+    monkeypatch, moved_to
+):
+    prisma = fake_prisma()
+    left_behind = await prisma.db.litellm_artifacttable.create(
+        {
+            "artifact_id": "in-azure",
+            "title": "Report",
+            "user_id": "owner",
+            "team_id": "team-a",
+            "visibility": "private",
+            "storage_url": "https://account.blob.core.windows.net/pages/artifacts/in-azure/page.html",
+        }
+    )
+    with fake_s3(monkeypatch) as objects:
+        with pytest.raises(ValueError, match="no longer configured for"):
+            await service.stored_page(prisma, moved_to, left_behind)
+        await service.delete_artifact(prisma, moved_to, OWNER, "in-azure")
+
+    assert (prisma.db.litellm_artifacttable.rows, objects) == ({}, {})
+
+
+@pytest.mark.asyncio
 async def test_with_artifacts_turned_off_a_deleted_users_pages_are_discarded_only_from_the_database(monkeypatch):
     prisma = fake_prisma()
     contents = prisma.db.litellm_managedfilecontenttable.rows

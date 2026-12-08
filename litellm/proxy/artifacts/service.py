@@ -208,7 +208,8 @@ def _backend_holding(
     pages to object storage. A page in a bucket the gateway is no longer configured for cannot be reached."""
     if storage_url.startswith(LITELLM_DB_STORAGE_URL_PREFIX):
         return LiteLLMDbStorageBackend(prisma_client)
-    if storage_url.startswith(S3_STORAGE_URL_PREFIX) != (settings.storage_backend == "s3"):
+    object_storage: Final = "s3" if storage_url.startswith(S3_STORAGE_URL_PREFIX) else "azure_storage"
+    if object_storage != settings.storage_backend:
         raise ValueError("The page is stored in a backend this gateway is no longer configured for")
     return storage_backend_for(settings, prisma_client)
 
