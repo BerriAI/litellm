@@ -4,8 +4,7 @@ Vertex AI forwards request ``labels`` to Cloud Billing, so proxy identity become
 caller can neither evict nor forge it. Identity and ``spend_logs_metadata`` text is lowercased, every character Google's
 label rules disallow becomes ``_``, and it is cut to 63 characters, so an alias like ``AI Platform`` still bills
 under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through verbatim, while partner models
-get ``requester_metadata`` labels rewritten the same way and capped at 32, and every label they rewrite is also cut
-to the 128 UTF-8 bytes rawPredict accepts.
+get ``requester_metadata`` labels rewritten the same way, cut to 128 UTF-8 bytes and capped at 32.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ from typing import Final, TypeAlias, TypeVar
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, LITELLM_TRACE_CONTROL_METADATA_FIELDS
 
 VERTEX_REQUEST_LABELS_MAX: Final = 64
 VERTEX_PARTNER_REQUEST_LABELS_MAX: Final = 32
@@ -35,6 +35,7 @@ _KEY_START_CATEGORIES: Final = frozenset(("Ll", "Lo"))
 _LABEL_CHARACTER_CATEGORIES: Final = frozenset(("Ll", "Lo", "Nd", "Nl", "No"))
 _ANY_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _ANY_SEQUENCE: Final = TypeAdapter(tuple[object, ...])
+_LITELLM_METADATA_KEYS: Final = LITELLM_TRACE_CONTROL_METADATA_FIELDS | frozenset(AGENT_ATTRIBUTION_METADATA_KEYS)
 
 Label: TypeAlias = tuple[str, str]
 _HeaderValue = TypeVar("_HeaderValue")
@@ -53,17 +54,16 @@ def _is_label_character(character: str) -> bool:
     return character in "_-" or unicodedata.category(character) in _LABEL_CHARACTER_CATEGORIES
 
 
-def _normalized(text: str, max_bytes: int | None) -> str:
+def _normalized(text: str) -> str:
     compliant: Final = (character if _is_label_character(character) else "_" for character in text.lower())
-    within_chars: Final = "".join(compliant)[:VERTEX_REQUEST_LABEL_MAX_CHARS]
-    return within_chars.encode()[:max_bytes].decode(errors="ignore")
+    return "".join(compliant)[:VERTEX_REQUEST_LABEL_MAX_CHARS]
 
 
-def _normalized_label(key: str, value: str, max_bytes: int | None) -> Label | None:
-    normalized_key: Final = _normalized(key, max_bytes)
+def _normalized_label(key: str, value: str) -> Label | None:
+    normalized_key: Final = _normalized(key)
     if not normalized_key or unicodedata.category(normalized_key[0]) not in _KEY_START_CATEGORIES:
         return None
-    return normalized_key, _normalized(value, max_bytes)
+    return normalized_key, _normalized(value)
 
 
 def _is_reserved(key: str) -> bool:
@@ -82,14 +82,22 @@ def string_labels(source: object) -> tuple[Label, ...]:
     return tuple((key, value) for key, value in pairs if isinstance(key, str) and isinstance(value, str))
 
 
-def vertex_partner_labels(labels: Mapping[str, str]) -> Mapping[str, str]:
+def _within_partner_bytes(text: str) -> str:
+    return text.encode()[:VERTEX_PARTNER_REQUEST_LABEL_MAX_BYTES].decode(errors="ignore")
+
+
+def _partner_label(key: str, value: str) -> Label | None:
+    label: Final = None if key in _LITELLM_METADATA_KEYS else _normalized_label(key, value)
+    return None if label is None else (_within_partner_bytes(label[0]), _within_partner_bytes(label[1]))
+
+
+def vertex_partner_metadata_labels(metadata_labels: Mapping[str, str]) -> Mapping[str, str]:
     """
-    ``labels`` rewritten like identity text and cut to the partner limit. rawPredict rejects the whole request with a
-    400 for one label that breaks Google's rules, where Gemini's generateContent accepts it.
+    ``requester_metadata`` labels for a partner model, minus the trace and agent fields LiteLLM reads or writes there,
+    rewritten like identity text and cut to the 128 UTF-8 bytes rawPredict accepts. rawPredict rejects the whole request
+    with a 400 for one label that breaks Google's rules, where Gemini's generateContent accepts it.
     """
-    rewritten: Final = (
-        _normalized_label(key, value, VERTEX_PARTNER_REQUEST_LABEL_MAX_BYTES) for key, value in labels.items()
-    )
+    rewritten: Final = (_partner_label(key, value) for key, value in metadata_labels.items())
     kept: Final = tuple(label for label in rewritten if label is not None)
     return MappingProxyType(dict(_first_occurrences(kept, VERTEX_PARTNER_REQUEST_LABELS_MAX)))
 
@@ -98,25 +106,25 @@ def _first_text(sources: tuple[Mapping[object, object], ...], field: str) -> str
     return next((value for source in sources if isinstance(value := source.get(field), str)), None)
 
 
-def _identity_label(sources: tuple[Mapping[object, object], ...], field: str, max_bytes: int | None) -> Label | None:
+def _identity_label(sources: tuple[Mapping[object, object], ...], field: str) -> Label | None:
     value: Final = _first_text(sources, field)
     if value is None or not _is_reserved(field):
         return None
-    return _normalized_label(field, value, max_bytes)
+    return _normalized_label(field, value)
 
 
 def _identity_labels(
-    sources: tuple[Mapping[object, object], ...], allowed_fields: tuple[str, ...], max_bytes: int | None
+    sources: tuple[Mapping[object, object], ...], allowed_fields: tuple[str, ...]
 ) -> tuple[Label, ...]:
-    candidates: Final = (_identity_label(sources, field, max_bytes) for field in allowed_fields)
+    candidates: Final = (_identity_label(sources, field) for field in allowed_fields)
     return tuple(label for label in candidates if label is not None)
 
 
-def _spend_logs_labels(sources: tuple[Mapping[object, object], ...], max_bytes: int | None) -> tuple[Label, ...]:
+def _spend_logs_labels(sources: tuple[Mapping[object, object], ...]) -> tuple[Label, ...]:
     pairs: Final = chain.from_iterable(
         string_labels(source.get(VERTEX_REQUEST_LABEL_CLIENT_FIELD)) for source in sources
     )
-    candidates: Final = (_normalized_label(key, value, max_bytes) for key, value in pairs)
+    candidates: Final = (_normalized_label(key, value) for key, value in pairs)
     return tuple(label for label in candidates if label is not None)
 
 
@@ -131,20 +139,16 @@ def resolve_vertex_request_labels(
     caller_labels: object,
     litellm_params: Mapping[str, object],
     max_labels: int,
-    max_bytes: int | None = None,
 ) -> tuple[Label, ...]:
     """
     The labels to send for a Vertex request once ``allowed_fields`` (``vertex_request_label_fields()``) is non-empty.
     Identity comes first, then the caller's string labels minus the reserved prefix, then ``spend_logs_metadata``
-    pairs when allowed, each key keeping its first value, up to ``max_labels``. ``max_bytes`` cuts the rewritten
-    identity and ``spend_logs_metadata`` labels, never the caller's.
+    pairs when allowed, each key keeping its first value, up to ``max_labels``.
     """
     sources: Final = vertex_metadata_sources(litellm_params)
-    spend_logs: Final = (
-        _spend_logs_labels(sources, max_bytes) if VERTEX_REQUEST_LABEL_CLIENT_FIELD in allowed_fields else ()
-    )
+    spend_logs: Final = _spend_logs_labels(sources) if VERTEX_REQUEST_LABEL_CLIENT_FIELD in allowed_fields else ()
     client: Final = tuple(label for label in (*string_labels(caller_labels), *spend_logs) if not _is_reserved(label[0]))
-    return _first_occurrences((*_identity_labels(sources, allowed_fields, max_bytes), *client), max_labels)
+    return _first_occurrences((*_identity_labels(sources, allowed_fields), *client), max_labels)
 
 
 def is_vertex_labels_header(name: str) -> bool:
@@ -193,6 +197,5 @@ def vertex_partner_labels_header(
         caller_labels if decoded_header is None else decoded_header,
         litellm_params,
         VERTEX_PARTNER_REQUEST_LABELS_MAX,
-        VERTEX_PARTNER_REQUEST_LABEL_MAX_BYTES,
     )
     return base64.b64encode(json.dumps(dict(resolved)).encode()).decode() if resolved else None
