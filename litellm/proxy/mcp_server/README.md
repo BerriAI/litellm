@@ -14,6 +14,17 @@ For a scoped rollout, keep the previous source build serving the control pool an
 
 For rollback, stop sending new requests to the candidate pool, drain its in-flight operations, and return selected clients to the control pool. Clients must discard candidate cursors and start a fresh listing when crossing versions; older gateways do not validate these cursors. Keep the registry-revision migration installed when rolling back pagination. Verify a fresh listing and a tool call after switching pools
 
+## Tool listing spend logging
+
+By default, `tools/list` waits for its success logging callback before returning. To opt in to background logging:
+
+```yaml
+general_settings:
+  mcp_background_list_spend_logging: true
+```
+
+Each worker allows up to 64 outstanding background list logging tasks, then waits for logging on subsequent requests. An abrupt worker exit can lose pending background logs. Leave the default in place if you depend on these logs for audit.
+
 ## Elicitation
 
 Elicitation is disabled by default. Enable it per upstream in `config.yaml`; `allow_elicitation` is currently YAML-only and is not editable through the Admin UI or database-backed server API

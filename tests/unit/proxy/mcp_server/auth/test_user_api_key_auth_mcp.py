@@ -9885,6 +9885,30 @@ class TestAdmittedSubjectPerTeamOrgCap:
         # patch missed (it returned the full registry before capping).
         assert set(result) == {"srv1"}
 
+    async def test_fresh_org_ceiling_reflects_revocation_between_team_checks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.auth import auth_checks
+
+        teams: Final = {
+            "team-a": _make_team("team-a", ["srv1"], org_id="org-a"),
+            "team-b": _make_team("team-b", ["srv2"], org_id="org-a"),
+        }
+        initial: Final = LiteLLM_ObjectPermissionTable(
+            object_permission_id="orgop-org-a", mcp_servers=["srv1", "srv2"]
+        )
+        updated: Final = initial.model_copy(update={"mcp_servers": ["srv1"]})
+        auth: Final = _make_admitted_subject("sso-user")
+        auth.requires_fresh_policy = True
+        read_org_permission: Final = AsyncMock(side_effect=(initial, updated))
+
+        with self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": initial}):
+            monkeypatch.setattr(auth_checks, "get_object_permission", read_org_permission)
+            with CatalogEntitlements().bind():
+                result: Final = await MCPRequestHandler.get_allowed_mcp_servers(auth)
+
+        assert result == ["srv1"]
+
     async def test_org_row_without_object_permission_does_not_cap(self):
         teams = {"team-a": _make_team("team-a", ["srv1", "srv2"], org_id="org-a")}
         auth = _make_admitted_subject("sso-user")

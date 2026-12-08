@@ -1580,7 +1580,13 @@ async def _get_tools_from_mcp_servers(
             log_success: Final = _log_tool_listing_success(
                 litellm_logging_obj, tuple(all_tools), list_tools_start_time, end_time
             )
-            if len(_background_list_logs) >= _MAX_BACKGROUND_LIST_LOGS:
+            from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy import cycle
+
+            settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(proxy_server.general_settings)
+            if (
+                settings.get("mcp_background_list_spend_logging") is not True
+                or len(_background_list_logs) >= _MAX_BACKGROUND_LIST_LOGS
+            ):
                 try:
                     await log_success
                 except Exception as log_exc:  # noqa: BLE001  # logging failure must not discard the listing
