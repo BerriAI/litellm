@@ -102,6 +102,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "maximum_spend_logs_size_check_interval",
     "mcp_advertised_versions",
     "mcp_allowed_clients",
+    "mcp_background_list_spend_logging",
     "mcp_client_id_header",
     "mcp_disabled_capabilities",
     "mcp_event_max_events_per_minute",
