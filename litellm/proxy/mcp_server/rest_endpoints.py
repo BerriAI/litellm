@@ -1185,10 +1185,7 @@ if MCP_AVAILABLE:
                             client_ip=_rest_client_ip,
                         )
                     except ProfileUnavailable as e:
-                        return (), ServerListFault(
-                            status="internal" if e.status_code == 500 else "unavailable",
-                            http_status=e.status_code,
-                        )
+                        return (), ServerListFault(tag="internal", status_code=e.status_code)
                     except Exception as e:
                         verbose_logger.warning(
                             "Error getting tools from %s: %s", server.name, classify_list_exception(e).tag
