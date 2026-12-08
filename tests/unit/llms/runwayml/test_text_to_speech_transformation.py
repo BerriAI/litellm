@@ -210,6 +210,7 @@ def _mock_runwayml_task_whose_audio_is_on(
         "https://gateway.example.com",
         "https://api.dev.runwayml.com.gateway.example.com",
         "https://gateway.example.com/api.dev.runwayml.com",
+        "http://api.dev.runwayml.com",
     ],
 )
 def test_speech_refuses_to_download_audio_from_a_private_address(

@@ -241,7 +241,12 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         deployment_skips_tls_verification: Final = ssl_verify is False or (
             isinstance(ssl_verify, str) and str_to_bool(ssl_verify) is False
         )
-        return created_with.url.host == httpx.URL(self.DEFAULT_BASE_URL).host and not deployment_skips_tls_verification
+        runway: Final = httpx.URL(self.DEFAULT_BASE_URL)
+        return (
+            created_with.url.scheme == runway.scheme
+            and created_with.url.host == runway.host
+            and not deployment_skips_tls_verification
+        )
 
     @staticmethod
     def _ssl_verify_the_task_was_created_with(logging_obj: "LiteLLMLoggingObj") -> object:
