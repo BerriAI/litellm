@@ -8,7 +8,11 @@ import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import CLI_LOCAL_PROXY_ROUTE_GRANT, CLI_LOCAL_PROXY_ROUTE_METHODS
+from litellm.constants import (
+    CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS,
+    CLI_LOCAL_PROXY_ROUTE_GRANT,
+    CLI_LOCAL_PROXY_ROUTE_METHODS,
+)
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -148,8 +152,19 @@ def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object
 
 
 def _is_cli_inference_session(token: UserAPIKeyAuth) -> bool:
-    return token.is_session_token and CLI_LOCAL_PROXY_ROUTE_GRANT in (
-        cast("list[object] | None", token.allowed_routes) or ()
+    routes: Final = cast(  # cast-ok: the Pydantic field validates the list container but leaves its items untyped
+        "Collection[object] | None",
+        token.allowed_routes,
+    )
+    return token.is_session_token and routes is not None and CLI_LOCAL_PROXY_ROUTE_GRANT in routes
+
+
+def _cli_inference_query_allowed(route: str, request: Request | None) -> bool:
+    if route != "/v1/models" or request is None:
+        return True
+    options: Final = request.query_params.multi_items()
+    return len(options) <= len(CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS) and all(
+        name in CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS for name, _ in options
     )
 
 
@@ -215,12 +230,16 @@ class RouteChecks:
     ) -> bool:
         if _is_cli_inference_session(valid_token):
             method: Final = CLI_LOCAL_PROXY_ROUTE_METHODS.get(route)
-            if method is not None and method == RouteChecks.get_request_method(request):
+            if (
+                method is not None
+                and method == RouteChecks.get_request_method(request)
+                and _cli_inference_query_allowed(route, request)
+            ):
                 return True
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 headers={"x-litellm-error-code": "key_route_not_allowed"},
-                detail="This inference session does not allow the requested method and route.",
+                detail="This inference session does not allow the requested method, route, or query parameters.",
             )
 
         # Only check if valid_token.allowed_routes is set and is a list with at least one item

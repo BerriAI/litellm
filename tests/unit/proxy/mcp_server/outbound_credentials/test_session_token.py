@@ -113,19 +113,19 @@ def test_refresh_round_trip_recovers_principal_and_caps_ttl():
     assert opened.principal == PRINCIPAL
 
 
-def test_only_recently_expired_inference_refresh_tokens_can_still_revoke():
+def test_expired_inference_refresh_tokens_can_only_be_used_for_revocation():
     principal = PRINCIPAL.model_copy(update={"audience": "proxy_inference"})
     minted = mint_session_refresh_token(principal, KEYS, NOW)
     inference = minted.token.get_secret_value()
     after_expiry = minted.expires_at + timedelta(seconds=1)
-    after_rotation_window = minted.expires_at + timedelta(seconds=SESSION_REFRESH_TTL_SECONDS)
+    after_rotation_window = minted.expires_at + timedelta(seconds=3 * SESSION_REFRESH_TTL_SECONDS)
 
     assert isinstance(
         open_session_refresh_token(inference, KEYS, after_expiry, for_revocation=True), OpenedSessionToken
     )
     assert isinstance(open_session_refresh_token(inference, KEYS, after_expiry), SessionExpired)
     assert isinstance(
-        open_session_refresh_token(inference, KEYS, after_rotation_window, for_revocation=True), SessionExpired
+        open_session_refresh_token(inference, KEYS, after_rotation_window, for_revocation=True), OpenedSessionToken
     )
     assert isinstance(
         open_session_refresh_token(_mint_refresh(), KEYS, after_expiry, for_revocation=True), SessionExpired

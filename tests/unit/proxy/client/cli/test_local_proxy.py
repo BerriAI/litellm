@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Final, TypedDict
 from urllib.parse import parse_qs
 
@@ -43,6 +44,41 @@ _NOW: Final = 1_000_000
 _BASE: Final = "https://gateway.example"
 _OAUTH_BASE: Final = "https://GATEWAY.example:443"
 _CLIENT_ID: Final = "test-client"
+
+
+@pytest.mark.parametrize(
+    ("gateway", "opt_in", "allowed"),
+    [
+        ("https://gateway.example", False, True),
+        ("http://127.0.0.1:4000", False, False),
+        ("http://127.0.0.1:4000", True, True),
+        ("http://localhost:4000", True, True),
+        ("http://[::1]:4000", True, True),
+        ("http://gateway.example", True, False),
+    ],
+)
+def test_local_relay_gateway_transport_defaults_to_https(
+    gateway: str, opt_in: bool, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY", "1" if opt_in else "0")
+    assert local_proxy._gateway_url_allowed(gateway) is allowed
+
+
+def test_local_relay_listener_requires_tls_or_explicit_http() -> None:
+    result = CliRunner().invoke(cli, ["local-proxy"])
+
+    assert result.exit_code == 2
+    assert "Pass --tls-cert and --tls-key" in result.output
+    assert "--allow-http-listener" in result.output
+
+
+def test_local_relay_refuses_windows_before_signing_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(local_proxy, "sys", SimpleNamespace(platform="win32"))
+
+    result = CliRunner().invoke(cli, ["local-proxy", "--allow-http-listener"])
+
+    assert result.exit_code == 1
+    assert "The local proxy requires macOS or Linux with an OS keychain." in result.output
 
 
 class _MemoryVault:
@@ -513,7 +549,7 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     assert not token_file.exists()
     assert not settings.exists()
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
-    restart: Final = CliRunner().invoke(local_proxy.local_proxy)
+    restart: Final = CliRunner().invoke(local_proxy.local_proxy, ["--allow-http-listener"])
     assert restart.exit_code == 1
     assert "Run lite logout, then restart lite local-proxy" in restart.output
     assert state.vault.blob is not None
@@ -555,7 +591,7 @@ def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_re
         state.vault.write("{bad-json")
     discovery: Final = state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
     old_revocation: Final = state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
-    args: Final = ["--base-url", replacement, "local-proxy", "--recover-login"]
+    args: Final = ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"]
 
     assert CliRunner().invoke(cli, args).exit_code == 1
     assert not discovery.called
@@ -579,13 +615,45 @@ def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_re
     assert state.pending.read() == SecretMissing()
 
 
+def test_logout_keeps_http_gateway_token_until_transport_is_explicitly_allowed(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url = "http://127.0.0.1:4000"
+    state = relay.state
+    record = {
+        **state.record,
+        "base_url": base_url,
+        "resource": f"{base_url}{CLI_LOCAL_PROXY_RESOURCE_PATH}",
+        "token_endpoint": f"{base_url}/token",
+        "revocation_endpoint": f"{base_url}/revoke",
+    }
+    state.vault.write(json.dumps(record))
+    revoke = state.oauth.post(f"{base_url}/revoke", status_code=200)
+    monkeypatch.delenv("LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY", raising=False)
+
+    refused = CliRunner().invoke(logout)
+
+    assert refused.exit_code == 1
+    assert "LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY=1" in refused.output
+    assert state.vault.read() == SecretFound(json.dumps(record))
+    assert not revoke.called
+    assert state.marker.read_text() == "signed-out"
+    monkeypatch.setenv("LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY", "1")
+
+    retried = CliRunner().invoke(logout)
+
+    assert retried.exit_code == 0, retried.output
+    assert revoke.call_count == 1
+    assert state.vault.read() == SecretMissing()
+
+
 def test_logout_retries_previous_revocation_even_when_current_gateway_fails(relay: _Relay) -> None:
     state: Final = relay.state
     state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
     assert CliRunner().invoke(logout).exit_code == 1
     replacement: Final = "https://replacement.example"
     state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
-    CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--recover-login"])
+    CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"])
     current: Final = {
         **state.record,
         "base_url": replacement,
@@ -616,7 +684,9 @@ def test_recovery_keeps_revocation_retryable_without_an_access_expiry(relay: _Re
     revoke: Final = state.oauth.post(f"{_BASE}/revoke", status_code=200)
     assert CliRunner().invoke(logout).exit_code == 1
 
-    result: Final = CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--recover-login"])
+    result: Final = CliRunner().invoke(
+        cli, ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"]
+    )
 
     assert discovery.call_count == 1, result.output
     assert state.vault.read() == SecretMissing()
@@ -640,7 +710,9 @@ def test_recovery_retains_refresh_token_with_unusable_revocation_details(
     wrong_revoke: Final = state.oauth.post("https://wrong-gateway.example/revoke", status_code=200)
     assert CliRunner().invoke(logout).exit_code == 1
 
-    result: Final = CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--recover-login"])
+    result: Final = CliRunner().invoke(
+        cli, ["--base-url", replacement, "local-proxy", "--allow-http-listener", "--recover-login"]
+    )
 
     assert discovery.call_count == 1, result.output
     assert state.vault.read() == SecretMissing()
@@ -659,7 +731,13 @@ def test_recovery_leaves_saved_login_when_a_pending_revocation_cannot_be_saved(r
     state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
     assert CliRunner().invoke(logout).exit_code == 1
     state.pending.writable = False
-    args: Final = ["--base-url", "https://replacement.example", "local-proxy", "--recover-login"]
+    args: Final = [
+        "--base-url",
+        "https://replacement.example",
+        "local-proxy",
+        "--allow-http-listener",
+        "--recover-login",
+    ]
 
     result: Final = CliRunner().invoke(cli, args)
 

@@ -8,13 +8,14 @@ import os
 import secrets
 import socket
 import ssl
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Final, TypeAlias, cast
+from typing import Final, TypeAlias
 from urllib.parse import parse_qsl, urlsplit
 
 import click
@@ -25,7 +26,11 @@ from filelock import FileLock, Timeout
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from typing_extensions import override
 
-from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTE_METHODS
+from litellm.constants import (
+    CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS,
+    CLI_LOCAL_PROXY_RESOURCE_PATH,
+    CLI_LOCAL_PROXY_ROUTE_METHODS,
+)
 from litellm.litellm_core_utils.cli_keyring import (
     KeyringVault,
     SecretErased,
@@ -78,9 +83,7 @@ _RESPONSE_HEADERS: Final = (
     "x-litellm-response-cost",
     "x-request-id",
 )
-_MODEL_LIST_OPTIONS: Final = frozenset(
-    ("client_version", "fallback_type", "healthy_only", "include_metadata", "return_wildcard_routes")
-)
+_ALLOW_HTTP_GATEWAY: Final = "LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY"
 
 
 class _PendingRevocation(BaseModel, frozen=True):
@@ -90,7 +93,7 @@ class _PendingRevocation(BaseModel, frozen=True):
 
     @property
     def endpoint(self) -> str | None:
-        if self.base_url is None or not self.client_id or not _secure_url(self.base_url):
+        if self.base_url is None or not self.client_id or not _valid_gateway_url(self.base_url):
             return None
         return f"{self.base_url.rstrip('/')}/revoke"
 
@@ -158,13 +161,17 @@ def _key(vault: SecretVault) -> str:
     raise click.ClickException("Local proxy credentials require a working OS keychain.")
 
 
-def _secure_url(url: str) -> bool:
+def _valid_gateway_url(url: str) -> bool:
     if gateway_url_identity(url) is None:
         return False
     parsed: Final = urlsplit(url)
     return parsed.scheme == "https" or (
         parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
     )
+
+
+def _gateway_url_allowed(url: str) -> bool:
+    return _valid_gateway_url(url) and (urlsplit(url).scheme == "https" or os.getenv(_ALLOW_HTTP_GATEWAY) == "1")
 
 
 def _oauth_session() -> requests.Session:
@@ -205,6 +212,7 @@ def _retry_pending_revocations() -> None:
             record
             for record in pending
             if (endpoint := record.endpoint) is None
+            or not _gateway_url_allowed(endpoint)
             or revoke_credential(endpoint, record.client_id, record.refresh_token, http) is not None
         )
     if remaining != pending:
@@ -214,6 +222,11 @@ def _retry_pending_revocations() -> None:
             raise click.ClickException(
                 "A previous gateway's revocation is unconfirmed. Its revocation details are invalid. "
                 "The OS keychain still holds the refresh token."
+            )
+        if any(record.base_url is not None and not _gateway_url_allowed(record.base_url) for record in remaining):
+            raise click.ClickException(
+                f"A previous local HTTP gateway needs {_ALLOW_HTTP_GATEWAY}=1 for revocation. "
+                "Verify the gateway and run lite logout again."
             )
         raise click.ClickException("A previous gateway's revocation is unconfirmed. Run lite logout again to retry.")
 
@@ -233,7 +246,7 @@ def _revocation_to_retry(login: SecretFound) -> _PendingRevocation | None:
     trusted_base: Final = (
         base_url
         if isinstance(base_url, str)
-        and _secure_url(base_url)
+        and _valid_gateway_url(base_url)
         and gateway_urls_match(record.get("revocation_endpoint"), f"{base_url.rstrip('/')}/revoke")
         else None
     )
@@ -283,10 +296,12 @@ def _route_allowed(method: str, target: str) -> bool:
     if "#" in query:
         return False
     try:
-        options: Final = parse_qsl(query, keep_blank_values=True, max_num_fields=len(_MODEL_LIST_OPTIONS))
+        options: Final = parse_qsl(
+            query, keep_blank_values=True, max_num_fields=len(CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS)
+        )
     except ValueError:
         return False
-    return all(name in _MODEL_LIST_OPTIONS for name, _ in options)
+    return all(name in CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS for name, _ in options)
 
 
 def _clear_current_login(marker: Path) -> bool:
@@ -306,6 +321,11 @@ def _clear_current_login(marker: Path) -> bool:
     _set_signed_out(marker)
     record: Final = _parse_login(login)
     if record is not None:
+        if _valid_gateway_url(record.base_url) and not _gateway_url_allowed(record.base_url):
+            raise click.ClickException(
+                "The local proxy is signed out. To revoke through a trusted local HTTP gateway, "
+                f"set {_ALLOW_HTTP_GATEWAY}=1 and run lite logout again."
+            )
         if _login_client_id(record) is None:
             raise click.ClickException(
                 f"The local proxy is signed out, but its saved gateway login is invalid. {_RECOVER}"
@@ -406,9 +426,11 @@ class LocalProxyServer(ThreadingHTTPServer):
         if listener_tls is None:
             super().finish_request(request, client_address)
             return
+        if not isinstance(request, socket.socket):
+            return
         # Keep the TLS handshake in the worker and use the accepted socket's timeout.
         try:
-            connection: Final = listener_tls.wrap_socket(cast(socket.socket, request), server_side=True)
+            connection: Final = listener_tls.wrap_socket(request, server_side=True)
         except OSError:
             return
         with connection:
@@ -618,6 +640,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
 @click.option("--port", type=click.IntRange(1024, 65535), default=8766, show_default=True)
 @click.option("--show-key", is_flag=True, help="Show the local API key to paste into your client.")
 @click.option("--recover-login", is_flag=True, help="Sign in again after logout could not revoke.")
+@click.option("--allow-http-listener", is_flag=True, help="Allow an HTTP listener on a trusted single-user machine.")
 @click.option(
     "--tls-cert",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -634,20 +657,23 @@ def local_proxy(
     port: int,
     show_key: bool,
     recover_login: bool,
+    allow_http_listener: bool,
     tls_cert: Path | None,
     tls_key: Path | None,
 ) -> None:
     """Serve a local endpoint for Copilot using a scoped gateway PKCE login.
 
-    The gateway admin must set LITELLM_ENABLE_CLI_LOCAL_PROXY=true. Run with
-    --show-key on first setup, then paste the printed URL and key into your
-    client's provider settings. Add /chat/completions to the URL if the
-    client asks for a full Chat Completions endpoint. Keep this command
+    Upgrade all gateway replicas before setting LITELLM_ENABLE_CLI_LOCAL_PROXY=true.
+    The relay is available on macOS and Linux with a supported OS keychain.
+    Run with --show-key on first setup, then paste the printed URL and key
+    into your client's provider settings. Add /chat/completions to the URL
+    if the client asks for a full Chat Completions endpoint. Keep this command
     running while you use it.
 
-    Use --tls-cert and --tls-key on shared machines. Configure the editor
-    to trust the certificate and use the HTTPS URL. HTTP does not verify
-    which local process serves the editor's requests.
+    Pass --tls-cert and --tls-key and configure the editor to trust the
+    certificate. On a trusted single-user machine, --allow-http-listener
+    allows an HTTP listener. For a trusted local development gateway, set
+    LITELLM_CLI_LOCAL_PROXY_ALLOW_HTTP_GATEWAY=1 for startup and logout.
 
     The gateway uses the account and team you approve in the browser.
     The local key stays the same through token renewal and relay restarts.
@@ -658,11 +684,15 @@ def local_proxy(
     before local-proxy and run with --recover-login --show-key.
     Update the key in your client after you sign in.
     """
+    if sys.platform == "win32":
+        raise click.ClickException("The local proxy requires macOS or Linux with an OS keychain.")
     options: Final = cli_context_obj(ctx)
     listener_tls: Final = _listener_tls(tls_cert, tls_key)
+    if listener_tls is None and not allow_http_listener:
+        raise click.UsageError("Pass --tls-cert and --tls-key, or use --allow-http-listener on a trusted machine.")
     if recover_login and (
         ctx.find_root().get_parameter_source("base_url") != ParameterSource.COMMANDLINE
-        or not _secure_url(options["base_url"])
+        or not _gateway_url_allowed(options["base_url"])
     ):
         raise click.ClickException("Pass the gateway URL with --base-url before local-proxy.")
     try:
@@ -685,6 +715,10 @@ def local_proxy(
             ):
                 raise click.ClickException("Run lite logout before switching the local proxy to another gateway.")
             login: Final = _login(ctx) if saved is None else saved
+            if _valid_gateway_url(login.base_url) and not _gateway_url_allowed(login.base_url):
+                raise click.ClickException(
+                    f"Use an HTTPS gateway or set {_ALLOW_HTTP_GATEWAY}=1 for a trusted local HTTP gateway."
+                )
             client_id: Final = _login_client_id(login)
             if client_id is None:
                 raise click.ClickException(_RELOGIN)
@@ -727,7 +761,7 @@ def _listener_tls(cert: Path | None, key: Path | None) -> ssl.SSLContext | None:
 
 
 def _login_client_id(login: CliTokenRecord) -> str | None:
-    if not _secure_url(login.base_url) or not login.refresh_token or login.expires_at is None:
+    if not _gateway_url_allowed(login.base_url) or not login.refresh_token or login.expires_at is None:
         return None
     extra: Final = login.model_extra or {}
     client_id: Final = extra.get("client_id")
@@ -750,8 +784,10 @@ def _login(ctx: click.Context) -> CliTokenRecord:
     base_url: Final = (
         options["base_url"] if options.get("base_url_explicit") or not isinstance(previous_url, str) else previous_url
     )
-    if not _secure_url(base_url):
-        raise click.ClickException("Use an HTTPS gateway URL.")
+    if not _gateway_url_allowed(base_url):
+        raise click.ClickException(
+            f"Use an HTTPS gateway or set {_ALLOW_HTTP_GATEWAY}=1 for a trusted local HTTP gateway."
+        )
     with _oauth_session() as http:
         grant: Final = run_pkce_login(base_url, http, echo=click.echo, inference_only=True)
         if isinstance(grant, PkceFailure):

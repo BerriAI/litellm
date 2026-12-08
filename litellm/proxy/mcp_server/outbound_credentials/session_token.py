@@ -502,10 +502,10 @@ def _open(
     if claims.resource_server_id is not None and claims.resource_server_ids is not None:
         return SessionMalformed()
     clock: Final = now.timestamp()
-    # During an interrupted local-proxy rotation, the expired token in the keychain
-    # can still revoke its successor for the remainder of one refresh lifetime.
+    # Each rotation extends the family. A signed ancestor must remain usable to revoke
+    # that family, even after its own expiration. Redemption still enforces expiration.
     if clock >= claims.exp and not (
-        for_revocation and claims.audience == "proxy_inference" and clock < claims.exp + SESSION_REFRESH_TTL_SECONDS
+        for_revocation and expected_kind == "session_refresh" and claims.audience == "proxy_inference"
     ):
         return SessionExpired()
     return OpenedSessionToken(

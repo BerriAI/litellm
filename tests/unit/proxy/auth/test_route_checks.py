@@ -42,7 +42,7 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import route
 )
 def test_inference_session_allows_only_relay_methods_and_routes(method: str, route: str, allowed: bool) -> None:
     token = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT])
-    request = Request({"type": "http", "method": method, "path": route})
+    request = Request({"type": "http", "method": method, "path": route, "query_string": b""})
 
     if allowed:
         assert RouteChecks.should_call_route(route=route, valid_token=token, request=request)
@@ -51,6 +51,29 @@ def test_inference_session_allows_only_relay_methods_and_routes(method: str, rou
             RouteChecks.should_call_route(route=route, valid_token=token, request=request)
         assert denied.value.status_code == 403
         assert denied.value.headers == {"x-litellm-error-code": "key_route_not_allowed"}
+
+
+@pytest.mark.parametrize(
+    ("query", "allowed"),
+    [
+        (b"", True),
+        (b"include_metadata=true&healthy_only=true", True),
+        (b"team_id=other", False),
+        (b"scope=expand", False),
+        (b"%74eam_id=other", False),
+        (b"include_metadata=true&scope=expand", False),
+    ],
+)
+def test_inference_session_cannot_expand_model_discovery(query: bytes, allowed: bool) -> None:
+    token = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT], team_id="approved")
+    path = "/v1/models"
+    request = Request({"type": "http", "method": "GET", "path": path, "query_string": query})
+    if allowed:
+        assert RouteChecks.should_call_route(path, token, request)
+    else:
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.should_call_route(path, token, request)
+        assert denied.value.status_code == 403
 
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (

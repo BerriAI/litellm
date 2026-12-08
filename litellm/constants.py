@@ -1987,6 +1987,9 @@ CLI_LOCAL_PROXY_ROUTE_METHODS: Final = {
     "/v1/models": "GET",
     "/v1/embeddings": "POST",
 }
+CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS: Final = frozenset(
+    ("client_version", "fallback_type", "healthy_only", "include_metadata", "return_wildcard_routes")
+)
 # Support both CLI_JWT_EXPIRATION_HOURS and LITELLM_CLI_JWT_EXPIRATION_HOURS for backwards compatibility
 CLI_JWT_EXPIRATION_HOURS: Final = get_env_int(
     "CLI_JWT_EXPIRATION_HOURS", get_env_int("LITELLM_CLI_JWT_EXPIRATION_HOURS", 24)

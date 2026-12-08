@@ -19,7 +19,7 @@ import os
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Final, Protocol, TypeAlias, cast
+from typing import Final, Protocol, TypeAlias
 
 KEYRING_SERVICE: Final = "litellm-cli"
 KEYRING_ACCOUNT: Final = "credential"
@@ -103,11 +103,11 @@ class SecretVault(Protocol):
 
 
 class KeyringApi(Protocol):
-    def get_password(self, service_name: str, username: str) -> str | None: ...
+    def get_password(self, service_name: str, username: str, /) -> str | None: ...
 
-    def set_password(self, service_name: str, username: str, password: str) -> None: ...
+    def set_password(self, service_name: str, username: str, password: str, /) -> None: ...
 
-    def delete_password(self, service_name: str, username: str) -> None: ...
+    def delete_password(self, service_name: str, username: str, /) -> None: ...
 
 
 def _keyring_disabled() -> bool:
@@ -133,7 +133,7 @@ def _system_keyring_api() -> KeyringApi | KeyringUnreachable:
         for backend in backends:
             cls = type(backend)
             if (cls.__module__, cls.__name__) in _SYSTEM_BACKENDS:
-                return cast(KeyringApi, backend)
+                return backend
     except Exception:  # noqa: BLE001  # backend discovery is allowed to fail on headless machines
         return KeyringUnreachable()
     return KeyringUnreachable()

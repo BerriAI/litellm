@@ -2653,7 +2653,10 @@ async def test_revoke_of_an_already_rotated_token_ends_its_chain():
 
 
 @pytest.mark.asyncio
-async def test_local_proxy_logout_revokes_the_rotation_family_after_the_saved_refresh_expires(monkeypatch):
+@pytest.mark.parametrize("later_rotations", [0, 2])
+async def test_local_proxy_logout_revokes_the_rotation_family_after_the_saved_refresh_expires(
+    monkeypatch, later_rotations
+):
     monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
     resource = native_client_auth_contract(_request(), False)["inference_resource"]
     cache, minter = DualCache(), _Minter()
@@ -2668,6 +2671,11 @@ async def test_local_proxy_logout_revokes_the_rotation_family_after_the_saved_re
         refreshed = await _refresh_native(saved, client_id, minter, cache, resource=resource)
         assert refreshed.status_code == 200
         rotated = json.loads(refreshed.body)["refresh_token"]
+        for _ in range(later_rotations):
+            clock.shift(timedelta(seconds=SESSION_REFRESH_TTL_SECONDS - 60))
+            refreshed = await _refresh_native(rotated, client_id, minter, cache, resource=resource)
+            assert refreshed.status_code == 200
+            rotated = json.loads(refreshed.body)["refresh_token"]
         clock.shift(timedelta(seconds=120))
         assert (await _refresh_native(saved, client_id, minter, cache, resource=resource)).status_code == 400
         assert await _introspect(saved, cache=cache) == (200, {"active": False})
