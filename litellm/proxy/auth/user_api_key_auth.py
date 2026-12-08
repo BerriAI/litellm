@@ -323,7 +323,6 @@ _CLAUDE_MODEL_ROUTES: Final = frozenset(
 _FetchedT = TypeVar("_FetchedT")
 _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
-_KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -3590,11 +3589,17 @@ async def _authorize_customer_request(
 
     request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
     customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(general_settings)
+    fixed_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
+    key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata")) or {}
+    has_ws_customer_binding: Final = fixed_websocket and (
+        key_metadata.get("customer_team_id") is not None or key_metadata.get("customer_member_id") is not None
+    )
     customer_identity: Final = customer_identity_from_request(
         request_headers,
         user_api_key_auth_obj.jwt_claims,
         litellm_jwtauth,
         names=customer_header_names,
+        allow_team_only=has_ws_customer_binding,
     )
     user_api_key_auth_obj.customer_hierarchy = None  # rebind-ok: request state, never inherited from a cached key
     received_at: Final = getattr(getattr(request, "state", None), "litellm_received_at", None)
@@ -3603,17 +3608,11 @@ async def _authorize_customer_request(
     )
     has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(route, core.proxy_settings())
     if has_customer or RouteChecks.runs_inference_checks(route):
-        key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
-            getattr(user_api_key_auth_obj, "metadata", None) or {}
-        )
         request_model: Final = get_model_from_request_context(
             request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
         )
         try:
-            fixed_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
-            if fixed_websocket and (
-                key_metadata.get("customer_team_id") is not None or key_metadata.get("customer_member_id") is not None
-            ):
+            if has_ws_customer_binding:
                 bound: Final = await resolve_bound_customer_team_or_member(
                     customer_identity,
                     key_metadata,

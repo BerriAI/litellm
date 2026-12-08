@@ -243,7 +243,7 @@ from litellm.types.passthrough_endpoints.tinyfish import (
     is_allowed_tinyfish_endpoint,
 )
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
-from litellm.types.router import LiteLLMParamsTypedDict, RouterRateLimitError
+from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterRateLimitError
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
     SERVER_DERIVED_PRICING_FIELDS,
@@ -4602,21 +4602,22 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
 
 
+def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    return (
+        deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
+        and model_info.get("blocked") is not True
+        and model_info.get("team_id") is None
+    )
+
+
 def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None) -> bool:
     """The proxy-wide Soniox credential requires a proxy-wide deployment."""
     if llm_router is None:
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
     available: Final = filter_reserved_deployments(deployments, team_id, datetime.now(timezone.utc))
-    for deployment in available.deployments:
-        model_info = as_str_mapping(deployment.get("model_info")) or {}
-        if (
-            deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
-            and model_info.get("blocked") is not True
-            and model_info.get("team_id") is None
-        ):
-            return True
-    return False
+    return any(map(_is_proxy_wide_soniox_deployment, available.deployments))
 
 
 def _soniox_has_unsupported_content_controls() -> bool:

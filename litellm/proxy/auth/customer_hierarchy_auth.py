@@ -177,7 +177,10 @@ DEFAULT_CUSTOMER_HEADER_NAMES: Final = CustomerIdentityHeaderNames()
 
 
 def customer_identity_from_headers(
-    headers: Mapping[str, object] | None, *, names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES
+    headers: Mapping[str, object] | None,
+    *,
+    names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES,
+    allow_team_only: bool = False,
 ) -> CustomerRequestIdentity | None:
     """The customer the request named, or None when it carried neither customer header."""
     identity: Final = CustomerRequestIdentity(
@@ -185,9 +188,15 @@ def customer_identity_from_headers(
         customer_org_alias=_header_value(headers, names.org_alias),
         customer_team_id=_header_value(headers, CUSTOMER_TEAM_ID_HEADER),
     )
-    if identity.customer_member_id is None and identity.customer_org_alias is None:
-        return None
-    return identity
+    return _customer_identity_if_named(identity, allow_team_only=allow_team_only)
+
+
+def _customer_identity_if_named(
+    identity: CustomerRequestIdentity, *, allow_team_only: bool
+) -> CustomerRequestIdentity | None:
+    if identity.customer_member_id is not None or identity.customer_org_alias is not None:
+        return identity
+    return identity if allow_team_only and identity.customer_team_id is not None else None
 
 
 def _maps_customer_claims(mapping: LiteLLM_JWTAuth | JWTIssuerConfig) -> bool:
@@ -207,20 +216,21 @@ def customer_identity_from_request(
     settings: LiteLLM_JWTAuth,
     *,
     names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES,
+    allow_team_only: bool = False,
 ) -> CustomerRequestIdentity | None:
     """With customer claims mapped, a verified JWT alone names the customer and the headers are ignored."""
     claims_name_customer: Final = verified_claims is not None and (
         _maps_customer_claims(settings) or any(_maps_customer_claims(issuer) for issuer in settings.issuers or ())
     )
     if not claims_name_customer or verified_claims is None:
-        return customer_identity_from_headers(headers, names=names)
+        return customer_identity_from_headers(headers, names=names, allow_team_only=allow_team_only)
     mapped: Final = jwt_claims(dict(verified_claims), settings)
     identity: Final = CustomerRequestIdentity(
         customer_org_alias=mapped.customer_org_alias or None,
         customer_member_id=mapped.customer_member_id or None,
         customer_team_id=mapped.customer_team_id or None,
     )
-    return identity if identity.customer_member_id is not None or identity.customer_org_alias is not None else None
+    return _customer_identity_if_named(identity, allow_team_only=allow_team_only)
 
 
 def customer_scope(

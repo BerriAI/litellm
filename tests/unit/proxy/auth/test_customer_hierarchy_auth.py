@@ -667,6 +667,18 @@ def test_mapped_customer_claims_ignore_every_customer_header_on_a_verified_jwt(
 
 
 @pytest.mark.parametrize(
+    ("claims", "expected"),
+    [(None, "header-team"), ({"customer": {"team": "jwt-team"}}, "jwt-team"), ({}, None)],
+)
+def test_team_only_identity_respects_verified_claims_when_enabled(
+    claims: Mapping[str, object] | None, expected: str | None
+) -> None:
+    assert customer_identity_from_request(
+        {"x-litellm-customer-team-id": "header-team"}, claims, _CUSTOMER_CLAIM_SETTINGS, allow_team_only=True
+    ) == (CustomerRequestIdentity(customer_team_id=expected) if expected is not None else None)
+
+
+@pytest.mark.parametrize(
     "settings",
     [
         LiteLLM_JWTAuth(),

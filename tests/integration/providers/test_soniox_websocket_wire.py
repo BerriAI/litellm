@@ -313,7 +313,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers=first_headers):
                     pytest.fail("A blocked Soniox deployment accepted a new socket")
             assert blocked.value.response.status_code == 403
-            owner: Final = scenario.team(models=[MODEL])
+            owner: Final = scenario.team(models=[MODEL], require_trace_id=True)
             team_model_id: Final = uuid4().hex
             proxy.post(
                 "/model/new",
@@ -326,7 +326,9 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             scenario.cleanups.callback(scenario.delete_model, team_model_id)
             team_key: Final = scenario.key(models=[MODEL], team_id=owner)
             with pytest.raises(InvalidStatus) as team_only:
-                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
+                async with connect(
+                    endpoint, additional_headers={"Authorization": f"Bearer {team_key}", "x-litellm-trace-id": "wire"}
+                ):
                     pytest.fail("A team deployment enabled the proxy-wide Soniox credential")
             assert team_only.value.response.status_code == 403
             window_model_id: Final = uuid4().hex
@@ -350,6 +352,10 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     pytest.fail("A key outside the reserving team opened a Soniox socket")
             assert reserved.value.response.status_code == 403
             scenario.model(name=MODEL, model=MODEL)
+            with pytest.raises(InvalidStatus) as missing_trace:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
+                    pytest.fail("A key for a team that requires trace IDs upgraded without a trace")
+            assert missing_trace.value.response.status_code == 403
             oversized: Final = json.dumps(
                 {"model": "stt-rt-v5", "client_reference_id": "é" * 600_000}, ensure_ascii=False
             )
@@ -370,6 +376,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     assert await recovered.recv() == FINISHED
 
             organization: Final = uuid4().hex
+            first_team: Final = uuid4().hex
             team: Final = uuid4().hex
             member: Final = uuid4().hex
             for collection, data, identifier in (
@@ -382,15 +389,16 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     },
                     organization,
                 ),
+                (CUSTOMER_TEAMS, {"customer_team_id": first_team, "parent_org_id": organization}, first_team),
                 (CUSTOMER_TEAMS, {"customer_team_id": team, "parent_org_id": organization}, team),
-                (CUSTOMER_MEMBERS, {"customer_member_id": member, "parent_team_ids": [team]}, member),
+                (CUSTOMER_MEMBERS, {"customer_member_id": member, "parent_team_ids": [first_team, team]}, member),
             ):
                 response = proxy.request("POST", collection, data)
                 assert response.status_code == 201, response.text
                 scenario.cleanups.callback(proxy.request, "DELETE", f"{collection}/{identifier}")
             bound_key: Final = scenario.key(
                 models=[MODEL],
-                metadata={"customer_org_id": organization, "customer_team_id": team, "customer_member_id": member},
+                metadata={"customer_org_id": organization, "customer_member_id": member},
             )
             bound_headers: Final = {"Authorization": f"Bearer {bound_key}"}
             with pytest.raises(InvalidStatus) as conflicting:
@@ -399,8 +407,16 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 ):
                     pytest.fail("A conflicting customer member upgraded the Soniox socket")
             assert conflicting.value.response.status_code == 403
+            with pytest.raises(InvalidStatus) as unrelated_team:
+                async with connect(
+                    endpoint, additional_headers={**bound_headers, "x-litellm-customer-team-id": uuid4().hex}
+                ):
+                    pytest.fail("A team outside the member's memberships upgraded the Soniox socket")
+            assert unrelated_team.value.response.status_code == 403
 
-            async with connect(endpoint, additional_headers=bound_headers) as admitted:
+            async with connect(
+                endpoint, additional_headers={**bound_headers, "x-litellm-customer-team-id": team}
+            ) as admitted:
                 await admitted.send('{"model":"stt-rt-v5"}')
                 assert await admitted.recv() == FINISHED
             key_hash: Final = hashlib.sha256(bound_key.encode()).hexdigest()
@@ -416,3 +432,9 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 seconds=70,
             )
             assert (row["org"], row["team"], row["member"]) == (organization, team, member)
+
+            async with connect(
+                endpoint, additional_headers={"Authorization": f"Bearer {team_key}", "x-litellm-trace-id": "wire"}
+            ) as traced:
+                await traced.send('{"model":"stt-rt-v5"}')
+                assert await traced.recv() == FINISHED

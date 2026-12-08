@@ -200,6 +200,7 @@ from .auth_checks_organization import (
     organization_role_based_access_check,
 )
 from .auth_utils import (
+    get_end_user_id_from_request_body,
     get_model_from_request,
     get_request_route,
     get_request_route_template,
@@ -891,6 +892,11 @@ def _enforce_user_param_check(
     if not general_settings.get("enforce_user_param", False):
         return
 
+    if request.scope.get("litellm_fixed_model_websocket") is True:
+        if get_end_user_id_from_request_body({}, request.headers) is None:
+            raise HTTPException(400, "This WebSocket requires an end-user ID header")
+        return
+
     http_method: Final = request.method if hasattr(request, "method") else None
     is_post_method: Final = http_method and http_method.upper() == "POST"
     is_openai_route: Final = RouteChecks.runs_inference_checks(route=route)
@@ -1549,10 +1555,13 @@ async def common_checks(
         )
         or pass_through_route
     )
+    checks_request_attribution: Final = (
+        request.method not in ("GET", "HEAD", "OPTIONS") or request.scope.get("litellm_fixed_model_websocket") is True
+    )
     team_trace_id_gate_applies: Final = (
         team_object is not None
         and _team_metadata_requires_trace_id(team_object)
-        and request.method not in ("GET", "HEAD", "OPTIONS")
+        and checks_request_attribution
         and (RouteChecks.runs_inference_checks(route) or pass_through_route)
         and not RouteChecks.check_route_access(
             route=route,
