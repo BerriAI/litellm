@@ -183,6 +183,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
+from litellm.proxy.common_utils.realtime_utils import WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX
 from litellm.proxy.common_utils.registry_read_through import (
     VectorStoreIndexLookup,
     get_vector_store_with_read_through,
@@ -4426,13 +4427,20 @@ def _proxy_frame_model_gate(
     return gate
 
 
-def _negotiated_websocket_subprotocol(websocket: WebSocket) -> str | None:
+def _negotiated_websocket_subprotocol(websocket: WebSocket, *, allow_key_protocol: bool = True) -> str | None:
     requested_subprotocols: Final = tuple(
         protocol.strip()
         for protocol in (websocket.headers.get("sec-websocket-protocol") or "").split(",")
         if protocol.strip()
     )
-    return requested_subprotocols[0] if requested_subprotocols else None
+    return next(
+        (
+            protocol
+            for protocol in requested_subprotocols
+            if allow_key_protocol or not protocol.startswith(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX)
+        ),
+        None,
+    )
 
 
 async def _opening_model_refusal(
@@ -4885,6 +4893,7 @@ async def _soniox_has_unsupported_content_controls(
 ) -> bool:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.integrations.custom_logger_v2 import Hook
+    from litellm.integrations.custom_logger_v2.enums import Activation
     from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
     from litellm.proxy.litellm_pre_call_utils import (
         LiteLLMProxyRequestSetup,
@@ -4921,8 +4930,13 @@ async def _soniox_has_unsupported_content_controls(
         or (
             capabilities.has_v2
             and any(
-                entry.subscription.may_abort and not entry.subscription.legacy
-                for entry in hook_subscribers(Hook.during_call, capabilities.hook_callbacks).entries
+                any(
+                    entry.subscription.may_abort
+                    and not entry.subscription.legacy
+                    and entry.activation is not Activation.opt_in
+                    for entry in hook_subscribers(hook, capabilities.hook_callbacks).entries
+                )
+                for hook in (Hook.during_call, Hook.pre_deployment_call)
             )
         )
     )
@@ -5008,6 +5022,11 @@ async def soniox_websocket_route(
     user_api_key_dict: Final = admission.auth
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
     try:
+        subprotocol: Final = _negotiated_websocket_subprotocol(websocket, allow_key_protocol=False)
+        if subprotocol is None and websocket.headers.get("sec-websocket-protocol"):
+            _soniox_refuse("browser clients must offer a subprotocol without credentials")
+            await websocket.close(code=1008, reason="Offer a WebSocket subprotocol without credentials")
+            return
         if RouteChecks.matching_denied_passthrough_route(
             _SONIOX_WEBSOCKET_ROUTE,
             (as_str_mapping(attribute_or_none(user_api_key_dict, "metadata")), user_api_key_dict.team_metadata),
@@ -5061,7 +5080,7 @@ async def soniox_websocket_route(
 
         async def prepare_session() -> SonioxPassthroughSession | None:
             nonlocal session
-            await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+            await websocket.accept(subprotocol=subprotocol)
             session = await _prepare_soniox_session(  # rebind-ok: setup completed
                 websocket, api_key, backend, rate, user_api_key_dict, lease_deadline
             )

@@ -369,7 +369,13 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
             headers: Final = {"Authorization": f"Bearer {key}"}
             setup: Final = '{"model":"stt-rt-v5"}'
             async with asyncio.timeout(15):
-                async with connect(endpoint, subprotocols=[f"openai-insecure-api-key.{key}"]) as first:
+                credential_protocol: Final = f"openai-insecure-api-key.{key}"
+                with pytest.raises(InvalidStatus) as no_safe_protocol:
+                    async with connect(endpoint, subprotocols=[credential_protocol]):
+                        pytest.fail("Soniox upgraded with the API key as its only subprotocol")
+                assert no_safe_protocol.value.response.status_code == 403
+                async with connect(endpoint, subprotocols=[credential_protocol, "soniox"]) as first:
+                    assert first.subprotocol == "soniox"
                     await first.send(setup)
                     assert await first.recv() == FINISHED
                 with pytest.raises(InvalidStatus) as refused:

@@ -8047,25 +8047,37 @@ async def _pending_receive():
     await asyncio.Event().wait()
 
 
-async def test_soniox_refuses_v2_moderation_but_allows_observers(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("hook_name", ["during_call", "pre_deployment_call"])
+async def test_soniox_refuses_active_v2_policy_hooks_but_allows_observers(
+    monkeypatch: pytest.MonkeyPatch, hook_name: str
+) -> None:
     from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Hook, on
+    from litellm.integrations.custom_logger_v2.enums import Activation
+    from litellm.integrations.custom_logger_v2.selection import Selection
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
 
-    class Moderator(CustomLoggerV2):
-        @on(Hook.during_call, may_abort=True)
-        async def moderate(self, _context: object) -> None:
+    hook: Final = Hook(hook_name)
+
+    class Policy(CustomLoggerV2):
+        @on(hook, may_abort=True)
+        async def enforce(self, _context: object) -> None:
             return None
 
     class Observer(CustomLoggerV2):
-        @on(Hook.during_call)
+        @on(hook)
         async def observe(self, _context: object) -> None:
             return None
 
+    class OptInPolicy(Policy):
+        selection = Selection(name="opt-in-policy", activation=Activation.opt_in)
+
     monkeypatch.setattr(litellm, "callbacks", [Observer()])
-    request = Request({"type": "http", "headers": []})
+    request: Final = Request({"type": "http", "headers": []})
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
-    monkeypatch.setattr(litellm, "callbacks", [Moderator()])
+    monkeypatch.setattr(litellm, "callbacks", [Policy()])
     assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    monkeypatch.setattr(litellm, "callbacks", [OptInPolicy()])
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
 
 
 async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -196,6 +196,7 @@ from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_ver
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     FIXED_MODEL_WEBSOCKET_SCOPE_KEY,
+    WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX,
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_fixed_model_websocket,
     realtime_request_body,
@@ -1676,8 +1677,8 @@ async def user_api_key_auth_websocket_with_model(
             # Try extracting from WebSocket subprotocol (browser clients)
             for protocol in websocket.headers.get("sec-websocket-protocol", "").split(","):
                 protocol = protocol.strip()
-                if protocol.startswith("openai-insecure-api-key."):
-                    api_key = protocol[len("openai-insecure-api-key.") :]
+                if protocol.startswith(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX):
+                    api_key = protocol.removeprefix(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX)
                     break
         if not api_key:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
