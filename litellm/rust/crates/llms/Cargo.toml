@@ -33,6 +33,7 @@ crc32fast = "1.5"
 data-url = "0.3.2"
 fancy-regex.workspace = true
 futures-util.workspace = true
+indexmap = { version = "2.14.0", features = ["serde"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
