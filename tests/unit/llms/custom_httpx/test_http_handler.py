@@ -2866,8 +2866,7 @@ def _streamed_error_transport(body: str = STREAMED_ERROR_BODY) -> httpx.MockTran
 
 @pytest.mark.asyncio
 async def test_async_streamed_error_body_is_text_like_the_unstreamed_one():
-    handler: Final = AsyncHTTPHandler()
-    handler.client._transport = _streamed_error_transport()
+    handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_streamed_error_transport()))
     with pytest.raises(MaskedHTTPStatusError) as streamed:
         await handler.post("https://upstream.test", stream=True)
     with pytest.raises(MaskedHTTPStatusError) as unstreamed:
@@ -2877,8 +2876,7 @@ async def test_async_streamed_error_body_is_text_like_the_unstreamed_one():
 
 
 def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
-    handler: Final = HTTPHandler()
-    handler.client._transport = _streamed_error_transport()
+    handler: Final = HTTPHandler(client=httpx.Client(transport=_streamed_error_transport()))
     with pytest.raises(MaskedHTTPStatusError) as streamed:
         handler.post("https://upstream.test", stream=True)
     with pytest.raises(MaskedHTTPStatusError) as unstreamed:
@@ -2908,10 +2906,8 @@ async def test_streamed_error_body_hides_the_credentials_it_was_sent_and_keeps_t
     header_key: Final = "header" + "key"
     url: Final = httpx.URL("https://upstream.test/v1", params={"key": query_key, "alt": "sse"})
     headers: Final = {"x-goog-api-key": header_key}
-    sync_handler: Final = HTTPHandler()
-    sync_handler.client._transport = _echoing_error_transport()
-    async_handler: Final = AsyncHTTPHandler()
-    async_handler.client._transport = _echoing_error_transport()
+    sync_handler: Final = HTTPHandler(client=httpx.Client(transport=_echoing_error_transport()))
+    async_handler: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_echoing_error_transport()))
     with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
         sync_handler.post(str(url), headers=headers, stream=True)
     with pytest.raises(MaskedHTTPStatusError) as async_streamed:

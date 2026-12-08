@@ -14877,7 +14877,9 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
     )
 
 
-GEMINI_RATE_LIMIT_INSIDE_503: Final = '{"error": {"code": 429, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}'
+GEMINI_RATE_LIMIT_INSIDE_503: Final = (
+    '{"error": {"code": 429, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}'
+)
 
 
 def _gemini_503_transport(body: str = GEMINI_RATE_LIMIT_INSIDE_503) -> httpx.MockTransport:
@@ -14895,8 +14897,7 @@ def _gemini_call(stream: bool) -> dict[str, object]:
 
 
 def test_sync_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
-    client: Final = HTTPHandler()
-    client.client._transport = _gemini_503_transport()
+    client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_transport()))
     with pytest.raises(litellm.RateLimitError) as unstreamed:
         litellm.completion(client=client, **_gemini_call(stream=False))
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
@@ -14908,8 +14909,7 @@ def test_sync_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed(
 
 @pytest.mark.asyncio
 async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
-    client: Final = AsyncHTTPHandler()
-    client.client._transport = _gemini_503_transport()
+    client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_transport()))
     with pytest.raises(litellm.RateLimitError) as unstreamed:
         await litellm.acompletion(client=client, **_gemini_call(stream=False))
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
@@ -14939,10 +14939,8 @@ def _gemini_503_echoing_its_key_transport() -> httpx.MockTransport:
 async def test_gemini_streamed_error_hides_its_own_key_and_keeps_the_inner_429():
     sent_key: Final = "sent" + "key"
     call: Final = {**_gemini_call(stream=True), "api_key": sent_key}
-    sync_client: Final = HTTPHandler()
-    sync_client.client._transport = _gemini_503_echoing_its_key_transport()
-    async_client: Final = AsyncHTTPHandler()
-    async_client.client._transport = _gemini_503_echoing_its_key_transport()
+    sync_client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_echoing_its_key_transport()))
+    async_client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_echoing_its_key_transport()))
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as sync_streamed:
         list(litellm.completion(client=sync_client, **call))
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as async_streamed:
