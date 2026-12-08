@@ -56,16 +56,15 @@ async def test_tool_list_checks_the_revision_once_and_the_next_list_checks_again
 
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: True)
-    read_revision = AsyncMock(return_value="revision")
+    read_revision: Final = AsyncMock(return_value="revision")
     monkeypatch.setattr(db, "get_mcp_catalog_revision", read_revision)
-    manager = catalog.global_manager()
-    snapshots = catalog.CatalogSnapshots(manager)
-    initial = catalog._snapshot(manager, "database")
+    manager: Final = catalog.global_manager()
+    snapshots: Final = catalog.CatalogSnapshots(manager)
+    initial: Final = catalog._snapshot(manager, "database")
     snapshots._applied_revision = "revision"
     snapshots._shared_snapshot = initial
 
-    for _ in range(2):
-        revision = catalog.CatalogRequestRevision()
+    for revision in (catalog.CatalogRequestRevision() for _ in range(2)):
         with revision.bind():
             async with snapshots.operation() as ingress:
                 assert ingress.identity == initial.identity

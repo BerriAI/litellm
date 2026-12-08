@@ -5928,7 +5928,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
 
     dummy_logging_obj = MagicMock()
     dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
-    callback_finished = asyncio.Event()
+    callback_finished: Final = asyncio.Event()
     dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
     function_setup_kwargs = {}
 
@@ -6000,7 +6000,7 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     from litellm.proxy.utils import ProxyLogging
     from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 
-    guardrail = ContentFilterGuardrail(
+    guardrail: Final = ContentFilterGuardrail(
         guardrail_name="team-catalog",
         event_hook=GuardrailEventHooks.pre_mcp_call,
         blocked_words=[BlockedWord(keyword="blockedword", action=ContentFilterAction.BLOCK)],
@@ -6008,21 +6008,23 @@ async def test_catalog_scans_tools_only_when_a_guardrail_applies(
     )
     monkeypatch.setattr(litellm, "callbacks", [] if selection == "unguarded" else [guardrail])
     monkeypatch.setattr(proxy_server, "premium_user", True)
-    caller = UserAPIKeyAuth(team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selection == "team" else {})
-    logging = ProxyLogging(user_api_key_cache=DualCache())
-    hook = AsyncMock(wraps=logging.pre_call_hook)
+    caller: Final = UserAPIKeyAuth(
+        team_id="team", team_metadata={"guardrails": ["team-catalog"]} if selection == "team" else {}
+    )
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    hook: Final = AsyncMock(wraps=logging.pre_call_hook)
     monkeypatch.setattr(logging, "pre_call_hook", hook)
-    server = MCPServer(
+    server: Final = MCPServer(
         server_id="catalog",
         name="catalog",
         transport=MCPTransport.http,
         guardrails=["team-catalog"] if selection == "server" else None,
     )
-    tools = [MCPTool(name="add", description="blockedword", inputSchema={"type": "object"})]
+    tools: Final = [MCPTool(name="add", description="blockedword", inputSchema={"type": "object"})]
 
-    result = await scan_tool_descriptions(tools, server, logging, caller, None)
+    result: Final = await scan_tool_descriptions(tools, server, logging, caller, None)
 
-    selected = selection in ("team", "server")
+    selected: Final = selection in ("team", "server")
     assert result.served == (() if selected else tuple(tools))
     assert tuple(tool.name for tool in result.blocked) == (("add",) if selected else ())
     assert hook.await_count == int(selected)

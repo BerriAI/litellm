@@ -3363,8 +3363,7 @@ class MCPServerManager:
             return None if matched is None else prefix_to_server.get(matched[0])
         boundary = tool_name.rfind(MCP_TOOL_PREFIX_SEPARATOR)  # rebind-ok: scan prefix boundaries from right to left
         while boundary > 0:
-            owner = prefix_to_server.get(tool_name[:boundary])
-            if owner is not None:
+            if (owner := prefix_to_server.get(tool_name[:boundary])) is not None:
                 return owner
             boundary = tool_name.rfind(MCP_TOOL_PREFIX_SEPARATOR, 0, boundary + len(MCP_TOOL_PREFIX_SEPARATOR) - 1)
         return None
@@ -6306,8 +6305,9 @@ class MCPServerManager:
             for spelling in (tool.name, *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes)):
                 if not register_bare_names and spelling == tool.name:
                     continue
-                namespace_owner = self._prefix_owner(spelling, prefix_to_server)
-                if namespace_owner is not None and namespace_owner.server_id != server.server_id:
+                if (namespace_owner := self._prefix_owner(spelling, prefix_to_server)) is not None and (
+                    namespace_owner.server_id != server.server_id
+                ):
                     continue
                 if namespace_owner is None and global_mcp_tool_registry.get_tool(spelling) is not None:
                     continue

@@ -9,6 +9,7 @@ processes/restarts and tolerant of mixed-version clients.
 """
 
 from contextlib import ExitStack
+from typing import Final
 
 import pytest
 from mcp.types import Tool as MCPTool
@@ -276,19 +277,19 @@ def _stub_tools() -> list[MCPTool]:
 class TestManagerShortPrefix:
     def test_listing_defers_bare_tool_routing_without_copying_the_response_again(self):
         class CountedSchema(dict):
-            copies = 0
+            copies: int = 0
 
             def __deepcopy__(self, memo):
                 self.copies += 1
                 return dict(self)
 
-        manager = MCPServerManager()
-        server = _make_server()
+        manager: Final = MCPServerManager()
+        server: Final = _make_server()
         manager.registry[server.server_id] = server
-        schema = CountedSchema(type="object")
-        tool = MCPTool(name="lookup", inputSchema={"nested": schema})
+        schema: Final = CountedSchema(type="object")
+        tool: Final = MCPTool(name="lookup", inputSchema={"nested": schema})
         with ExitStack() as updates:
-            result = manager._create_prefixed_tools([tool], server, listing_updates=updates)
+            result: Final = manager._create_prefixed_tools([tool], server, listing_updates=updates)
             assert manager.get_mcp_server_from_tool_name("lookup") is None
             assert manager.get_mcp_server_from_tool_name("github_onprem-lookup") is server
 
@@ -298,13 +299,13 @@ class TestManagerShortPrefix:
         assert schema.copies == 1
 
     def test_list_batch_reuses_prefix_ownership_and_keeps_longest_prefix(self, monkeypatch):
-        manager = MCPServerManager()
-        shorter = _make_server(server_id="first", server_name="team", alias="team")
-        longer = _make_server(server_id="second", server_name="team-prod", alias="team-prod")
+        manager: Final = MCPServerManager()
+        shorter: Final = _make_server(server_id="first", server_name="team", alias="team")
+        longer: Final = _make_server(server_id="second", server_name="team-prod", alias="team-prod")
         manager.registry.update({shorter.server_id: shorter, longer.server_id: longer})
         manager._create_prefixed_tools([MCPTool(name="lookup", inputSchema={})], longer)
-        get_registry = manager.get_registry
-        registry_reads = 0
+        get_registry: Final = manager.get_registry
+        registry_reads: int = 0  # rebind-ok: count registry reads across calls
 
         def counted_registry():
             nonlocal registry_reads
@@ -312,7 +313,7 @@ class TestManagerShortPrefix:
             return get_registry()
 
         monkeypatch.setattr(manager, "get_registry", counted_registry)
-        tools = [MCPTool(name="prod-lookup", inputSchema={}), *_stub_tools()]
+        tools: Final = [MCPTool(name="prod-lookup", inputSchema={}), *_stub_tools()]
 
         manager._create_prefixed_tools(tools, shorter)
 

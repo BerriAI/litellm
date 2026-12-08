@@ -50,18 +50,18 @@ async def test_catalog_teams_are_read_once_and_still_restrict_every_servers_tool
     from litellm.proxy import proxy_server
     from litellm.proxy.auth import auth_checks
 
-    server_ids = tuple(f"server-{i}" for i in range(server_count))
-    policy = LiteLLM_ObjectPermissionTable(
+    server_ids: Final = tuple(f"server-{i}" for i in range(server_count))
+    policy: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="policy", mcp_tool_permissions={server: ["allowed"] for server in server_ids}
     )
-    team = LiteLLM_TeamTable(team_id="team", object_permission=policy)
-    read = AsyncMock(return_value=team)
+    team: Final = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    read: Final = AsyncMock(return_value=team)
     monkeypatch.setattr(auth_checks, "get_team_object", read)
     monkeypatch.setattr(proxy_server, "prisma_client", object())
-    auth = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
 
     with CatalogEntitlements().bind():
-        grants = await asyncio.gather(
+        grants: Final = await asyncio.gather(
             *(MCPRequestHandler.get_allowed_tools_for_server(server, auth) for server in server_ids)
         )
 
@@ -78,19 +78,19 @@ async def test_catalog_reads_one_named_user_permission_and_preserves_denials(
     from litellm.proxy import proxy_server
     from litellm.proxy.auth import auth_checks
 
-    servers = ("allowed-server", "denied-server")
-    user = AsyncMock(return_value=LiteLLM_UserTable(user_id="user", object_permission_id="policy"))
-    policy = LiteLLM_ObjectPermissionTable(
+    servers: Final = ("allowed-server", "denied-server")
+    user: Final = AsyncMock(return_value=LiteLLM_UserTable(user_id="user", object_permission_id="policy"))
+    policy: Final = LiteLLM_ObjectPermissionTable(
         object_permission_id="policy", mcp_tool_permissions={servers[0]: ["allowed"], servers[1]: []}
     )
-    permission = AsyncMock(return_value=policy if readable else None)
+    permission: Final = AsyncMock(return_value=policy if readable else None)
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(auth_checks, "get_user_object", user)
     monkeypatch.setattr(auth_checks, "get_object_permission", permission)
-    auth = UserAPIKeyAuth(user_id="user").model_copy(update={"requires_fresh_policy": True})
+    auth: Final = UserAPIKeyAuth(user_id="user").model_copy(update={"requires_fresh_policy": True})
 
     with CatalogEntitlements().bind():
-        grants = await asyncio.gather(
+        grants: Final = await asyncio.gather(
             *(MCPRequestHandler.get_allowed_tools_for_server(server, auth) for server in servers)
         )
 
