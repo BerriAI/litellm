@@ -45171,6 +45171,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
