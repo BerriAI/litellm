@@ -292,10 +292,7 @@ def _usage_as_mapping(usage_obj: object) -> Mapping[str, object]:
         return {}
     if isinstance(usage_obj, BaseModel):
         return usage_obj.model_dump()
-    usage_mapping: Final = as_str_mapping(usage_obj)
-    if usage_mapping is None:
-        raise TypeError(f"usage must be a mapping or a pydantic model, got {type(usage_obj).__name__}")
-    return usage_mapping
+    return usage_obj  # pyright: ignore[reportReturnType]  # any usage offering get and in is priced, and anything else raises on first use
 
 
 def _chat_shaped_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
@@ -321,7 +318,7 @@ def response_token_counts(completion_response: object) -> ResponseTokenCounts:
             usage_from_model(usage_obj),
         )
     usage: Final = _chat_shaped_usage(_usage_as_mapping(usage_obj))
-    prompt_tokens_details: Final = usage.get("prompt_tokens_details")
+    prompt_tokens_details: Final = "prompt_tokens_details" in usage and usage["prompt_tokens_details"]
     return ResponseTokenCounts(
         prompt_tokens=usage.get("prompt_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
         completion_tokens=usage.get("completion_tokens", 0),  # pyright: ignore[reportArgumentType]  # provider counts pass through unchanged
