@@ -395,6 +395,8 @@ def test_transform_rerank_response_empty_results_list_yields_no_results():
         ["not", "an", "object"],
         {"data": [{"index": 0, "relevance_score": 0.5}], "usage": None},
         {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"total_tokens": 1.5}},
+        {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"total_tokens": -162}},
+        {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"prompt_tokens": -162}},
         {"data": 7},
         {"data": ["not an object"]},
         {"data": [{"index": None, "relevance_score": 0.5}]},
@@ -579,3 +581,25 @@ def test_deployment_with_a_query_price_keeps_query_billing_when_it_also_sets_a_t
 
     assert query_only_cost[0] > 0
     assert both_prices_cost == query_only_cost
+
+
+def test_deployment_without_a_price_ignores_another_model_registered_under_the_short_reranker_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    token_price: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/qwen3-reranker-8b"][
+        "input_cost_per_token"
+    ]
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "qwen3-reranker-8b",
+        {"input_cost_per_token": 9.0, "litellm_provider": "fireworks_ai", "mode": "rerank"},
+    )
+
+    cost: Final = FireworksAIRerankConfig().calculate_rerank_cost(
+        model="fireworks/qwen3-reranker-8b",
+        custom_llm_provider="fireworks_ai",
+        billed_units={"search_units": 162},
+        model_info=ModelInfo(mode="rerank"),
+    )
+
+    assert cost == (pytest.approx(162 * token_price), 0.0)

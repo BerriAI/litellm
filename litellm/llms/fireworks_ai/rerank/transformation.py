@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Final
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, NonNegativeInt, TypeAdapter
 
 import litellm
 from litellm._uuid import uuid
@@ -31,9 +31,9 @@ from litellm.types.utils import ModelInfo
 class _FireworksAIUsageFields(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
-    total_tokens: int | None = 0
-    prompt_tokens: int | None = 0
-    completion_tokens: int | None = 0
+    total_tokens: NonNegativeInt | None = 0
+    prompt_tokens: NonNegativeInt | None = 0
+    completion_tokens: NonNegativeInt | None = 0
 
 
 class _FireworksAIResultFields(LiteLLMBaseModel):
@@ -49,11 +49,11 @@ _STR: Final = TypeAdapter(str)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-def _short_name_model_info(model: str) -> ModelInfo | None:
+def _catalog_model_info(model: str) -> ModelInfo | None:
+    name: Final = model.removeprefix("fireworks_ai/").removeprefix("fireworks/")
+    catalog_name: Final = name if name.startswith("accounts/") else f"accounts/fireworks/models/{name}"
     try:
-        return litellm.get_model_info(
-            model=model.removeprefix("fireworks_ai/").removeprefix("fireworks/"), custom_llm_provider="fireworks_ai"
-        )
+        return litellm.get_model_info(model=catalog_name, custom_llm_provider="fireworks_ai")
     except Exception:  # noqa: BLE001  # the lookup raises plain Exception for an unmapped model
         return None
 
@@ -94,7 +94,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         model_info: ModelInfo | None = None,
     ) -> tuple[float, float]:
         priced_model_info: Final = (
-            model_info if _has_rerank_price(model_info) else _short_name_model_info(model) or model_info
+            model_info if _has_rerank_price(model_info) else _catalog_model_info(model) or model_info
         )
         price_per_token: Final = (
             priced_model_info.get("input_cost_per_token")
