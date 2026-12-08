@@ -29,6 +29,8 @@ TERMINAL_CLOSE_DELAY: Final = 1.0
 LOCAL_COST_MAP: Final = Path(__file__).resolve().parents[3] / "litellm" / "model_prices_and_context_window_backup.json"
 PROXY_CONFIG: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
 CUSTOMER_ORGANIZATIONS: Final = "/management/v1/customer_organizations"
+CUSTOMER_TEAMS: Final = "/management/v1/customer_teams"
+CUSTOMER_MEMBERS: Final = "/management/v1/customer_members"
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 
@@ -311,6 +313,22 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers=first_headers):
                     pytest.fail("A blocked Soniox deployment accepted a new socket")
             assert blocked.value.response.status_code == 403
+            owner: Final = scenario.team(models=[MODEL])
+            team_model_id: Final = uuid4().hex
+            proxy.post(
+                "/model/new",
+                {
+                    "model_name": MODEL,
+                    "litellm_params": {"model": MODEL},
+                    "model_info": {"id": team_model_id, "team_id": owner},
+                },
+            )
+            scenario.cleanups.callback(scenario.delete_model, team_model_id)
+            team_key: Final = scenario.key(models=[MODEL], team_id=owner)
+            with pytest.raises(InvalidStatus) as team_only:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
+                    pytest.fail("A team deployment enabled the proxy-wide Soniox credential")
+            assert team_only.value.response.status_code == 403
             scenario.model(name=MODEL, model=MODEL)
             oversized: Final = json.dumps(
                 {"model": "stt-rt-v5", "client_reference_id": "é" * 600_000}, ensure_ascii=False
@@ -330,3 +348,51 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers=second_headers) as recovered:
                     await recovered.send('{"model":"stt-rt-v5"}')
                     assert await recovered.recv() == FINISHED
+
+            organization: Final = uuid4().hex
+            team: Final = uuid4().hex
+            member: Final = uuid4().hex
+            for collection, data, identifier in (
+                (
+                    CUSTOMER_ORGANIZATIONS,
+                    {
+                        "customer_org_id": organization,
+                        "default_budgets": [{"name": "member-default", "max_budget": 1}],
+                        "default_budget_template": "member-default",
+                    },
+                    organization,
+                ),
+                (CUSTOMER_TEAMS, {"customer_team_id": team, "parent_org_id": organization}, team),
+                (CUSTOMER_MEMBERS, {"customer_member_id": member, "parent_team_ids": [team]}, member),
+            ):
+                response = proxy.request("POST", collection, data)
+                assert response.status_code == 201, response.text
+                scenario.cleanups.callback(proxy.request, "DELETE", f"{collection}/{identifier}")
+            bound_key: Final = scenario.key(
+                models=[MODEL],
+                metadata={"customer_org_id": organization, "customer_team_id": team, "customer_member_id": member},
+            )
+            bound_headers: Final = {"Authorization": f"Bearer {bound_key}"}
+            with pytest.raises(InvalidStatus) as conflicting:
+                async with connect(
+                    endpoint, additional_headers={**bound_headers, "x-litellm-customer-member-id": uuid4().hex}
+                ):
+                    pytest.fail("A conflicting customer member upgraded the Soniox socket")
+            assert conflicting.value.response.status_code == 403
+
+            async with connect(endpoint, additional_headers=bound_headers) as admitted:
+                await admitted.send('{"model":"stt-rt-v5"}')
+                assert await admitted.recv() == FINISHED
+            key_hash: Final = hashlib.sha256(bound_key.encode()).hexdigest()
+            (row,) = eventually(
+                lambda: proxy.rows(
+                    "SELECT metadata->>'user_api_key_customer_org_id' AS org, "
+                    "metadata->>'user_api_key_customer_team_id' AS team, "
+                    "metadata->>'user_api_key_customer_member_id' AS member "
+                    'FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
+                    (key_hash,),
+                ),
+                bool,
+                seconds=70,
+            )
+            assert (row["org"], row["team"], row["member"]) == (organization, team, member)

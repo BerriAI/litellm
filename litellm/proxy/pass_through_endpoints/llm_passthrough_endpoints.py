@@ -76,7 +76,6 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -4601,16 +4600,17 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
 
 
-def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None) -> bool:
+def _soniox_has_enabled_deployment(llm_router: Router | None) -> bool:
+    """The proxy-wide Soniox credential requires a proxy-wide deployment."""
     if llm_router is None:
         return False
-    deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all", team_id=team_id)
+    deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
     for deployment in deployments:
         model_info = as_str_mapping(deployment.get("model_info")) or {}
         if (
             deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
             and model_info.get("blocked") is not True
-            and team_may_use_deployment(model_info.get("team_id"), team_id)
+            and model_info.get("team_id") is None
         ):
             return True
     return False
@@ -4675,7 +4675,7 @@ async def soniox_websocket_route(
             )
             is not None
             or _soniox_has_unsupported_content_controls()
-            or not _soniox_has_enabled_deployment(llm_router, user_api_key_dict.team_id)
+            or not _soniox_has_enabled_deployment(llm_router)
         ):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured policy")
             return

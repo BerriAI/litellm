@@ -11,6 +11,7 @@ from typing import Final
 import pytest
 
 from litellm.caching.caching import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -22,6 +23,7 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.proxy.hooks.parallel_request_limiter import (
     SLOT_RELEASED_BEFORE_LOGGING,
     PROXY_MaxParallelRequestsHandler,
+    legacy_websocket_slot_id,
 )
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -54,6 +56,33 @@ def _clock_rolling_over_after_first_read() -> Callable[[], datetime]:
     return _clock_reading(
         itertools.chain([LAST_MICROSECOND_OF_JANUARY], itertools.repeat(FIRST_MICROSECOND_OF_FEBRUARY))
     )
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_keeps_global_slot_after_cache_expiry() -> None:
+    now: Final = {"seconds": 0.0}
+    memory: Final = InMemoryCache(clock=lambda: now["seconds"])
+    cache: Final = DualCache(in_memory_cache=memory)
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=_frozen_clock)
+    identity: Final = UserAPIKeyAuth(api_key="test-soniox-key")
+    data: Final = {"metadata": {"global_max_parallel_requests": 1}}
+    token: Final = legacy_websocket_slot_id.set("first-socket")
+    try:
+        await handler.async_pre_call_hook(identity, cache, data, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token)
+    now["seconds"] = 601.0
+
+    with pytest.raises(ProxyRateLimitError):
+        await handler.async_pre_call_hook(identity, cache, data, "completion")
+
+    await handler.async_release_admitted_max_parallel_requests(identity)
+    token_after_close: Final = legacy_websocket_slot_id.set("next-socket")
+    try:
+        await handler.async_pre_call_hook(identity, cache, data, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token_after_close)
+        await handler.async_release_admitted_max_parallel_requests(identity)
 
 
 @pytest.mark.parametrize(

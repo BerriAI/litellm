@@ -87,7 +87,7 @@ def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -
 
 
 _CONNECTION_SCOPED_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value})
-_CACHED_REQUEST_COUNT: Final = TypeAdapter(object)
+_CACHED_REQUEST_COUNT: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
 
 
 def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
@@ -200,11 +200,13 @@ class CacheObject(TypedDict):
 class _LegacyParallelAdmission:
     write: asyncio.Task[None]
     has_global_slot: bool
+    websocket_slot: str | None
 
 
 _admission_write: Final[ContextVar[_LegacyParallelAdmission | None]] = ContextVar(
     "legacy_parallel_request_admission_write", default=None
 )
+legacy_websocket_slot_id: Final[ContextVar[str | None]] = ContextVar("legacy_websocket_slot_id", default=None)
 
 
 class _PROXY_MaxParallelRequestsHandler(CustomLogger):
@@ -212,6 +214,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     def __init__(self, internal_usage_cache: InternalUsageCache, *, clock: Callable[[], datetime] = datetime.now):
         self.internal_usage_cache = internal_usage_cache
         self._clock: Final = clock
+        # Native sockets can outlive the legacy cache's TTL.
+        self._global_websocket_slots: Final[set[str]] = set()  # mutable-ok: tracks sockets until they close
 
     def print_verbose(self, print_statement: object) -> None:
         try:
@@ -486,6 +490,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         if data is None:
             data = {}
         global_max_parallel_requests: Final = data.get("metadata", {}).get("global_max_parallel_requests", None)
+        websocket_slot: Final = legacy_websocket_slot_id.get() if global_max_parallel_requests is not None else None
 
         values_to_update_in_cache: list[
             tuple[str, object]
@@ -505,12 +510,16 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 or 0
             )
             # if above -> raise error
-            if current_global_requests >= global_max_parallel_requests:
+            active: Final = max(0, current_global_requests) + len(self._global_websocket_slots)
+            if active >= global_max_parallel_requests:
                 self.raise_rate_limit_error(
-                    additional_details=f"Hit Global Limit: Limit={global_max_parallel_requests}, current: {current_global_requests}",
+                    additional_details=f"Hit Global Limit: Limit={global_max_parallel_requests}, current: {active}",
                     requested_model=data.get("model") if data else None,
                 )
-            await self._change_global_slots(1, user_api_key_dict.parent_otel_span)
+            if websocket_slot is None:
+                await self._change_global_slots(1, user_api_key_dict.parent_otel_span)
+            else:
+                self._global_websocket_slots.add(websocket_slot)
         try:
             _model: Final = data.get("model", None)
             model_limits: Final = _key_model_limits(user_api_key_dict, _model)
@@ -527,11 +536,14 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                         )
                     ),
-                    has_global_slot=global_max_parallel_requests is not None,
+                    has_global_slot=global_max_parallel_requests is not None and websocket_slot is None,
+                    websocket_slot=websocket_slot,
                 )
             )
         except BaseException:  # noqa: BLE001 - return the global slot on any incomplete admission, including cancellation
-            if global_max_parallel_requests is not None:
+            if websocket_slot is not None:
+                self._global_websocket_slots.discard(websocket_slot)
+            elif global_max_parallel_requests is not None:
                 await self._change_global_slots(-1, user_api_key_dict.parent_otel_span)
             raise
 
@@ -621,6 +633,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         try:
             await admission.write
         finally:
+            if admission.websocket_slot is not None:
+                self._global_websocket_slots.discard(admission.websocket_slot)
             await self._release_websocket_parallel_slot(user_api_key_dict, admission.has_global_slot)
 
     @with_service_target(RATE_LIMITS_TARGET)

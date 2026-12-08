@@ -145,6 +145,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
     CustomerIdentityHeaderNames,
     customer_identity_from_request,
+    resolve_bound_customer_team_or_member,
     resolve_customer_hierarchy,
     resolve_key_bound_customer_hierarchy,
 )
@@ -3632,7 +3633,23 @@ async def _authorize_authenticated_request_checks(
                 request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
             )
             try:
-                if customer_identity is not None and has_customer:
+                fixed_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
+                if fixed_websocket and (
+                    key_metadata.get("customer_team_id") is not None
+                    or key_metadata.get("customer_member_id") is not None
+                ):
+                    bound: Final = await resolve_bound_customer_team_or_member(
+                        customer_identity,
+                        key_metadata,
+                        prisma_client,
+                        user_api_key_cache,
+                        llm_router,
+                        request_model,
+                        route,
+                        member_header=customer_header_names.member_id,
+                    )
+                    user_api_key_auth_obj.customer_hierarchy = bound  # rebind-ok: request state
+                elif customer_identity is not None and has_customer:
                     with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
                         hierarchy: Final = await resolve_registered_customer(
                             customer_identity,
@@ -3662,7 +3679,7 @@ async def _authorize_authenticated_request_checks(
                         route,
                         member_header=customer_header_names.member_id,
                     )
-                    if request.scope.get("litellm_fixed_model_websocket") is True
+                    if fixed_websocket
                     else user_api_key_auth_obj.customer_hierarchy
                 )
                 if admitted_hierarchy is not None or RouteChecks.runs_inference_checks(route):

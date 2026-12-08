@@ -166,6 +166,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
+from litellm.proxy.hooks.parallel_request_limiter import legacy_websocket_slot_id
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
@@ -3885,6 +3886,7 @@ async def websocket_passthrough_request(
         else {"litellm_call_id": litellm_call_id}
     )
     websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
+    slot_context: Final = legacy_websocket_slot_id.set(litellm_call_id if prepare_session is not None else None)
     try:
         await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -3901,6 +3903,8 @@ async def websocket_passthrough_request(
             await websocket.send_denial_response(denial)
             return
         raise
+    finally:
+        legacy_websocket_slot_id.reset(slot_context)
     configured_session: Final = None if prepare_session is None else await prepare_session()
     if prepare_session is not None and configured_session is None:
         return
