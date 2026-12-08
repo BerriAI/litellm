@@ -1737,7 +1737,7 @@ def _price_parts(entry: Mapping[str, JsonValue]) -> tuple[tuple[str, Mapping[str
 
 def _part_cache_fields(entry: Mapping[str, JsonValue]) -> Iterator[str]:
     for prefix, part in _price_parts(entry):
-        yield from (prefix + field for field in part if "cache" in field and field.endswith("_cost"))
+        yield from (prefix + field for field in part if "cache" in field and "_cost" in field)
 
 
 def _cache_fields(entry: Mapping[str, JsonValue]) -> frozenset[str]:
@@ -1763,3 +1763,13 @@ def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: Cos
         return any(part_over(part) for _, part in _price_parts(entry))
 
     assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []
+
+
+def test_chinese_provider_rows_that_price_a_cache_declare_prompt_caching(prices: CostMap) -> None:
+    providers: Final = ("dashscope/", "qwencloud/", "qwen_ai_platform/", "tencent/")
+    undeclared: Final = [
+        key
+        for key, entry in prices.items()
+        if key.startswith(providers) and _cache_fields(entry) and entry.get("supports_prompt_caching") is not True
+    ]
+    assert undeclared == []

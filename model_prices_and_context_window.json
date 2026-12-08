@@ -19553,11 +19553,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 6.25e-08,
                 "cache_read_input_token_cost": 1e-08,
+                "explicit_cache_read_input_token_cost": 5e-09,
                 "input_cost_per_token": 5e-08,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -19566,7 +19569,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 3.125e-07,
                 "cache_read_input_token_cost": 5e-08,
+                "explicit_cache_read_input_token_cost": 2.5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 2e-06,
                 "range": [
@@ -19591,7 +19596,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-08,
                 "cache_read_input_token_cost": 6e-09,
+                "explicit_cache_read_input_token_cost": 3e-09,
                 "input_cost_per_token": 3e-08,
                 "output_cost_per_token": 1.3e-07,
                 "range": [
@@ -19600,7 +19607,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.25e-07,
                 "cache_read_input_token_cost": 2e-08,
+                "explicit_cache_read_input_token_cost": 1e-08,
                 "input_cost_per_token": 1e-07,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -19609,7 +19618,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 8e-07,
                 "range": [
@@ -19634,7 +19645,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-08,
                 "cache_read_input_token_cost": 6e-09,
+                "explicit_cache_read_input_token_cost": 3e-09,
                 "input_cost_per_token": 3e-08,
                 "output_cost_per_token": 1.3e-07,
                 "range": [
@@ -19643,7 +19656,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.25e-07,
                 "cache_read_input_token_cost": 2e-08,
+                "explicit_cache_read_input_token_cost": 1e-08,
                 "input_cost_per_token": 1e-07,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -19652,7 +19667,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 8e-07,
                 "range": [
@@ -19669,6 +19686,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -19676,6 +19694,8 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.125e-07,
+                "explicit_cache_read_input_token_cost": 2.5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -19684,6 +19704,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.25e-06,
+                "explicit_cache_read_input_token_cost": 1e-07,
                 "input_cost_per_token": 1e-06,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -19725,6 +19747,8 @@
         ]
     },
     "dashscope/qwen3.5-flash": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "explicit_cache_read_input_token_cost": 1e-08,
         "input_cost_per_token": 1e-07,
         "litellm_provider": "dashscope",
         "max_input_tokens": 991808,
@@ -19733,6 +19757,7 @@
         "output_cost_per_token": 4e-07,
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -19792,6 +19817,7 @@
         "output_cost_per_token": 6.4e-06,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_tool_choice": true
     },
@@ -19802,11 +19828,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_reasoning_token": 4e-06,
                 "output_cost_per_token": 1.2e-06,
@@ -19816,7 +19845,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_reasoning_token": 1.2e-05,
                 "output_cost_per_token": 3.6e-06,
@@ -20053,11 +20084,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-07,
                 "cache_read_input_token_cost": 6e-08,
+                "explicit_cache_read_input_token_cost": 3e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -20066,7 +20100,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
                 "cache_read_input_token_cost": 1e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 2.5e-06,
                 "range": [
@@ -20075,7 +20111,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1e-06,
                 "cache_read_input_token_cost": 1.6e-07,
+                "explicit_cache_read_input_token_cost": 8e-08,
                 "input_cost_per_token": 8e-07,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -20084,7 +20122,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2e-06,
                 "cache_read_input_token_cost": 3.2e-07,
+                "explicit_cache_read_input_token_cost": 1.6e-07,
                 "input_cost_per_token": 1.6e-06,
                 "output_cost_per_token": 9.6e-06,
                 "range": [
@@ -20145,6 +20185,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
@@ -20418,12 +20459,15 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -20432,7 +20476,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 3.75e-07,
                 "cache_read_input_token_cost": 6e-08,
+                "explicit_cache_read_input_token_cost": 3e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -20441,7 +20487,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 7.5e-07,
                 "cache_read_input_token_cost": 1.2e-07,
+                "explicit_cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 6e-07,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -20458,11 +20506,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -20471,6 +20522,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -20487,11 +20540,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -20500,6 +20556,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -20605,7 +20663,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -20614,7 +20674,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -20638,7 +20700,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -20647,7 +20711,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -20664,6 +20730,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -20671,6 +20738,8 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -20679,6 +20748,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2.5e-06,
+                "explicit_cache_read_input_token_cost": 2e-07,
                 "input_cost_per_token": 2e-06,
                 "output_cost_per_token": 6e-06,
                 "range": [
@@ -21452,11 +21523,14 @@
         "mode": "chat",
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 6.25e-08,
                 "cache_read_input_token_cost": 1e-08,
+                "explicit_cache_read_input_token_cost": 5e-09,
                 "input_cost_per_token": 5e-08,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -21465,7 +21539,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 3.125e-07,
                 "cache_read_input_token_cost": 5e-08,
+                "explicit_cache_read_input_token_cost": 2.5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 2e-06,
                 "range": [
@@ -21490,7 +21566,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-08,
                 "cache_read_input_token_cost": 6e-09,
+                "explicit_cache_read_input_token_cost": 3e-09,
                 "input_cost_per_token": 3e-08,
                 "output_cost_per_token": 1.3e-07,
                 "range": [
@@ -21499,7 +21577,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.25e-07,
                 "cache_read_input_token_cost": 2e-08,
+                "explicit_cache_read_input_token_cost": 1e-08,
                 "input_cost_per_token": 1e-07,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -21508,7 +21588,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 8e-07,
                 "range": [
@@ -21533,7 +21615,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-08,
                 "cache_read_input_token_cost": 6e-09,
+                "explicit_cache_read_input_token_cost": 3e-09,
                 "input_cost_per_token": 3e-08,
                 "output_cost_per_token": 1.3e-07,
                 "range": [
@@ -21542,7 +21626,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.25e-07,
                 "cache_read_input_token_cost": 2e-08,
+                "explicit_cache_read_input_token_cost": 1e-08,
                 "input_cost_per_token": 1e-07,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -21551,7 +21637,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 8e-07,
                 "range": [
@@ -21568,6 +21656,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -21575,6 +21664,8 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.125e-07,
+                "explicit_cache_read_input_token_cost": 2.5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -21583,6 +21674,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.25e-06,
+                "explicit_cache_read_input_token_cost": 1e-07,
                 "input_cost_per_token": 1e-06,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -21624,6 +21717,8 @@
         ]
     },
     "qwencloud/qwen3.5-flash": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "explicit_cache_read_input_token_cost": 1e-08,
         "input_cost_per_token": 1e-07,
         "litellm_provider": "qwencloud",
         "max_input_tokens": 991808,
@@ -21632,6 +21727,7 @@
         "output_cost_per_token": 4e-07,
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -21691,6 +21787,7 @@
         "output_cost_per_token": 6.4e-06,
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_tool_choice": true
     },
@@ -21701,11 +21798,14 @@
         "mode": "chat",
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_reasoning_token": 4e-06,
                 "output_cost_per_token": 1.2e-06,
@@ -21715,7 +21815,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_reasoning_token": 1.2e-05,
                 "output_cost_per_token": 3.6e-06,
@@ -21952,11 +22054,14 @@
         "mode": "chat",
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-07,
                 "cache_read_input_token_cost": 6e-08,
+                "explicit_cache_read_input_token_cost": 3e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -21965,7 +22070,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
                 "cache_read_input_token_cost": 1e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 2.5e-06,
                 "range": [
@@ -21974,7 +22081,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1e-06,
                 "cache_read_input_token_cost": 1.6e-07,
+                "explicit_cache_read_input_token_cost": 8e-08,
                 "input_cost_per_token": 8e-07,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -21983,7 +22092,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2e-06,
                 "cache_read_input_token_cost": 3.2e-07,
+                "explicit_cache_read_input_token_cost": 1.6e-07,
                 "input_cost_per_token": 1.6e-06,
                 "output_cost_per_token": 9.6e-06,
                 "range": [
@@ -22044,6 +22155,7 @@
         "mode": "chat",
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
@@ -22317,12 +22429,15 @@
         "mode": "chat",
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -22331,7 +22446,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 3.75e-07,
                 "cache_read_input_token_cost": 6e-08,
+                "explicit_cache_read_input_token_cost": 3e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -22340,7 +22457,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 7.5e-07,
                 "cache_read_input_token_cost": 1.2e-07,
+                "explicit_cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 6e-07,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -22357,11 +22476,14 @@
         "mode": "chat",
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -22370,6 +22492,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -22386,11 +22510,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -22399,6 +22526,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -22504,7 +22633,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -22513,7 +22644,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -22537,7 +22670,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -22546,7 +22681,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -22563,6 +22700,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -22570,6 +22708,8 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -22578,6 +22718,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2.5e-06,
+                "explicit_cache_read_input_token_cost": 2e-07,
                 "input_cost_per_token": 2e-06,
                 "output_cost_per_token": 6e-06,
                 "range": [
@@ -23051,7 +23193,9 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/kimi-k2.7-code": {
+        "cache_creation_input_token_cost": 1.1175e-06,
         "cache_read_input_token_cost": 1.788e-07,
+        "explicit_cache_read_input_token_cost": 8.94e-08,
         "input_cost_per_token": 8.94e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 229376,
@@ -23104,7 +23248,9 @@
         "supports_vision": true
     },
     "qwen_ai_platform/kimi-k2.6": {
+        "cache_creation_input_token_cost": 1.11738e-06,
         "cache_read_input_token_cost": 1.7878e-07,
+        "explicit_cache_read_input_token_cost": 8.939e-08,
         "input_cost_per_token": 8.939e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 229376,
@@ -23121,7 +23267,9 @@
         "supports_vision": true
     },
     "qwen_ai_platform/kimi-k2.5": {
+        "cache_creation_input_token_cost": 7.175e-07,
         "cache_read_input_token_cost": 1.148e-07,
+        "explicit_cache_read_input_token_cost": 5.74e-08,
         "input_cost_per_token": 5.74e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 229376,
@@ -23157,11 +23305,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 6.25e-08,
                 "cache_read_input_token_cost": 1e-08,
+                "explicit_cache_read_input_token_cost": 5e-09,
                 "input_cost_per_token": 5e-08,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -23170,7 +23321,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 3.125e-07,
                 "cache_read_input_token_cost": 5e-08,
+                "explicit_cache_read_input_token_cost": 2.5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 2e-06,
                 "range": [
@@ -23219,6 +23372,7 @@
         "output_cost_per_token": 6.4e-06,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_tool_choice": true
     },
@@ -23230,11 +23384,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_reasoning_token": 4e-06,
                 "output_cost_per_token": 1.2e-06,
@@ -23244,7 +23401,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_reasoning_token": 1.2e-05,
                 "output_cost_per_token": 3.6e-06,
@@ -23452,11 +23611,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 3.75e-07,
                 "cache_read_input_token_cost": 6e-08,
+                "explicit_cache_read_input_token_cost": 3e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -23465,7 +23627,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
                 "cache_read_input_token_cost": 1e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 2.5e-06,
                 "range": [
@@ -23474,7 +23638,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1e-06,
                 "cache_read_input_token_cost": 1.6e-07,
+                "explicit_cache_read_input_token_cost": 8e-08,
                 "input_cost_per_token": 8e-07,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -23483,7 +23649,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 2e-06,
                 "cache_read_input_token_cost": 3.2e-07,
+                "explicit_cache_read_input_token_cost": 1.6e-07,
                 "input_cost_per_token": 1.6e-06,
                 "output_cost_per_token": 9.6e-06,
                 "range": [
@@ -23544,6 +23712,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
@@ -23818,12 +23987,15 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 2.5e-07,
                 "cache_read_input_token_cost": 4e-08,
+                "explicit_cache_read_input_token_cost": 2e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -23832,7 +24004,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 3.75e-07,
                 "cache_read_input_token_cost": 6e-08,
+                "explicit_cache_read_input_token_cost": 3e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -23841,7 +24015,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 7.5e-07,
                 "cache_read_input_token_cost": 1.2e-07,
+                "explicit_cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 6e-07,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -23858,11 +24034,14 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -23871,6 +24050,8 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 6.25e-07,
+                "explicit_cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 3e-06,
                 "range": [
@@ -23911,7 +24092,9 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_creation_input_token_cost": 5e-07,
                 "cache_read_input_token_cost": 8e-08,
+                "explicit_cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 4e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -23920,7 +24103,9 @@
                 ]
             },
             {
+                "cache_creation_input_token_cost": 1.5e-06,
                 "cache_read_input_token_cost": 2.4e-07,
+                "explicit_cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 1.2e-06,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -71016,7 +71201,7 @@
         "supports_function_calling": true,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
-        "supports_prompt_caching": false,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -71042,7 +71227,7 @@
         "supports_function_calling": true,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
-        "supports_prompt_caching": false,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
