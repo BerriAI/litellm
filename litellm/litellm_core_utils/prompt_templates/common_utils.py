@@ -3207,13 +3207,6 @@ def _tool_message_carries_tool_reference(message: Mapping[str, object]) -> bool:
     return content is not None and any(map(is_tool_reference_part, content))
 
 
-def _tool_reference_part_as_text(part: object) -> tuple[object, ...]:
-    if not is_tool_reference_part(part):
-        return (part,)
-    text: Final = tool_reference_text(part)
-    return () if text is None else (ChatCompletionTextObject(type="text", text=text),)
-
-
 def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues:
     if not _tool_message_carries_tool_reference(message):
         return message
@@ -3221,10 +3214,48 @@ def _tool_reference_parts_as_text(message: AllMessageValues) -> AllMessageValues
     rendered_content: Final = (
         tool_reference_result_text(message)
         if all(map(is_tool_reference_part, content))
-        else list(chain.from_iterable(map(_tool_reference_part_as_text, content)))
+        else parts_with_reference_lines(content)
     )
     rewritten: Final = {**message, "content": rendered_content}
     return cast(AllMessageValues, rewritten)  # cast-ok: dict spread keeps keys like cache_control
+
+
+def parts_with_reference_lines(
+    content: Sequence[object],
+    is_reference: Callable[[object], bool] = is_tool_reference_part,
+    reference_line: Callable[[object], str | None] = tool_reference_text,
+) -> list[object]:  # mutable-ok: chat content is a list
+    runs: Final = tuple((holds_references, tuple(run)) for holds_references, run in groupby(content, key=is_reference))
+    run_has_text: Final = tuple(
+        not holds_references and any(map(_part_text_value, run)) for holds_references, run in runs
+    )
+    last_index: Final = len(runs) - 1
+    return list(
+        chain.from_iterable(
+            _reference_run_as_text(
+                run,
+                reference_line,
+                text_before=index > 0 and run_has_text[index - 1],
+                text_after=index < last_index and run_has_text[index + 1],
+            )
+            if holds_references
+            else run
+            for index, (holds_references, run) in enumerate(runs)
+        )
+    )
+
+
+def _reference_run_as_text(
+    references: Sequence[object],
+    reference_line: Callable[[object], str | None],
+    text_before: bool,
+    text_after: bool,
+) -> tuple[ChatCompletionTextObject, ...]:
+    lines: Final = "\n".join(filter(None, map(reference_line, references)))
+    if not lines:
+        return ()
+    text: Final = ("\n" if text_before else "") + lines + ("\n" if text_after else "")
+    return (ChatCompletionTextObject(type="text", text=text),)
 
 
 def _is_tool_media_part(part: object) -> bool:
@@ -3277,9 +3308,10 @@ def tool_reference_parts_as_text_in_tool_messages(
     part carried through the Anthropic adapter makes strict providers reject the
     request. Each named reference becomes the same "Loaded tool <name>." text the
     Responses routes send and a nameless one is dropped. A result with other parts
-    keeps its list with each reference in its place, and a result of only references
-    is sent as one string with a line per reference, empty when none is named, so the
-    preceding tool_call stays answered.
+    keeps its list with each run of references in its place as one text part, set on
+    its own lines since providers join text parts with nothing between them, and a
+    result of only references is sent as one string with a line per reference, empty
+    when none is named, so the preceding tool_call stays answered.
     """
     if not any(_tool_message_carries_tool_reference(message) for message in messages):
         return messages

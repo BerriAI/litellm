@@ -3683,7 +3683,7 @@ async def test_a_chat_backend_reads_which_tools_a_tool_search_loaded(
     ]
     assert len(search_results) == 1
     assert search_results[0]["content"] == [
-        {"type": "text", "text": "Loaded tool mcp__weather__get_forecast."},
+        {"type": "text", "text": "Loaded tool mcp__weather__get_forecast.\n"},
         {"type": "text", "text": "Tool loaded."},
     ]
 

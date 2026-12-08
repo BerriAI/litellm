@@ -307,4 +307,4 @@ def test_a_tool_search_result_keeps_its_other_parts_and_sends_each_run_of_loaded
     assert sent_content[:2] == [{"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}]
     assert len(sent_content) == 3
     loaded_lines: Final = sent_content[2]["text"].split("\n")
-    assert [line.split(":")[0] for line in loaded_lines] == ["Loaded tool Grep", "Loaded tool Delete"]
+    assert [line.split(":")[0] for line in loaded_lines] == ["", "Loaded tool Grep", "Loaded tool Delete"]

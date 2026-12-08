@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Final, TypeVar, cast  # noqa: TID251  # see cast-ok markers
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
+from litellm.litellm_core_utils.prompt_templates.common_utils import parts_with_reference_lines
 from litellm.llms.anthropic.pass_through.deferred_tools import (
     DeferredToolsMode,
     client_tool_search_name,
@@ -305,16 +306,12 @@ class DeferredToolEmulation:
             return block
         if not any(map(_is_named_reference, content)):
             return block
-        runs: Final = itertools.groupby(content, key=_is_named_reference)
-        return {**mapping, "content": list(itertools.chain.from_iterable(itertools.starmap(self._run_parts, runs)))}
+        return {**mapping, "content": parts_with_reference_lines(content, _is_named_reference, self._loaded_line)}
 
-    def _run_parts(self, is_reference: bool, parts: Iterable[object]) -> tuple[object, ...]:
-        if not is_reference:
-            return tuple(parts)
-        names: Final = (name for part in parts if (name := _reference_name(part)) is not None)
-        return ({"type": "text", "text": "\n".join(map(self._loaded_line, names))},)
-
-    def _loaded_line(self, name: str) -> str:
+    def _loaded_line(self, part: object) -> str | None:
+        name: Final = _reference_name(part)
+        if name is None:
+            return None
         return _loaded_tool_text(self.routed_tool_name(name), self.deferred.get(name), self.dispatcher)
 
     def strict_input_refusal(self) -> str | None:

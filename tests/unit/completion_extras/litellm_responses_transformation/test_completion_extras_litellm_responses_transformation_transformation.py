@@ -5263,8 +5263,7 @@ def test_a_stored_reasoning_item_without_an_id_is_replayed_without_inventing_one
             ],
             [
                 {"type": "input_text", "text": "Matches:"},
-                {"type": "input_text", "text": "Loaded tool WebFetch."},
-                {"type": "input_text", "text": "Loaded tool WebSearch."},
+                {"type": "input_text", "text": "\nLoaded tool WebFetch.\nLoaded tool WebSearch."},
             ],
         ),
         (

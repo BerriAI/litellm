@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     cache_control_as_prompt_cache_breakpoint,
     converse_redacted_content,
     convert_content_list_to_str,
+    convert_text_parts_to_str,
     defs_unpacked,
     encrypted_content_from_signature,
     encrypted_reasoning_signature,
@@ -1248,6 +1249,7 @@ def test_update_messages_xlitellm_decode_does_not_override_mapping():
 
 
 _CACHED_TEXT: Final = {"type": "text", "text": "loaded", "cache_control": {"type": "ephemeral"}}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
 
 
 @pytest.mark.parametrize(
@@ -1260,7 +1262,7 @@ _CACHED_TEXT: Final = {"type": "text", "text": "loaded", "cache_control": {"type
             ],
             [
                 {"type": "text", "text": "WebFetch tool loaded successfully."},
-                {"type": "text", "text": "Loaded tool WebFetch."},
+                {"type": "text", "text": "\nLoaded tool WebFetch."},
             ],
             id="text-then-reference",
         ),
@@ -1273,19 +1275,24 @@ _CACHED_TEXT: Final = {"type": "text", "text": "loaded", "cache_control": {"type
             [
                 {"type": "text", "text": "foo"},
                 {"type": "text", "text": "bar"},
-                {"type": "text", "text": "Loaded tool get_weather."},
+                {"type": "text", "text": "\nLoaded tool get_weather."},
             ],
             id="split-text-then-reference",
         ),
         pytest.param(
             [{"type": "tool_reference", "tool_name": "WebFetch"}, _CACHED_TEXT],
-            [{"type": "text", "text": "Loaded tool WebFetch."}, _CACHED_TEXT],
+            [{"type": "text", "text": "Loaded tool WebFetch.\n"}, _CACHED_TEXT],
             id="reference-then-cached-text",
         ),
         pytest.param(
             [{"type": "tool_reference", "tool_name": ""}, {"type": "text", "text": "1 tool found"}],
             [{"type": "text", "text": "1 tool found"}],
             id="nameless-reference-beside-text",
+        ),
+        pytest.param(
+            [_IMAGE_PART, {"type": "tool_reference", "tool_name": "get_weather"}],
+            [_IMAGE_PART, {"type": "text", "text": "Loaded tool get_weather."}],
+            id="image-then-reference",
         ),
     ],
 )
@@ -1301,6 +1308,50 @@ def test_a_tool_result_with_other_parts_keeps_its_list_with_each_reference_in_pl
     result: Final = tool_reference_parts_as_text_in_tool_messages(messages)
 
     assert result[1] == {"role": "tool", "tool_call_id": "call_1", "content": expected_content}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "text", "text": "Loaded tool get_[KEYWORD_REDACTED]_forecast."},
+            ],
+            id="kept-reference-then-masked-line",
+        ),
+        pytest.param(
+            [
+                {"type": "text", "text": "Matches:"},
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            id="text-then-references",
+        ),
+        pytest.param(
+            [
+                {"type": "tool_reference", "tool_name": "get_weather"},
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "tool_reference", "tool_name": "get_forecast"},
+            ],
+            id="references-around-split-text",
+        ),
+    ],
+)
+def test_a_provider_joining_the_text_parts_reads_each_loaded_tool_on_its_own_line(content: list[object]):
+    from litellm.litellm_core_utils.prompt_templates.common_utils import (
+        tool_reference_parts_as_text_in_tool_messages,
+    )
+
+    rendered: Final = tool_reference_parts_as_text_in_tool_messages(
+        [_assistant_tool_call_msg("call_1"), _tool_msg(content)]
+    )[1]
+
+    assert isinstance(rendered["content"], list)
+    assert convert_text_parts_to_str(rendered) == convert_content_list_to_str(
+        cast(AllMessageValues, _tool_msg(content))
+    )
 
 
 def test_reference_only_tool_result_names_each_loaded_tool():
