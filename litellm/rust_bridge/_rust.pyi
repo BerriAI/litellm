@@ -64,6 +64,7 @@ class RustDatabaseFailure(Exception):
     kind: str
     unavailable: bool
     requeue_safe: bool
+    tls_rejected: bool
 
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...

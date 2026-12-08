@@ -1,10 +1,41 @@
-use sqlx::Connection;
+use sqlx::{Connection, Postgres, pool::PoolConnection};
 
 use crate::{Error, Pools};
 
-pub async fn health_check(pools: &Pools) -> Result<(), Error> {
-    pools.writer_only().await?.ping().await?;
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reachability {
+    Pinged,
+    /// Every writer connection is checked out, so a ping would measure the queue rather than the server. The
+    /// lookups waiting in that queue have their own deadline, which judges contention.
+    Busy,
+}
+
+pub async fn health_check(pools: &Pools) -> Result<Reachability, Error> {
+    if pools.writer_is_saturated() {
+        return Ok(Reachability::Busy);
+    }
+    writer_connection(pools).await?.ping().await?;
+    Ok(Reachability::Pinged)
+}
+
+/// One connection opened for a check runs on its own task, so it still joins the pool when the check's caller gives
+/// up. Otherwise a server slower to connect to than that deadline is dialed from scratch on every check and never
+/// passes. Only one runs at a time, because sqlx keeps a pool slot for a connect until the pool timeout, and one per
+/// abandoned check through an outage would leave the lookups no slots once the database is back.
+async fn writer_connection(pools: &Pools) -> Result<PoolConnection<Postgres>, Error> {
+    let Some(connecting) = pools.start_health_check_connecting() else {
+        return pools.writer_only().await;
+    };
+    let pools = pools.clone();
+    let opened = litellm_call_scope::spawn_detached(async move {
+        let _connecting = connecting;
+        pools.writer_only().await
+    });
+    match opened.await {
+        Ok(acquired) => acquired,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(sqlx::Error::PoolClosed.into()),
+    }
 }
 
 #[cfg(test)]
@@ -14,19 +45,106 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use futures_util::FutureExt;
     use rstest::rstest;
 
-    use super::health_check;
+    use super::{Reachability, health_check};
     use crate::{
         ErrorKind, Pools,
         test_support::{database_endpoint, local_endpoint},
+        within,
     };
 
     #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn answers_when_the_database_is_up() -> Result<(), Box<dyn StdError>> {
-        health_check(&Pools::new(&database_endpoint()?, None)?).await?;
+        let reachability = health_check(&Pools::new(&database_endpoint()?, None)?).await?;
+
+        assert_eq!(reachability, Reachability::Pinged);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_saturated_writer_answers_busy_without_waiting_for_a_connection()
+    -> Result<(), Box<dyn StdError>> {
+        let endpoint = database_endpoint()?;
+        let pools = Pools::new(&endpoint, None)?;
+        let mut held = Vec::new();
+        for _ in 0..endpoint.pool.max_connections {
+            held.push(pools.writer_only().await?);
+        }
+
+        let while_saturated =
+            within(Some(Duration::from_millis(500)), health_check(&pools)).await?;
+        drop(held.pop());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pools.writer().num_idle() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let after_one_is_released = health_check(&pools).await?;
+
+        assert_eq!(
+            (while_saturated, after_one_is_released),
+            (Reachability::Busy, Reachability::Pinged)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_connection_still_opening_when_the_caller_gives_up_joins_the_pool()
+    -> Result<(), Box<dyn StdError>> {
+        let pools = Pools::new(&database_endpoint()?, None)?;
+
+        let gave_up = health_check(&pools).now_or_never().is_none();
+        let joined = tokio::time::timeout(Duration::from_secs(5), async {
+            while pools.writer().num_idle() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            gave_up,
+            "the first poll should still be opening the connection"
+        );
+        assert!(
+            joined.is_ok(),
+            "the connection was abandoned with the caller"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn abandoned_checks_against_a_silent_server_hold_at_most_one_pool_slot()
+    -> Result<(), Box<dyn StdError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = litellm_call_scope::spawn_detached(async move {
+            let mut silent = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                silent.push(stream);
+            }
+        });
+        let mut endpoint = local_endpoint(port);
+        endpoint.pool.max_connections = 4;
+        let pools = Pools::new(&endpoint, None)?;
+
+        for _ in 0..5 {
+            assert!(health_check(&pools).now_or_never().is_none());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = pools.writer().size();
+        server.abort();
+
+        assert!(held <= 1, "{held} pool slots held by abandoned checks");
         Ok(())
     }
 

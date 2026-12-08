@@ -25,6 +25,7 @@ from starlette.routing import Route
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.repositories import rust_database
+from litellm.repositories.database import Database
 from litellm.rust_bridge._rust import RustTeamMembershipRepository
 from tests.unit.proxy.rust_auth_stores import (
     FakeTeamMembershipStore,
@@ -76,6 +77,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.deps.database import get_database
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
@@ -7681,9 +7683,12 @@ async def test_burst_against_a_stalled_db_fails_fast_with_503_and_turns_readines
 
     app.include_router(health_endpoints.router)
     app.add_exception_handler(ProxyException, _proxy_server_mod.openai_exception_handler)
+    prisma = _StalledKeyLookupPrisma()
+    database = Database(prisma=prisma, native=None)  # pyright: ignore[reportArgumentType]  # stand-in Prisma client
+    app.dependency_overrides[get_database] = lambda: database
 
     install_rust_auth_stores(monkeypatch, RustAuthStores(key=_StalledKeyStore()))
-    attrs = {**_proxy_attrs_for_db_lookup(), "prisma_client": _StalledKeyLookupPrisma()}
+    attrs = {**_proxy_attrs_for_db_lookup(), "prisma_client": prisma}
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     health_endpoints.db_health_cache = {"status": "unknown", "last_updated": datetime.now() - timedelta(seconds=60)}
     db_lookup_stall_tracker.clear()
