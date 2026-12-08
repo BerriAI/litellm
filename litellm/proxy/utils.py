@@ -417,7 +417,7 @@ if TYPE_CHECKING:
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
     from litellm.proxy.db.spend_log_tool_index import ToolUsageTransaction
     from litellm.repositories.prisma_protocols import TableActions
-    from litellm.types.llms.openai import ChatCompletionToolParam
+    from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
     from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 
@@ -1317,13 +1317,13 @@ def count_request_input_tokens(
     if sent_text is not None and sent_tools is None:
         return system_tokens + litellm.token_counter(model=model, text=sent_text)
     sent_messages: Final = (
-        ({"role": "user", "content": sent_text},) if sent_text is not None else _message_entries(request_input)
+        [{"role": "user", "content": sent_text}] if sent_text is not None else list(object_items(request_input))
     )
     if not sent_messages and sent_tools is None:
         return system_tokens
     return system_tokens + litellm.token_counter(
         model=model,
-        messages=sent_messages,
+        messages=cast("list[AllMessageValues]", sent_messages),  # cast-ok: dicts or Message objects
         tools=sent_tools,
         tool_choice=tool_choice if isinstance(tool_choice, str) else object_mapping(tool_choice),
         use_default_image_token_count=True,
@@ -1336,10 +1336,6 @@ def _text_only_input(request_input: object) -> str | None:
     entries: Final = object_items(request_input)
     text_entries: Final = tuple(entry for entry in entries if isinstance(entry, str))
     return "".join(text_entries) if entries and len(text_entries) == len(entries) else None
-
-
-def _message_entries(request_input: object) -> tuple[Mapping[str, object], ...]:
-    return tuple(message for entry in object_items(request_input) if (message := object_mapping(entry)) is not None)
 
 
 def _estimate_dispatched_failure_usage(

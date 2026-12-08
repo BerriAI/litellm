@@ -3362,6 +3362,16 @@ def test_a_failed_request_with_no_messages_still_counts_its_tool_definitions():
     ) >= litellm.token_counter(model=FAILURE_USAGE_MODEL, text=TOOL_DESCRIPTION)
 
 
+def test_a_failed_request_counts_a_history_turn_held_as_a_message_object():
+    earlier_answer: Final = "earlier answer " * 300
+    assert _failure_prompt_tokens(
+        "acompletion",
+        [*ONE_USER_MESSAGE, litellm.Message(role="assistant", content=earlier_answer)],
+        dispatched_tools=[CHAT_TOOL],
+        requested_tools=[],
+    ) >= litellm.token_counter(model=FAILURE_USAGE_MODEL, text=earlier_answer)
+
+
 def test_a_timed_out_request_on_an_unmapped_model_keeps_its_row_at_zero_cost():
     from litellm.proxy.utils import _failure_usage_to_lift
 
