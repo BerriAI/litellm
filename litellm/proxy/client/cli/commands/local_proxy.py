@@ -171,11 +171,11 @@ def _write_login(vault: SecretVault, record: CliTokenData) -> None:
         raise click.ClickException("Could not save the local proxy login to your OS keychain.")
 
 
-def _key(vault: SecretVault) -> str:
+def _key(vault: SecretVault, *, reuse: bool) -> str:
     result: Final = vault.read()
-    if isinstance(result, SecretFound):
+    if isinstance(result, SecretFound) and reuse:
         return result.blob
-    if isinstance(result, SecretMissing):
+    if isinstance(result, (SecretFound, SecretMissing)):
         key: Final = secrets.token_urlsafe(32)
         if isinstance(vault.write(key), SecretStored):
             return key
@@ -776,7 +776,7 @@ def local_proxy(
                 saved: Final = _parse_login(stored)
                 if (saved is not None or marker.exists()) and not _login_active():
                     raise click.ClickException(f"{_RELOGIN} {_RECOVER}")
-                local_key: Final = _key(_LOCAL_KEY)
+                local_key: Final = _key(_LOCAL_KEY, reuse=saved is not None)
                 _logout_complete_marker().unlink(missing_ok=True)
                 if saved is None:
                     marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

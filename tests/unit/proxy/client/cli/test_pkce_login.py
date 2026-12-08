@@ -667,6 +667,35 @@ def test_inference_only_login_refuses_a_different_gateway_resource(resource: str
     )
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "path"),
+    [
+        ("authorization_endpoint", "/unexpected"),
+        ("registration_endpoint", "/unexpected"),
+        ("token_endpoint", "/unexpected"),
+        ("token_endpoint", "/token/"),
+        ("token_endpoint", "/token/extra"),
+        ("token_endpoint", "/token;scope=extra"),
+        ("token_endpoint", "/token?scope=extra"),
+        ("token_endpoint", "/token#fragment"),
+        ("revocation_endpoint", "/unexpected"),
+    ],
+)
+def test_inference_only_login_rejects_unexpected_endpoint_paths_before_sign_in(endpoint: str, path: str) -> None:
+    document: Final = {
+        **CONTRACT_DOC,
+        "inference_resource": f"{BASE}{CLI_LOCAL_PROXY_RESOURCE_PATH}",
+        endpoint: f"{BASE}{path}",
+    }
+    http: Final = _FakeHttp({("GET", DISCOVERY_URL): _FakeResponse(200, document)})
+    opened: list[str] = []
+
+    assert run_pkce_login(BASE, http, open_browser=opened.append, inference_only=True) == PkceFailure(
+        "the gateway advertised unexpected local proxy sign-in endpoints"
+    )
+    assert not opened
+
+
 def test_fresh_api_key_reports_why_a_renewal_failed_unless_a_sibling_rotated_first():
     failing = _FakeHttp({("POST", f"{BASE}/token"): _FakeResponse(503, {"error": "temporarily_unavailable"})})
     rotated = {**STORED, "key": "sk-cli-sibling", "refresh_token": "llm_srefresh_sibling", "expires_at": 1_003_600.0}

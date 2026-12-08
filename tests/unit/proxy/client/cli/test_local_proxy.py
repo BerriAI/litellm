@@ -577,9 +577,9 @@ def test_local_logout_stops_forwarding_and_retries_revocation_with_the_rotated_t
     )
     assert send("GET", "/v1/models").startswith(b"HTTP/1.1 401 ")
     assert len(requests) == 1
-    next_key: Final = local_proxy._key(state.local_key_vault)
+    next_key: Final = local_proxy._key(state.local_key_vault, reuse=False)
     assert next_key != relay.key
-    assert local_proxy._key(state.local_key_vault) == next_key
+    assert local_proxy._key(state.local_key_vault, reuse=True) == next_key
 
 
 @pytest.mark.parametrize(
@@ -610,12 +610,33 @@ def test_local_proxy_recovery_starts_replacement_sign_in_and_keeps_revocation_re
 
     CliRunner().invoke(cli, args)
     assert discovery.call_count == 2
-    assert state.local_key_vault.read() == new_key
+    retry_key: Final = state.local_key_vault.read()
+    assert isinstance(retry_key, SecretFound)
+    assert retry_key != new_key
 
     retry: Final = state.oauth.post(f"{_BASE}/revoke", status_code=200)
     assert CliRunner().invoke(logout).exit_code == 0
     assert retry.call_count == (0 if corrupt else 1)
     assert state.pending.read() == SecretMissing()
+
+
+def test_local_proxy_rotates_a_leftover_editor_key_before_new_sign_in(relay: _Relay) -> None:
+    state: Final = relay.state
+    state.vault.erase()
+    rotated_at_discovery: list[bool] = []
+
+    def missing_discovery(_request: object, _context: object) -> str:
+        editor_key: Final = state.local_key_vault.read()
+        rotated_at_discovery.append(isinstance(editor_key, SecretFound) and editor_key.blob != relay.key)
+        return "not found"
+
+    state.oauth.get(f"{_BASE}{CLI_AUTH_DISCOVERY_PATH}", status_code=404, text=missing_discovery)
+
+    result: Final = CliRunner().invoke(cli, ["--base-url", _BASE, "local-proxy", "--allow-http-listener"])
+
+    assert result.exit_code == 1
+    assert "Gateway sign-in failed" in result.output
+    assert rotated_at_discovery == [True]
 
 
 def test_logout_keeps_http_gateway_token_until_transport_is_explicitly_allowed(

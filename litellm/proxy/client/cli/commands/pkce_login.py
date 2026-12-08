@@ -277,6 +277,21 @@ def gateway_urls_match(actual: object, expected: str) -> bool:
     return identity is not None and identity == gateway_url_identity(expected)
 
 
+def _inference_login_contract(contract: CliAuthContract, base_url: str) -> CliAuthContract | PkceFailure:
+    base: Final = base_url.rstrip("/")
+    if not gateway_urls_match(contract.inference_resource, f"{base}{CLI_LOCAL_PROXY_RESOURCE_PATH}"):
+        return PkceFailure("the gateway has not enabled local proxy sign-in")
+    endpoints: Final = (
+        (contract.authorization_endpoint, "/authorize"),
+        (contract.registration_endpoint, "/register"),
+        (contract.token_endpoint, "/token"),
+        (contract.revocation_endpoint, "/revoke"),
+    )
+    if not all(not url.endswith("/") and gateway_urls_match(url, base + path) for url, path in endpoints):
+        return PkceFailure("the gateway advertised unexpected local proxy sign-in endpoints")
+    return contract.model_copy(update={"resource": contract.inference_resource})
+
+
 class _ClientRegistration(TypedDict):
     client_name: ReadOnly[str]
     redirect_uris: ReadOnly[tuple[str, ...]]
@@ -483,13 +498,9 @@ def run_pkce_login(
     discovered: Final = discover_cli_auth(base_url, http)
     if isinstance(discovered, PkceFailure):
         return discovered
-    if inference_only and not gateway_urls_match(
-        discovered.inference_resource, f"{base_url.rstrip('/')}{CLI_LOCAL_PROXY_RESOURCE_PATH}"
-    ):
-        return PkceFailure("the gateway has not enabled local proxy sign-in")
-    contract: Final = (
-        discovered.model_copy(update={"resource": discovered.inference_resource}) if inference_only else discovered
-    )
+    contract: Final = _inference_login_contract(discovered, base_url) if inference_only else discovered
+    if isinstance(contract, PkceFailure):
+        return contract
     state: Final = secrets.token_urlsafe(32)
     verifier, challenge = pkce_pair()
     with LoopbackServer(state) as server:
