@@ -4773,12 +4773,16 @@ class InitPassThroughEndpointHelpers:
             if route_type == "subpath" and (comparison_route == path or comparison_route.startswith(path + "/"))
         )
         forwarded: Final = tuple(
-            HttpPassThroughEndpointHelpers.forwarded_route(endpoint_path=path, subpath=comparison_route[len(path) :])
+            path
+            if comparison_route == path
+            else HttpPassThroughEndpointHelpers.forwarded_route(
+                endpoint_path=path, subpath=comparison_route[len(path) :]
+            )
             for path in subpath_endpoint_paths
         )
         if subpath_endpoint_paths and ("exact", comparison_route) not in registered:
             return forwarded
-        return (comparison_route, *forwarded)
+        return tuple(dict.fromkeys((comparison_route, *forwarded)))
 
     @staticmethod
     def get_registered_pass_through_route(route: str, method: str | None = None) -> _RegisteredPassThroughRoute | None:
