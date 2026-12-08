@@ -163,6 +163,42 @@ async def test_a_failure_the_provider_never_billed_leaves_the_provider_budget_al
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("total_cost", "inference_cost"), [(0.25, None), (0.75, 0.5)])
+async def test_failed_request_guardrail_fees_do_not_count_toward_inference_budgets(
+    disable_budget_sync: None, total_cost: float, inference_cost: float | None
+) -> None:
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=DualCache(),
+        provider_budget_config={"openai": {"budget_limit": 10.0, "time_period": "1d"}},
+        model_list=[
+            {
+                "model_name": "some-model",
+                "litellm_params": {"model": "openai/gpt-4o", "max_budget": 10.0, "budget_duration": "1d"},
+                "model_info": {"id": "deployment-1"},
+            }
+        ],
+    )
+
+    await limiter.async_log_failure_event(
+        kwargs={
+            "call_type": "acompletion",
+            "standard_logging_object": {
+                "response_cost": total_cost,
+                "cost_breakdown": {"guardrail_cost": 0.25},
+                "model_id": "deployment-1",
+                "custom_llm_provider": "openai",
+            },
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    assert await limiter.dual_cache.async_get_cache("provider_spend:openai:1d") == inference_cost
+    assert await limiter.dual_cache.async_get_cache("deployment_spend:deployment-1:1d") == inference_cost
+
+
+@pytest.mark.asyncio
 async def test_tag_spend_is_incremented_for_request_metadata(
     disable_budget_sync: None,
     monkeypatch: pytest.MonkeyPatch,

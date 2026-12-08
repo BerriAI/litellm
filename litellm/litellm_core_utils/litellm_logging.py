@@ -120,6 +120,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    perform_redaction,
     redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redact_streaming_responses_for_custom_logger,
@@ -4211,11 +4212,12 @@ class Logging(LiteLLMLoggingBaseClass):
             try:
                 await self._run_guardrail_logging_hook(callback, None)
             except Exception:  # noqa: BLE001  # one failing hook must not skip the failure log
-                verbose_logger.error(
-                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
-                    traceback.format_exc(),
-                )
+                verbose_logger.error("LiteLLM.LoggingError: Refusal logging guardrail failed, redacting logged content")
                 self._handle_callback_failure(callback=callback)
+                perform_redaction(self.model_call_details, result=None)
+                # Optional parameters can carry a copy of the original provider input.
+                self.model_call_details.pop("optional_params", None)
+                return
 
     def _async_failure_callbacks(
         self, *, include_billing_callbacks: bool = False

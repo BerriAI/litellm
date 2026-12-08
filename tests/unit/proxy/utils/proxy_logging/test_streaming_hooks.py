@@ -798,6 +798,52 @@ async def test_chat_stream_refused_by_presidio_logs_its_failure_masked_by_loggin
 
 
 @pytest.mark.asyncio
+async def test_refused_stream_still_logs_billed_usage_without_prompt_when_masking_fails(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    prompt: Final = "my phone is 555-0100"
+    request_data: Final[dict[str, object]] = {
+        "metadata": {},
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    events: Final[list[str]] = []
+    logging_obj, upstream = _armed_chat_stream("test_chat_stream_masking_fails", request_data, events)
+    failures: Final[list[tuple[bool, float, int]]] = []
+
+    class _FailingMask(CustomGuardrail):
+        async def async_logging_hook(self, kwargs, result, call_type):
+            raise RuntimeError("masking service unavailable")
+
+    class _FailureRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+            payload = kwargs["standard_logging_object"]
+            leaking = [key for key, value in kwargs.items() if prompt in repr(value)]
+            failures.append((leaking, payload["response_cost"], payload["total_tokens"]))
+
+    block: Final = BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
+    monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(block)])
+    monkeypatch.setattr(
+        litellm,
+        "_async_failure_callback",
+        [_FailingMask(guardrail_name="mask-logs", event_hook=GuardrailEventHooks.logging_only, default_on=True)],
+    )
+    logging_obj.dynamic_async_failure_callbacks = [_FailureRecorder()]
+    proxy_logging.alert_types = []
+    auth: Final = make_user_api_key_auth(request_route="/chat/completions")
+
+    with pytest.raises(BlockedPiiEntityError) as raised:
+        async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+            response=upstream, user_api_key_dict=auth, request_data=request_data
+        ):
+            pass
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=raised.value, user_api_key_dict=auth, route="/chat/completions"
+    )
+
+    assert [(leaking, cost > 0, tokens) for leaking, cost, tokens in failures] == [([], True, 8)]
+
+
+@pytest.mark.asyncio
 async def test_chat_stream_refused_with_message_logging_off_keeps_the_prompt_from_logging_only_guardrails(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):
