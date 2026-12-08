@@ -514,6 +514,7 @@ def lago_env(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param(True, 0.002, True, True, True, id="operator-override"),
     ),
 )
+@pytest.mark.parametrize("trust_request_user", (True, False), ids=("request-subject", "authenticated-subject"))
 async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     lago_env: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -522,11 +523,13 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     no_log: bool,
     disable_opt_out: bool,
     expected: bool,
+    trust_request_user: bool,
 ) -> None:
     monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
     monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
-    monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
+    monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", str(trust_request_user).lower())
     monkeypatch.setattr(litellm, "global_disable_no_log_param", disable_opt_out)
+    guardrail_fee: Final = 0.001
     sent: Final[list[httpx.Request]] = []
     release_sinks: Final = asyncio.Event()
 
@@ -555,7 +558,16 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
         {
             "model": "claude-haiku-5-5",
             "litellm_params": {
-                "metadata": {},
+                "metadata": {
+                    "user_api_key_user_id": "authenticated-user",
+                    "standard_logging_guardrail_information": [
+                        {
+                            "guardrail_name": "output-policy",
+                            "guardrail_status": "guardrail_intervened",
+                            "guardrail_cost": guardrail_fee,
+                        }
+                    ],
+                },
                 "no-log": no_log,
                 "proxy_server_request": {"body": {"user": "end-user-1"}},
             },
@@ -584,17 +596,20 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
         assert sent == []
         return
 
+    assert request.model_call_details["response_cost"] == cost
+    total_cost: Final = cost + guardrail_fee
+    assert request.model_call_details["standard_logging_object"]["response_cost"] == total_cost
     bodies: Final = {http_request.url.host: json.loads(http_request.content) for http_request in sent}
     assert len(sent) == 2
     assert set(bodies) == {"lago.example", "openmeter.example"}
     usage: Final = {"model": "claude-haiku-5-5", "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
     lago_event: Final = bodies["lago.example"]["event"]
     assert lago_event["external_subscription_id"] == "end-user-1"
-    assert lago_event["properties"] == {**usage, "response_cost": cost}
+    assert lago_event["properties"] == {**usage, "response_cost": total_cost}
     openmeter_event: Final = bodies["openmeter.example"]
     assert openmeter_event["id"] and openmeter_event["id"] != "call-refused"
-    assert openmeter_event["subject"] == "end-user-1"
-    assert openmeter_event["data"] == {**usage, "cost": cost}
+    assert openmeter_event["subject"] == ("end-user-1" if trust_request_user else "authenticated-user")
+    assert openmeter_event["data"] == {**usage, "cost": total_cost}
 
 
 @pytest.mark.asyncio

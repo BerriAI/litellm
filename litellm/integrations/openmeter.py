@@ -11,6 +11,7 @@ import httpx
 from litellm._uuid import uuid
 from litellm.integrations.additional_logging_utils import (
     SupportsBillingEventGet,
+    billed_stream_failure_total_cost,
     billed_stream_failure_usage,
     billing_event_usage,
 )
@@ -57,12 +58,14 @@ class OpenMeterLogger(CustomLogger):
         if len(missing_keys) > 0:
             raise Exception(f"Missing keys={missing_keys} in environment.")
 
-    def _common_logic(self, kwargs: Mapping[str, object], response_obj: object) -> Mapping[str, object]:
+    def _common_logic(
+        self, kwargs: Mapping[str, object], response_obj: object, *, refusal_cost: float | None = None
+    ) -> Mapping[str, object]:
         if not isinstance(response_obj, SupportsBillingEventGet):
             raise TypeError("OpenMeter: response must support get()")
         call_id: Final = response_obj.get("id", kwargs.get("litellm_call_id"))
         dt: Final = get_utc_datetime().isoformat()
-        cost: Final = kwargs.get("response_cost", None)
+        cost: Final = refusal_cost if refusal_cost is not None else kwargs.get("response_cost")
         model: Final = kwargs.get("model")
         usage: Final = billing_event_usage(kwargs, response_obj)
 
@@ -141,7 +144,13 @@ class OpenMeterLogger(CustomLogger):
         if billed_stream_failure_usage(kwargs) is None:
             return None
         event_kwargs: Final = {**kwargs, "user": None} if kwargs.get("user") == "" else kwargs
-        return self._post_event(json.dumps(self._common_logic(event_kwargs, {"id": str(uuid.uuid4())})))
+        return self._post_event(
+            json.dumps(
+                self._common_logic(
+                    event_kwargs, {"id": str(uuid.uuid4())}, refusal_cost=billed_stream_failure_total_cost(kwargs)
+                )
+            )
+        )
 
     async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
         await self._post_event(json.dumps(self._common_logic(kwargs, response_obj)))

@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Final, Protocol, runtime_checkable
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
 from litellm.types.utils import Usage
 
@@ -28,6 +29,12 @@ def billed_stream_failure_usage(kwargs: Mapping[str, object]) -> Usage | None:
     if not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
         return None
     return usage
+
+
+def billed_stream_failure_total_cost(kwargs: Mapping[str, object]) -> float | None:
+    payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+    cost: Final = payload.get("response_cost") if payload is not None else None
+    return cost if isinstance(cost, (int, float)) and math.isfinite(cost) else None
 
 
 @runtime_checkable
