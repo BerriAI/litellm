@@ -340,10 +340,16 @@ def _leaves_cache_reads_out(model_info: object) -> bool:
 
 def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
     litellm_params: Final = kwargs.get("litellm_params")
-    if not any(
-        _leaves_cache_reads_out(_usage_field(_usage_field(litellm_params, bucket), "model_info"))
-        for bucket in ("metadata", "litellm_metadata")
-    ):
+    counted_id: Final = _usage_field(kwargs.get("standard_logging_object"), "model_id")
+    attempt_model_infos: Final = (
+        _usage_field(_usage_field(litellm_params, "litellm_metadata"), "model_info"),
+        _usage_field(_usage_field(litellm_params, "metadata"), "model_info"),
+    )
+    counted_model_info: Final = next(
+        (info for info in attempt_model_infos if counted_id is not None and _usage_field(info, "id") == counted_id),
+        None,
+    )
+    if not _leaves_cache_reads_out(counted_model_info):
         return total_tokens
     return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
 
