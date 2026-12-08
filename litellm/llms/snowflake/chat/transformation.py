@@ -694,7 +694,7 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             json_mode=json_mode,
         )
 
-    def chunk_parser(self, chunk: dict) -> GenericStreamingChunk | ModelResponseStream:
+    def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
         if "choices" in chunk:
             return self._parse_openai_chunk(chunk, _openai_chunk_usage(chunk))
         return self._anthropic_parser.chunk_parser(chunk)
