@@ -84,6 +84,17 @@ it.each([
 });
 
 it.each([
+  [{ model_group: "late-model " }, "late-model", 2],
+  [{ access_group: "late-group " }, "late-model", 2],
+  [{ model_group: " padded-model " }, "padded-model", 1],
+  [{ access_group: " padded-group " }, "padded-model", 1],
+])("opens a link carrying %o on the deployments it names", async (searchParams, modelName, deployments) => {
+  vi.stubGlobal("fetch", fetchCatalog);
+  renderWithProviders(<AllModelsPanel />, { searchParams });
+  expect(await within(screen.getByRole("table")).findAllByText(modelName)).toHaveLength(deployments);
+});
+
+it.each([
   ["Public Model Name", "late-model", ["router-model", "wildcard", "all"]],
   ["Model Access Group", "late-group", ["router-group", "all"]],
 ])("offers no %s choice that cannot select its own deployments", async (field, loadedChoice, unselectable) => {
