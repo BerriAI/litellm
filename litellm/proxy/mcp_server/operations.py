@@ -3660,7 +3660,9 @@ async def _execute_handle_list_tools(
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
         if params.cursor is None:
-            return result.model_copy(update={"tools": [*(await artifact_tool_definitions(user_api_key_auth)), *result.tools]})
+            return result.model_copy(
+                update={"tools": [*(await artifact_tool_definitions(user_api_key_auth)), *result.tools]}
+            )
         return result
     except MCPError:
         raise
