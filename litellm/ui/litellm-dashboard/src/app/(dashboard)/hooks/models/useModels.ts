@@ -236,14 +236,17 @@ const useDeployments = <TSelected>(
   return useQuery(options);
 };
 
-const selectModelFilterOptions = (deployments: AutoRouterDeployment[]) => ({
-  availableModelGroups: Array.from(
-    new Set(deployments.flatMap(({ model_name }) => (model_name ? [model_name] : []))),
-  ).sort(),
-  availableModelAccessGroups: Array.from(
-    new Set(deployments.flatMap(({ model_info }) => model_info?.access_groups ?? [])),
-  ),
-});
+const selectModelFilterOptions = (deployments: AutoRouterDeployment[]) => {
+  const listedDeployments = deployments.filter((deployment) => !isAutoRouterDeployment(deployment));
+  return {
+    availableModelGroups: Array.from(
+      new Set(listedDeployments.flatMap(({ model_name }) => (model_name ? [model_name] : []))),
+    ).sort(),
+    availableModelAccessGroups: Array.from(
+      new Set(listedDeployments.flatMap(({ model_info }) => model_info?.access_groups ?? [])),
+    ),
+  };
+};
 
 export const useModelFilterOptions = () => {
   const query = useDeployments(selectModelFilterOptions);

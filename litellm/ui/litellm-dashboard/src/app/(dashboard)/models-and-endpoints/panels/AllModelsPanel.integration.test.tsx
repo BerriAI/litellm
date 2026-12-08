@@ -8,11 +8,21 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "test-token", userId: "admin", userRole: "Admin" }),
 }));
 
-const catalog = Array.from({ length: 1002 }, (_, index) => ({
-  model_name: index >= 1000 ? "late-model" : "early-model",
-  model_info: { id: String(index), access_groups: [index >= 1000 ? "late-group" : "early-group"] },
-  litellm_params: { model: "openai/test-model" },
-}));
+const row = (id: string, model_name: string, access_group: string, model = "openai/test-model") => ({
+  model_name,
+  model_info: { id, access_groups: [access_group] },
+  litellm_params: { model },
+});
+
+const catalog = [
+  ...Array.from({ length: 1002 }, (_, index) =>
+    index >= 1000 ? row(String(index), "late-model", "late-group") : row(String(index), "early-model", "early-group"),
+  ),
+  row("router", "router-model", "router-group", "auto_router/test-router"),
+  row("reserved-wildcard", "wildcard", "all"),
+  row("reserved-all", "all", "all"),
+  row("padded", " padded-model ", " padded-group "),
+];
 
 function fetchCatalog(input: RequestInfo | URL) {
   const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
@@ -21,9 +31,11 @@ function fetchCatalog(input: RequestInfo | URL) {
   const size = Number(url.searchParams.get("size"));
   const model = url.searchParams.get("model");
   const group = url.searchParams.get("access_group");
+  const excludeAutoRouters = url.searchParams.get("exclude_auto_routers") === "true";
   const rows = catalog
-    .filter((row) => !model || row.model_name === model)
-    .filter((row) => !group || row.model_info.access_groups.includes(group));
+    .filter((deployment) => !excludeAutoRouters || !deployment.litellm_params.model.startsWith("auto_router/"))
+    .filter((deployment) => !model || deployment.model_name === model)
+    .filter((deployment) => !group || deployment.model_info.access_groups.includes(group));
   const response = {
     data: rows.slice((page - 1) * size, page * size),
     current_page: page,
@@ -55,6 +67,35 @@ it.each([
   expect(await within(screen.getByRole("table")).findAllByText("late-model")).toHaveLength(2);
 });
 
+it.each([
+  ["Public Model Name", "padded-model"],
+  ["Model Access Group", "padded-group"],
+])("filters by a %s whose stored spelling has surrounding spaces", async (field, choice) => {
+  vi.stubGlobal("fetch", fetchCatalog);
+  const user = userEvent.setup();
+  renderWithProviders(<AllModelsPanel />);
+  await screen.findAllByText("early-model");
+  await user.click(screen.getByTestId("datatable-filters-trigger"));
+  await user.click(await screen.findByPlaceholderText(`Filter by ${field}`));
+  await user.click(await screen.findByRole("option", { name: choice }));
+  await user.click(screen.getByTestId("filter-drawer-apply"));
+  expect(await within(screen.getByRole("table")).findAllByText("padded-model")).toHaveLength(1);
+});
+
+it.each([
+  ["Public Model Name", "late-model", ["router-model", "wildcard", "all"]],
+  ["Model Access Group", "late-group", ["router-group", "all"]],
+])("offers no %s choice that cannot select its own deployments", async (field, loadedChoice, unselectable) => {
+  vi.stubGlobal("fetch", fetchCatalog);
+  const user = userEvent.setup();
+  renderWithProviders(<AllModelsPanel />);
+  await user.click(await screen.findByTestId("datatable-filters-trigger"));
+  await user.click(await screen.findByPlaceholderText(`Filter by ${field}`));
+  await screen.findByRole("option", { name: loadedChoice });
+  const offered = screen.getAllByRole("option").map((option) => option.textContent);
+  expect(offered.filter((label) => unselectable.includes(label ?? ""))).toEqual([]);
+});
+
 it.each(["empty", "warm"])(
   "uses the latest first-page choices after a catalog failure with a %s cache",
   async (cache) => {
@@ -63,8 +104,8 @@ it.each(["empty", "warm"])(
       if (url.pathname !== "/v2/model/info") return fetchCatalog(input);
       if (Number(url.searchParams.get("page")) > 1)
         return Promise.resolve(jsonResponse({ error: "Page unavailable" }, 503));
-      const row = { ...catalog[0], model_info: { id: "updated", access_groups: ["updated-group"] } };
-      const page = { data: [row], current_page: 1, size: 1, total_pages: 2, total_count: 2 };
+      const updated = { ...catalog[0], model_info: { id: "updated", access_groups: ["updated-group"] } };
+      const page = { data: [updated], current_page: 1, size: 1, total_pages: 2, total_count: 2 };
       return Promise.resolve(jsonResponse(page));
     };
     vi.stubGlobal("fetch", cache === "warm" ? fetchCatalog : unavailablePage);

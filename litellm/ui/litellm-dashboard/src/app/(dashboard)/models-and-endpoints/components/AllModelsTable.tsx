@@ -178,7 +178,9 @@ export function AllModelsTable({
     () => [
       { label: i18n.t(ALL_PROXY_MODELS_LABEL), value: ALL_MODEL_GROUPS_VALUE },
       { label: i18n.t("modelsAndEndpoints.allModelsTable.wildcardModels"), value: WILDCARD_MODEL_GROUP_VALUE },
-      ...availableModelGroups.map((group) => ({ label: group, value: group })),
+      ...availableModelGroups
+        .filter((group) => group !== ALL_MODEL_GROUPS_VALUE && group !== WILDCARD_MODEL_GROUP_VALUE)
+        .map((group) => ({ label: group, value: group })),
     ],
     [availableModelGroups],
   );
@@ -186,7 +188,9 @@ export function AllModelsTable({
   const accessGroupOptions = useMemo(
     () => [
       { label: i18n.t("modelsAndEndpoints.allModelsTable.allAccessGroups"), value: ALL_MODEL_GROUPS_VALUE },
-      ...availableModelAccessGroups.map((accessGroup) => ({ label: accessGroup, value: accessGroup })),
+      ...availableModelAccessGroups
+        .filter((accessGroup) => accessGroup !== ALL_MODEL_GROUPS_VALUE)
+        .map((accessGroup) => ({ label: accessGroup, value: accessGroup })),
     ],
     [availableModelAccessGroups],
   );
