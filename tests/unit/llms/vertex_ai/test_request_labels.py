@@ -474,6 +474,10 @@ def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_in_any_case(
             "root_span_id",
             "ID",
             "External_Reference_Id",
+            "LiteLLM_Call_Id",
+            "litellm_session_id",
+            "Litellm_Trace_Id",
+            "span_parents",
         ),
         "6f1c2a90-per-call",
     )

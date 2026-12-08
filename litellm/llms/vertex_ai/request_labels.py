@@ -23,6 +23,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.constants import (
     AGENT_ATTRIBUTION_METADATA_KEYS,
+    LITELLM_CALL_ID_METADATA_KEYS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
 )
@@ -42,6 +43,7 @@ _ANY_MAPPING: Final = TypeAdapter(Mapping[object, object])
 _ANY_SEQUENCE: Final = TypeAdapter(tuple[object, ...])
 _LITELLM_METADATA_KEYS: Final = (
     LITELLM_TRACE_CONTROL_METADATA_FIELDS
+    | LITELLM_CALL_ID_METADATA_KEYS
     | frozenset(AGENT_ATTRIBUTION_METADATA_KEYS)
     | LOGGING_INTEGRATION_ID_METADATA_KEYS
 )

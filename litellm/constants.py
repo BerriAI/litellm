@@ -102,10 +102,12 @@ LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
         "root_span_id",
         "run_id",
         "span_id",
+        "span_parents",
         "step_id",
         "thread_id",
     }
 )
+LITELLM_CALL_ID_METADATA_KEYS: Final = frozenset({"litellm_call_id", "litellm_session_id", "litellm_trace_id"})
 AZURE_DEFAULT_RESPONSES_API_VERSION: Final = str(os.getenv("AZURE_DEFAULT_RESPONSES_API_VERSION", "preview"))
 AZURE_OPENAI_AUDIO_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 ROUTER_MAX_FALLBACKS: Final = get_env_int("ROUTER_MAX_FALLBACKS", 5)
