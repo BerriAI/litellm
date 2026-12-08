@@ -97,6 +97,8 @@ attributes! {
     reasoning_effort_levels: Vec<EffortLevel>,
     reasoning_modes: Vec<String>,
     /// Provider default requests-per-minute limit.
+    /// Whether chat completions rejects max_tokens, so a caller's max_tokens goes out as max_completion_tokens.
+    requires_max_completion_tokens: bool,
     rpm: u64 as Count,
     /// Grounded search requests the provider includes for free before search is billed.
     search_free_requests: SearchFreeRequests,
