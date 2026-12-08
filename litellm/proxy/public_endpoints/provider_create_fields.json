@@ -3876,6 +3876,24 @@
     "default_model_placeholder": "lyceum/z-ai/glm-5.3-flash"
   },
   {
+    "provider": "QUICKROUTER",
+    "provider_display_name": "QuickRouter",
+    "litellm_provider": "quickrouter",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "quickrouter/claude-sonnet-5-5"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",

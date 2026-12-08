@@ -131180,5 +131180,135 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": false
+    },
+    "quickrouter/gpt-6.2-astra": {
+        "input_cost_per_token": 0.000008,
+        "output_cost_per_token": 0.00004,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": false,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gpt-6.2-sol": {
+        "input_cost_per_token": 0.000002,
+        "output_cost_per_token": 0.00001,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": false,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gpt-6.1-terra": {
+        "input_cost_per_token": 0.000001,
+        "output_cost_per_token": 0.000005,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": false,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/claude-opus-5-5": {
+        "input_cost_per_token": 0.000004,
+        "output_cost_per_token": 0.00002,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/claude-fable-5-2": {
+        "input_cost_per_token": 0.000008,
+        "output_cost_per_token": 0.00004,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/claude-sonnet-5-5": {
+        "input_cost_per_token": 0.000002,
+        "output_cost_per_token": 0.00001,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/claude-haiku-5-5": {
+        "input_cost_per_token": 0.0000001,
+        "output_cost_per_token": 0.0000005,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
+    },
+    "quickrouter/gemini-4-carbon": {
+        "input_cost_per_token": 0.000004,
+        "output_cost_per_token": 0.00002,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gemini-4-hydrogen": {
+        "input_cost_per_token": 0.0000015,
+        "output_cost_per_token": 0.0000075,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/gemini-4-neon": {
+        "input_cost_per_token": 0.000003,
+        "output_cost_per_token": 0.000015,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "quickrouter/deepseek-v4.1-flash": {
+        "input_cost_per_token": 0.0000003,
+        "output_cost_per_token": 0.0000012,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": false
+    },
+    "quickrouter/deepseek-v4-pro": {
+        "input_cost_per_token": 0.00000132,
+        "output_cost_per_token": 0.00000396,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": false
+    },
+    "quickrouter/grok-4.7": {
+        "input_cost_per_token": 0.000002,
+        "output_cost_per_token": 0.000006,
+        "litellm_provider": "quickrouter",
+        "mode": "chat",
+        "source": "https://quickrouter.ai/api/model-pricing",
+        "supports_function_calling": true,
+        "supports_response_schema": false,
+        "supports_vision": true
     }
 }
