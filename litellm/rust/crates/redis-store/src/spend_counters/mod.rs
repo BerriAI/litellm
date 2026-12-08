@@ -12,7 +12,7 @@ use std::{
 
 use tokio::sync::{Mutex, MutexGuard};
 
-use litellm_python_compat::repr::to_str;
+use litellm_python_compat::{datetime::IsoDateTime, repr::to_str};
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 
 pub use self::keys::{NotASpendCounter, SpendCounter};
@@ -39,6 +39,11 @@ const SET_MAX: &str = concat!(
 /// spend it last read, so a counter that stays stale costs at most one row read per counter per
 /// window.
 pub const FLOOR_TTL: Duration = Duration::from_secs(5);
+
+/// How long a process keeps the budget period it last saw beside a counter. Every read moves it out
+/// again, so it outlives the memory copy it describes, which `InMemoryCache` keeps for its default
+/// 600 seconds from when the copy was made.
+const PERIOD_TTL: Duration = Duration::from_secs(600);
 
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
@@ -467,6 +472,24 @@ impl SpendCounters {
 
     pub fn delete_floor(&self, counter: &SpendCounter) -> Result<(), Error> {
         Ok(self.cache.memory().delete(&counter.floor_key())?)
+    }
+
+    /// The `budget_reset_at` of the row whose budget period this process's copy of `counter` was
+    /// last read under, kept in memory beside it as `spend_budget_reset_at:{key}` and never in Redis.
+    pub fn period(&self, counter: &SpendCounter) -> Result<Option<IsoDateTime>, Error> {
+        Ok(match self.cache.memory().get(&counter.period_key())? {
+            Some(Number::Int(utc)) => Some(IsoDateTime::utc(utc)),
+            Some(Number::Float(_)) | None => None,
+        })
+    }
+
+    /// Keeps `reset_at` as [`Self::period`] for another [`PERIOD_TTL`].
+    pub fn keep_period(&self, counter: &SpendCounter, reset_at: IsoDateTime) -> Result<(), Error> {
+        Ok(self.cache.memory().refresh(
+            &counter.period_key(),
+            Number::Int(reset_at.utc_microseconds()),
+            PERIOD_TTL,
+        )?)
     }
 
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {

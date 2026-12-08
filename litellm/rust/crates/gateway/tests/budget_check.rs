@@ -58,7 +58,7 @@ async fn provider(content: Value, usage: Value) -> MockServer {
 /// model group named for `model` from a provider that answers `content` and reports `usage` on
 /// every answer.
 struct Gateway {
-    _held: keys::Held,
+    held: keys::Held,
     upstream: MockServer,
     config: Config,
     state: AppState,
@@ -78,12 +78,24 @@ impl Gateway {
         usage: Value,
         reservation_disabled: bool,
     ) -> Self {
+        Self::configured(columns, model, content, usage, reservation_disabled, "").await
+    }
+
+    /// [`Self::serving`] with `general_settings` also holding `general`, a block of its keys.
+    async fn configured(
+        columns: Value,
+        model: &str,
+        content: Value,
+        usage: Value,
+        reservation_disabled: bool,
+        general: &str,
+    ) -> Self {
         litellm_gateway::install_crypto_provider();
         let held = keys::Held::holding(KEY, columns).await;
         let upstream = provider(content, usage).await;
         let group = model.rsplit_once('/').map_or(model, |(_, name)| name);
         let config = Config::from_yaml(&format!(
-            "model_list:\n  - model_name: {group}\n    litellm_params:\n      model: {model}\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: {reservation_disabled}\n",
+            "model_list:\n  - model_name: {group}\n    litellm_params:\n      model: {model}\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: {reservation_disabled}\n{general}",
             upstream.uri(),
             held.url(),
         ))
@@ -98,7 +110,7 @@ impl Gateway {
             litellm_gateway::Companion::Python,
         ));
         Self {
-            _held: held,
+            held,
             upstream,
             config,
             state,
@@ -872,5 +884,128 @@ async fn a_thinking_or_web_search_stream_cut_short_charges_what_python_charges(
     assert!(
         charged.is_some_and(|charged| (charged - cost).abs() < 1e-12),
         "{probed:?}"
+    );
+}
+
+/// `general_settings.user_api_key_cache_ttl` of one second, so the gateway reads the key's row
+/// again a second after it last did.
+const KEY_TTL: &str = "  user_api_key_cache_ttl: 1\n";
+
+/// The `budget_reset_at` the key's budget period ends at, and the one Python's budget reset job
+/// moves it to when the period rolls over.
+const PERIOD_END: &str = "2100-01-01T00:00:00";
+const NEXT_PERIOD_END: &str = "2100-01-31T00:00:00";
+
+/// A gateway with no Redis in front of a key over its budget of 10 with 12.5 spent, its period
+/// ending at `period_end`, whose provider reports `usage` on every answer.
+async fn over_budget_until(period_end: Value, usage: Value) -> Gateway {
+    Gateway::configured(
+        json!({"max_budget": 10.0, "spend": 12.5, "budget_duration": "30d", "budget_reset_at": period_end}),
+        PRICED,
+        text(),
+        usage,
+        true,
+        KEY_TTL,
+    )
+    .await
+}
+
+/// What the key's row holds once `reset` is written to it, `None` to leave it, and the gateway's
+/// copy of the key has expired.
+async fn after_reset(gateway: &Gateway, reset: Option<Value>) {
+    if let Some(columns) = reset {
+        gateway.held.update_key(KEY, columns).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+}
+
+/// The status of a Rust answer and the spend it refused the key at, if it refused it.
+fn answered(outcome: &Outcome) -> (Option<u16>, Option<f64>) {
+    (
+        refusal(outcome).map(|(status, _)| status),
+        current_cost(outcome),
+    )
+}
+
+/// Without Redis, Python's budget reset job zeroes the key's row or leaves it a carried spend and
+/// moves its `budget_reset_at` on, and nothing reaches the gateway's memory. Once the gateway reads
+/// the key's row again, a key it refused over its budget before the reset is answered by what the
+/// row holds now, not by the spend it kept from the period before.
+#[rstest]
+#[case::reset_to_zero(
+    json!(PERIOD_END),
+    Some(json!({"spend": 0.0, "budget_reset_at": NEXT_PERIOD_END})),
+    (Some(200), None)
+)]
+#[case::reset_to_a_carried_spend_over_its_budget(
+    json!(PERIOD_END),
+    Some(json!({"spend": 11.0, "budget_reset_at": NEXT_PERIOD_END})),
+    (Some(422), Some(11.0))
+)]
+#[case::not_reset(json!(PERIOD_END), None, (Some(422), Some(12.5)))]
+#[case::spend_zeroed_on_a_key_with_no_reset_time(
+    Value::Null,
+    Some(json!({"spend": 0.0})),
+    (Some(422), Some(12.5))
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn without_redis_a_key_refused_before_its_budget_reset_is_answered_by_its_row_after_it(
+    #[case] period_end: Value,
+    #[case] reset: Option<Value>,
+    #[case] after: (Option<u16>, Option<f64>),
+) {
+    let gateway =
+        over_budget_until(period_end, json!({"input_tokens": 1, "output_tokens": 1})).await;
+    let before = gateway.send_with(json!({})).await;
+    after_reset(&gateway, reset).await;
+
+    let outcome = gateway.send_with(json!({})).await;
+    gateway.close().await;
+
+    assert_eq!(
+        (answered(&before), answered(&outcome)),
+        ((Some(422), Some(12.5)), after),
+        "{outcome:?}"
+    );
+}
+
+/// What one answer reporting 1000 input and 100 output tokens of [`PRICED`] costs, at the bundled
+/// cost map's rates.
+fn small_response_cost() -> f64 {
+    let cost_map = litellm_model_catalog::CostMap::from_bundled();
+    let row = cost_map.catalog().get("claude-haiku-5-5").unwrap();
+    let rate = |key: &str| row[key].as_f64().unwrap();
+    1000.0 * rate("input_cost_per_token") + 100.0 * rate("output_cost_per_token")
+}
+
+/// A spend carried over a reset below the budget is what the key spends from in its new period: the
+/// first call is served and charged, and the next is refused at the carried spend and that charge.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_redis_a_key_reset_to_a_carried_spend_under_its_budget_spends_from_it() {
+    let cost = small_response_cost();
+    let carried = 10.0 - cost / 2.0;
+    let gateway = over_budget_until(
+        json!(PERIOD_END),
+        json!({"input_tokens": 1000, "output_tokens": 100}),
+    )
+    .await;
+    let before = gateway.send_with(json!({})).await;
+    after_reset(
+        &gateway,
+        Some(json!({"spend": carried, "budget_reset_at": NEXT_PERIOD_END})),
+    )
+    .await;
+
+    let served = gateway.send_with(json!({})).await;
+    let refused_at = spend_once_charged(&gateway, &json!({}), None, carried + cost).await;
+    gateway.close().await;
+
+    assert_eq!(
+        (answered(&before), answered(&served).0),
+        ((Some(422), Some(12.5)), Some(200))
+    );
+    assert!(
+        (refused_at - (carried + cost)).abs() < 1e-9,
+        "refused at {refused_at}, carried {carried}, cost {cost}"
     );
 }

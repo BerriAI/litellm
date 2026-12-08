@@ -610,6 +610,7 @@ mod tests {
             counter_key: key.to_owned(),
             max_budget,
             fallback_spend: 0.0,
+            budget_reset_at: None,
             entity_type: entity_type.to_owned(),
             entity_id: entity_id.to_owned(),
             spend_log_entity_id: None,

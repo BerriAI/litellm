@@ -68,6 +68,31 @@ impl Held {
         self.insert("LiteLLM_VerificationToken", &row).await;
     }
 
+    /// Sets each column of `columns` on the key of `token`, as a write to its row does.
+    pub async fn update_key(&self, token: &str, columns: Value) {
+        let assignments = columns
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|column| format!(r#""{column}" = "row"."{column}""#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture statements are outside the compile-checked query set"
+        )]
+        let statement = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"UPDATE "LiteLLM_VerificationToken" SET {assignments} FROM jsonb_populate_record(NULL::"LiteLLM_VerificationToken", $1::jsonb) AS "row" WHERE "LiteLLM_VerificationToken"."token" = $2"#
+        )));
+        let updated = statement
+            .bind(sqlx::types::Json(&columns))
+            .bind(Token::new(token).hash().as_str())
+            .execute(self.postgres.pool())
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    }
+
     /// Maps the `claim` a JWT carries as `value` to the key of `token`, for the tokens of `issuer`
     /// or, with an empty one, of every issuer.
     pub async fn mapping(&self, issuer: &str, claim: &str, value: &str, token: &str) {

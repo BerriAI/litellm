@@ -1,4 +1,5 @@
 use litellm_callbacks::{BudgetPlan, BudgetPlanCounter};
+use litellm_python_compat::datetime::IsoDateTime;
 use litellm_redis_store::spend_counters::{NotASpendCounter, SpendCounter};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -6,6 +7,9 @@ pub struct PlannedCounter {
     pub counter_key: String,
     pub max_budget: f64,
     pub fallback_spend: f64,
+    /// The `budget_reset_at` of the row `fallback_spend` was read from, `None` when the row has
+    /// none or the planner does not read it.
+    pub budget_reset_at: Option<IsoDateTime>,
     pub entity_type: String,
     pub entity_id: String,
     pub spend_log_entity_id: Option<String>,
@@ -43,6 +47,7 @@ impl TryFrom<BudgetPlanCounter> for PlannedCounter {
             counter_key: require_member(counter.counter_key, "counters[].counter_key")?,
             max_budget: require_member(counter.max_budget, "counters[].max_budget")?,
             fallback_spend: require_member(counter.fallback_spend, "counters[].fallback_spend")?,
+            budget_reset_at: None,
             entity_type: require_member(counter.entity_type, "counters[].entity_type")?,
             entity_id: require_member(counter.entity_id, "counters[].entity_id")?,
             spend_log_entity_id: counter.spend_log_entity_id,

@@ -7,6 +7,10 @@
 //! Accepted difference, while the gateway declines every caller that holds a budget other than its
 //! key's own: no `budget_limits` window is planned, no counter is planned for a team the key only
 //! copies, and a user's or a member's budget leaves out any rollover credit or temporary increase.
+//!
+//! Only the key's counter names its row's `budget_reset_at`, so the spend read follows the key's
+//! budget period. A team or user row that holds one declines the caller when it is read, and the
+//! organization, membership, end user and project records carry no reset time.
 
 use litellm_callbacks_budgets::PlannedCounter;
 use litellm_gateway_auth::Authenticated;
@@ -14,6 +18,7 @@ use litellm_gateway_auth_core::{
     Affiliation, Caller, Credential, Named, Team,
     record::{Budget, Record},
 };
+use litellm_python_compat::datetime::IsoDateTime;
 use litellm_redis_store::spend_counters::SpendCounter;
 
 use crate::host::RustRows;
@@ -31,12 +36,14 @@ fn plan_counter(
     entity_type: &str,
     entity_id: String,
     budget: Budget,
+    budget_reset_at: Option<IsoDateTime>,
 ) -> Option<PlannedCounter> {
     let max_budget = budget.max?;
     Some(PlannedCounter {
         counter_key: counter.key(),
         max_budget,
         fallback_spend: budget.spend,
+        budget_reset_at,
         entity_type: entity_type.to_owned(),
         entity_id,
         spend_log_entity_id: None,
@@ -92,6 +99,7 @@ pub(crate) fn counters(
             "TeamMember",
             format!("{}:{}", user.user_id, team.team_id),
             budget,
+            None,
         )
     });
     [
@@ -104,6 +112,7 @@ pub(crate) fn counters(
                 "Key",
                 token,
                 key.budget(),
+                key.budget_reset_at(),
             )
         }),
         team.and_then(|team| {
@@ -115,6 +124,7 @@ pub(crate) fn counters(
                 "Team",
                 team.team_id.clone(),
                 team.budget,
+                None,
             )
         }),
         user.and_then(|user| {
@@ -123,6 +133,7 @@ pub(crate) fn counters(
                 "User",
                 user.user_id.clone(),
                 user.budget,
+                None,
             )
         }),
         end_user.as_ref().and_then(|end_user| {
@@ -132,6 +143,7 @@ pub(crate) fn counters(
                 "EndUser",
                 end_user_id.clone(),
                 end_user.budget,
+                None,
             )
         }),
         member,
@@ -141,6 +153,7 @@ pub(crate) fn counters(
                 "Organization",
                 org.id().to_owned(),
                 org.budget,
+                None,
             )
         }),
         project
@@ -155,6 +168,7 @@ pub(crate) fn counters(
                         max: project.budget.max.filter(|max| max.is_finite()),
                         ..project.budget
                     },
+                    None,
                 )
             }),
     ]

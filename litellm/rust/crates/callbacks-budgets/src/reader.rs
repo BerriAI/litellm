@@ -16,10 +16,19 @@
 //! counter without announcing a floor, so a kept floor above the counter is reread from the row.
 //!
 //! As in Python, an end user's counter is never seeded from its row, only floored by it.
+//!
+//! Python's budget reset job zeroes a row, or leaves it a carried spend, advances its
+//! `budget_reset_at` and deletes the counter from its own process and Redis, so without Redis
+//! nothing reaches this process's memory copy. A read that names its row's `budget_reset_at`
+//! keeps it beside the copy, and a later read whose row names a later one, or a copy with none
+//! kept beside it, drops the copy and its floor and seeds the counter from the row again. The
+//! shared Redis counter is left to the reset job, since deleting it again here would drop charges
+//! other pods made in the new period that the row does not hold yet.
 
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use litellm_python_compat::datetime::IsoDateTime;
 use litellm_redis_store::{
     Error, Number,
     spend_counters::{FLOOR_TTL, LostSeed, SpendCounter, SpendCounters},
@@ -56,12 +65,17 @@ impl SpendReader {
 
     /// What `counter` holds, a cold one first seeded, and one under `max_budget` held to its row's
     /// spend when it reads below `fallback_spend`, the spend its caller's row was read with.
+    /// `budget_reset_at` is that row's, and a copy kept from an earlier budget period is read again.
     pub async fn current(
         &self,
         counter: &SpendCounter,
         fallback_spend: f64,
         max_budget: Option<f64>,
+        budget_reset_at: Option<IsoDateTime>,
     ) -> f64 {
+        if let Some(reset_at) = budget_reset_at {
+            self.follow_period(counter, reset_at);
+        }
         let current = match self.read_cached_spend(counter).await {
             Some(current) => current,
             None => match self.seed(counter).await {
@@ -80,6 +94,27 @@ impl SpendReader {
             }
             Some(_) => current,
             None => fallback_spend,
+        }
+    }
+
+    /// Drops this process's copy of `counter` and its floor when the copy may hold spend from
+    /// before the period that ends at `reset_at`, and keeps the latest period seen beside it.
+    fn follow_period(&self, counter: &SpendCounter, reset_at: IsoDateTime) {
+        let latest = match self.store.period(counter).ok().flatten() {
+            Some(kept) if kept.utc_microseconds() >= reset_at.utc_microseconds() => kept,
+            _ => {
+                if let Err(error) = self
+                    .store
+                    .delete_local(counter)
+                    .and_then(|()| self.store.delete_floor(counter))
+                {
+                    tracing::debug!(%error, "dropping a spend counter's copy from an earlier budget period failed");
+                }
+                reset_at
+            }
+        };
+        if let Err(error) = self.store.keep_period(counter, latest) {
+            tracing::debug!(%error, "keeping a spend counter's budget period in memory failed");
         }
     }
 
@@ -189,9 +224,9 @@ mod tests {
             })
         }
 
-        /// What a budget reset leaves in the row: its spend zeroed.
-        fn reset(&self, counter: &SpendCounter) {
-            self.spend.lock().unwrap().insert(counter.key(), 0.0);
+        /// What a budget reset leaves in the row: its spend zeroed, or the spend it carries over.
+        fn reset(&self, counter: &SpendCounter, carried: f64) {
+            self.spend.lock().unwrap().insert(counter.key(), carried);
         }
 
         fn reads(&self) -> usize {
@@ -218,6 +253,25 @@ mod tests {
 
     fn end_user() -> SpendCounter {
         SpendCounter::EndUser("e".to_owned())
+    }
+
+    fn key() -> SpendCounter {
+        SpendCounter::Key {
+            token: "k".to_owned(),
+            window: None,
+        }
+    }
+
+    /// The `budget_reset_at` `day` days after 1970-01-01.
+    fn day(day: i64) -> IsoDateTime {
+        IsoDateTime::utc(day * 86_400_000_000)
+    }
+
+    /// A reader with no Redis over a key whose row holds 12.5 against a budget of 10.
+    fn over_budget_without_redis() -> (SpendReader, Arc<SpendCounters>, Arc<Rows>) {
+        let store = Arc::new(SpendCounters::new(None));
+        let rows = Rows::holding(&key(), Some(12.5));
+        (SpendReader::new(store.clone(), rows.clone()), store, rows)
     }
 
     #[fixture]
@@ -277,7 +331,7 @@ mod tests {
         let rows = Rows::holding(&team(), Some(9.0));
         let reader = SpendReader::new(store, rows.clone());
 
-        let current = reader.current(&team(), 0.0, Some(10.0)).await;
+        let current = reader.current(&team(), 0.0, Some(10.0), None).await;
 
         assert_eq!((current, rows.reads()), (2.0, 0));
     }
@@ -288,7 +342,7 @@ mod tests {
         let server = server.await;
         let reader = SpendReader::new(store(&server), Rows::holding(&team(), Some(4.0)));
 
-        let read = reader.current(&team(), 1.0, None).await;
+        let read = reader.current(&team(), 1.0, None, None).await;
 
         assert_eq!((read, in_redis(&server, &team()).await), (4.0, Some(4.0)));
     }
@@ -310,7 +364,7 @@ mod tests {
         let store = store(&server);
         let reader = SpendReader::new(store.clone(), Rows::holding(&counter, row));
 
-        let read = reader.current(&counter, fallback_spend, None).await;
+        let read = reader.current(&counter, fallback_spend, None, None).await;
 
         assert_eq!(
             (
@@ -331,8 +385,8 @@ mod tests {
 
         let counter = team();
         let (first, second) = tokio::join!(
-            reader.current(&counter, 0.0, None),
-            reader.current(&counter, 0.0, None)
+            reader.current(&counter, 0.0, None, None),
+            reader.current(&counter, 0.0, None, None)
         );
 
         assert_eq!((first, second, rows.reads()), (4.0, 4.0, 1));
@@ -360,7 +414,9 @@ mod tests {
         held(&store, &team(), counter).await;
         let reader = SpendReader::new(store, Rows::holding(&team(), row));
 
-        let read = reader.current(&team(), fallback_spend, max_budget).await;
+        let read = reader
+            .current(&team(), fallback_spend, max_budget, None)
+            .await;
 
         assert_eq!(
             (read, in_redis(&server, &team()).await),
@@ -377,8 +433,8 @@ mod tests {
         let rows = Rows::holding(&team(), Some(2.0));
         let reader = SpendReader::new(store, rows.clone());
 
-        let first = reader.current(&team(), 3.0, Some(10.0)).await;
-        let second = reader.current(&team(), 3.0, Some(10.0)).await;
+        let first = reader.current(&team(), 3.0, Some(10.0), None).await;
+        let second = reader.current(&team(), 3.0, Some(10.0), None).await;
 
         assert_eq!((first, second, rows.reads()), (2.0, 2.0, 1));
     }
@@ -396,7 +452,7 @@ mod tests {
             .unwrap();
         let reader = SpendReader::new(store, Rows::holding(&team(), Some(5.0)));
 
-        let read = reader.current(&team(), 3.0, Some(10.0)).await;
+        let read = reader.current(&team(), 3.0, Some(10.0), None).await;
 
         assert_eq!((read, in_redis(&server, &team()).await), (0.0, Some(0.0)));
     }
@@ -418,14 +474,14 @@ mod tests {
         held(&store, &team(), 1.0).await;
         let rows = Rows::holding(&team(), Some(5.0));
         let reader = SpendReader::new(store.clone(), rows.clone());
-        let before = reader.current(&team(), 5.0, Some(10.0)).await;
-        rows.reset(&team());
+        let before = reader.current(&team(), 5.0, Some(10.0), None).await;
+        rows.reset(&team(), 0.0);
         store.delete(std::slice::from_ref(&team())).await.unwrap();
         if let Some(spend) = after_reset {
             held(&store, &team(), spend).await;
         }
 
-        let after = reader.current(&team(), 5.0, Some(10.0)).await;
+        let after = reader.current(&team(), 5.0, Some(10.0), None).await;
 
         assert_eq!(
             (before, after, in_redis(&server, &team()).await),
@@ -442,6 +498,108 @@ mod tests {
         server.stop().await.unwrap();
         let reader = SpendReader::new(store, Rows::holding(&team(), Some(1.0)));
 
-        assert_eq!(reader.current(&team(), 0.0, None).await, 3.0);
+        assert_eq!(reader.current(&team(), 0.0, None, None).await, 3.0);
+    }
+
+    /// Without Redis, Python's budget reset job reaches only the key's row: it leaves the row a
+    /// zeroed or carried spend and a later `budget_reset_at`. This process's copy, read over the
+    /// budget before the reset, is read again from the row once the caller's row names the later
+    /// period, and kept while it names the same, an earlier or no period.
+    #[rstest]
+    #[case::a_later_period_reads_the_zeroed_row(Some(day(1)), Some(day(31)), 0.0, 0.0)]
+    #[case::a_later_period_reads_a_carried_spend_over_the_budget(
+        Some(day(1)),
+        Some(day(31)),
+        11.0,
+        11.0
+    )]
+    #[case::a_later_period_reads_a_carried_spend_under_the_budget(
+        Some(day(1)),
+        Some(day(31)),
+        4.0,
+        4.0
+    )]
+    #[case::the_same_period_keeps_the_copy(Some(day(1)), Some(day(1)), 0.0, 12.5)]
+    #[case::an_earlier_period_keeps_the_copy(Some(day(31)), Some(day(1)), 0.0, 12.5)]
+    #[case::a_row_with_no_reset_time_keeps_the_copy(None, None, 0.0, 12.5)]
+    #[case::a_reset_time_dropped_from_the_row_keeps_the_copy(Some(day(1)), None, 0.0, 12.5)]
+    #[tokio::test]
+    async fn without_redis_a_copy_from_an_earlier_budget_period_is_read_from_the_row_again(
+        #[case] read_under: Option<IsoDateTime>,
+        #[case] reset_to: Option<IsoDateTime>,
+        #[case] carried: f64,
+        #[case] after: f64,
+    ) {
+        let (reader, _, rows) = over_budget_without_redis();
+        let before = reader.current(&key(), 12.5, Some(10.0), read_under).await;
+        rows.reset(&key(), carried);
+
+        let read = reader.current(&key(), carried, Some(10.0), reset_to).await;
+
+        assert_eq!((before, read), (12.5, after));
+    }
+
+    /// A copy this process made without a read that named its period, as a charge makes one, may
+    /// hold spend from before a reset, so the first read that names a period reads the row.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_a_copy_kept_with_no_period_is_read_from_the_row() {
+        let (reader, store, rows) = over_budget_without_redis();
+        store.set_local(&key(), Number::Float(12.5), None).unwrap();
+        rows.reset(&key(), 0.0);
+
+        let read = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+
+        assert_eq!(read, 0.0);
+    }
+
+    /// A read under an older period, from an auth copy read before the reset, does not make the
+    /// next read under the latest period drop the spend charged since.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_the_latest_period_seen_is_kept() {
+        let (reader, store, rows) = over_budget_without_redis();
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        rows.reset(&key(), 0.0);
+        reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+        store.increment_local(&key(), Number::Float(3.0)).unwrap();
+
+        let stale = reader.current(&key(), 0.0, Some(10.0), Some(day(1))).await;
+        let latest = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+
+        assert_eq!((stale, latest), (3.0, 3.0));
+    }
+
+    /// With Redis the reset job deletes the shared counter itself, so a later period leaves what
+    /// Redis holds to it and drops only this process's copy, which answers once Redis cannot.
+    #[rstest]
+    #[tokio::test]
+    async fn with_redis_a_later_period_leaves_the_shared_counter(#[future] server: RedisServer) {
+        let server = server.await;
+        let store = store(&server);
+        held(&store, &key(), 12.5).await;
+        let reader = SpendReader::new(store, Rows::holding(&key(), Some(0.0)));
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+
+        let read = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+
+        assert_eq!((read, in_redis(&server, &key()).await), (12.5, Some(12.5)));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn with_redis_unreachable_a_copy_from_an_earlier_period_is_not_answered(
+        #[future] server: RedisServer,
+    ) {
+        let server = server.await;
+        let rows = Rows::holding(&key(), Some(12.5));
+        let reader = SpendReader::new(store(&server), rows.clone());
+        let before = reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        server.stop().await.unwrap();
+        rows.reset(&key(), 0.0);
+
+        let read = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+
+        assert_eq!((before, read), (12.5, 0.0));
     }
 }

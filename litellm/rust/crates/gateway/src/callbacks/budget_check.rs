@@ -30,6 +30,7 @@ use litellm_callbacks_budgets::{Check, Decision, PyNumber, SpendReader, decide};
 use litellm_gateway_auth::Authenticated;
 use litellm_gateway_auth_core::Credential;
 use litellm_gateway_inference::Refusal;
+use litellm_python_compat::datetime::IsoDateTime;
 use litellm_redis_store::spend_counters::SpendCounter;
 use serde_json::{Map, Value};
 
@@ -131,6 +132,7 @@ impl Entity {
 struct Held {
     counter: SpendCounter,
     fallback_spend: f64,
+    budget_reset_at: Option<IsoDateTime>,
     max_budget: f64,
     entities: Vec<Entity>,
 }
@@ -194,6 +196,7 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
                 entities: entities(identity, &counter),
                 counter,
                 fallback_spend: planned.fallback_spend,
+                budget_reset_at: planned.budget_reset_at,
                 max_budget: planned.max_budget,
             })
         })
@@ -283,8 +286,12 @@ impl BudgetCheck {
             return Ok(None);
         }
         let spends = join_all(budgeted.held.iter().map(|held| {
-            self.spend
-                .current(&held.counter, held.fallback_spend, Some(held.max_budget))
+            self.spend.current(
+                &held.counter,
+                held.fallback_spend,
+                Some(held.max_budget),
+                held.budget_reset_at,
+            )
         }))
         .await;
         let mut checks = budgeted
