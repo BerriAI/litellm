@@ -53,6 +53,8 @@ class RecordedBatchCost(BaseModel):
     completion_tokens: int
     total_tokens: int
     usage_object: Mapping[str, object] | None = None
+    successful_requests: int | None = None
+    failed_requests: int | None = None
 
     @property
     def models(self) -> Sequence[str]:

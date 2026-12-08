@@ -5331,8 +5331,12 @@ class Logging(LiteLLMLoggingBaseClass):
             batch_cost: Final = recorded_cost.cost if recorded_cost else kwargs.get("batch_cost", None)
             batch_usage = recorded_cost.usage if recorded_cost else kwargs.get("batch_usage", None)
             batch_models = list(recorded_cost.models) if recorded_cost else kwargs.get("batch_models", None)
-            batch_successful_requests: Final = kwargs.get("batch_successful_requests", None)
-            batch_failed_requests: Final = kwargs.get("batch_failed_requests", None)
+            batch_successful_requests: Final = (
+                recorded_cost.successful_requests if recorded_cost else kwargs.get("batch_successful_requests", None)
+            )
+            batch_failed_requests: Final = (
+                recorded_cost.failed_requests if recorded_cost else kwargs.get("batch_failed_requests", None)
+            )
             has_explicit_batch_data: Final = all(x is not None for x in (batch_cost, batch_usage, batch_models))
             should_compute_batch_data: Final = not has_explicit_batch_data and batch_cost_is_final(result)
             if has_explicit_batch_data:

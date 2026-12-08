@@ -22,7 +22,7 @@ from typing import (
 )
 from urllib.parse import unquote, urlparse
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import RecordedBatchCost
@@ -2105,7 +2105,12 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
-_COST_ROW_METADATA: Final = TypeAdapter(Mapping[str, object])
+class _CostRowMetadata(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    usage_object: Mapping[str, object] | None = None
+    batch_successful_requests: int | None = None
+    batch_failed_requests: int | None = None
 
 
 async def recorded_unmanaged_batch_cost(
@@ -2128,11 +2133,18 @@ async def recorded_unmanaged_batch_cost(
         return None
     if (cost_row.team_id or None) != (team_id or None):
         return None
-    row_metadata: Final = _COST_ROW_METADATA.validate_python(cost_row.metadata or {})
+    try:
+        row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
+    except ValidationError as e:
+        verbose_proxy_logger.warning(
+            "Could not read the cost row metadata of batch %s, so its retrieve prices it: %s", batch_id, e
+        )
+        return None
+    surcharges: Final = row_metadata.model_extra or {}
     batch_cost: Final = (
         cost_row.spend
-        - customer_margin_share_of_spend(row_metadata, cost_row.spend)
-        - guardrail_share_of_spend(row_metadata, cost_row.spend)
+        - customer_margin_share_of_spend(surcharges, cost_row.spend)
+        - guardrail_share_of_spend(surcharges, cost_row.spend)
     )
     if batch_cost <= 0:
         return None
@@ -2142,7 +2154,9 @@ async def recorded_unmanaged_batch_cost(
         prompt_tokens=cost_row.prompt_tokens,
         completion_tokens=cost_row.completion_tokens,
         total_tokens=cost_row.total_tokens,
-        usage_object=_COST_ROW_METADATA.validate_python(row_metadata.get("usage_object") or {}) or None,
+        usage_object=row_metadata.usage_object or None,
+        successful_requests=row_metadata.batch_successful_requests,
+        failed_requests=row_metadata.batch_failed_requests,
     )
 
 

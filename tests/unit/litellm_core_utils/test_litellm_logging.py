@@ -17003,6 +17003,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
             self.costs: tuple[object, ...] = ()
             self.models: tuple[object, ...] = ()
             self.total_tokens: tuple[object, ...] = ()
+            self.request_counts: tuple[object, ...] = ()
 
         async def async_log_success_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
@@ -17010,6 +17011,11 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
             self.costs = (*self.costs, kwargs.get("response_cost"))
             self.models = (*self.models, kwargs.get("model"))
             self.total_tokens = (*self.total_tokens, getattr(getattr(response_obj, "usage", None), "total_tokens", None))
+            hidden_params: Final = getattr(response_obj, "_hidden_params", {})
+            self.request_counts = (
+                *self.request_counts,
+                (hidden_params.get("batch_successful_requests"), hidden_params.get("batch_failed_requests")),
+            )
 
     handle_completed_batch: Final = AsyncMock(
         return_value=BatchCostUsageResult(
@@ -17045,6 +17051,8 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
                         "prompt_tokens": 20,
                         "completion_tokens": 18,
                         "total_tokens": 38,
+                        "successful_requests": 1,
+                        "failed_requests": 0,
                     }
                 }
                 if cost_already_recorded
@@ -17072,6 +17080,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
     assert recorder.costs == (0.42,)
     assert recorder.models == ("gpt-4o-mini",)
     assert recorder.total_tokens == (38,)
+    assert recorder.request_counts == ((1, 0),)
 
 
 @pytest.mark.asyncio

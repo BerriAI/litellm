@@ -3625,16 +3625,28 @@ async def test_retrieve__unmanaged_batch_is_priced_only_until_its_cost_is_record
     recorded_cost: Final = RecordedBatchCost(
         cost=0.42, model="gemini-2.5-flash", prompt_tokens=20, completion_tokens=18, total_tokens=38
     )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
+        return_value=MagicMock(
+            spend=0.42,
+            status="success",
+            call_type="aretrieve_batch",
+            model="gemini-2.5-flash",
+            prompt_tokens=20,
+            completion_tokens=18,
+            total_tokens=38,
+            metadata=None,
+            team_id=None,
+        )
+        if cost_is_recorded
+        else None
+    )
     retrieve_harness.litellm_aretrieve.return_value = make_batch(
         id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
     )
     with (
         patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
-        patch.object(
-            endpoints,
-            "recorded_unmanaged_batch_cost",
-            AsyncMock(return_value=recorded_cost if cost_is_recorded else None),
-        ),
+        patch.object(proxy_server, "prisma_client", prisma_client),
     ):
         await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 

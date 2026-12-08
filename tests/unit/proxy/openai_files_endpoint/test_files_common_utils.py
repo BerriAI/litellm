@@ -1534,7 +1534,10 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
     }
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
-        return_value=_cost_row(0.42, metadata={"usage_object": stored_usage})
+        return_value=_cost_row(
+            0.42,
+            metadata={"usage_object": stored_usage, "batch_successful_requests": 3, "batch_failed_requests": 1},
+        )
     )
 
     recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client, None)
@@ -1543,6 +1546,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
     usage: Final = recorded.usage
     assert (usage.prompt_tokens_details.cached_tokens, usage.completion_tokens_details.reasoning_tokens) == (12, 7)
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (20, 18, 38)
+    assert (recorded.successful_requests, recorded.failed_requests) == (3, 1)
 
 
 @pytest.mark.asyncio
@@ -1572,6 +1576,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
         (AsyncMock(return_value=_cost_row(0.42, model="")), None),
         (AsyncMock(return_value=_cost_row(0.42, total_tokens=0)), None),
         (AsyncMock(return_value=_cost_row(0.42, team_id="team-that-ran-the-batch")), None),
+        (AsyncMock(return_value=_cost_row(0.42, metadata={"usage_object": "not a usage object"})), None),
         (AsyncMock(return_value=None), None),
         (AsyncMock(side_effect=RuntimeError("database unavailable")), None),
     ),
@@ -1586,6 +1591,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
         "charge_written_without_its_model",
         "charge_written_without_its_usage",
         "charge_of_another_team",
+        "charge_with_unreadable_metadata",
         "no_cost_row",
         "unreadable_spend_logs",
     ),
