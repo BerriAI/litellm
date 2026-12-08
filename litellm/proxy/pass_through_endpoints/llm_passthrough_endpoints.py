@@ -4291,7 +4291,7 @@ class _WebsocketRelay(Protocol):
         upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
         meter: WebSocketSessionMeter | None = None,
         model: str | None = None,
-        configured_session: ConfiguredWebSocketSession | None = None,
+        prepare_session: Callable[[], Awaitable[ConfiguredWebSocketSession | None]] | None = None,
     ) -> None: ...
 
 
@@ -4623,7 +4623,9 @@ async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: floa
         return None
     except (ValueError, asyncio.TimeoutError, RecursionError):
         pass
-    await websocket.close(code=1008, reason="Expected a Soniox stt-rt-v5 configuration frame")
+    await websocket.close(
+        code=1008, reason="Expected a Soniox stt-rt-v5 configuration without custom context or translation"
+    )
     return None
 
 
@@ -4636,6 +4638,7 @@ async def soniox_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
     from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
@@ -4656,25 +4659,30 @@ async def soniox_websocket_route(
             await websocket.close(code=1011, reason="Soniox realtime credentials or pricing unavailable")
             return
         target: Final = build_soniox_realtime_url(get_secret_str("SONIOX_REALTIME_API_BASE"))
-        await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
-        session = await _prepare_soniox_session(websocket, api_key, rate)  # rebind-ok: setup completed
-        if session is None:
-            return
+
+        async def prepare_session() -> SonioxPassthroughSession | None:
+            nonlocal session
+            await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
+            session = await _prepare_soniox_session(websocket, api_key, rate)  # rebind-ok: setup completed
+            return session
+
+        await relay(
+            websocket=websocket,
+            target=target,
+            custom_headers={},
+            user_api_key_dict=user_api_key_dict,
+            forward_headers=False,
+            endpoint=_SONIOX_WEBSOCKET_ROUTE,
+            accept_websocket=False,
+            model=SONIOX_REALTIME_REGISTRY_KEY,
+            prepare_session=prepare_session,
+        )
     finally:
         if session is None:
-            await release_or_invalidate_budget_reservation(budget_reservation=user_api_key_dict.budget_reservation)
-
-    await relay(
-        websocket=websocket,
-        target=target,
-        custom_headers={},
-        user_api_key_dict=user_api_key_dict,
-        forward_headers=False,
-        endpoint=_SONIOX_WEBSOCKET_ROUTE,
-        accept_websocket=False,
-        model=SONIOX_REALTIME_REGISTRY_KEY,
-        configured_session=session,
-    )
+            try:
+                await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+            finally:
+                await release_or_invalidate_budget_reservation(budget_reservation=user_api_key_dict.budget_reservation)
 
 
 _OPENAI_BETA_HEADER: Final = "openai-beta"

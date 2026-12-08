@@ -32,5 +32,18 @@ def test_soniox_session_stops_metering_on_a_terminal_frame(frame: str, error: in
     session.started()
     session.received(frame)
     session.received(frame)
+    assert session.finished is (error is None)
     assert session.provider_error == error
     assert session.usage().response_cost == pytest.approx(0.002)
+
+
+@pytest.mark.parametrize(
+    "setup",
+    (
+        '{"model":"stt-rt-v5","context":{"terms":["example"]}}',
+        '{"model":"stt-rt-v5","translation":{"type":"one_way","target_language":"es"}}',
+    ),
+)
+def test_soniox_session_rejects_separately_billed_options(setup: str) -> None:
+    with pytest.raises(ValueError, match="separately from stream time"):
+        SonioxPassthroughSession(setup, "<Soniox API key>", 0.001)

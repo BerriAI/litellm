@@ -32,23 +32,30 @@ class SonioxPassthroughSession:
         fields: Final = _JSON_OBJECT.validate_json(config)
         if fields.get("model") != SONIOX_REALTIME_MODEL:
             raise ValueError(f"Soniox configuration must use {SONIOX_REALTIME_MODEL}")
+        if fields.get("context") not in (None, {}) or fields.get("translation") is not None:
+            raise ValueError("Soniox bills custom context and translation separately from stream time")
         self.initial_message: Final = SecretStr(json.dumps({**fields, "api_key": api_key}))
         self._clock: Final = clock
         self._rate: Final = rate
         self._started: float | None = None
         self._ended: float | None = None
         self._provider_error: int | None = None
+        self._finished = False
 
     @property
     def provider_error(self) -> int | None:
         return self._provider_error
+
+    @property
+    def finished(self) -> bool:
+        return self._finished
 
     def started(self) -> None:
         # Soniox usage starts at the configuration message, even if audio arrives later.
         self._started = self._clock()
 
     def received(self, frame: str | bytes) -> None:
-        if not isinstance(frame, str):
+        if self._ended is not None or not isinstance(frame, str):
             return
         try:
             message: Final = _JSON_OBJECT.validate_json(frame)
@@ -58,7 +65,8 @@ class SonioxPassthroughSession:
         if type(error_code) is int and error_code != 0:
             self._provider_error = error_code if 400 <= error_code < 600 else 502
         # Soniox marks completed streams before it closes the WebSocket transport.
-        if self._ended is None and (message.get("finished") is True or self._provider_error is not None):
+        self._finished = message.get("finished") is True and self._provider_error is None
+        if self._finished or self._provider_error is not None:
             self._ended = self._clock()
 
     def usage(self) -> WebSocketSessionUsage:

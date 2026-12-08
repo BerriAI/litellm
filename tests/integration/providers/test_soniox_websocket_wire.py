@@ -30,20 +30,22 @@ pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 
 @pytest.mark.parametrize(
-    ("end_of_stream", "terminal", "close_code", "expected_status", "root_path"),
+    ("end_of_stream", "terminal", "close_code", "expected_status", "root_path", "drop_transport"),
     [
-        pytest.param("", FINISHED, 1000, "success", "/langfuse", id="empty_text_under_root_path"),
-        pytest.param(b"", FINISHED, 1000, "success", "", id="empty_binary"),
+        pytest.param("", FINISHED, 1000, "success", "/langfuse", False, id="empty_text_under_root_path"),
+        pytest.param(b"", FINISHED, 1000, "success", "", False, id="empty_binary"),
         pytest.param(
             "",
             '{"error_code":503,"error_message":"Service unavailable","total_audio_proc_ms":2500}',
             1000,
             "failure",
             "",
+            False,
             id="provider_error_after_audio",
         ),
-        pytest.param("", None, 1011, "failure", "", id="provider_closes_abnormally"),
-        pytest.param(None, None, 1000, "success", "", id="client_disconnect"),
+        pytest.param("", None, 1011, "failure", "", False, id="provider_closes_abnormally"),
+        pytest.param("", FINISHED, 1000, "success", "", True, id="transport_drops_after_finished"),
+        pytest.param(None, None, 1000, "success", "", False, id="client_disconnect"),
     ],
 )
 async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
@@ -53,6 +55,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
     close_code: int,
     expected_status: str,
     root_path: str,
+    drop_transport: bool,
 ) -> None:
     pricing: Final = JSON_OBJECT.validate_json(LOCAL_COST_MAP.read_bytes())[MODEL]
     assert isinstance(pricing, dict)
@@ -91,6 +94,8 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
         else:
             await upstream.send(terminal)
             await asyncio.sleep(TERMINAL_CLOSE_DELAY)
+            if drop_transport:
+                upstream.transport.abort()
 
     async with serve(soniox, "127.0.0.1", 0) as peer:
         _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
@@ -205,11 +210,23 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
             headers: Final = {"Authorization": f"Bearer {key}"}
             setup: Final = '{"model":"stt-rt-v5"}'
             async with asyncio.timeout(15):
-                async with connect(endpoint, additional_headers=headers) as first:
+                async with connect(endpoint, subprotocols=[f"openai-insecure-api-key.{key}"]) as first:
                     await first.send(setup)
                     assert await first.recv() == FINISHED
-                async with connect(endpoint, additional_headers=headers) as second:
-                    await second.send(setup)
-                    await second.wait_closed()
-                    assert second.close_code == 1013
+                with pytest.raises(InvalidStatus) as refused:
+                    async with connect(endpoint, additional_headers=headers):
+                        pytest.fail("A rate-limited key upgraded the socket")
+                assert refused.value.response.status_code == 429
+            assert accepted.qsize() == 1
+
+            single_connection_key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
+            single_connection_headers: Final = {"Authorization": f"Bearer {single_connection_key}"}
+            async with asyncio.timeout(15), connect(endpoint, additional_headers=single_connection_headers) as waiting:
+                with pytest.raises(InvalidStatus) as full:
+                    async with connect(endpoint, additional_headers=single_connection_headers):
+                        pytest.fail("A second socket opened while the first was waiting for setup")
+                assert full.value.response.status_code == 429
+                await waiting.send('{"model":"stt-rt-v5","context":{"terms":["example"]}}')
+                await waiting.wait_closed()
+                assert waiting.close_code == 1008
             assert accepted.qsize() == 1

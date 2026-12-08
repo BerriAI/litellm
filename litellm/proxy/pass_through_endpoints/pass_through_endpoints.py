@@ -11,6 +11,7 @@ from base64 import b64encode
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Iterable,
@@ -3146,6 +3147,7 @@ def _upstream_close_to_relay(task_results: Iterable[object], *, relay_normal_clo
 
 
 _WEBSOCKET_FORWARDED_HEADERS: Final = frozenset(("x-goog-user-project",))
+_CALLER_TAG_HEADERS: Final = frozenset(("tags", "x-litellm-tags"))
 
 
 def _relay_request_headers(
@@ -3603,7 +3605,7 @@ async def websocket_passthrough_request(
     builtin_provider_route: bool = False,
     model: str | None = None,
     meter: WebSocketSessionMeter | None = None,
-    configured_session: ConfiguredWebSocketSession | None = None,
+    prepare_session: Callable[[], Awaitable[ConfiguredWebSocketSession | None]] | None = None,
 ):
     """
     WebSocket passthrough request handler.
@@ -3625,7 +3627,7 @@ async def websocket_passthrough_request(
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
         model: The model the caller named before connecting, logged on a failure before the setup frame arrives
         meter: Prices the session from the client text frames delivered upstream, for an upstream that reports no usage
-        configured_session: Sends a credential-bearing setup frame and measures usage without retaining transcript frames
+        prepare_session: Accepts and configures a native provider session after admission
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
@@ -3714,7 +3716,13 @@ async def websocket_passthrough_request(
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
-        headers=dict(websocket.headers) if hasattr(websocket, "headers") else {},
+        headers={
+            name: value
+            for name, value in websocket.headers.items()
+            if prepare_session is None or name not in _CALLER_TAG_HEADERS
+        }
+        if hasattr(websocket, "headers")
+        else {},
     )
 
     # Initialize kwargs for logging using the same pattern as HTTP passthrough
@@ -3854,7 +3862,7 @@ async def websocket_passthrough_request(
             "model": model,
             "tags": get_tags_from_request_body(_json_object(kwargs.get("litellm_params"))),
         }
-        if configured_session is not None and model is not None
+        if prepare_session is not None and model is not None
         else {"litellm_call_id": litellm_call_id}
     )
     websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
@@ -3865,17 +3873,14 @@ async def websocket_passthrough_request(
             call_type="pass_through_endpoint",
         )
     except Exception as exc:
-        await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
-        if configured_session is None:
-            raise
-        from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
-
-        await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
-        code: Final = error_status_code(exc, 500)
-        if code == 429:
-            await websocket.close(code=CloseCode.TRY_AGAIN_LATER, reason="WebSocket rate limit exceeded")
-            return
+        if prepare_session is None:
+            await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+        elif error_status_code(exc, 500) == 429:
+            raise HTTPException(status_code=429, detail="WebSocket rate limit exceeded") from exc
         raise
+    configured_session: Final = None if prepare_session is None else await prepare_session()
+    if prepare_session is not None and configured_session is None:
+        return
     if upstream_frame_kind is not None:
         proxy_logging_obj.leave_responses_websocket_reservation_to_close()
 
@@ -4143,7 +4148,7 @@ async def websocket_passthrough_request(
 
             if configured_session is not None and session_usage is not None:
                 provider_error: Final = configured_session.provider_error or (
-                    502 if upstream_connection_failed.is_set() else None
+                    502 if upstream_connection_failed.is_set() and not configured_session.finished else None
                 )
                 if provider_error is not None:
                     failed_session_usage = session_usage  # rebind-ok: pass the charge to the failure hook
