@@ -170,18 +170,23 @@ def _provider_and_model(params: _DeploymentParams) -> tuple[str | None, str]:
     return provider, model
 
 
-def _upstream_host(api_base: str | None, provider: str | None, model: str) -> str | None:
+def _upstream_endpoint(api_base: str | None, provider: str | None, model: str) -> tuple[str, str] | None:
+    """The host and path an api_base reaches, with a trailing api version dropped so a provider's default base and
+    the same base spelled out with ``/v1`` compare equal, while gateways that pick an account by path stay apart."""
     base: Final = api_base or get_api_base(
         model=model if provider is None else f"{provider}/{model}", optional_params={}
     )
-    return urlsplit(base).netloc.lower() or None if base else None
+    if not base:
+        return None
+    parts: Final = urlsplit(base)
+    return parts.netloc.lower(), parts.path.rstrip("/").removesuffix("/v1")
 
 
 def _upstream_account(params: _DeploymentParams) -> tuple[object, ...]:
     provider, model = _provider_and_model(params)
     return (
         provider,
-        _upstream_host(params.api_base, provider, model),
+        _upstream_endpoint(params.api_base, provider, model),
         params.api_key,
         params.organization,
         params.litellm_credential_name,

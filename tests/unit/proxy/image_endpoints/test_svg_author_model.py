@@ -303,6 +303,37 @@ async def test_author_on_another_upstream_account_is_sent_but_not_priced_by_its_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("author_path", "priced"), [("/account-a/v1", True), ("/account-b/v1", False)])
+async def test_author_price_needs_the_same_gateway_path_not_just_the_same_gateway_host(
+    author_path: str, priced: bool
+) -> None:
+    gateway: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-image-2.6",
+                "litellm_params": {
+                    "model": "openai/gpt-image-2.6-flare",
+                    "api_key": "sk-gateway",
+                    "api_base": "https://gateway.example.com/account-a/v1",
+                },
+                "model_info": {"id": "image-deployment"},
+            },
+            {
+                "model_name": "my-nano",
+                "litellm_params": {
+                    "model": "openai/gpt-5-nano",
+                    "api_key": "sk-gateway",
+                    "api_base": f"https://gateway.example.com{author_path}",
+                },
+                "model_info": {"id": AUTHOR_DEPLOYMENT_ID},
+            },
+        ]
+    )
+    authorized: Final = await _authorize(_request(_svg_top_level, "my-nano"), UserAPIKeyAuth(), gateway)
+    assert (_price_stamp(authorized) is not None) is priced
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("caller_credentials", "priced"),
     [
@@ -310,6 +341,7 @@ async def test_author_on_another_upstream_account_is_sent_but_not_priced_by_its_
         ({"api_base": "https://caller.example.com/v1"}, False),
         ({"api_key": "sk-test"}, True),
         ({"api_base": "https://api.openai.com/v1"}, True),
+        ({"api_base": "https://api.openai.com"}, True),
     ],
 )
 async def test_author_price_follows_the_account_the_callers_own_credentials_send_the_image_call_to(
