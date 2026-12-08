@@ -9,8 +9,7 @@ from litellm.secret_managers.main import get_secret_str
 
 from ...openai_like.chat.transformation import OpenAILikeChatConfig
 
-_HYPERBOLIC_API_BASES: Final = ("https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.xyz/v1")
-_HYPERBOLIC_HOSTS: Final = frozenset(urlparse(base).hostname for base in _HYPERBOLIC_API_BASES)
+_HYPERBOLIC_INFERENCE_PATHS: Final = {"api.hyperbolic.ai": "/inference/v1", "api.hyperbolic.xyz": "/v1"}
 
 
 class HyperbolicChatConfig(OpenAILikeChatConfig):
@@ -32,11 +31,17 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
             or "https://api.hyperbolic.ai/inference/v1"  # Default Hyperbolic API base URL
         )
         parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
-        if (parsed.hostname or "").lower() in _HYPERBOLIC_HOSTS:
+        inference_path: Final = _HYPERBOLIC_INFERENCE_PATHS.get((parsed.hostname or "").lower())
+        if inference_path is not None:
             if parsed.scheme.lower() != "https":
                 raise ValueError("Hyperbolic api_base must use https")
             # the stored key only goes to the exact inference base, so a caller-chosen port or path cannot redirect it
-            if not api_key and api_base.rstrip("/") not in _HYPERBOLIC_API_BASES:
+            is_inference_base: Final = (
+                parsed.port in (None, 443)
+                and parsed.path.rstrip("/") == inference_path
+                and not any(char in api_base for char in "?#@;\\")
+            )
+            if not api_key and not is_inference_base:
                 raise ValueError("A non-default Hyperbolic api_base requires an explicit api_key")
         dynamic_api_key: Final = api_key or get_secret_str("HYPERBOLIC_API_KEY")
         return api_base, dynamic_api_key

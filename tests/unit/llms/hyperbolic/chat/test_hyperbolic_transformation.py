@@ -196,6 +196,9 @@ def test_get_llm_provider_hyperbolic_non_default_port_requires_explicit_api_key(
         "https://api.hyperbolic.ai/inference/v1/../../v2/ssh-keys",
         "https://api.hyperbolic.ai/inference/v1?x=1",
         "https://api.hyperbolic.ai/inference/v1#x",
+        "https://api.hyperbolic.ai/inference/v1?",
+        "https://user@api.hyperbolic.ai/inference/v1",
+        "https://api.hyperbolic.ai/inference/v1/%2e%2e/x",
         "https://api.hyperbolic.xyz/v1/extra",
     ],
 )
@@ -217,4 +220,19 @@ def test_get_llm_provider_hyperbolic_keeps_stored_key_for_other_hosts(monkeypatc
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
     api_base = "http://localhost:8080/v1"
     _, provider, api_key, resolved = get_llm_provider(model="hyperbolic/deepseek-v3", api_base=api_base)
+    assert (provider, api_key, resolved) == ("hyperbolic", "hyperbolic-env-key", api_base)
+
+
+@pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.hyperbolic.ai:443/inference/v1",
+        "https://API.hyperbolic.ai/inference/v1/",
+        "api.hyperbolic.ai/inference/v1",
+    ],
+)
+def test_get_llm_provider_hyperbolic_equivalent_api_base_uses_stored_key(monkeypatch, model, api_base):
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
+    _, provider, api_key, resolved = get_llm_provider(model=model, api_base=api_base)
     assert (provider, api_key, resolved) == ("hyperbolic", "hyperbolic-env-key", api_base)
