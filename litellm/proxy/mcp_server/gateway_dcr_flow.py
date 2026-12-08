@@ -861,7 +861,11 @@ async def native_client_authorize(
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
-    admin_approved: Final = connected is not None and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
+    admin_approved: Final = (
+        connected is not None
+        and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
+        and urlparse(redirect_uri).path.endswith(MOYAI_SIGN_IN_CALLBACK_PATH)
+    )
     teams: Final = await (lookup_teams_from_database if admin_approved else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
@@ -1421,7 +1425,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
     if manual_delivery:
         return _manual_delivery_response(callback_url)
-    return RedirectResponse(callback_url, status_code=303)
+    return RedirectResponse(callback_url, status_code=303, headers=TOKEN_NO_CACHE_HEADERS)
 
 
 def _manual_delivery_response(callback_url: str) -> Response:
