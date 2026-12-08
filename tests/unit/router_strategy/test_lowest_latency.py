@@ -1461,3 +1461,62 @@ async def test_router_model_group_usage_increases_by_logged_tokens() -> None:
     updated_usage: Final = await router.get_model_group_usage(model_group=model_group)
 
     assert updated_usage[0] == initial_usage[0] + 15
+
+
+BILLED_GROUP: Final = "billed-limits"
+
+
+def _billed_failure(deployment_id: str, total_tokens: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": BILLED_GROUP, "deployment": "openai/gpt-4o-mini"}},
+        "standard_logging_object": {
+            "model_group": BILLED_GROUP,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.usefixtures("frozen_latency_clock")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limits", "billed_tokens", "expected"),
+    [
+        ({"rpm": 2}, 1, "spare"),
+        ({"tpm": 1000}, 1000, "spare"),
+        ({"rpm": 2}, 0, "capped"),
+    ],
+    ids=["billed-request-fills-rpm", "billed-tokens-fill-tpm", "unbilled-counts-nothing"],
+)
+async def test_a_billed_failure_counts_against_its_deployment_limits(
+    async_mode: bool, limits: dict[str, int], billed_tokens: int, expected: str
+) -> None:
+    handler: Final = LowestLatencyLoggingHandler(router_cache=DualCache())
+    deployments: Final = [
+        {
+            "model_name": BILLED_GROUP,
+            "litellm_params": {"model": "openai/gpt-4o-mini", **limits},
+            "model_info": {"id": "capped"},
+        },
+        {"model_name": BILLED_GROUP, "litellm_params": {"model": "openai/gpt-4o-mini"}, "model_info": {"id": "spare"}},
+    ]
+    for deployment_id, seconds in (("spare", 50), ("capped", 1)):
+        handler.log_success_event(
+            kwargs={"litellm_params": {"metadata": {"model_group": BILLED_GROUP}, "model_info": {"id": deployment_id}}},
+            response_obj=_chat_response(completion_tokens=4),
+            start_time=FROZEN_EPOCH,
+            end_time=FROZEN_EPOCH + seconds,
+        )
+    failure: Final = _billed_failure("capped", billed_tokens)
+
+    if async_mode:
+        await handler.async_log_failure_event(failure, None, FROZEN_EPOCH, FROZEN_EPOCH + 3)
+    else:
+        handler.log_failure_event(failure, None, FROZEN_EPOCH, FROZEN_EPOCH + 3)
+
+    selected: Final = handler.get_available_deployments(
+        model_group=BILLED_GROUP, healthy_deployments=deployments, messages=[{"role": "user", "content": "check"}]
+    )
+    assert selected is not None
+    assert selected["model_info"]["id"] == expected

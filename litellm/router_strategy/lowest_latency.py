@@ -1,7 +1,7 @@
 #### What this does ####
 #   picks based on response time (for streaming, this is time to first token)
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from math import ceil
 from typing import TYPE_CHECKING, Any, Final
@@ -13,8 +13,16 @@ from litellm import ModelResponse, token_counter, verbose_logger
 from litellm._internal_context import with_service_target
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import get_parent_otel_span_from_kwargs, safe_divide_seconds
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    get_parent_otel_span_from_kwargs,
+    safe_divide_seconds,
+)
 from litellm.router_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    BilledDeploymentTokens,
+    billed_deployment_tokens,
+)
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 if TYPE_CHECKING:
@@ -48,6 +56,34 @@ def _ttft_seconds(elapsed: timedelta | float) -> float:
     if isinstance(elapsed, timedelta):
         return elapsed.total_seconds()
     return float(elapsed)
+
+
+def _cached(cache: DualCache, key: str) -> object:
+    return cache.get_cache(key=key)
+
+
+async def _async_cached(cache: DualCache, key: str) -> object:
+    return await cache.async_get_cache(key=key)
+
+
+def _with_billed_usage(usage: object, billed: BilledDeploymentTokens) -> Mapping[str, object]:
+    minute: Final = datetime.now().strftime("%Y-%m-%d-%H-%M")
+    deployments: Final = as_str_mapping(usage) or {}
+    deployment: Final = as_str_mapping(deployments.get(billed.deployment_id)) or {}
+    counts: Final = as_str_mapping(deployment.get(minute)) or {}
+    tpm: Final = counts.get("tpm", 0)
+    rpm: Final = counts.get("rpm", 0)
+    return {
+        **deployments,
+        billed.deployment_id: {
+            **deployment,
+            minute: {
+                **counts,
+                "tpm": (tpm if isinstance(tpm, int) else 0) + billed.tokens,
+                "rpm": (rpm if isinstance(rpm, int) else 0) + 1,
+            },
+        },
+    }
 
 
 class LowestLatencyLoggingHandler(CustomLogger):
@@ -184,12 +220,39 @@ class LowestLatencyLoggingHandler(CustomLogger):
             )
 
     @with_service_target("router_usage")
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        billed: Final = billed_deployment_tokens(kwargs)
+        if is_batch_retrieve_call_type(kwargs.get("call_type")) or billed is None or billed.model_group is None:
+            return
+        latency_key: Final = f"{billed.model_group}_map"
+        self.router_cache.set_cache(
+            key=latency_key,
+            value=_with_billed_usage(_cached(self.router_cache, latency_key), billed),
+            ttl=self.routing_args.ttl,
+        )
+
+    @with_service_target("router_usage")
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         """
-        Check if Timeout Error, if timeout set deployment latency -> 100
+        Count a billed failure's tokens toward its deployment, and on a timeout set its latency -> 1000
         """
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
+        billed: Final = billed_deployment_tokens(kwargs)
+        if billed is not None and billed.model_group is not None:
+            latency_key: Final = f"{billed.model_group}_map"
+            await self.router_cache.async_set_cache(
+                key=latency_key,
+                value=_with_billed_usage(await _async_cached(self.router_cache, latency_key), billed),
+                ttl=self.routing_args.ttl,
+            )
+        await self._async_penalize_timeout(kwargs)
+
+    async def _async_penalize_timeout(self, kwargs) -> None:
         try:
             metadata_field: Final = self._select_metadata_field(kwargs)
             _exception: Final = kwargs.get("exception", None)
