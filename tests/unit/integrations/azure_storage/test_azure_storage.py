@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import time_machine
 
 from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.integrations.azure_storage import azure_storage as azure_storage_module
@@ -1053,6 +1055,26 @@ async def test_entra_reader_finds_the_undated_file_the_writer_made_for_the_same_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["#", "?"])
+async def test_entra_reader_never_reads_the_file_of_the_id_in_front_of_a_url_separator(mock_env_vars, separator):
+    """An id like `other-id.json#x` must not open `other-id.json`, which is another request's file."""
+    store: Final = _FakeEntraStore()
+    with patch(  # test-quality-ok: REST client is created inside the method; assert emitted requests
+        "litellm.integrations.azure_storage.azure_storage.get_async_httpx_client", return_value=store.client()
+    ):
+        logger = AzureBlobStorageLogger()
+        logger.azure_auth_token = "sp-token"
+        logger.token_expiry = datetime.now() + timedelta(hours=1)
+        await logger.async_upload_payload_to_azure_blob_storage({"id": "other-id", "messages": "another tenant's"})
+        found = await logger.get_request_response_payload(f"other-id.json{separator}suffix", None, None)
+
+    assert found is None
+    requested: Final = httpx.URL(store.gets[0][0])
+    assert requested.path == f"/test-container/other-id.json{separator}suffix.json"
+    assert requested.query == b"" and requested.fragment == ""
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("get_status", "warnings"), [(404, 0), (403, 1), (503, 1)])
 async def test_entra_reader_returns_nothing_when_the_file_cannot_be_read(mock_env_vars, get_status, warnings):
     """A row with no file is an ordinary answer. Only a refused or failed read is worth a warning."""
@@ -1169,6 +1191,10 @@ async def _threads_held_while_tokens_are_requested(logger: AzureBlobStorageLogge
         executor.shutdown(wait=True)
 
 
+_TOKEN_CLOCK: Final = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+_TOKEN_CLOCK_EPOCH: Final = int(_TOKEN_CLOCK.timestamp())
+
+
 class _SlowChainCredential:
     """Hands out a token that azure-core wants refreshed and is still valid, then holds every later request"""
 
@@ -1183,10 +1209,10 @@ class _SlowChainCredential:
 
         self.tokens_requested += 1
         if self.tokens_requested == 1 and self.first_token_lifetime_seconds is not None:
-            return AccessTokenInfo("held-token", int(time.time()) + self.first_token_lifetime_seconds)
+            return AccessTokenInfo("held-token", _TOKEN_CLOCK_EPOCH + self.first_token_lifetime_seconds)
         self.slow_request_started.set()
         self.release.wait(timeout=30)
-        return AccessTokenInfo("chain-token", int(time.time()) + 3600)
+        return AccessTokenInfo("chain-token", _TOKEN_CLOCK_EPOCH + 3600)
 
 
 def _logger_on_the_real_chain_provider(credential: _SlowChainCredential) -> AzureBlobStorageLogger:
@@ -1195,6 +1221,7 @@ def _logger_on_the_real_chain_provider(credential: _SlowChainCredential) -> Azur
 
 
 @pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
 async def test_waiting_chain_token_readers_hold_two_worker_threads_at_most(workload_identity_env_vars):
     credential: Final = _SlowChainCredential(first_token_lifetime_seconds=None)
     logger: Final = _logger_on_the_real_chain_provider(credential)
@@ -1206,6 +1233,7 @@ async def test_waiting_chain_token_readers_hold_two_worker_threads_at_most(workl
 
 
 @pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
 async def test_storage_callers_keep_the_held_token_while_one_of_them_refreshes(workload_identity_env_vars):
     credential: Final = _SlowChainCredential(first_token_lifetime_seconds=120)
     logger: Final = _logger_on_the_real_chain_provider(credential)
@@ -1227,6 +1255,7 @@ async def test_storage_callers_keep_the_held_token_while_one_of_them_refreshes(w
 
 
 @pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
 async def test_waiting_service_principal_token_requests_share_one_worker_thread(mock_env_vars, monkeypatch):
     from azure.core.credentials import AccessToken
 
@@ -1240,7 +1269,7 @@ async def test_waiting_service_principal_token_requests_share_one_worker_thread(
         def get_token(self, *scopes: str, **_options: object) -> AccessToken:
             calls.append(scopes)
             release.wait(timeout=30)
-            return AccessToken("service-principal-token", int(time.time()) + 3600)
+            return AccessToken("service-principal-token", _TOKEN_CLOCK_EPOCH + 3600)
 
     monkeypatch.setenv("AZURE_STORAGE_TENANT_ID", "tenant-with-a-slow-token-endpoint")
     with patch("azure.identity.ClientSecretCredential", SlowClientSecretCredential):
@@ -1252,13 +1281,14 @@ async def test_waiting_service_principal_token_requests_share_one_worker_thread(
 
 
 @pytest.mark.asyncio
+@time_machine.travel(_TOKEN_CLOCK, tick=True)
 async def test_failed_service_principal_token_request_fails_every_waiter_and_the_next_caller_asks_again(
     mock_env_vars, monkeypatch
 ):
     from azure.core.credentials import AccessToken
 
     answers: Final = iter(
-        [RuntimeError("no identity"), AccessToken("service-principal-token", int(time.time()) + 3600)]
+        [RuntimeError("no identity"), AccessToken("service-principal-token", _TOKEN_CLOCK_EPOCH + 3600)]
     )
 
     class FailsOnceClientSecretCredential:

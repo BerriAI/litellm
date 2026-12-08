@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from typing import ClassVar, Final, Protocol, runtime_checkable
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -130,6 +130,7 @@ def _cached_credential_chain_token_provider() -> Callable[[], str]:
     )
 
 
+_URL_PATH_SAFE: Final = "/%"
 _TOKEN_REQUESTS_IN_FLIGHT: Final[  # mutable-ok: the requests in flight per event loop and owner, oldest first
     dict[tuple[asyncio.AbstractEventLoop, object], list[asyncio.Future[str]]]
 ] = {}
@@ -480,11 +481,14 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
             closing.add_done_callback(_READ_CLIENT_CLOSES.discard)
 
     async def _download_bytes_with_azure_ad(self, file_path: str) -> bytes | None:
-        """The file's bytes, or None when the file system has no file at `file_path`"""
+        """The file's bytes, or None when the file system has no file at `file_path`
+
+        A `#` or `?` in the path is percent-encoded, so an id that carries one names its own file and never the
+        file of the id in front of it"""
         await self.set_valid_azure_ad_token()
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         response: Final = await async_client.get(
-            f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{file_path}",
+            f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{quote(file_path, safe=_URL_PATH_SAFE)}",
             headers={
                 "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
                 "Authorization": f"Bearer {self.azure_auth_token}",
