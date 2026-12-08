@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.access import Viewer
 from litellm.proxy.artifacts.endpoints import ARTIFACT_PAGE_HEADERS, router
@@ -142,22 +142,73 @@ async def test_list_api_returns_only_what_the_session_user_can_open_and_who_may_
 
 
 @pytest.mark.asyncio
-async def test_list_api_passes_search_tag_and_visibility_to_the_listing(gateway):
+async def test_list_api_applies_search_tag_and_visibility(gateway):
+    wanted = await _publish(gateway.prisma, title="Churn", visibility="org", tags=["finance"])
+    await _publish(gateway.prisma, title="Churn", tags=["finance"])
+    await _publish(gateway.prisma, title="Revenue", visibility="org", tags=["finance"])
     gateway.sign_in("owner")
 
     response = gateway.get("/artifact/list", params={"search": "churn", "tag": "Finance", "visibility": "org"})
 
     assert response.status_code == 200, response.text
-    assert gateway.prisma.db.litellm_artifacttable.last_where["AND"][1:] == [
-        {
-            "OR": [
-                {"title": {"contains": "churn", "mode": "insensitive"}},
-                {"description": {"contains": "churn", "mode": "insensitive"}},
-            ]
-        },
-        {"tags": {"has": "finance"}},
-        {"visibility": "org"},
-    ]
+    assert ([a["artifact_id"] for a in response.json()["artifacts"]], response.json()["has_more"]) == (
+        [wanted.artifact_id],
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_admin_lists_every_artifact_with_no_filter(gateway):
+    published = await _publish(gateway.prisma)
+    gateway.sign_in("root")
+
+    response = gateway.get("/artifact/list")
+
+    assert [a["artifact_id"] for a in response.json()["artifacts"]] == [published.artifact_id]
+
+
+@pytest.mark.asyncio
+async def test_key_on_the_dashboard_team_minted_by_someone_else_is_not_a_session(gateway):
+    published = await _publish(gateway.prisma)
+    gateway.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="owner", team_id=UI_SESSION_TOKEN_TEAM_ID, created_by="mate"
+    )
+
+    listed = gateway.get("/artifact/list")
+    deleted = gateway.delete(f"/artifact/{published.artifact_id}")
+
+    assert (listed.json()["artifacts"], deleted.status_code) == ([], 404)
+    assert published.artifact_id in gateway.prisma.db.litellm_artifacttable.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["internal_user_viewer", "proxy_admin_viewer"])
+async def test_view_only_owner_opens_its_artifact_but_cannot_share_or_delete_it(gateway, role):
+    published = await _publish(gateway.prisma)
+    gateway.prisma.db.litellm_usertable.users["owner"]["user_role"] = role
+    gateway.sign_in("owner")
+    path = f"/artifact/{published.artifact_id}"
+
+    listed = gateway.get("/artifact/list").json()["artifacts"]
+    changes = [gateway.patch(path, json={"visibility": "org"}), gateway.delete(path)]
+
+    assert [(a["artifact_id"], a["can_edit"]) for a in listed] == [(published.artifact_id, False)]
+    assert [r.status_code for r in changes] == [404, 404]
+    assert gateway.prisma.db.litellm_artifacttable.rows[published.artifact_id].visibility == "private"
+
+
+@pytest.mark.asyncio
+async def test_view_only_api_key_cannot_share_or_delete_its_users_artifact(gateway):
+    published = await _publish(gateway.prisma)
+    gateway.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="owner", team_id="team-a", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY
+    )
+    path = f"/artifact/{published.artifact_id}"
+
+    changes = [gateway.patch(path, json={"visibility": "org"}), gateway.delete(path)]
+
+    assert [r.status_code for r in changes] == [404, 404]
+    assert gateway.prisma.db.litellm_artifacttable.rows[published.artifact_id].visibility == "private"
 
 
 @pytest.mark.asyncio

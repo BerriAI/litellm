@@ -1864,6 +1864,7 @@
     "view": {
       "title": "Artifacts",
       "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
+      "loadMore": "Load more",
       "toasts": {
         "shared": "Updated sharing for {{name}}",
         "shareFailed": "Could not update sharing: {{error}}",

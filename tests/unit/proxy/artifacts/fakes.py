@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Final
 
 from litellm.proxy.artifacts.service import ArtifactSettings
+from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
 from tests.unit.llms.base_llm.files.fake_s3 import FAKE_S3_ENDPOINT
 
 UPDATED_AT: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -24,24 +25,46 @@ def settings(*, allow_public_links: bool = False) -> ArtifactSettings:
     )
 
 
+def _field_matches(value: object, condition: object) -> bool:
+    if not isinstance(condition, dict):
+        return value == condition
+    if "contains" in condition:
+        return value is not None and condition["contains"].lower() in str(value).lower()
+    if "has" in condition:
+        return condition["has"] in value
+    if "hasSome" in condition:
+        return bool(set(value) & set(condition["hasSome"]))
+    if "in" in condition:
+        return value in condition["in"]
+    raise AssertionError(f"unsupported filter {condition}")
+
+
+def matches(row: SimpleNamespace, where: dict[str, object] | None) -> bool:
+    """Evaluate the Prisma ``where`` shapes the artifact service sends, so a wrong filter returns wrong rows."""
+    return all(
+        all(matches(row, clause) for clause in condition)
+        if field == "AND"
+        else any(matches(row, clause) for clause in condition)
+        if field == "OR"
+        else _field_matches(getattr(row, field), condition)
+        for field, condition in (where or {}).items()
+    )
+
+
 class FakeArtifactTable:
     def __init__(self) -> None:
         self.rows: dict[str, SimpleNamespace] = {}
-        self.last_where: object = None
+        self.fail_next_update = False
 
     async def find_unique(self, where):
         return self.rows.get(where["artifact_id"])
 
-    async def find_many(self, where=None, order=None, take=None):
-        self.last_where = where
-        owners = (where or {}).get("user_id", {}).get("in")
-        invited = (where or {}).get("shared_with_user_ids", {}).get("hasSome")
-        return [
-            row
-            for row in self.rows.values()
-            if (owners is None or row.user_id in owners)
-            and (invited is None or set(row.shared_with_user_ids) & set(invited))
-        ]
+    async def find_many(self, where=None, order=None, take=None, skip=None):
+        found = [row for row in self.rows.values() if matches(row, where)][skip or 0 :]
+        return found if take is None else found[:take]
+
+    async def count(self, where=None):
+        return len([row for row in self.rows.values() if matches(row, where)])
 
     async def create(self, data):
         defaults = {
@@ -56,6 +79,9 @@ class FakeArtifactTable:
         return row
 
     async def update(self, where, data):
+        if self.fail_next_update:
+            self.fail_next_update = False
+            raise RuntimeError("database unavailable")
         row = SimpleNamespace(**{**vars(self.rows[where["artifact_id"]]), **data})
         self.rows[row.artifact_id] = row
         return row
@@ -67,6 +93,48 @@ class FakeArtifactTable:
         return len([self.rows.pop(artifact_id) for artifact_id in where["artifact_id"]["in"]])
 
 
+class FakeTeamTable:
+    def __init__(self) -> None:
+        self.team_ids = {"team-a", "team-b"}
+
+    async def find_unique(self, where):
+        return SimpleNamespace(team_id=where["team_id"]) if where["team_id"] in self.team_ids else None
+
+
+class FakeTransaction:
+    """The transaction the service opens: the team advisory lock, and the statement that withdraws invites."""
+
+    def __init__(self, database: SimpleNamespace) -> None:
+        self.litellm_artifacttable = database.litellm_artifacttable
+        self.litellm_teamtable = database.litellm_teamtable
+        self.locked: list[str] = database.locked_teams
+        self.users: dict[str, dict[str, object]] = database.litellm_usertable.users
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+    async def query_raw(self, query, *args):
+        if query == TEAM_ADVISORY_LOCK_SQL:
+            self.locked.append(args[0])
+            return [{"locked": True}]
+        emails, inviter, limit = args
+        orgs = self.users.get(inviter, {}).get("orgs", ())
+        return [
+            {"user_id": user_id, "user_email": user["user_email"]}
+            for user_id, user in self.users.items()
+            if str(user.get("user_email", "")).lower() in emails
+            and (inviter is None or set(orgs) & set(user.get("orgs", ())))
+        ][:limit]
+
+    async def execute_raw(self, _query, user_ids):
+        for row in self.litellm_artifacttable.rows.values():
+            row.shared_with_user_ids = [kept for kept in row.shared_with_user_ids if kept not in user_ids]
+        return 0
+
+
 class FakeUserTable:
     def __init__(self, users: dict[str, dict[str, object]]) -> None:
         self.users = users
@@ -75,13 +143,13 @@ class FakeUserTable:
         user = self.users.get(where["user_id"])
         return None if user is None else {"user_id": where["user_id"], **user}
 
-    async def find_many(self, where, take=None):
-        wanted = {clause["user_email"]["equals"].lower() for clause in where["OR"]}
-        return [
-            SimpleNamespace(user_id=user_id, user_email=user.get("user_email"))
-            for user_id, user in self.users.items()
-            if str(user.get("user_email", "")).strip().lower() in wanted
-        ]
+
+class FakeUISettingsTable:
+    def __init__(self) -> None:
+        self.ui_settings: dict[str, object] = {}
+
+    async def find_unique(self, where):
+        return SimpleNamespace(ui_settings=dict(self.ui_settings))
 
 
 class FakeFileContentTable:
@@ -117,5 +185,8 @@ def fake_prisma(users: dict[str, dict[str, object]] | None = None) -> SimpleName
             {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
         ),
         litellm_managedfilecontenttable=FakeFileContentTable(),
+        litellm_teamtable=FakeTeamTable(),
+        litellm_uisettings=FakeUISettingsTable(),
+        locked_teams=[],
     )
-    return SimpleNamespace(db=database, writer_db=database)
+    return SimpleNamespace(db=database, writer_db=database, tx=lambda: FakeTransaction(database))

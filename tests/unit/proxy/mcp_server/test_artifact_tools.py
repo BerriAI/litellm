@@ -162,7 +162,7 @@ async def test_list_returns_only_the_callers_artifacts_with_links(prisma):
     assert [(item["artifact_id"], item["url"]) for item in for_owner["artifacts"]] == [
         (mine["artifact_id"], mine["url"])
     ]
-    assert for_other == {"artifacts": []}
+    assert for_other == {"artifacts": [], "has_more": False}
 
 
 @pytest.mark.asyncio

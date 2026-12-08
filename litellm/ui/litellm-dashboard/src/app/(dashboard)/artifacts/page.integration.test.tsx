@@ -37,6 +37,7 @@ const SHARED = {
   can_edit: false,
   shared_with: [],
 };
+const OLDER = { ...SHARED, artifact_id: "art-3", title: "Older plan" };
 
 interface RecordedRequest {
   method: string;
@@ -45,6 +46,7 @@ interface RecordedRequest {
 }
 
 const recorded: RecordedRequest[] = [];
+let pagedListing = false;
 const requests = () => recorded;
 
 const respond = async (request: Request): Promise<Response> => {
@@ -55,9 +57,12 @@ const respond = async (request: Request): Promise<Response> => {
     path: `${url.pathname}${url.search}`,
     body: text ? JSON.parse(text) : undefined,
   });
+  const listing = url.searchParams.has("offset")
+    ? { artifacts: [OLDER], has_more: false, allow_public_links: false }
+    : { artifacts: [OWNED, SHARED], has_more: pagedListing, allow_public_links: false };
   const payload =
     request.method === "GET"
-      ? { artifacts: [OWNED, SHARED], allow_public_links: false }
+      ? listing
       : { ...OWNED, shared_with: text ? JSON.parse(text).share_with : OWNED.shared_with };
   return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
 };
@@ -72,6 +77,7 @@ describe("Artifacts page", () => {
     testQueryClient.clear();
     vi.clearAllMocks();
     recorded.length = 0;
+    pagedListing = false;
     vi.stubGlobal("fetch", vi.fn(respond));
   });
 
@@ -150,5 +156,18 @@ describe("Artifacts page", () => {
     await user.click(await screen.findByRole("button", { name: "Share" }));
 
     expect(await screen.findByLabelText("Invite people")).toHaveValue("bo@example.com");
+  });
+
+  it("loads the next page after the rows already shown", async () => {
+    pagedListing = true;
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Load more" }));
+
+    expect(await screen.findByText("Older plan")).toBeInTheDocument();
+    expect(screen.getByText("Roadmap")).toBeInTheDocument();
+    expect(requests().map((request) => request.path)).toEqual(["/artifact/list", "/artifact/list?offset=2"]);
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 });

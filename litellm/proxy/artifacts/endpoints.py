@@ -6,15 +6,16 @@ opaque origin, cannot read the viewer's gateway cookies or call gateway APIs as 
 by the dashboard.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Final
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.access import ANONYMOUS, ArtifactVisibility, Viewer
 from litellm.proxy.artifacts.service import (
@@ -80,16 +81,25 @@ async def list_artifact_pages() -> Response:
     return RedirectResponse(url=f"{_root_path()}{DASHBOARD_ARTIFACTS_PATH}", status_code=303)
 
 
+VIEW_ONLY_KEY_ROLES: Final = frozenset(
+    {LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY}
+)
+
+
 async def _api_viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
     """A dashboard session key stands for its signed-in user, as the session cookie does on the page route. Any
     other key keeps the reach it has through the MCP tools."""
-    if key.team_id == UI_SESSION_TOKEN_TEAM_ID:
+    if key.team_id == UI_SESSION_TOKEN_TEAM_ID and await service.key_speaks_for_its_user(prisma_client, key):
         return await service.viewer_for_user(prisma_client, key.user_id)
-    return await service.viewer_for_key(prisma_client, key)
+    viewer: Final = await service.viewer_for_key(prisma_client, key)
+    return replace(viewer, read_only=key.user_role in VIEW_ONLY_KEY_ROLES)
 
 
 class ArtifactListResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     artifacts: tuple[ArtifactSummary, ...]
+    has_more: bool
     allow_public_links: bool
 
 
@@ -107,14 +117,18 @@ async def list_artifacts(
     search: str = "",
     tag: str = "",
     visibility: ArtifactVisibility | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ArtifactListResponse:
-    """The artifacts the caller can open, newest first, filtered by title or description text, tag and visibility."""
+    """A page of the artifacts the caller can open, newest first, filtered by title or description text, tag and
+    visibility. ``has_more`` says another page follows at the next ``offset``."""
     prisma_client, settings = _enabled()
     viewer: Final = await _api_viewer(prisma_client, user_api_key_dict)
+    page: Final = await service.list_artifacts(
+        prisma_client, settings, viewer, search=search, tag=tag, visibility=visibility, offset=offset
+    )
     return ArtifactListResponse(
-        artifacts=await service.list_artifacts(
-            prisma_client, settings, viewer, search=search, tag=tag, visibility=visibility
-        ),
+        artifacts=page.artifacts,
+        has_more=page.has_more,
         allow_public_links=settings.allow_public_links,
     )
 

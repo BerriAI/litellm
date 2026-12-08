@@ -1,14 +1,22 @@
 "use client";
 
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { FileCode2 } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
-import { ArtifactSummary, ArtifactVisibility, deleteArtifact, fetchArtifactList, updateArtifactSharing } from "../api";
+import {
+  ArtifactListResponse,
+  ArtifactSummary,
+  ArtifactVisibility,
+  deleteArtifact,
+  fetchArtifactList,
+  updateArtifactSharing,
+} from "../api";
+import { Button } from "@/components/ui/button";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { toast } from "@/lib/toast";
@@ -47,17 +55,22 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
   const [deleting, setDeleting] = useState<ArtifactSummary | null>(null);
 
   const queryClient = useQueryClient();
-  const { data, isLoading, isFetching } = useQuery({
+  const filters = {
+    search: debouncedSearch || undefined,
+    tag: debouncedTag || undefined,
+    visibility: visibility ?? undefined,
+  };
+  const listQuery = {
     queryKey: [ARTIFACT_LIST_KEY, debouncedSearch, debouncedTag, visibility],
-    queryFn: () => {
-      return fetchArtifactList({
-        search: debouncedSearch || undefined,
-        tag: debouncedTag || undefined,
-        visibility: visibility ?? undefined,
-      });
+    queryFn: ({ pageParam }: { pageParam: number }) =>
+      fetchArtifactList({ ...filters, offset: pageParam || undefined }),
+    initialPageParam: 0,
+    getNextPageParam: (last: ArtifactListResponse, pages: ArtifactListResponse[]) => {
+      return last.has_more ? pages.reduce((count, page) => count + page.artifacts.length, 0) : undefined;
     },
     enabled: !!accessToken,
-  });
+  };
+  const { data, isLoading, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } = useInfiniteQuery(listQuery);
   const invalidateList = useCallback(
     () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY] }),
     [queryClient],
@@ -96,7 +109,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
     },
   });
 
-  const rows = useMemo(() => data?.artifacts ?? [], [data]);
+  const rows = useMemo(() => data?.pages.flatMap((page) => page.artifacts) ?? [], [data]);
   const hasActiveFilter = !!debouncedSearch || !!debouncedTag || visibility !== null;
 
   return (
@@ -126,6 +139,13 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
           onShareClick={setSharing}
           onDeleteClick={setDeleting}
         />
+        {hasNextPage && (
+          <div className="flex justify-center">
+            <Button variant="outline" size="sm" disabled={isFetchingNextPage} onClick={() => fetchNextPage()}>
+              {t("artifacts.view.loadMore")}
+            </Button>
+          </div>
+        )}
       </PageContent>
 
       <ArtifactViewerSheet artifact={viewing} onClose={() => setViewing(null)} onShareClick={setSharing} />
@@ -133,7 +153,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
       <ArtifactShareDialog
         key={sharing?.artifact_id ?? "closed"}
         artifact={sharing}
-        allowPublicLinks={data?.allow_public_links ?? false}
+        allowPublicLinks={data?.pages[0]?.allow_public_links ?? false}
         isSaving={shareMutation.isPending}
         onClose={() => setSharing(null)}
         onSave={(nextVisibility, shareWith) => {

@@ -28,12 +28,14 @@ class ArtifactAccessRow(Protocol):
 class Viewer:
     """The caller as the gateway resolved it. ``user_id`` is None for a browser with no session. A key sees team
     artifacts of the one team it is bound to and publishes into it; a browser session sees every team its user is
-    in and publishes into none."""
+    in and publishes into none. ``read_only`` marks a view-only role on the dashboard API, which opens what it could
+    already open and changes nothing."""
 
     user_id: str | None = None
     team_ids: frozenset[str] = frozenset()
     is_admin: bool = False
     publish_team_id: str | None = None
+    read_only: bool = False
 
 
 ANONYMOUS: Final = Viewer()
@@ -43,10 +45,12 @@ def normalize_email(email: str) -> str:
     return email.strip().lower()
 
 
+def _owns_or_administers(artifact: ArtifactAccessRow, viewer: Viewer) -> bool:
+    return viewer.user_id is not None and (viewer.is_admin or artifact.user_id == viewer.user_id)
+
+
 def can_edit(artifact: ArtifactAccessRow, viewer: Viewer) -> bool:
-    if viewer.user_id is None:
-        return False
-    return viewer.is_admin or artifact.user_id == viewer.user_id
+    return not viewer.read_only and _owns_or_administers(artifact, viewer)
 
 
 def can_view(artifact: ArtifactAccessRow, viewer: Viewer, *, allow_public_links: bool) -> bool:
@@ -54,7 +58,7 @@ def can_view(artifact: ArtifactAccessRow, viewer: Viewer, *, allow_public_links:
         return True
     if viewer.user_id is None:
         return False
-    if can_edit(artifact, viewer):
+    if _owns_or_administers(artifact, viewer):
         return True
     if viewer.user_id in artifact.shared_with_user_ids:
         return True

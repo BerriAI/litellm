@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
@@ -69,6 +69,12 @@ _ARTIFACT_TOOLS: Final = (
             "properties": {
                 "search": {"type": "string", "description": "Text to look for in titles and descriptions."},
                 "tag": {"type": "string", "description": "Only artifacts with this tag."},
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Artifacts to skip. When a result has has_more true, call again with offset "
+                    "raised by the number of artifacts already returned.",
+                },
             },
         },
     ),
@@ -89,6 +95,7 @@ class _ListArguments(BaseModel):
 
     search: str | None = None
     tag: str | None = None
+    offset: int = Field(default=0, ge=0)
 
 
 class _DeleteArguments(BaseModel):
@@ -105,6 +112,7 @@ class _ArtifactListing(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     artifacts: tuple[_ListedArtifact, ...]
+    has_more: bool
 
 
 def artifact_settings() -> ArtifactSettings | None:
@@ -163,9 +171,13 @@ async def _run(
     if name == LIST_ARTIFACTS_TOOL_NAME:
         filters: Final = _ListArguments.model_validate(arguments)
         listed: Final = await service.list_artifacts(
-            prisma_client, settings, viewer, search=filters.search, tag=filters.tag
+            prisma_client, settings, viewer, search=filters.search, tag=filters.tag, offset=filters.offset
         )
-        return _result(_ArtifactListing(artifacts=tuple(_listed(item) for item in listed)).model_dump_json())
+        return _result(
+            _ArtifactListing(
+                artifacts=tuple(_listed(item) for item in listed.artifacts), has_more=listed.has_more
+            ).model_dump_json()
+        )
     artifact_id: Final = _DeleteArguments.model_validate(arguments).artifact_id
     await service.delete_artifact(prisma_client, settings, viewer, artifact_id)
     return _result(f"Deleted artifact {artifact_id}")

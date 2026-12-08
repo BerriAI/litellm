@@ -9,6 +9,7 @@ export interface ArtifactFilters {
   search?: string;
   tag?: string;
   visibility?: ArtifactVisibility;
+  offset?: number;
 }
 
 export const fetchArtifactList = async (filters: ArtifactFilters): Promise<ArtifactListResponse> => {

@@ -1218,7 +1218,8 @@ export interface paths {
         };
         /**
          * List Artifacts
-         * @description The artifacts the caller can open, newest first, filtered by title or description text, tag and visibility.
+         * @description A page of the artifacts the caller can open, newest first, filtered by title or description text, tag and
+         *     visibility. ``has_more`` says another page follows at the next ``offset``.
          */
         get: operations["list_artifacts_artifact_list_get"];
         put?: never;
@@ -29693,6 +29694,8 @@ export interface components {
             allow_public_links: boolean;
             /** Artifacts */
             artifacts: components["schemas"]["ArtifactSummary"][];
+            /** Has More */
+            has_more: boolean;
         };
         /**
          * ArtifactSharingUpdate
@@ -59944,6 +59947,7 @@ export interface operations {
                 search?: string;
                 tag?: string;
                 visibility?: components["schemas"]["ArtifactVisibility"] | null;
+                offset?: number;
             };
             header?: never;
             path?: never;
