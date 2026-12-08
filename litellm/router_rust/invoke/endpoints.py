@@ -1220,10 +1220,13 @@ def _generic_attempt(
 
     handler: Final = invoked_handler_name(core, plan)
     from litellm._internal_context import in_mirrored_call
+    from litellm.exceptions import MalformedRequestFieldError
 
     mirrored: Final = plan.host_op in SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES and in_mirrored_call()
-    if mirrored and (_has_mcp_config(data) or _has_mcp_config(as_dict(data.get("extra_body")))):
-        raise ValueError("silent model deployment cannot run MCP tools")
+    if mirrored and _configures_mcp(data, core.shaping.default_litellm_params):
+        raise MalformedRequestFieldError(
+            message="silent model deployment cannot run MCP tools", model=requested, llm_provider=""
+        )
     _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
@@ -1527,6 +1530,10 @@ def _has_mcp_config(params: Mapping[str, object]) -> bool:
     return any(as_dict(tool).get("type") == "mcp" for tool in validated)
 
 
+def _configures_mcp(*configured: Mapping[str, object]) -> bool:
+    return any(_has_mcp_config(params) or _has_mcp_config(as_dict(params.get("extra_body"))) for params in configured)
+
+
 def _has_shadow_body_override(value: JsonValue | Mapping[str, JsonValue]) -> bool:
     if isinstance(value, Mapping):
         return any(
@@ -1613,11 +1620,9 @@ def _start_generic_silent_experiments(
         return
     if plan.host_op not in SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES:
         return
-    if (
-        _has_mcp_config(kwargs)
-        or _has_mcp_config(deployment_params)
-        or _has_mcp_config(as_dict(deployment_params.get("extra_body")))
-    ):
+    if _has_mcp_config(kwargs) or _configures_mcp(deployment_params, core.shaping.default_litellm_params):
+        return
+    if kwargs.get("background"):
         return
     # Caller credentials and destination overrides belong to the primary deployment.
     if any(kwargs.get(key) is not None for key in _GENERIC_MIRROR_UPSTREAM_OVERRIDES):
@@ -1626,7 +1631,13 @@ def _start_generic_silent_experiments(
         "is_silent_experiment"
     ):
         return
-    targets: Final = _silent_targets(deployment_params.get("silent_model"))
+    targets: Final = tuple(
+        target
+        for target in _silent_targets(deployment_params.get("silent_model"))
+        if not _configures_mcp(
+            *(as_dict(deployment.get("litellm_params")) for deployment in core.group_deployments(target) or ())
+        )
+    )
     if not targets:
         return
     try:

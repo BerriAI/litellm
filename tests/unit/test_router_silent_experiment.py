@@ -1028,7 +1028,7 @@ async def test_generic_silent_model_mirrors_once_across_fallbacks(respx_mock: re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("location", ["request", "primary", "shadow"])
+@pytest.mark.parametrize("location", ["request", "primary", "shadow", "router_defaults", "router_default_extra_body"])
 @pytest.mark.parametrize(
     "mcp_config",
     [
@@ -1050,6 +1050,10 @@ async def test_generic_silent_model_does_not_run_mcp(
     shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
         return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
     )
+    shadow_fallback: Final = respx_mock.post("https://shadow-fallback.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow-fallback"))
+    )
+    router_defaults: Final = {"router_defaults": mcp_config, "router_default_extra_body": {"extra_body": mcp_config}}
     router: Final = Router(
         model_list=[
             {
@@ -1062,10 +1066,11 @@ async def test_generic_silent_model_does_not_run_mcp(
                     **(mcp_config if location == name else {}),
                 },
             }
-            for name in ("primary", "shadow")
+            for name in ("primary", "shadow", "shadow-fallback")
         ],
-        num_retries=0,
-        disable_cooldowns=True,
+        num_retries=2,
+        fallbacks=[{"shadow": ["shadow-fallback"]}],
+        default_litellm_params=router_defaults.get(location, {}),
     )
     response: Final = await router.aresponses(
         model="primary", input="hello", **(mcp_config if location == "request" else {})
@@ -1078,6 +1083,45 @@ async def test_generic_silent_model_does_not_run_mcp(
     assert "primary" in str(response)
     assert primary.call_count == 1
     assert shadow.call_count == 0
+    assert shadow_fallback.call_count == 0
+    assert dict(router.fail_calls) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("background", "shadow_calls"), [(True, 0), (False, 1)])
+async def test_generic_silent_model_does_not_mirror_background_responses(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, background: bool, shadow_calls: int
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "primary"))
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in ("primary", "shadow")
+        ],
+        num_retries=0,
+    )
+    _ = await router.aresponses(model="primary", input="hello", background=background)
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert primary.call_count == 1
+    assert shadow.call_count == shadow_calls
 
 
 @pytest.mark.asyncio
