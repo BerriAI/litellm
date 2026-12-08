@@ -4645,10 +4645,15 @@ class _SonioxAdmission:
     model_group: str
 
 
+def _soniox_is_single_model_group(name: str) -> bool:
+    # Shared authorization splits on commas and trims each model name.
+    return "," not in name and name == name.strip()
+
+
 def _soniox_default_candidates(deployments: Sequence[DeploymentTypedDict]) -> Iterator[tuple[str, tuple[bool, str]]]:
     for row in deployments:
         name = row["model_name"]
-        if "*" in name or not _is_proxy_wide_soniox_deployment(row):
+        if "*" in name or not _soniox_is_single_model_group(name) or not _is_proxy_wide_soniox_deployment(row):
             continue
         backend, rate = _soniox_backend_and_rate(row)
         if rate is not None:
@@ -4707,6 +4712,9 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
     from litellm.proxy.proxy_server import llm_router
 
     requested: Final = websocket.query_params.get("model") or ""
+    if not _soniox_is_single_model_group(requested):
+        _soniox_refuse("expected a single Soniox model group")
+        raise WebSocketException(code=1008, reason="Specify one Soniox model group")
     deployments: Final = () if requested or llm_router is None else llm_router.registry().deployments() or ()
     candidates: Final = tuple(_soniox_default_candidates(deployments))
     if not requested and not candidates:
@@ -4892,9 +4900,13 @@ async def _soniox_has_unsupported_content_controls(
     auth: UserAPIKeyAuth, model_group: str, request: Request, key_header: object
 ) -> bool:
     from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.integrations.custom_logger import subclass_overrides_hook
     from litellm.integrations.custom_logger_v2 import Hook
     from litellm.integrations.custom_logger_v2.enums import Activation
     from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
+    from litellm.integrations.otel.langfuse_logger import LangfuseContentOpenTelemetryV2
+    from litellm.proxy.hooks.message_thread_ownership import MessageThreadOwnership
+    from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
     from litellm.proxy.litellm_pre_call_utils import (
         LiteLLMProxyRequestSetup,
         add_guardrails_from_auth_metadata,
@@ -4925,6 +4937,12 @@ async def _soniox_has_unsupported_content_controls(
         Hook.post_deployment_success,
         Hook.post_call_success,
     )
+    # These built-ins only observe output or handle IDs on other routes.
+    native_safe_streaming_callbacks: Final = (
+        LangfuseContentOpenTelemetryV2,
+        MessageThreadOwnership,
+        ResponsesIDSecurity,
+    )
     return (
         bool(resolved.get("guardrails") or resolved.get("applied_policies"))
         or any(
@@ -4934,6 +4952,15 @@ async def _soniox_has_unsupported_content_controls(
         )
         or capabilities.has_content_enforcer
         or capabilities.has_moderation_override
+        or any(
+            not isinstance(callback, CustomGuardrail)
+            and type(callback) not in native_safe_streaming_callbacks
+            and (
+                subclass_overrides_hook(type(callback), "async_post_call_streaming_hook")
+                or subclass_overrides_hook(type(callback), "async_post_call_streaming_iterator_hook")
+            )
+            for callback in capabilities.resolved_callbacks
+        )
         or (
             capabilities.has_v2
             and any(

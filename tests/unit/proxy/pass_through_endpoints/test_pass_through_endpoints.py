@@ -8092,6 +8092,45 @@ async def test_soniox_refuses_active_v2_policy_hooks_but_allows_observers(
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
 
 
+@pytest.mark.parametrize("model", ["first,second", " leading-space", "trailing-space "])
+async def test_soniox_requires_a_single_requested_model_group(model: str) -> None:
+    from fastapi import WebSocketException
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import soniox_user_api_key_auth
+
+    websocket: Final = _client_websocket(_pending_receive)
+    websocket.query_params = {"model": model}
+    with pytest.raises(WebSocketException, match="Specify one Soniox model group") as exc:
+        await soniox_user_api_key_auth(websocket)
+    assert exc.value.code == 1008
+
+
+@pytest.mark.parametrize("iterator", [False, True])
+async def test_soniox_refuses_legacy_streaming_filters(monkeypatch: pytest.MonkeyPatch, iterator: bool) -> None:
+    from collections.abc import AsyncGenerator, AsyncIterable
+
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+
+    class ChunkFilter(CustomLogger):
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> object:
+            return response.replace("redact", "[filtered]")
+
+    class IteratorFilter(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: dict[str, object]
+        ) -> AsyncGenerator[object, None]:
+            async for chunk in response:
+                if chunk != "redact":
+                    yield chunk
+
+    request: Final = Request({"type": "http", "headers": []})
+    monkeypatch.setattr(litellm, "callbacks", [CustomLogger()])
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    monkeypatch.setattr(litellm, "callbacks", [IteratorFilter() if iterator else ChunkFilter()])
+    assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+
+
 async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.proxy import proxy_server
