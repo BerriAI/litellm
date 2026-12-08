@@ -222,18 +222,44 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _is_static_ollama_model(model: str) -> bool:
-        from litellm import model_cost
+    def _cost_map_rows(model: str) -> tuple[tuple[str, Mapping[str, object] | None], ...]:
+        from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key
 
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        potential_model_names: Final = {
+        potential_model_names: Final = (
             model,
             stripped_model,
             "ollama/" + stripped_model,
             "ollama_chat/" + stripped_model,
-        }
-        model_cost_keys: Final = {key.lower() for key in (*model_cost,)}
-        return any(name.lower() in model_cost_keys for name in potential_model_names)
+        )
+        keys: Final = dict.fromkeys(key for key in map(get_model_cost_key, potential_model_names) if key is not None)
+        registrations: Final = catalog_with_runtime_registrations()
+        return tuple((key, registrations.get(key)) for key in keys)
+
+    @staticmethod
+    def _lacks_context_window(registration: Mapping[str, object]) -> bool:
+        return registration.get("max_input_tokens") is None and registration.get("max_tokens") is None
+
+    @staticmethod
+    def _price_registrations(model: str) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
+        rows: Final = OllamaModelInfo._cost_map_rows(model)
+        registrations: Final = tuple(
+            (key, registration)
+            for key, registration in rows
+            if registration is not None and OllamaModelInfo._lacks_context_window(registration)
+        )
+        return registrations if len(registrations) == len(rows) else None
+
+    @staticmethod
+    def _with_registration(
+        looked_up: Mapping[str, object] | FailedLookup[Mapping[str, object]],
+        key: str,
+        registration: Mapping[str, object],
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        runtime: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
+        registered: Final = {field: value for field, value in registration.items() if value is not None}
+        merged: Final = {**runtime, **registered, "key": key}
+        return FailedLookup(merged) if isinstance(looked_up, FailedLookup) else merged
 
     @staticmethod
     def _supports_function_calling(ollama_model_info: object) -> bool:
@@ -248,15 +274,6 @@ class OllamaModelInfo(BaseLLMModelInfo):
             if "context_length" in key:
                 return value
         return None
-
-    def get_runtime_model_info(
-        self,
-        model: str,
-        api_base: str | None = None,
-        api_key: str | None = None,
-    ) -> dict[str, object]:
-        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
-        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
 
     def _look_up_runtime_model_info(
         self,
@@ -315,9 +332,10 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, object] | None:
-        if self._is_static_ollama_model(model):
+        looked_up: Final = self.look_up_model_info(model=model, api_base=api_base, api_key=api_key)
+        if looked_up is None:
             return None
-        return self.get_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
 
     def look_up_model_info(
         self,
@@ -325,9 +343,11 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
-        if self._is_static_ollama_model(model):
+        registrations: Final = self._price_registrations(model)
+        if registrations is None:
             return None
-        return self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return self._with_registration(looked_up, *registrations[0]) if registrations else looked_up
 
     def validate_environment(
         self,

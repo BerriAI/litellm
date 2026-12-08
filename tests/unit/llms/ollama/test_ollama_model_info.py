@@ -1,6 +1,7 @@
 import os
 import sys
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -1377,3 +1378,139 @@ class TestOllamaAuthHeaders:
                 pytest.fail(
                     f"Ollama completion with ollama.com without api_key failed: {e}"
                 )
+
+
+_CALL_API_BASE: Final = "http://ollama-call.test:11434"
+_SHOW_WITH_TOOLS_AND_WINDOW: Final = {
+    "template": "{{ if .Tools }}tools{{ end }}",
+    "model_info": {"qwen3.context_length": 40960},
+}
+
+
+def _register_prices(key: str, provider: str, window: Mapping[str, int] = MappingProxyType({})) -> None:
+    litellm.register_model(
+        {
+            key: {
+                "input_cost_per_token": 1e-7,
+                "output_cost_per_token": 2e-7,
+                "litellm_provider": provider,
+                "mode": "chat",
+                **window,
+            }
+        }
+    )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("registered_key", "provider"),
+    [("ollama_chat/priced-probe", "ollama_chat"), ("ollama/priced-probe", "ollama"), ("priced-probe", "ollama")],
+)
+def test_registering_prices_keeps_the_context_window_and_tool_support_the_server_reports(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, registered_key: str, provider: str
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices(registered_key, provider)
+
+    model_info: Final = litellm.get_model_info("ollama_chat/priced-probe", api_base=_CALL_API_BASE)
+
+    assert show.called
+    assert (model_info["max_input_tokens"], model_info["supports_function_calling"]) == (40960, True)
+    assert (model_info["input_cost_per_token"], model_info["output_cost_per_token"]) == (1e-7, 2e-7)
+    assert litellm.model_cost[str(model_info["key"])]["input_cost_per_token"] == 1e-7
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_registered_prices_survive_a_server_that_cannot_describe_the_model(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(500)
+    _register_prices("ollama_chat/unreachable-probe", "ollama_chat")
+
+    model_info: Final = litellm.get_model_info("ollama_chat/unreachable-probe", api_base=_CALL_API_BASE)
+
+    assert (model_info["input_cost_per_token"], model_info["output_cost_per_token"]) == (1e-7, 2e-7)
+    assert model_info["max_input_tokens"] is None
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_registered_context_window_is_used_without_asking_the_server(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    _register_prices("ollama_chat/sized-probe", "ollama_chat", {"max_input_tokens": 8192, "max_tokens": 8192})
+
+    model_info: Final = litellm.get_model_info("ollama_chat/sized-probe", api_base=_CALL_API_BASE)
+
+    assert not show.called
+    assert model_info["max_input_tokens"] == 8192
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_priced_router_deployment_is_never_looked_up_on_the_server_at_request_time(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    show: Final = respx_mock.post(url__regex=r".*/api/show$").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced",
+                "litellm_params": {"model": "ollama_chat/router-probe", "api_base": _CALL_API_BASE},
+                "model_info": {"input_cost_per_token": 1e-7, "output_cost_per_token": 2e-7},
+            }
+        ]
+    )
+    lookups_after_router_build: Final = show.call_count
+
+    litellm.get_model_info("ollama_chat/router-probe", api_base=_CALL_API_BASE)
+
+    assert show.call_count == lookups_after_router_build
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_billing_a_registered_model_asks_only_the_server_that_answered(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from litellm.utils import cached_get_model_info_helper
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    default_lookups: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+        200, json=_SHOW_WITH_TOOLS_AND_WINDOW
+    )
+    respx_mock.post(f"{_CALL_API_BASE}/api/show").respond(200, json=_SHOW_WITH_TOOLS_AND_WINDOW)
+    respx_mock.post(f"{_CALL_API_BASE}/api/chat").respond(
+        200,
+        json={
+            "model": "billed-probe",
+            "done": True,
+            "prompt_eval_count": 3,
+            "eval_count": 2,
+            "message": {"role": "assistant", "content": "hi"},
+        },
+    )
+    _register_prices("ollama_chat/billed-probe", "ollama_chat")
+    litellm.get_model_info.cache_clear()
+    cached_get_model_info_helper.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as success_logging:
+            monkeypatch.setattr("litellm.utils.executor", success_logging)
+            response: Final = litellm.completion(
+                model="ollama_chat/billed-probe",
+                messages=[{"role": "user", "content": "hi"}],
+                api_base=_CALL_API_BASE,
+            )
+        cost: Final = litellm.completion_cost(completion_response=response)
+    finally:
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+
+    assert cost == pytest.approx(3 * 1e-7 + 2 * 2e-7)
+    assert not default_lookups.called
