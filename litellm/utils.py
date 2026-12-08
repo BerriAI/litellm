@@ -1299,7 +1299,7 @@ def _signature_free_call_messages(call_type: str, model: object, call_kwargs: ob
 
 
 def deployment_messages_without_foreign_thought_signatures(
-    messages: object, deployment: object, fallback_model: object
+    messages: Sequence[Mapping[str, object]], deployment: Mapping[str, object] | None, fallback_model: str
 ) -> Sequence[object] | None:
     fields: Final = _fields(deployment) or {}
     litellm_params: Final = _fields(fields.get("litellm_params")) or {}

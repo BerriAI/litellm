@@ -13852,7 +13852,7 @@ def _weather_tool_turn(call_id: str) -> list[dict[str, object]]:
         (
             {
                 "model_name": "tuned",
-                "litellm_params": {"model": "vertex_ai/claude-sonnet-4-5", "base_model": "vertex_ai/gemini-3.8-flash"},
+                "litellm_params": {"model": "vertex_ai/claude-sonnet-5-5", "base_model": "vertex_ai/gemini-3.8-flash"},
             },
             "unused",
             True,
@@ -13860,13 +13860,13 @@ def _weather_tool_turn(call_id: str) -> list[dict[str, object]]:
         (
             {
                 "model_name": "tuned",
-                "litellm_params": {"model": "vertex_ai/claude-sonnet-4-5"},
+                "litellm_params": {"model": "vertex_ai/claude-sonnet-5-5"},
                 "model_info": {"base_model": "vertex_ai/gemini-3.8-flash"},
             },
             "unused",
             True,
         ),
-        ({"model_name": "tuned", "litellm_params": {"model": "vertex_ai/claude-sonnet-4-5"}}, "unused", False),
+        ({"model_name": "tuned", "litellm_params": {"model": "vertex_ai/claude-sonnet-5-5"}}, "unused", False),
         (None, "gemini/gemini-3.8-flash", True),
         (None, "openai/gpt-5.6", False),
     ],
