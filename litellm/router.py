@@ -753,11 +753,23 @@ def _opens_message_start(chunk: object) -> bool:
     event: Final = as_str_mapping(chunk)
     if event is not None:
         return event.get("type") == "message_start"
-    return isinstance(chunk, (bytes, bytearray)) and _SSE_MESSAGE_START_FRAME.match(chunk) is not None
+    return (
+        isinstance(chunk, (bytes, bytearray))
+        and _SSE_MESSAGE_START_FRAME.match(chunk) is not None
+        and _sse_frame_type(bytes(chunk)) == "message_start"
+    )
 
 
-_NO_SSE_EVENT: Final = ""
-_KEEPALIVE_FRAME_TYPES: Final = frozenset(("ping", _NO_SSE_EVENT))
+_RETRY_OUTPUT_FRAME_TYPES: Final = frozenset(
+    (
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    )
+)
 
 
 def _dispatches_no_sse_event(frame: bytes) -> bool:
@@ -766,10 +778,10 @@ def _dispatches_no_sse_event(frame: bytes) -> bool:
 
 def _awaited_frame_type(chunk: object) -> str | None:
     if isinstance(chunk, (bytes, bytearray)):
-        return _NO_SSE_EVENT if _dispatches_no_sse_event(bytes(chunk)) else _sse_frame_type(bytes(chunk))
-    if _opens_message_start(chunk):
-        return "message_start"
-    return "ping" if _is_keepalive_frame(chunk) else None
+        return None if _dispatches_no_sse_event(bytes(chunk)) else _sse_frame_type(bytes(chunk))
+    event: Final = as_str_mapping(chunk)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
 
 
 def _message_start_id(chunk: object) -> str | None:
@@ -6647,7 +6659,7 @@ class Router:
             async for frame in frames:
                 wrapper.follow_source_attribution()
                 frame_type = _awaited_frame_type(frame) if awaiting_repeat else None
-                awaiting_repeat = frame_type in _KEEPALIVE_FRAME_TYPES
+                awaiting_repeat = awaiting_repeat and frame_type not in _RETRY_OUTPUT_FRAME_TYPES
                 if frame_type != "message_start":
                     yield frame
         finally:
