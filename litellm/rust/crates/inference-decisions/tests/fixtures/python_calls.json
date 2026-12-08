@@ -1,0 +1,1807 @@
+{
+  "typesafe_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-1.14.0",
+      "api_key": "ts-fake-key-0001",
+      "api_base": "{base}",
+      "input": "Customer: my order #4411 arrived with a cracked screen.",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "is_defect",
+          "instructions": "Is this a product defect report?"
+        },
+        {
+          "type": "choice",
+          "name": "urgency",
+          "instructions": "How urgent is it?",
+          "choices": [
+            {
+              "value": "low"
+            },
+            {
+              "value": "high",
+              "description": "needs action today"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "model": "jev-1.14.0",
+      "answers": {
+        "is_defect": {
+          "type": "noul",
+          "noul": 0.962
+        },
+        "urgency": {
+          "type": "choice",
+          "choice": "high",
+          "confidence": 0.81,
+          "probabilities": {
+            "low": 0.19,
+            "high": 0.81
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-1.14.0",
+        "questions": {
+          "is_defect": {
+            "instructions": "Is this a product defect report?",
+            "type": "noul"
+          },
+          "urgency": {
+            "criteria": {
+              "high": "needs action today",
+              "low": null
+            },
+            "instructions": "How urgent is it?",
+            "type": "choice"
+          }
+        },
+        "state": "Customer: my order #4411 arrived with a cracked screen."
+      },
+      "headers": {
+        "authorization": "Bearer ts-fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "is_defect",
+          "probability": 0.962,
+          "type": "predicate"
+        },
+        {
+          "choice": "high",
+          "confidence": 0.81,
+          "name": "urgency",
+          "probabilities": [
+            {
+              "probability": 0.19,
+              "value": "low"
+            },
+            {
+              "probability": 0.81,
+              "value": "high"
+            }
+          ],
+          "type": "choice"
+        }
+      ],
+      "model": "jev-1.14.0",
+      "usage": {
+        "input_tokens": 120,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 120
+      }
+    }
+  },
+  "typesafe_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "typesafe/jev-1.14.0",
+      "api_key": "ts-fake-key-0001",
+      "api_base": "{base}",
+      "state": "Order 4411 cracked screen",
+      "questions": {
+        "urgency": {
+          "type": "choice",
+          "criteria": {
+            "low": null,
+            "high": "needs action today"
+          }
+        }
+      }
+    },
+    "reply": {
+      "model": "jev-1.14.0",
+      "answers": {
+        "urgency": {
+          "type": "choice",
+          "choice": "high",
+          "confidence": 0.81,
+          "probabilities": {
+            "low": 0.19,
+            "high": 0.81
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-1.14.0",
+        "questions": {
+          "urgency": {
+            "criteria": {
+              "high": "needs action today",
+              "low": null
+            },
+            "type": "choice"
+          }
+        },
+        "state": "Order 4411 cracked screen"
+      },
+      "headers": {
+        "authorization": "Bearer ts-fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "urgency": {
+          "choice": "high",
+          "confidence": 0.81,
+          "probabilities": {
+            "high": 0.81,
+            "low": 0.19
+          },
+          "type": "choice"
+        }
+      },
+      "model": "jev-1.14.0",
+      "usage": {
+        "input_tokens": 120,
+        "output_tokens": 0
+      }
+    }
+  },
+  "typesafe_danger_zone_extra_headers": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-latest",
+      "api_key": "ts-fake-key-0001",
+      "api_base": "{base}",
+      "extra_headers": {
+        "Typesafe-Danger-Zone-Images": "True"
+      },
+      "input": [
+        {
+          "role": "user",
+          "type": "message",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Does the photo show water damage?"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "type": "message",
+          "content": "Second note: device was left outside."
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "water_damage",
+          "instructions": "Is water damage visible?"
+        }
+      ]
+    },
+    "reply": {
+      "model": "jev-latest",
+      "answers": {
+        "water_damage": {
+          "type": "noul",
+          "noul": 0.12
+        }
+      },
+      "usage": {
+        "input_tokens": 900,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "assets": {
+          "image-53f01d18fd6a95d0d6c5890b5f790ef5": {
+            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            "format": "png",
+            "type": "image"
+          }
+        },
+        "model": "jev-latest",
+        "questions": {
+          "water_damage": {
+            "instructions": "Is water damage visible?",
+            "type": "noul"
+          }
+        },
+        "state": "Does the photo show water damage?\n\nimage-53f01d18fd6a95d0d6c5890b5f790ef5\n\nSecond note: device was left outside."
+      },
+      "headers": {
+        "authorization": "Bearer ts-fake-key-0001",
+        "content-type": "application/json",
+        "typesafe-danger-zone-images": "True"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "water_damage",
+          "probability": 0.12,
+          "type": "predicate"
+        }
+      ],
+      "model": "jev-latest",
+      "usage": {
+        "input_tokens": 900,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 900
+      }
+    }
+  },
+  "typesafe_danger_zone_forwarded": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-latest",
+      "api_key": "ts-fake-key-0001",
+      "api_base": "{base}",
+      "provider_specific_header": {
+        "custom_llm_provider": "typesafe",
+        "extra_headers": {
+          "typesafe-danger-zone-images": "true"
+        }
+      },
+      "input": [
+        {
+          "role": "user",
+          "type": "message",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Damaged?"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "damaged",
+          "instructions": "Damaged?"
+        }
+      ]
+    },
+    "reply": {
+      "model": "jev-latest",
+      "answers": {
+        "damaged": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "assets": {
+          "image-53f01d18fd6a95d0d6c5890b5f790ef5": {
+            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            "format": "png",
+            "type": "image"
+          }
+        },
+        "model": "jev-latest",
+        "questions": {
+          "damaged": {
+            "instructions": "Damaged?",
+            "type": "noul"
+          }
+        },
+        "state": "Damaged?\n\nimage-53f01d18fd6a95d0d6c5890b5f790ef5"
+      },
+      "headers": {
+        "authorization": "Bearer ts-fake-key-0001",
+        "content-type": "application/json",
+        "typesafe-danger-zone-images": "true"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "damaged",
+          "probability": 0.5,
+          "type": "predicate"
+        }
+      ],
+      "model": "jev-latest",
+      "usage": {
+        "input_tokens": 10,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 10
+      }
+    }
+  },
+  "typesafe_gif_dropped": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "typesafe/jev-latest",
+      "api_key": "ts-fake",
+      "api_base": "{base}",
+      "extra_headers": {
+        "typesafe-danger-zone-images": "true"
+      },
+      "drop_params": true,
+      "input": [
+        {
+          "role": "user",
+          "type": "message",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Is this animated?"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "Is it animated?"
+        }
+      ]
+    },
+    "reply": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 1,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "jev-latest",
+        "questions": {
+          "q": {
+            "instructions": "Is it animated?",
+            "type": "noul"
+          }
+        },
+        "state": "Is this animated?"
+      },
+      "headers": {
+        "authorization": "Bearer ts-fake",
+        "content-type": "application/json",
+        "typesafe-danger-zone-images": "true"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "q",
+          "probability": 0.5,
+          "type": "predicate"
+        }
+      ],
+      "model": "m",
+      "usage": {
+        "input_tokens": 1,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 1
+      }
+    }
+  },
+  "nace_openai_image": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "nace/drex-v2.1",
+      "api_key": "nace-fake-key-0001",
+      "api_base": "{base}",
+      "input": [
+        {
+          "role": "user",
+          "type": "message",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Is the invoice signed?"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "signed",
+          "instructions": "Is it signed?"
+        }
+      ]
+    },
+    "reply": {
+      "model": "drex-v2.1",
+      "answers": {
+        "signed": {
+          "type": "noul",
+          "noul": 0.7
+        }
+      },
+      "usage": {
+        "input_tokens": 50,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "images": [
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        ],
+        "model": "drex-v2.1",
+        "questions": {
+          "signed": {
+            "instructions": "Is it signed?",
+            "type": "noul"
+          }
+        },
+        "state": "Is the invoice signed?"
+      },
+      "headers": {
+        "authorization": "Bearer nace-fake-key-0001",
+        "content-type": "application/json",
+        "x-nace-client": "litellm/<version>"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "signed",
+          "probability": 0.7,
+          "type": "predicate"
+        }
+      ],
+      "model": "drex-v2.1",
+      "usage": {
+        "input_tokens": 50,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 50
+      }
+    }
+  },
+  "nace_systemone_text_only_drop": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "nace/drex-v2.0",
+      "api_key": "nace-fake-key-0001",
+      "api_base": "{base}",
+      "drop_params": true,
+      "state": "invoice text",
+      "images": [
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+      ],
+      "questions": {
+        "signed": {
+          "type": "noul",
+          "instructions": "Is it signed?"
+        }
+      }
+    },
+    "reply": {
+      "model": "drex-v2.0",
+      "answers": {
+        "signed": {
+          "type": "noul",
+          "noul": 0.4
+        }
+      },
+      "usage": {
+        "input_tokens": 20,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "drex-v2.0",
+        "questions": {
+          "signed": {
+            "instructions": "Is it signed?",
+            "type": "noul"
+          }
+        },
+        "state": "invoice text"
+      },
+      "headers": {
+        "authorization": "Bearer nace-fake-key-0001",
+        "content-type": "application/json",
+        "x-nace-client": "litellm/<version>"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "signed": {
+          "noul": 0.4,
+          "type": "noul"
+        }
+      },
+      "model": "drex-v2.0",
+      "usage": {
+        "input_tokens": 20,
+        "output_tokens": 0
+      }
+    }
+  },
+  "nace_extra_header_client": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "nace/drex-v2.1",
+      "api_key": "nace-fake",
+      "api_base": "{base}",
+      "extra_headers": {
+        "X-Nace-Client": "spoof",
+        "Authorization": "Bearer other"
+      },
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      }
+    },
+    "reply": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 1,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "drex-v2.1",
+        "questions": {
+          "q": {
+            "instructions": "?",
+            "type": "noul"
+          }
+        },
+        "state": "s"
+      },
+      "headers": {
+        "authorization": "Bearer nace-fake",
+        "content-type": "application/json",
+        "x-nace-client": "litellm/<version>"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "q": {
+          "noul": 0.5,
+          "type": "noul"
+        }
+      },
+      "model": "m",
+      "usage": {
+        "input_tokens": 1,
+        "output_tokens": 0
+      }
+    }
+  },
+  "parallel_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "parallel_ai/decision",
+      "api_key": "par-fake-key-0001",
+      "api_base": "{base}",
+      "input": "Is Paris the capital of France?",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "capital",
+          "instructions": "Is it the capital?"
+        },
+        {
+          "type": "choice",
+          "name": "size",
+          "instructions": "How big?",
+          "choices": [
+            {
+              "value": "small"
+            },
+            {
+              "value": "large"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "mode": "fast",
+      "decision_id": "dec_fake_1",
+      "answers": {
+        "capital": {
+          "type": "noul",
+          "noul": 0.99,
+          "citations": [
+            {
+              "url": "https://example.com/paris"
+            }
+          ]
+        },
+        "size": {
+          "type": "refusal",
+          "reason": "unsure"
+        }
+      },
+      "citations": []
+    },
+    "sent": {
+      "body": {
+        "mode": "fast",
+        "questions": {
+          "capital": {
+            "instructions": "Is it the capital?",
+            "type": "noul"
+          },
+          "size": {
+            "criteria": {
+              "large": null,
+              "small": null
+            },
+            "instructions": "How big?",
+            "type": "choice"
+          }
+        },
+        "state": "Is Paris the capital of France?"
+      },
+      "headers": {
+        "content-type": "application/json",
+        "x-api-key": "par-fake-key-0001"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "capital",
+          "probability": 0.99,
+          "type": "predicate"
+        },
+        {
+          "name": "size",
+          "type": "refusal"
+        }
+      ],
+      "citations": [],
+      "decision_id": "dec_fake_1",
+      "mode": "fast",
+      "model": "decision",
+      "usage": {
+        "input_tokens": 0,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 0
+      }
+    }
+  },
+  "parallel_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "parallel_ai/decision",
+      "api_key": "par-fake-key-0001",
+      "api_base": "{base}/v1/search",
+      "state": "Paris",
+      "questions": {
+        "capital": {
+          "type": "noul",
+          "instructions": "Is it a capital?"
+        }
+      }
+    },
+    "reply": {
+      "mode": "fast",
+      "answers": {
+        "capital": {
+          "type": "noul",
+          "noul": 0.99
+        }
+      }
+    },
+    "sent": {
+      "body": {
+        "mode": "fast",
+        "questions": {
+          "capital": {
+            "instructions": "Is it a capital?",
+            "type": "noul"
+          }
+        },
+        "state": "Paris"
+      },
+      "headers": {
+        "content-type": "application/json",
+        "x-api-key": "par-fake-key-0001"
+      },
+      "path": "/v1/decisions"
+    },
+    "response": {
+      "answers": {
+        "capital": {
+          "noul": 0.99,
+          "type": "noul"
+        }
+      },
+      "mode": "fast",
+      "model": "decision"
+    }
+  },
+  "gemini_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "gemini/gemini-decide-1",
+      "api_key": "gem-fake-key-0001",
+      "api_base": "{base}/v1beta",
+      "input": [
+        {
+          "role": "user",
+          "type": "message",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "Is this a cat?"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            }
+          ]
+        }
+      ],
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "cat",
+          "instructions": "Is it a cat?"
+        },
+        {
+          "type": "choice",
+          "name": "color",
+          "choices": [
+            {
+              "value": "black",
+              "description": "dark"
+            },
+            {
+              "value": "white"
+            }
+          ],
+          "instructions": "Which color?"
+        },
+        {
+          "type": "score",
+          "name": "cute",
+          "instructions": "How cute?",
+          "levels": [
+            {
+              "label": "no"
+            },
+            {
+              "label": "yes",
+              "description": "very"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "answers": {
+        "cat": {
+          "type": "noul",
+          "noul": 0.8
+        },
+        "color": {
+          "type": "choice",
+          "choice": "black",
+          "confidence": 0.7,
+          "probabilities": {
+            "black": 0.7,
+            "white": 0.3
+          }
+        },
+        "cute": {
+          "type": "score",
+          "score": 0.9,
+          "confidence": 0.6,
+          "legend": {
+            "0": "no",
+            "1": "yes: very"
+          },
+          "probabilities": {
+            "0": 0.1,
+            "1": 0.9
+          }
+        }
+      },
+      "usage": {
+        "total_input_tokens": 40,
+        "total_output_tokens": 2
+      }
+    },
+    "sent": {
+      "body": {
+        "input": [
+          {
+            "text": "Is this a cat?",
+            "type": "text"
+          },
+          {
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            "mime_type": "image/png",
+            "type": "image"
+          }
+        ],
+        "model": "gemini-decide-1",
+        "questions": {
+          "cat": {
+            "instructions": "Is it a cat?",
+            "type": "noul"
+          },
+          "color": {
+            "criteria": {
+              "black": "dark",
+              "white": ""
+            },
+            "instructions": "Which color?",
+            "type": "choice"
+          },
+          "cute": {
+            "criteria": [
+              "no",
+              "yes: very"
+            ],
+            "instructions": "How cute?",
+            "type": "score"
+          }
+        }
+      },
+      "headers": {
+        "content-type": "application/json",
+        "x-goog-api-key": "gem-fake-key-0001"
+      },
+      "path": "/v1beta/decisions"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "cat",
+          "probability": 0.8,
+          "type": "predicate"
+        },
+        {
+          "choice": "black",
+          "confidence": 0.7,
+          "name": "color",
+          "probabilities": [
+            {
+              "probability": 0.7,
+              "value": "black"
+            },
+            {
+              "probability": 0.3,
+              "value": "white"
+            }
+          ],
+          "type": "choice"
+        },
+        {
+          "confidence": 0.6,
+          "name": "cute",
+          "probabilities": [
+            {
+              "label": "no",
+              "probability": 0.1,
+              "value": 0
+            },
+            {
+              "label": "yes",
+              "probability": 0.9,
+              "value": 1
+            }
+          ],
+          "score": 0.9,
+          "type": "score"
+        }
+      ],
+      "model": "gemini/gemini-decide-1",
+      "usage": {
+        "input_tokens": 40,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 2,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 42
+      }
+    }
+  },
+  "gemini_systemone": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "gemini/gemini-decide-1",
+      "api_key": "gem-fake-key-0001",
+      "api_base": "{base}",
+      "state": {
+        "ticket": "refund"
+      },
+      "questions": {
+        "refund": {
+          "type": "noul",
+          "instructions": "Refund?"
+        }
+      }
+    },
+    "reply": {
+      "answers": {
+        "refund": {
+          "type": "noul",
+          "noul": 0.6
+        }
+      },
+      "usage": {
+        "total_input_tokens": 11,
+        "total_output_tokens": 1
+      }
+    },
+    "sent": {
+      "body": {
+        "input": [
+          {
+            "text": "{\"ticket\": \"refund\"}",
+            "type": "text"
+          }
+        ],
+        "model": "gemini-decide-1",
+        "questions": {
+          "refund": {
+            "instructions": "Refund?",
+            "type": "noul"
+          }
+        }
+      },
+      "headers": {
+        "content-type": "application/json",
+        "x-goog-api-key": "gem-fake-key-0001"
+      },
+      "path": "/v1beta/decisions"
+    },
+    "response": {
+      "answers": {
+        "refund": {
+          "noul": 0.6,
+          "type": "noul"
+        }
+      },
+      "model": "gemini/gemini-decide-1",
+      "usage": {
+        "input_tokens": 11,
+        "output_tokens": 1,
+        "total_input_tokens": 11,
+        "total_output_tokens": 1
+      }
+    }
+  },
+  "databricks_ai_decide": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "databricks/ai_decide",
+      "api_key": "fake-databricks-key",
+      "api_base": "{base}/serving-endpoints",
+      "state": {
+        "ticket": "The export job hangs at 99%",
+        "component": "billing"
+      },
+      "questions": {
+        "is_defect": {
+          "type": "noul",
+          "instructions": "Is this a product defect?"
+        },
+        "tier": {
+          "type": "choice",
+          "criteria": {
+            "SIMPLE": "a lookup",
+            "MEDIUM": "some work",
+            "COMPLEX": "deep work"
+          }
+        }
+      }
+    },
+    "reply": {
+      "response": {
+        "answers": {
+          "is_defect": {
+            "type": "noul",
+            "probability": 0.87
+          },
+          "tier": {
+            "type": "choice",
+            "choice": "COMPLEX",
+            "confidence": 0.91,
+            "probabilities": {
+              "SIMPLE": 0.03,
+              "MEDIUM": 0.06,
+              "COMPLEX": 0.91
+            }
+          }
+        }
+      },
+      "metadata": {
+        "version": "1.0"
+      }
+    },
+    "sent": {
+      "body": {
+        "questions": {
+          "is_defect": {
+            "instructions": "Is this a product defect?",
+            "type": "noul"
+          },
+          "tier": {
+            "criteria": {
+              "COMPLEX": "deep work",
+              "MEDIUM": "some work",
+              "SIMPLE": "a lookup"
+            },
+            "type": "choice"
+          }
+        },
+        "state": {
+          "component": "billing",
+          "ticket": "The export job hangs at 99%"
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-databricks-key",
+        "content-type": "application/json"
+      },
+      "path": "/api/2.0/ai-functions/ai-decide"
+    },
+    "response": {
+      "answers": {
+        "is_defect": {
+          "noul": 0.87,
+          "type": "noul"
+        },
+        "tier": {
+          "choice": "COMPLEX",
+          "confidence": 0.91,
+          "probabilities": {
+            "COMPLEX": 0.91,
+            "MEDIUM": 0.06,
+            "SIMPLE": 0.03
+          },
+          "type": "choice"
+        }
+      },
+      "metadata": {
+        "version": "1.0"
+      }
+    }
+  },
+  "databricks_endpoint": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "databricks/databricks-openjev-qwen35-4b",
+      "api_key": "fake-databricks-key",
+      "api_base": "{base}/serving-endpoints/",
+      "state": {
+        "ticket": "Dashboard shows stale data"
+      },
+      "questions": {
+        "sentiment": {
+          "type": "choice",
+          "criteria": {
+            "positive": null,
+            "negative": "unhappy"
+          }
+        }
+      }
+    },
+    "reply": {
+      "model": "/mosaicml/local_model",
+      "answers": {
+        "sentiment": {
+          "type": "choice",
+          "choice": "negative",
+          "confidence": 0.8,
+          "probabilities": {
+            "positive": 0.2,
+            "negative": 0.8
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 214,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "databricks-openjev-qwen35-4b",
+        "questions": {
+          "sentiment": {
+            "criteria": {
+              "negative": "unhappy",
+              "positive": null
+            },
+            "type": "choice"
+          }
+        },
+        "state": {
+          "ticket": "Dashboard shows stale data"
+        }
+      },
+      "headers": {
+        "authorization": "Bearer fake-databricks-key",
+        "content-type": "application/json"
+      },
+      "path": "/serving-endpoints/databricks-openjev-qwen35-4b/invocations"
+    },
+    "response": {
+      "answers": {
+        "sentiment": {
+          "choice": "negative",
+          "confidence": 0.8,
+          "probabilities": {
+            "negative": 0.8,
+            "positive": 0.2
+          },
+          "type": "choice"
+        }
+      },
+      "model": "/mosaicml/local_model",
+      "usage": {
+        "input_tokens": 214,
+        "output_tokens": 0
+      }
+    }
+  },
+  "databricks_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "databricks/ai_decide",
+      "api_key": "fake-databricks-key",
+      "api_base": "{base}",
+      "input": "The export job hangs at 99% in billing",
+      "questions": [
+        {
+          "type": "choice",
+          "name": "tier",
+          "instructions": "Which tier?",
+          "choices": [
+            {
+              "value": "SIMPLE",
+              "description": "a lookup"
+            },
+            {
+              "value": "COMPLEX",
+              "description": "deep work"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "response": {
+        "answers": {
+          "tier": {
+            "type": "choice",
+            "choice": "COMPLEX",
+            "confidence": 0.9,
+            "probabilities": {
+              "SIMPLE": 0.1,
+              "COMPLEX": 0.9
+            }
+          }
+        }
+      },
+      "metadata": {
+        "version": "1.0"
+      }
+    },
+    "sent": {
+      "body": {
+        "questions": {
+          "tier": {
+            "criteria": {
+              "COMPLEX": "deep work",
+              "SIMPLE": "a lookup"
+            },
+            "instructions": "Which tier?",
+            "type": "choice"
+          }
+        },
+        "state": "The export job hangs at 99% in billing"
+      },
+      "headers": {
+        "authorization": "Bearer fake-databricks-key",
+        "content-type": "application/json"
+      },
+      "path": "/api/2.0/ai-functions/ai-decide"
+    },
+    "response": {
+      "answers": [
+        {
+          "choice": "COMPLEX",
+          "confidence": 0.9,
+          "name": "tier",
+          "probabilities": [
+            {
+              "probability": 0.1,
+              "value": "SIMPLE"
+            },
+            {
+              "probability": 0.9,
+              "value": "COMPLEX"
+            }
+          ],
+          "type": "choice"
+        }
+      ],
+      "model": "databricks/ai_decide",
+      "usage": {
+        "input_tokens": 0,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 0
+      }
+    }
+  },
+  "azure_openai": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "azure/judge-deploy",
+      "api_key": "az-fake-key-0001",
+      "api_base": "{base}",
+      "extra_headers": {
+        "Api-Key": "caller-fake",
+        "x-team": "t"
+      },
+      "input": "the ticket",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "urgent",
+          "instructions": "Is it urgent?"
+        }
+      ]
+    },
+    "reply": {
+      "model": "judge-deploy",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "urgent",
+          "probability": 0.9
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "total_tokens": 6
+      }
+    },
+    "sent": {
+      "body": {
+        "input": "the ticket",
+        "model": "judge-deploy",
+        "questions": [
+          {
+            "instructions": "Is it urgent?",
+            "name": "urgent",
+            "type": "predicate"
+          }
+        ]
+      },
+      "headers": {
+        "api-key": "az-fake-key-0001",
+        "content-type": "application/json",
+        "x-team": "t"
+      },
+      "path": "/openai/v1/decisions"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "urgent",
+          "probability": 0.9,
+          "type": "predicate"
+        }
+      ],
+      "model": "judge-deploy",
+      "usage": {
+        "input_tokens": 5,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 1,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 6
+      }
+    }
+  },
+  "azure_v1_base": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "azure/judge-deploy",
+      "api_key": "az-fake-key-0001",
+      "api_base": "{base}/openai/v1/decisions?api-version=preview",
+      "state": "s",
+      "questions": {
+        "urgent": {
+          "type": "noul",
+          "instructions": "Urgent?"
+        }
+      }
+    },
+    "reply": {
+      "model": "judge-deploy",
+      "answers": [
+        {
+          "type": "predicate",
+          "name": "urgent",
+          "probability": 0.9
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "total_tokens": 6
+      }
+    },
+    "sent": {
+      "body": {
+        "input": "s",
+        "model": "judge-deploy",
+        "questions": [
+          {
+            "instructions": "Urgent?",
+            "name": "urgent",
+            "type": "predicate"
+          }
+        ]
+      },
+      "headers": {
+        "api-key": "az-fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/openai/v1/decisions?api-version=preview"
+    },
+    "response": {
+      "answers": {
+        "urgent": {
+          "noul": 0.9,
+          "type": "noul"
+        }
+      },
+      "model": "judge-deploy",
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 1
+      }
+    }
+  },
+  "azure_ai_foundry": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "azure_ai/judge",
+      "api_key": "aai-fake-key-0001",
+      "api_base": "{base}/api/projects/proj1/openai/v1?api-version=x",
+      "state": "s",
+      "questions": {
+        "urgent": {
+          "type": "noul",
+          "instructions": "Urgent?"
+        }
+      }
+    },
+    "reply": {
+      "model": "judge",
+      "answers": {
+        "urgent": {
+          "type": "noul",
+          "noul": 0.3
+        }
+      },
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "questions": {
+          "urgent": {
+            "instructions": "Urgent?",
+            "type": "noul"
+          }
+        },
+        "state": "s"
+      },
+      "headers": {
+        "authorization": "Bearer aai-fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/providers/microsoft/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "urgent": {
+          "noul": 0.3,
+          "type": "noul"
+        }
+      },
+      "model": "judge",
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 0
+      }
+    }
+  },
+  "azure_ai_models_base": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "azure_ai/judge",
+      "api_key": "aai-fake",
+      "api_base": "{base}/models",
+      "input": "x",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "q",
+          "instructions": "?"
+        }
+      ]
+    },
+    "reply": {
+      "model": "m",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      },
+      "usage": {
+        "input_tokens": 1,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "judge",
+        "questions": {
+          "q": {
+            "instructions": "?",
+            "type": "noul"
+          }
+        },
+        "state": "x"
+      },
+      "headers": {
+        "authorization": "Bearer aai-fake",
+        "content-type": "application/json"
+      },
+      "path": "/providers/microsoft/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "q",
+          "probability": 0.5,
+          "type": "predicate"
+        }
+      ],
+      "model": "m",
+      "usage": {
+        "input_tokens": 1,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 1
+      }
+    }
+  },
+  "strands_plain": {
+    "route": "adecisions",
+    "kwargs": {
+      "model": "strands_decider/support-triage",
+      "api_base": "{base}/v1",
+      "api_key": "sd-fake-key-0001",
+      "input": "Customer says the app crashes when uploading photos.",
+      "questions": [
+        {
+          "type": "predicate",
+          "name": "is_bug",
+          "instructions": "Is this a software bug report?"
+        },
+        {
+          "type": "choice",
+          "name": "area",
+          "instructions": "Which area?",
+          "choices": [
+            {
+              "value": "upload",
+              "description": "File upload"
+            },
+            {
+              "value": "billing"
+            },
+            {
+              "value": "login"
+            }
+          ]
+        }
+      ]
+    },
+    "reply": {
+      "model": "support-triage",
+      "answers": {
+        "is_bug": {
+          "type": "noul",
+          "noul": 0.97
+        },
+        "area": {
+          "type": "choice",
+          "choice": "upload",
+          "confidence": 0.91,
+          "probabilities": {
+            "upload": 0.91,
+            "billing": 0.03,
+            "login": 0.06
+          }
+        }
+      },
+      "usage": {
+        "input_tokens": 85,
+        "output_tokens": 0
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "support-triage",
+        "questions": {
+          "area": {
+            "criteria": {
+              "billing": null,
+              "login": null,
+              "upload": "File upload"
+            },
+            "instructions": "Which area?",
+            "type": "choice"
+          },
+          "is_bug": {
+            "instructions": "Is this a software bug report?",
+            "type": "noul"
+          }
+        },
+        "state": "Customer says the app crashes when uploading photos."
+      },
+      "headers": {
+        "authorization": "Bearer sd-fake-key-0001",
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": [
+        {
+          "name": "is_bug",
+          "probability": 0.97,
+          "type": "predicate"
+        },
+        {
+          "choice": "upload",
+          "confidence": 0.91,
+          "name": "area",
+          "probabilities": [
+            {
+              "probability": 0.91,
+              "value": "upload"
+            },
+            {
+              "probability": 0.03,
+              "value": "billing"
+            },
+            {
+              "probability": 0.06,
+              "value": "login"
+            }
+          ],
+          "type": "choice"
+        }
+      ],
+      "model": "support-triage",
+      "usage": {
+        "input_tokens": 85,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cached_tokens": 0
+        },
+        "output_tokens": 0,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 85
+      }
+    }
+  },
+  "strands_keyless": {
+    "route": "asystemone",
+    "kwargs": {
+      "model": "strands_decider/support-triage",
+      "api_base": "{base}",
+      "state": "s",
+      "questions": {
+        "q": {
+          "type": "noul",
+          "instructions": "?"
+        }
+      }
+    },
+    "reply": {
+      "model": "support-triage",
+      "answers": {
+        "q": {
+          "type": "noul",
+          "noul": 0.5
+        }
+      }
+    },
+    "sent": {
+      "body": {
+        "model": "support-triage",
+        "questions": {
+          "q": {
+            "instructions": "?",
+            "type": "noul"
+          }
+        },
+        "state": "s"
+      },
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/systemone"
+    },
+    "response": {
+      "answers": {
+        "q": {
+          "noul": 0.5,
+          "type": "noul"
+        }
+      },
+      "model": "support-triage"
+    }
+  }
+}

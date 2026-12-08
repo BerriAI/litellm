@@ -3,7 +3,10 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use litellm_core_utils::{decline::Decline, get_llm_provider_logic::get_custom_llm_provider};
+use litellm_core_utils::{
+    decline::Decline, get_llm_provider_logic::get_custom_llm_provider,
+    get_provider_specific_headers::get_provider_specific_headers,
+};
 use litellm_env::Lookup;
 use litellm_llms::base_llm::decisions::{
     error::{DecisionsRefusal, RequestFault},
@@ -17,7 +20,9 @@ use litellm_llms_types::formats::decisions::{
     DecisionsIRInput, DecisionsIRQuestion, DecisionsIRRequest, DecisionsMedia,
     OpenAIDecisionRequest, OpenAIDecisionRole, SystemOneRequest,
 };
+use litellm_llms_types::headers::ProviderSpecificHeaders;
 use litellm_secret_value::SecretValue;
+use serde_json::Value;
 
 use crate::{
     Error,
@@ -90,6 +95,7 @@ pub(crate) fn prepare(
         api_base,
         api_key,
         extra_headers,
+        provider_specific_header,
         timeout,
         caller_drop_params,
         drop_params,
@@ -102,6 +108,19 @@ pub(crate) fn prepare(
         return Err(refuse(DecisionsRefusal::MissingModel));
     }
     let invalid = |fault| refuse(DecisionsRefusal::Invalid(fault));
+    let model = provider
+        .config(&upstream_model)
+        .canonical_model(&upstream_model)
+        .map_err(|error| {
+            refuse(DecisionsRefusal::Model {
+                reason: error.reason,
+            })
+        })?;
+    let headers = with_provider_headers(
+        outbound_headers(&extra_headers, drop_params).map_err(invalid)?,
+        provider_specific_header.as_ref(),
+        provider_name,
+    );
     let Caller {
         format,
         config,
@@ -109,19 +128,16 @@ pub(crate) fn prepare(
         request: caller_request,
     } = caller(
         body,
-        provider,
-        &deployment,
-        &catalog,
-        drop_params,
-        caller_drop_params,
+        provider.config(&upstream_model),
+        &Settings {
+            deployment: &deployment,
+            catalog: &catalog,
+            headers: &headers,
+            drop_params,
+            caller_drop_params,
+        },
     )
     .map_err(invalid)?;
-    let model = config.canonical_model(&upstream_model).map_err(|error| {
-        refuse(DecisionsRefusal::Model {
-            reason: error.reason,
-        })
-    })?;
-    let headers = outbound_headers(&extra_headers, drop_params).map_err(invalid)?;
     let (api_base, api_key) = config
         .resolve_connection(
             api_base.as_deref(),
@@ -138,6 +154,11 @@ pub(crate) fn prepare(
             message: config.missing_api_base_message(provider_name),
         })
     })?;
+    if api_key.is_none() && config.mints_credential(&api_base, secrets) {
+        return Err(Error::Declined(Decline::new(
+            "decisions credential minted by python",
+        )));
+    }
     if api_key.is_none() && config.api_key_required() {
         return Err(missing_api_key(config, provider_name));
     }
@@ -146,6 +167,7 @@ pub(crate) fn prepare(
         caller_request,
         config,
         &support,
+        &headers,
         drop_params,
         provider_name,
         &requested_model,
@@ -193,6 +215,26 @@ fn outbound_headers(
         .collect()
 }
 
+/// The caller's headers with the ones the proxy scoped to `provider` over them, as Python merges
+/// `{**extra_headers, **forwarded}`
+fn with_provider_headers(
+    mut headers: Vec<(String, String)>,
+    provider_specific_header: Option<&ProviderSpecificHeaders>,
+    provider: &str,
+) -> Vec<(String, String)> {
+    for (name, value) in get_provider_specific_headers(provider_specific_header, provider) {
+        let value = match value {
+            Value::String(text) => text,
+            other => other.to_string(),
+        };
+        match headers.iter_mut().find(|(existing, _)| *existing == name) {
+            Some(header) => header.1 = value,
+            None => headers.push((name, value)),
+        }
+    }
+    headers
+}
+
 /// What the deployment takes, from its own flags first and the model catalog second
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Support {
@@ -202,11 +244,13 @@ pub(crate) struct Support {
 }
 
 impl Support {
-    fn resolve(
-        config: &dyn BaseDecisionsConfig,
-        deployment: &DeploymentCapabilities,
-        catalog: &CatalogFacts,
-    ) -> Self {
+    fn resolve(config: &dyn BaseDecisionsConfig, settings: &Settings<'_>) -> Self {
+        let Settings {
+            deployment,
+            catalog,
+            headers,
+            ..
+        } = settings;
         let is_decisions_mode = match &deployment.mode {
             Some(mode) => Some(matches!(mode.as_str(), "decisions" | "evaluation")),
             None => catalog.decisions_mode,
@@ -216,6 +260,7 @@ impl Support {
             box_questions: config.supports_box_questions(
                 deployment.supports_box_questions,
                 catalog.supports_box_questions,
+                headers,
             ),
             audio: config.supports_audio_input(
                 media_flag(deployment.supports_audio_input),
@@ -237,21 +282,27 @@ struct Caller {
     request: DecisionsIRRequest,
 }
 
-fn caller(
-    body: DecisionsBody,
-    provider: DecisionsProvider,
-    deployment: &DeploymentCapabilities,
-    catalog: &CatalogFacts,
+/// What the call's support and checks are read from, beside the body
+struct Settings<'a> {
+    deployment: &'a DeploymentCapabilities,
+    catalog: &'a CatalogFacts,
+    headers: &'a [(String, String)],
     drop_params: bool,
     caller_drop_params: bool,
+}
+
+fn caller(
+    body: DecisionsBody,
+    provider_config: &'static dyn BaseDecisionsConfig,
+    settings: &Settings<'_>,
 ) -> Result<Caller, RequestFault> {
-    let support = |config| Support::resolve(config, deployment, catalog);
+    let drop_params = settings.drop_params;
+    let support = |config| Support::resolve(config, settings);
     let (format, config, support, ir) = match body {
         DecisionsBody::SystemOne(body) => {
-            let config = provider
-                .config()
+            let config = provider_config
                 .systemone_config()
-                .unwrap_or(provider.config());
+                .unwrap_or(provider_config);
             let support = support(config);
             let body = checked_systemone(body, &support, drop_params)?;
             (
@@ -262,7 +313,7 @@ fn caller(
             )
         }
         DecisionsBody::OpenAi(body) => {
-            let config = provider.config();
+            let config = provider_config;
             let support = support(config);
             let body = checked_openai(body, &support, drop_params)?;
             (
@@ -279,7 +330,7 @@ fn caller(
         } else {
             without_prompt_cache_breakpoints(&ir.input)
         },
-        drop_params: caller_drop_params,
+        drop_params: settings.caller_drop_params,
         ..ir
     };
     Ok(Caller {
@@ -382,12 +433,13 @@ fn unsupported_params(
     request: &DecisionsIRRequest,
     config: &dyn BaseDecisionsConfig,
     support: &Support,
+    headers: &[(String, String)],
 ) -> Vec<&'static str> {
     let has_box_question = request
         .questions
         .iter()
         .any(|question| matches!(question, DecisionsIRQuestion::Box(_)));
-    let refused_image_param = if config.supports_images_in(&request.input) {
+    let refused_image_param = if config.supports_images_in(&request.input, headers) {
         None
     } else {
         image_param(&request.input)
@@ -402,7 +454,7 @@ fn unsupported_params(
             refused_image_param.unwrap_or_default(),
         ),
         (
-            !request.assets.is_empty() && !config.supports_assets(),
+            !request.assets.is_empty() && !config.supports_assets(headers),
             "assets",
         ),
         (has_box_question && !support.box_questions, "box questions"),
@@ -434,6 +486,7 @@ fn unsupported_params(
 pub(crate) fn supported_input(
     input: &DecisionsIRInput,
     config: &dyn BaseDecisionsConfig,
+    headers: &[(String, String)],
 ) -> DecisionsIRInput {
     let messages = match input {
         DecisionsIRInput::Messages(messages)
@@ -454,7 +507,7 @@ pub(crate) fn supported_input(
     } else {
         without_json_input(&messages)
     };
-    if config.supports_images_in(&supported) {
+    if config.supports_images_in(&supported, headers) {
         supported
     } else {
         with_images_where(&supported, |_| false)
@@ -465,11 +518,12 @@ fn provider_ir(
     request: DecisionsIRRequest,
     config: &dyn BaseDecisionsConfig,
     support: &Support,
+    headers: &[(String, String)],
     drop_params: bool,
     provider: &str,
     model: &str,
 ) -> Result<DecisionsIRRequest, DecisionsRefusal> {
-    let names = unsupported_params(&request, config, support);
+    let names = unsupported_params(&request, config, support, headers);
     if names.is_empty() {
         return Ok(request);
     }
@@ -481,7 +535,7 @@ fn provider_ir(
         });
     }
     let supported = DecisionsIRRequest {
-        input: supported_input(&request.input, config),
+        input: supported_input(&request.input, config, headers),
         safety_identifier: request
             .safety_identifier
             .filter(|_| config.supports_safety_identifier()),
@@ -491,7 +545,7 @@ fn provider_ir(
         prompt_cache_options: request
             .prompt_cache_options
             .filter(|_| config.supports_prompt_cache()),
-        assets: if config.supports_assets() {
+        assets: if config.supports_assets(headers) {
             request.assets
         } else {
             Default::default()

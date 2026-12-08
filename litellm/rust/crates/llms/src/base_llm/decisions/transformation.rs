@@ -47,6 +47,9 @@ pub enum DecisionsResponseError {
         "Decisions provider returned answers out of order, and the name {name:?} is used more than once"
     )]
     AmbiguousAnswers { name: Option<String> },
+    /// A failure the provider reported inside a successful response, with the status it stands for
+    #[error("{message}")]
+    Upstream { status: u16, message: String },
 }
 
 /// Python's `BaseDecisionsConfig`. The defaults are the System One wire, so a System One
@@ -181,30 +184,42 @@ pub trait BaseDecisionsConfig: Send + Sync {
         headers: &[(String, String)],
         api_key: Option<&str>,
     ) -> Vec<(String, String)> {
-        headers
-            .iter()
-            .filter(|(name, _)| !RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
-            .cloned()
-            .chain(api_key.map(|key| ("Authorization".to_owned(), format!("Bearer {key}"))))
-            .chain([("Content-Type".to_owned(), "application/json".to_owned())])
-            .collect()
+        bearer_environment(headers, api_key)
+    }
+
+    /// A call with no key that only Python can authenticate, by a credential it mints or a
+    /// signature it makes, which the route declines so the host hands it to Python
+    fn mints_credential(&self, _api_base: &str, _secrets: &dyn Lookup) -> bool {
+        false
     }
 
     fn get_complete_url(&self, api_base: &str, _model: &str) -> String {
-        let trimmed = api_base.trim_end_matches('/');
-        join_api_base(trimmed.strip_suffix("/v1").unwrap_or(trimmed), self.path())
+        unversioned_url(api_base, self.path())
     }
 
-    fn supports_images_in(&self, _input: &DecisionsIRInput) -> bool {
+    fn sign_request(
+        &self,
+        headers: Vec<(String, String)>,
+        _api_base: &str,
+    ) -> Vec<(String, String)> {
+        headers
+    }
+
+    fn supports_images_in(&self, _input: &DecisionsIRInput, _headers: &[(String, String)]) -> bool {
         self.supports_images()
     }
 
-    fn supports_assets(&self) -> bool {
+    fn supports_assets(&self, _headers: &[(String, String)]) -> bool {
         false
     }
 
     /// A deployment's own flag wins over what the model catalog says
-    fn supports_box_questions(&self, deployment_flag: Option<bool>, in_catalog: bool) -> bool {
+    fn supports_box_questions(
+        &self,
+        deployment_flag: Option<bool>,
+        in_catalog: bool,
+        _headers: &[(String, String)],
+    ) -> bool {
         deployment_flag.unwrap_or(in_catalog)
     }
 
@@ -249,12 +264,67 @@ pub trait BaseDecisionsConfig: Send + Sync {
 
     fn transform_decisions_response(
         &self,
+        _sent: &SentRequest<'_>,
         _headers: &HeaderMap,
         body: &[u8],
         request: &DecisionsIRRequest,
     ) -> Result<DecisionsIRResponse, DecisionsResponseError> {
         read_decisions_response(self, body, request)
     }
+}
+
+/// Where a call was sent, as Python's `transform_decisions_response` reads it from its arguments
+/// and the response's request
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SentRequest<'a> {
+    pub model: &'a str,
+    pub url: &'a str,
+}
+
+/// `path` under `api_base` without its trailing `/v1`: Python's default `get_complete_url`
+pub fn unversioned_url(api_base: &str, path: &str) -> String {
+    let trimmed = api_base.trim_end_matches('/');
+    join_api_base(trimmed.strip_suffix("/v1").unwrap_or(trimmed), path)
+}
+
+/// The caller's headers, less any auth or content type of theirs, with the key as a bearer and a
+/// JSON content type: Python's default `validate_environment`
+pub fn bearer_environment(
+    headers: &[(String, String)],
+    api_key: Option<&str>,
+) -> Vec<(String, String)> {
+    environment(
+        headers,
+        "Authorization",
+        api_key.map(|key| format!("Bearer {key}")),
+    )
+}
+
+/// Python's default `validate_environment` for a provider that takes its key as is in
+/// `api_key_header`, which replaces any of the caller's
+pub fn api_key_header_environment(
+    headers: &[(String, String)],
+    api_key_header: &str,
+    api_key: Option<&str>,
+) -> Vec<(String, String)> {
+    environment(headers, api_key_header, api_key.map(str::to_owned))
+}
+
+fn environment(
+    headers: &[(String, String)],
+    auth_header: &str,
+    credential: Option<String>,
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case(auth_header)
+                && !RESERVED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+        })
+        .cloned()
+        .chain(credential.map(|credential| (auth_header.to_owned(), credential)))
+        .chain([("Content-Type".to_owned(), "application/json".to_owned())])
+        .collect()
 }
 
 /// The key a provider whose key is optional sends: the given or environment key, unless it is
@@ -284,7 +354,7 @@ pub fn read_decisions_response<C: BaseDecisionsConfig + ?Sized>(
 
 /// The System One key of each question: its name when every question has a distinct one, its
 /// position otherwise
-fn systemone_keys(questions: &[DecisionsIRQuestion]) -> Vec<String> {
+pub fn systemone_keys(questions: &[DecisionsIRQuestion]) -> Vec<String> {
     let names: Vec<&str> = questions
         .iter()
         .filter_map(DecisionsIRQuestion::name)
@@ -1208,7 +1278,12 @@ mod tests {
     ) {
         let body = br#"{"answers": {"tone": {"type": "choice", "choice": "calm", "probabilities": {"calm": 1}}}}"#;
 
-        let result = config.transform_decisions_response(&HeaderMap::new(), body, &questions);
+        let result = config.transform_decisions_response(
+            &SentRequest::default(),
+            &HeaderMap::new(),
+            body,
+            &questions,
+        );
 
         assert_eq!(
             result.map(|_| ()).map_err(|error| error.to_string()),
@@ -1228,7 +1303,12 @@ mod tests {
         #[case] body: &[u8],
     ) {
         let error = SystemOne
-            .transform_decisions_response(&HeaderMap::new(), body, &questions)
+            .transform_decisions_response(
+                &SentRequest::default(),
+                &HeaderMap::new(),
+                body,
+                &questions,
+            )
             .unwrap_err();
 
         assert!(matches!(error, DecisionsResponseError::Unreadable(_)));
@@ -1316,7 +1396,7 @@ mod tests {
         #[case] supported: bool,
     ) {
         assert_eq!(
-            SystemOne.supports_box_questions(deployment_flag, in_catalog),
+            SystemOne.supports_box_questions(deployment_flag, in_catalog, &[]),
             supported
         );
     }
