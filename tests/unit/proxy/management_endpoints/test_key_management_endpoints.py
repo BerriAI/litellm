@@ -22321,6 +22321,62 @@ async def test_check_project_key_limits_still_rejects_real_model_outside_project
     assert "Model 'gpt-5.4-mini' not in project's allowed models" in exc_info.value.detail["error"]
 
 
+@pytest.mark.parametrize("updating", [False, True])
+@pytest.mark.asyncio
+async def test_inherited_project_key_loads_team_model_grants_once(monkeypatch, updating):
+    from litellm.models.access_group import LiteLLM_AccessGroupTable
+
+    team_id: Final = "team-inherited"
+    project_id: Final = "project-inherited"
+    groups: Final = [
+        LiteLLM_AccessGroupTable(access_group_id="group-one", access_group_name="one", access_model_names=["first-model"]),
+        LiteLLM_AccessGroupTable(access_group_id="group-two", access_group_name="two", access_model_names=["provider/*"]),
+    ]
+    group_ids: Final = [group.access_group_id for group in groups]
+    stores: Final = install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(
+            team=FakeTeamStore(rows={
+                team_id: {"team_id": team_id, "models": ["no-default-models"], "access_group_ids": group_ids}
+            }),
+        ),
+    )
+    for group in groups:
+        stores.access_group.seed(group.access_group_id, group)
+    cache: Final = await _cache_with_project(project_id, ["all-team-models"], team_id=team_id)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    db: Final = MagicMock()
+    db.writer_db.litellm_projecttable.find_unique = AsyncMock(
+        return_value=LiteLLM_ProjectTableCachedObj(project_id=project_id, team_id=team_id, models=["all-team-models"])
+    )
+    find_groups: Final = AsyncMock(return_value=groups)
+    db.db.litellm_accessgrouptable.find_many = find_groups
+    models: Final = ["first-model", "provider/chat", "first-model", "provider/*"]
+
+    if updating:
+        existing: Final = LiteLLM_VerificationToken(token="existing-key", team_id=team_id)
+        await _validate_update_key_data(
+            UpdateKeyRequest(key=existing.token, project_id=project_id, models=models),
+            existing,
+            UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            None,
+            False,
+            db,
+            cache,
+        )
+    else:
+        await _check_project_key_limits(
+            project_id=project_id,
+            data=GenerateKeyRequest(models=models),
+            prisma_client=db,
+            user_api_key_cache=cache,
+            key_team_id=team_id,
+        )
+
+    assert len(stores.access_group.lookups) + find_groups.await_count == 1
+    find_groups.assert_awaited_once_with(where={"access_group_id": {"in": group_ids}})
+
+
 @pytest.mark.asyncio
 async def test_update_key_soft_budget_updates_existing_budget_row():
     from litellm.proxy.management_endpoints.key_management_endpoints import (
