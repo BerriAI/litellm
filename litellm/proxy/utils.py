@@ -5168,11 +5168,14 @@ class ProxyLogging:
         fail_request: Callable[[], Awaitable[HTTPException | None]],
     ) -> None:
         unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, provider_stream)
+        logging_obj: Final = request_data.get("litellm_logging_obj")
         if (
             unlogged_billing is not None
             or ProxyLogging._discard_deferred_stream_logging_for_failure(request_data, error)
-            or _is_refused_stream(request_data.get("litellm_logging_obj"))
+            or _is_refused_stream(logging_obj)
         ):
+            if isinstance(logging_obj, Logging):
+                logging_obj.refuse_stream_success()
             await ProxyLogging._bill_refused_stream(request_data, served_chunks, unlogged_billing, fail_request)
             return
         await ProxyLogging._record_served_stream_output(request_data, served_chunks)
