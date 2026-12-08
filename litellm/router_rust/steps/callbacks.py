@@ -639,7 +639,7 @@ def _declined_session_pin(litellm_params: Mapping[str, object]) -> frozenset[str
     )
 
 
-def _request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:
+def request_with_failed_ids(request: Mapping[str, object], step: Mapping[str, object]) -> Mapping[str, object]:
     """The request as the filters read it in the Python router: the Rust walk holds what the Python
     one keeps in the attempt's kwargs, ``_excluded_deployment_ids`` from a weighted failover hop,
     ``_retry_skipped_deployment_ids`` from the retry loop (``deployment_ids_failed_in_request``) and
@@ -841,7 +841,7 @@ class RustOptionalChecks:
         if not self._opt.has_filters(request):
             return (list(dict.fromkeys(candidates)), None), None
         records: Final = self._records_of(candidates)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # RustCore's deployment dicts
-        narrowed: Final = _request_with_failed_ids(request, step)
+        narrowed: Final = request_with_failed_ids(request, step)
         pick_scope: Final = _PICK_SCOPE.set(_PickScope(name=str(step.get("model")), input=input))
         try:
             remaining, preferred_id = await self._opt.filter_deployments(

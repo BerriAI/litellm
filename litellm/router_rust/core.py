@@ -164,7 +164,7 @@ from litellm.router_rust.routing_stores import (
     service_target_of,
 )
 from litellm.router_rust.steps.access import caller_fields, pinned_deployment_wildcard_grant, selection_refusal
-from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks
+from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, request_with_failed_ids
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
     DECISIONS_MEDIA_CALL_TYPES,
@@ -3468,7 +3468,7 @@ class RustCore(
             # replaced `_core_async_get_available_deployment` does.
             answer: Final[object] = assigned(
                 model=str(step.get("model")),
-                request_kwargs=request,
+                request_kwargs=request_with_failed_ids(request, step),
                 messages=request.get("messages") if messages is _NO_INPUT else messages,
                 input=request.get("input") if input is _NO_INPUT else input,
                 specific_deployment=request.get("specific_deployment")
@@ -3486,7 +3486,7 @@ class RustCore(
                 specific_deployment=request.get("specific_deployment")
                 if specific_deployment is _NO_INPUT
                 else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
-                request_kwargs=request,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
+                request_kwargs=request_with_failed_ids(request, step),  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
             )
             return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
         if not isinstance(request, dict):
@@ -3557,7 +3557,7 @@ class RustCore(
             specific_deployment=request.get("specific_deployment")
             if specific_deployment is _NO_INPUT
             else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
-            request_kwargs=request,  # pyright: ignore[reportArgumentType]  # same
+            request_kwargs=request_with_failed_ids(request, step),  # pyright: ignore[reportArgumentType]  # same
         )
         return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
 

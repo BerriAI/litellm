@@ -11,9 +11,11 @@ import pydantic
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.routing_common_utils import as_retry_skipped_deployment_ids
 from litellm.router_api import ChangeSet
-from litellm.types.router import CustomRoutingStrategyBase, RouterRateLimitError, RoutingStrategy
-from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
+from litellm.router_core import RouterCore
+from litellm.types.router import CustomRoutingStrategyBase, RetryPolicy, RouterRateLimitError, RoutingStrategy
+from tests.unit.test_router.core.scripted_host import ScriptedHost, bad_request, deployment
 from tests.unit.test_router.core.selection_helpers import MESSAGES, MakeCore, picked_ids
 
 SPREAD_PICKS: Final = 60
@@ -417,6 +419,48 @@ def test_sync_completion_uses_the_custom_strategys_sync_pick(make_core: MakeCore
     core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
     assert host.deployments_called("completion") == ["sync-custom"]
     assert core.get_available_deployment("g") == _fixed("sync-custom")  # pyright: ignore[reportAttributeAccessIssue]
+
+
+class FirstNotSkipped(FixedStrategy):
+    """Answers the first of ``refuses`` and ``serves`` the request's retry-skipped ids do not name."""
+
+    def _pick(self, request_kwargs: dict | None) -> dict:  # mutable-ok: the strategy interface's own type
+        skipped: Final = as_retry_skipped_deployment_ids((request_kwargs or {}).get("_retry_skipped_deployment_ids"))
+        return next(_fixed(name) for name in ("refuses", "serves") if name not in skipped)
+
+    async def async_get_available_deployment(
+        self, model: str, *args: object, request_kwargs: dict | None = None, **kwargs: object
+    ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+        return self._pick(request_kwargs)
+
+    def get_available_deployment(
+        self, model: str, *args: object, request_kwargs: dict | None = None, **kwargs: object
+    ) -> dict:  # mutable-ok: the strategy interface's own type  # kwargs-ok: the strategy interface
+        return self._pick(request_kwargs)
+
+
+def _retrying_bad_requests(make_core: MakeCore, host: ScriptedHost) -> RouterCore:
+    host.answer("openai/refuses", bad_request())
+    core: Final = make_core(model_list=_two(), retry_policy=RetryPolicy(BadRequestErrorRetries=2), num_retries=2)
+    core.register_plugin(FirstNotSkipped())
+    return core
+
+
+@pytest.mark.asyncio
+async def test_a_custom_strategy_is_told_which_deployment_refused_before_the_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = _retrying_bad_requests(make_core, host)
+    await core.acompletion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called("acompletion") == ["refuses", "serves"]
+
+
+def test_a_sync_custom_strategy_is_told_which_deployment_refused_before_the_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = _retrying_bad_requests(make_core, host)
+    core.completion(model="g", messages=MESSAGES)  # pyright: ignore[reportAttributeAccessIssue]
+    assert host.deployments_called("completion") == ["refuses", "serves"]
 
 
 @pytest.mark.asyncio
