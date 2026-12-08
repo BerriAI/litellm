@@ -152,7 +152,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
     def transform_rerank_request(
         self,
         model: str,
-        optional_rerank_params: dict,
+        optional_rerank_params: Mapping[str, object],
         headers: dict,
         litellm_params: dict | None = None,
     ) -> dict:
