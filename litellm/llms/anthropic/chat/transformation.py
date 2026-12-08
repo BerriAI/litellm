@@ -92,6 +92,7 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_ITERATION_TYPE,
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
@@ -637,6 +638,8 @@ class _AnthropicUsageIteration(TypedDict, total=False):
     cache_creation_input_tokens: ReadOnly[int | None]
     cache_read_input_tokens: ReadOnly[int | None]
     cache_creation: ReadOnly[_AnthropicCacheCreation]
+    type: ReadOnly[str | None]
+    model: ReadOnly[str | None]
 
 
 class _AnthropicToolResultBlock(TypedDict, total=False):
@@ -3381,7 +3384,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         self,
         usage_object: Mapping[str, Any],
         reasoning_content: str | None,
-        completion_response: dict | None = None,
+        completion_response: dict[str, Any] | None = None,
         speed: str | None = None,
     ) -> Usage:
         # NOTE: Sometimes the usage object has None set explicitly for token counts, meaning .get() & key access returns None, and we need to account for this
@@ -3392,7 +3395,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         _usage: Final = usage_object
         cache_creation_input_tokens: int = 0
         cache_read_input_tokens: int = 0
-        iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
+        iterations: Final = (
+            tuple(it for it in reported_iterations if it.get("type") != ANTHROPIC_ADVISOR_ITERATION_TYPE)
+            if reported_iterations
+            else reported_iterations
+        )
         usage_cache_creation: Final[_AnthropicCacheCreation | None] = _usage.get("cache_creation")
         cache_creation_token_details: Final = self._resolve_cache_creation_token_details(
             iterations, usage_cache_creation
@@ -3470,7 +3478,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             completion_tokens_details=completion_token_details,
-            iterations=iterations,
+            iterations=reported_iterations,
             server_tool_use=(
                 ServerToolUse(
                     web_search_requests=web_search_requests,

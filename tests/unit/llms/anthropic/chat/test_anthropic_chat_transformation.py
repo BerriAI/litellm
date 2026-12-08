@@ -10142,6 +10142,50 @@ def test_calculate_usage_sums_compaction_and_message_iterations():
     assert usage.iterations[0]["type"] == "compaction"
 
 
+def test_advisor_iterations_are_billed_at_the_advisor_model_rates_not_the_executor_rates():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = "claude-opus-5-5"
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 300,
+            "output_tokens": 70,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 40,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 40},
+                {
+                    "type": "advisor_message",
+                    "model": advisor,
+                    "input_tokens": 1000,
+                    "output_tokens": 500,
+                    "cache_read_input_tokens": 2000,
+                },
+                {"type": "message", "input_tokens": 200, "output_tokens": 50},
+            ],
+        },
+        reasoning_content=None,
+    )
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.cache_read_input_tokens) == (340, 70, 40)
+    assert usage.iterations is not None
+    assert [iteration["type"] for iteration in usage.iterations] == ["message", "advisor_message", "message"]
+
+    executor_rates: Final = litellm.get_model_info(executor, custom_llm_provider="anthropic")
+    advisor_rates: Final = litellm.get_model_info(advisor, custom_llm_provider="anthropic")
+    assert advisor_rates["input_cost_per_token"] != executor_rates["input_cost_per_token"]
+    expected_cost: Final = (
+        300 * executor_rates["input_cost_per_token"]
+        + 40 * executor_rates["cache_read_input_token_cost"]
+        + 70 * executor_rates["output_cost_per_token"]
+        + 1000 * advisor_rates["input_cost_per_token"]
+        + 2000 * advisor_rates["cache_read_input_token_cost"]
+        + 500 * advisor_rates["output_cost_per_token"]
+    )
+    assert litellm.completion_cost(
+        ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+    ) == pytest.approx(expected_cost)
+
+
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():
     usage: Final = AnthropicConfig().calculate_usage(
         usage_object={

@@ -17,6 +17,7 @@ from litellm.cost.shared.utils import (
     get_provider_specific_speed_multiplier,
     get_web_search_requests_from_usage,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_ITERATION_TYPE
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -48,6 +49,39 @@ def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bo
     except ValidationError:
         return True
     return not (isinstance(category, str) and category in _REFUSAL_CATEGORIES_BILLED_BEFORE_OUTPUT)
+
+
+class _UsageIteration(TypedDict, total=False, extra_items=object):
+    type: ReadOnly[object]
+    model: ReadOnly[object]
+
+
+_USAGE_ITERATIONS: Final[TypeAdapter[tuple[_UsageIteration, ...]]] = TypeAdapter(tuple[_UsageIteration, ...])
+
+
+def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]:
+    """The advisor sub-inferences ``usage`` reports, each as the model that ran it and the tokens it used.
+
+    Anthropic bills an ``advisor_message`` iteration at the rates of the model the iteration names, apart from the
+    executor's own tokens: https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing"""
+    try:
+        iterations: Final = _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
+    except ValidationError:
+        return ()
+    return tuple(
+        (model, litellm.AnthropicConfig().calculate_usage(usage_object=iteration, reasoning_content=None))
+        for iteration in iterations
+        if iteration.get("type") == ANTHROPIC_ADVISOR_ITERATION_TYPE
+        and isinstance(model := iteration.get("model"), str)
+    )
+
+
+def advisor_cost(usage: "Usage | None", custom_llm_provider: str | None) -> float:
+    """What the advisor sub-inferences of ``usage`` cost, each at the rates of the model that ran it."""
+    return sum(
+        sum(litellm.cost_per_token(model=model, custom_llm_provider=custom_llm_provider, usage_object=advisor_usage))
+        for model, advisor_usage in advisor_iterations(usage)
+    )
 
 
 def cost_per_token(

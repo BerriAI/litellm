@@ -139,6 +139,7 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
 
 
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
+ANTHROPIC_ADVISOR_ITERATION_TYPE: Final = "advisor_message"
 
 
 class AnthropicAdvisorTool(TypedDict, total=False):
