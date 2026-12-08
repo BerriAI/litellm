@@ -891,9 +891,9 @@ async fn a_thinking_or_web_search_stream_cut_short_charges_what_python_charges(
 /// again a second after it last did.
 const KEY_TTL: &str = "  user_api_key_cache_ttl: 1\n";
 
-/// The `budget_reset_at` the key's budget period ends at, and the one Python's budget reset job
-/// moves it to when the period rolls over.
-const PERIOD_END: &str = "2100-01-01T00:00:00";
+/// The `budget_reset_at` the key's budget period ended at, already passed since Python's budget
+/// reset job rolls a period over only after it ends, and the one the job moves it to.
+const PERIOD_END: &str = "2000-01-01T00:00:00";
 const NEXT_PERIOD_END: &str = "2100-01-31T00:00:00";
 
 /// A gateway with no Redis in front of a key over its budget of 10 with 12.5 spent, its period

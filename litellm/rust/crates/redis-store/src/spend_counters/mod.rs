@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
 
 use litellm_python_compat::{datetime::IsoDateTime, repr::to_str};
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
@@ -48,10 +48,21 @@ pub const FLOOR_TTL: Duration = Duration::from_secs(5);
 /// a copy refused against expires on time and a spend lowered on its row alone is read again.
 const PERIOD_TTL: Duration = Duration::from_secs(600);
 
+/// How many budget period row reads this process runs at once across all counters. A read is one
+/// key row by its primary key, so two at a time answer hundreds of refusing keys a second while
+/// leaving most of the default ten connection pool to auth reads and spend writes.
+pub const PERIOD_READS_AT_ONCE: usize = 2;
+
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
 /// stays fixed however many counters the process sees.
 const SEED_LOCK_STRIPES: usize = 256;
+
+/// A claim on one budget period row read, holding one of [`PERIOD_READS_AT_ONCE`] until dropped.
+pub struct PeriodRead<'a> {
+    #[expect(dead_code, reason = "held only to release on drop")]
+    running: SemaphorePermit<'a>,
+}
 
 /// The seed locks [`SpendCounters::lock_seeds`] took, released when dropped.
 pub struct SeedLocks<'a> {
@@ -97,6 +108,7 @@ impl SpendCounters {
             period_reads: PeriodReads {
                 now,
                 claims: std::sync::Mutex::default(),
+                running: Semaphore::new(PERIOD_READS_AT_ONCE),
             },
         }
     }
@@ -482,36 +494,47 @@ impl SpendCounters {
 
     /// Keeps `reset_at`, a `budget_reset_at` a read of `counter`'s row named, as the budget period
     /// of this process's copy of the counter, in the copy's own memory entry and never in Redis,
-    /// keeping a live entry's deadline and giving a new one [`PERIOD_TTL`]. A copy kept under an earlier period, or under none, may hold
-    /// spend from before `reset_at`, so it is dropped with its floor. A copy kept under `reset_at`
-    /// or a later one stays, and so does that later period.
+    /// keeping a live entry's deadline and giving a new one [`PERIOD_TTL`]. A copy kept under an
+    /// earlier period, or under none, may hold spend from before `reset_at`, so it is dropped with
+    /// its floor. A copy kept under `reset_at` or a later one stays, and so does that later period.
+    /// Returns the period kept.
     pub fn follow_period(
         &self,
         counter: &SpendCounter,
         reset_at: IsoDateTime,
-    ) -> Result<(), Error> {
+    ) -> Result<IsoDateTime, Error> {
         let key = counter.key();
         let memory = self.cache.memory();
         let _guard = memory.guard();
         let held = memory.get(&key)?.unwrap_or_default();
-        let kept = match held.period {
-            Some(period) if period.utc_microseconds() >= reset_at.utc_microseconds() => held,
+        let (kept, period) = match held.period {
+            Some(period) if period.utc_microseconds() >= reset_at.utc_microseconds() => {
+                (held, period)
+            }
             _ => {
                 memory.delete(&counter.floor_key())?;
-                Local {
+                let fresh = Local {
                     spend: None,
                     period: Some(reset_at),
-                }
+                };
+                (fresh, reset_at)
             }
         };
-        Ok(memory.set(&key, kept, Some(PERIOD_TTL))?)
+        memory.set(&key, kept, Some(PERIOD_TTL))?;
+        Ok(period)
     }
 
-    /// Whether this process may read `counter`'s row for its budget period now: `true` at most once
-    /// per [`FLOOR_TTL`], as a floor is read, so a counter that keeps refusing reads its row once
-    /// per window however many calls it refuses.
-    pub fn claim_period_read(&self, counter: &SpendCounter) -> bool {
-        self.period_reads.claim(counter)
+    /// A claim on reading `counter`'s row for its budget period now, `None` while `kept`, the end
+    /// of the period this process keeps for it, has not passed, since Python's budget reset job
+    /// rolls a row over only after it. It is also `None` within [`FLOOR_TTL`] of the counter's last
+    /// claim, as a floor is read, so a counter that keeps refusing reads its row once per window,
+    /// and while [`PERIOD_READS_AT_ONCE`] reads are running, so refusals never queue on the database.
+    pub fn claim_period_read(
+        &self,
+        counter: &SpendCounter,
+        kept: IsoDateTime,
+    ) -> Option<PeriodRead<'_>> {
+        self.period_reads.claim(counter, kept)
     }
 
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
@@ -617,6 +640,7 @@ impl SpendCounters {
 struct PeriodReads {
     now: Clock,
     claims: std::sync::Mutex<PeriodClaims>,
+    running: Semaphore,
 }
 
 #[derive(Default)]
@@ -626,8 +650,12 @@ struct PeriodClaims {
 }
 
 impl PeriodReads {
-    fn claim(&self, counter: &SpendCounter) -> bool {
+    fn claim(&self, counter: &SpendCounter, kept: IsoDateTime) -> Option<PeriodRead<'_>> {
         let now = (self.now)();
+        if i64::try_from(now.as_micros()).unwrap_or(i64::MAX) < kept.utc_microseconds() {
+            return None;
+        }
+        let running = self.running.try_acquire().ok()?;
         let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
         while claims
             .by_age
@@ -639,10 +667,10 @@ impl PeriodReads {
             }
         }
         if !claims.held.insert(counter.clone()) {
-            return false;
+            return None;
         }
         claims.by_age.push_back((now, counter.clone()));
-        true
+        Some(PeriodRead { running })
     }
 }
 
