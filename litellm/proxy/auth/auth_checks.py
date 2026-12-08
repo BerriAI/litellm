@@ -8519,6 +8519,10 @@ def is_model_allowed_by_pattern(model: str, allowed_model_pattern: str) -> bool:
     return False
 
 
+def is_concrete_model_name(model: str) -> bool:
+    return not any(char in r".\^$*+?{}[]|()" for char in model)
+
+
 def model_matches_any_wildcard_pattern_in_list(model: str, allowed_model_list: Sequence[str]) -> bool:
     """
     Returns True if a model matches any wildcard pattern in a list.

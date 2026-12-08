@@ -80,9 +80,11 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_key_objects,
     get_jwt_key_mapping_cache_keys_for_token,
     get_key_end_user_budget_id,
+    get_models_from_access_groups,
     get_org_object,
     get_project_object,
     get_team_object,
+    is_concrete_model_name,
 )
 from litellm.proxy.auth.auth_utils import (
     BUDGET_THROTTLE_METADATA_KEY,
@@ -2452,13 +2454,20 @@ async def _check_project_key_limits(
         )
         for m in remaining_models:
             if team is not None and isinstance(m, str):
-                try:
-                    await can_team_access_model(
-                        model=m, team_object=team, llm_router=llm_router, prisma_client=prisma_client
-                    )
-                except ModelAccessDeniedProxyException:
-                    pass
-                else:
+                if m in team.models:
+                    continue
+                if is_concrete_model_name(m):
+                    try:
+                        await can_team_access_model(
+                            model=m, team_object=team, llm_router=llm_router, prisma_client=prisma_client
+                        )
+                    except ModelAccessDeniedProxyException:
+                        pass
+                    else:
+                        continue
+                elif m in await get_models_from_access_groups(
+                    team.access_group_ids or (), prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+                ):
                     continue
             raise HTTPException(
                 status_code=400,

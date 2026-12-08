@@ -1233,16 +1233,21 @@ def test_project_save_matches_team_model_wildcards(gateway: Gateway, operation: 
 
 @pytest.mark.parametrize("operation", ["generate", "update"])
 @pytest.mark.parametrize("group_grant", [False, True])
-def test_project_key_uses_inherited_team_models(gateway: Gateway, operation: str, group_grant: bool) -> None:
+@pytest.mark.parametrize("wildcard_grant", [False, True])
+def test_project_key_uses_inherited_team_models(
+    gateway: Gateway, operation: str, group_grant: bool, wildcard_grant: bool
+) -> None:
     with gateway.scenario() as scenario:
-        allowed: Final = scenario.model()
+        prefix: Final = uuid4().hex
+        allowed: Final = scenario.model(name=f"{prefix}/allowed")
+        grant: Final = f"{prefix}/*" if wildcard_grant else allowed
         outside: Final = scenario.model()
-        team: Final = scenario.team(models=["no-default-models"] if group_grant else [allowed])
+        team: Final = scenario.team(models=["no-default-models"] if group_grant else [grant])
         if group_grant:
             group: Final = gateway.request(
                 "POST",
                 "/v1/access_group",
-                {"access_group_name": allowed, "access_model_names": [allowed], "assigned_team_ids": [team]},
+                {"access_group_name": allowed, "access_model_names": [grant], "assigned_team_ids": [team]},
             )
             assert group.status_code == 201, group.text
             group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
@@ -1263,6 +1268,12 @@ def test_project_key_uses_inherited_team_models(gateway: Gateway, operation: str
         if operation == "generate":
             scenario.cleanups.callback(scenario.delete_key, string_value(body["key"]))
         assert body["models"] == [allowed]
+        if wildcard_grant:
+            for model, status in ((grant, 200), (f"{prefix}/[ab]", 400)):
+                candidate: Final = gateway.request("POST", f"/key/{operation}", {**fields, "models": [model]})
+                if operation == "generate":
+                    _discard_unexpected_key(gateway, candidate)
+                assert candidate.status_code == status, candidate.text
 
 
 def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:

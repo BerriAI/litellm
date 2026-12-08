@@ -27,7 +27,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_checks import delete_cached_project_object, model_matches_any_wildcard_pattern_in_list
+from litellm.proxy.auth.auth_checks import (
+    delete_cached_project_object,
+    is_concrete_model_name,
+    model_matches_any_wildcard_pattern_in_list,
+)
 from litellm.proxy.auth.auth_utils import BatchLimitRequest, enforce_batch_limits_are_admin_only
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
@@ -267,9 +271,7 @@ async def _team_access_group_model_names(
 
 
 def _concrete_model_matches_wildcard(model: str, allowed_models: Sequence[str]) -> bool:
-    return not any(char in r".\^$*+?{}[]|()" for char in model) and model_matches_any_wildcard_pattern_in_list(
-        model, allowed_models
-    )
+    return is_concrete_model_name(model) and model_matches_any_wildcard_pattern_in_list(model, allowed_models)
 
 
 def _check_team_project_limits(
