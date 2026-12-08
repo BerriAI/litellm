@@ -1,6 +1,10 @@
+import math
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Final, Generic, Protocol, TypeVar, runtime_checkable
 
+import anyio
 import httpx
 
 
@@ -34,6 +38,29 @@ async def _yield_then_close(chunks: AsyncIterator[bytes], response: httpx.Respon
 
 def aiter_bytes_then_close(response: httpx.Response, *, chunk_size: int | None = None) -> AsyncGenerator[bytes, None]:
     return _yield_then_close(response.aiter_bytes(chunk_size=chunk_size), response)
+
+
+_FIRST_OUTPUT_READ: Final[ContextVar[anyio.CancelScope | None]] = ContextVar("first_output_read", default=None)
+
+
+@contextmanager
+def first_output_read(scope: anyio.CancelScope) -> Generator[None, None, None]:
+    token: Final = _FIRST_OUTPUT_READ.set(scope)
+    try:
+        yield
+    finally:
+        _FIRST_OUTPUT_READ.reset(token)
+
+
+def cut_at_first_output_deadline() -> bool:
+    scope: Final = _FIRST_OUTPUT_READ.get()
+    return scope is not None and scope.cancel_called
+
+
+def first_output_arrived() -> None:
+    scope: Final = _FIRST_OUTPUT_READ.get()
+    if scope is not None and not scope.cancel_called:
+        scope.deadline = math.inf
 
 
 def _yield_then_close_sync(chunks: Iterator[bytes], response: httpx.Response) -> Generator[bytes, None, None]:

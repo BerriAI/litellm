@@ -92,11 +92,14 @@ impl PassthroughRequest<'_> {
             key: None,
             team: team.allowed.as_ref(),
         };
+        let granted = |route: &String| {
+            self.jwt_team_allowed_routes
+                .is_some_and(|routes| routes.grants_pass_through(route))
+                || team_grants.grants(route)
+        };
         if denied_route.is_none()
-            && (self
-                .jwt_team_allowed_routes
-                .is_some_and(|routes| routes.grants_pass_through(self.route))
-                || team_grants.grants(self.route))
+            && !self.forwarded_routes.0.is_empty()
+            && self.forwarded_routes.0.iter().all(granted)
         {
             return PassthroughAccess::Allowed;
         }
@@ -250,6 +253,47 @@ mod tests {
         #[case] expected: PassthroughAccess,
     ) {
         let (forwarded, allowed) = (owned(&["/openai/x"]), owned(jwt_team_allowed_routes));
+        let groups = route_groups();
+        assert_eq!(
+            request(&forwarded, groups.allowlist(&allowed)).team_access(&team),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::team_grant_covers_it(grants(Some(&["/openai/y"]), &[]), &[], &["/openai/y"], PassthroughAccess::Allowed)]
+    #[case::jwt_team_route_covers_it(grants(None, &[]), &["/openai/y"], &["/openai/y"], PassthroughAccess::Allowed)]
+    #[case::team_grant_covers_only_the_request_route(
+        grants(Some(&["/openai/x"]), &[]),
+        &[],
+        &["/openai/y"],
+        PassthroughAccess::Denied { denied_route: None }
+    )]
+    #[case::jwt_team_route_covers_only_the_request_route(
+        grants(None, &[]),
+        &["/openai/x"],
+        &["/openai/y"],
+        PassthroughAccess::Denied { denied_route: None }
+    )]
+    #[case::one_forwarded_route_is_not_granted(
+        grants(Some(&["/openai/y"]), &[]),
+        &[],
+        &["/openai/y", "/openai/z"],
+        PassthroughAccess::Denied { denied_route: None }
+    )]
+    #[case::no_forwarded_route(
+        grants(Some(&["/openai"]), &[]),
+        &["/openai/*"],
+        &[],
+        PassthroughAccess::Denied { denied_route: None }
+    )]
+    fn team_access_is_granted_on_the_forwarded_routes(
+        #[case] team: PassthroughGrants,
+        #[case] jwt_team_allowed_routes: &[&str],
+        #[case] forwarded: &[&str],
+        #[case] expected: PassthroughAccess,
+    ) {
+        let (forwarded, allowed) = (owned(forwarded), owned(jwt_team_allowed_routes));
         let groups = route_groups();
         assert_eq!(
             request(&forwarded, groups.allowlist(&allowed)).team_access(&team),

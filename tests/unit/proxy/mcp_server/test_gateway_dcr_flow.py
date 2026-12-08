@@ -41,6 +41,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     ConsentTeam,
     LookupServerReachability,
     MintedProxyCredential,
+    ProxyCredentialMintFailure,
     SubjectIdentity,
     SubjectTokenRefusal,
     _claim_refusal,
@@ -79,6 +80,7 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     mint_session_token,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.agent_identity import AgentStamp
 
 MASTER_KEY = "sk-gateway-dcr-flow-tests"
 REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
@@ -1070,8 +1072,8 @@ class _VendorCredential:
         self.calls = []
         self.state = state
 
-    async def __call__(self, user_id, server_id):
-        self.calls.append((user_id, server_id))
+    async def __call__(self, user_id, server):
+        self.calls.append((user_id, server.server_id))
         return self.state
 
 
@@ -1788,19 +1790,31 @@ CONSENT_TEAMS = (ConsentTeam(team_id="team-a", team_alias="Team A"), ConsentTeam
 
 
 class _Minter:
-    def __init__(self, result=None):
-        self.calls = []
-        self.allowed_routes = []
-        self.server_held = []
-        self.result = result
+    def __init__(self, result: "MintedProxyCredential | ProxyCredentialMintFailure | None" = None) -> None:
+        self.calls: Final[list[tuple[str, str | None]]] = []
+        self.allowed_routes: Final[list[Sequence[str] | None]] = []
+        self.server_held: Final[list[tuple[int | None, str | None]]] = []
+        self.agents: Final[list[AgentStamp | None]] = []
+        self.result: Final = result
 
-    async def __call__(self, user_id, team_id, allowed_routes=None, expires_in=None, dpop_jkt=None):
+    async def __call__(
+        self,
+        user_id: str,
+        team_id: str | None,
+        allowed_routes: Sequence[str] | None = None,
+        expires_in: int | None = None,
+        dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
+    ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
         self.server_held.append((expires_in, dpop_jkt))
+        self.agents.append(agent)
         if self.result is not None:
             return self.result
-        return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id)
+        return MintedProxyCredential(
+            key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id, user_role="proxy_admin"
+        )
 
 
 class _ConsentTeams:
@@ -2006,10 +2020,10 @@ def _token_request(key=MOYAI_KEY, **claims):
     return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
 
 
-async def _moyai_code(cache):
+async def _moyai_code(cache, also_registered=()):
     """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
     callback = "https://moyai.example/auth/litellm/callback"
-    client_id = (await _register([callback]))["client_id"]
+    client_id = (await _register([callback, *also_registered]))["client_id"]
     consent = await _native_authorize(
         client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
     )
@@ -2018,7 +2032,15 @@ async def _moyai_code(cache):
     approved = await _complete_consent(consent, cache=cache, decision="approve", team_id="team-b")
     assert approved.status_code == 303
     assert approved.headers["location"].startswith(f"{callback}?code=")
-    return client_id, _code_from(approved), {"redirect_uri": callback, "resource": PROXY_API_RESOURCE}
+    return (
+        client_id,
+        _code_from(approved),
+        {
+            "redirect_uri": callback,
+            "resource": PROXY_API_RESOURCE,
+            "lookup_hosted_redirect_origin": _connected("https://moyai.example/"),
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -2060,6 +2082,7 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert redeemed.status_code == 200
     payload = json.loads(redeemed.body)
     assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
+    assert payload["user_role"] == "proxy_admin"
 
     renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
     for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
@@ -2076,6 +2099,53 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
+    """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
+    holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
+    spends nothing: reconnecting the same deployment lets the same sign-in continue."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+
+    disconnected = {**renewal, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(None, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == [("u1", "team-b")]
+
+    reconnected = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", ["https://moyai.example", "https://next-moyai.example"])
+async def test_a_sign_in_whose_client_lists_another_deployment_is_never_renewed(connected_now):
+    """A sign-in does not record which callback it used. A client that registers the next deployment's
+    address next to the current one must not carry its sign-in across the switch, so it is not renewed
+    under either."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache, ["https://next-moyai.example/auth/litellm/callback"])
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {
+        **grant,
+        "grant_type": "refresh_token",
+        "refresh_token": payload["refresh_token"],
+        "lookup_hosted_redirect_origin": _connected(connected_now),
+    }
+    refused = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_grant")
+    assert minter.calls == [("u1", "team-b")]
 
 
 @pytest.mark.asyncio
@@ -2228,7 +2298,7 @@ async def test_native_code_redeems_for_the_proxy_credential_and_a_rotating_refre
     rotated = json.loads(refreshed.body)
     assert minter.calls[-1] == ("u1", "team-b")
     assert rotated["access_token"] == "sk-cli-u1"
-    assert rotated["team_id"] == "team-b"
+    assert (rotated["team_id"], rotated["user_role"]) == ("team-b", "proxy_admin")
     assert rotated["refresh_token"] != payload["refresh_token"]
     assert _opened_refresh(rotated["refresh_token"], client_id).team_id == "team-b"
 
@@ -3108,7 +3178,7 @@ async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
     described = await _describe_page(response, scoped_server=server, vendor=vendor)
     assert json.loads(described.body)["requested_scopes"] == ["tools.write"]
     assert json.loads(described.body)["connected"] is False
-    vendor.assert_awaited_once_with("u1", server.server_id)
+    vendor.assert_awaited_once_with("u1", server)
     premature = await _complete_page(response, scoped_server=server, vendor=vendor)
     assert premature.status_code == 400
     vendor.return_value = "present"
@@ -3188,7 +3258,10 @@ async def test_step_up_validates_every_target_before_credential_reads_and_preser
         pending = await describe_connect_flow(_request(cookies=cookies), handle, "u1", vendor, reachable)
         assert json.loads(pending.body)["server_id"] == second.server_id
         assert json.loads(pending.body)["requested_scopes"] == ["second.write"]
-        assert [call.args for call in vendor.await_args_list] == [("u1", first.server_id), ("u1", second.server_id)]
+        assert [(user, target.server_id) for user, target in (call.args for call in vendor.await_args_list)] == [
+            ("u1", first.server_id),
+            ("u1", second.server_id),
+        ]
         vendor.reset_mock()
         wrong_user = await describe_connect_flow(_request(cookies=cookies), handle, "u2", vendor, reachable)
         assert wrong_user.status_code == 403
@@ -3439,7 +3512,7 @@ async def test_gateway_scope_still_narrows_when_the_resource_does_not_resolve() 
     assert sealed_flow["resource_server_id"] == "alpha-id"
 
 
-ID_JAG = "eyJhbGciOiJSUzI1NiIsInR5cCI6Im9hdXRoLWlkLWphZytqd3QifQ.eyJzdWIiOiJ1MSJ9.idp-signature"
+ID_JAG: Final = "fake-jwt"
 REQUESTING_APP = "0oa-requesting-app"
 ASSERTED = AssertionIdentity(
     user_id="u1",
@@ -3658,7 +3731,7 @@ async def _finish(
 
     handle, cookies = _flow_cookie_from(authorized)
 
-    async def vendor_credential(user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()) -> str:
+    async def vendor_credential(user_id: str, server: MCPServer, requested_scopes: tuple[str, ...] = ()) -> str:
         return "present"
 
     with patch(_MANAGER_PATCH) as manager:
@@ -3936,7 +4009,7 @@ async def test_the_page_is_told_which_switches_it_cannot_change(
             client_id, resource, scope=encode_upstream_scope(tracker.server_id, "write") if step_up else None
         )
 
-    async def vendor_credential(user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()) -> str:
+    async def vendor_credential(user_id: str, server: MCPServer, requested_scopes: tuple[str, ...] = ()) -> str:
         return "present"
 
     described: Final = await _describe_page(authorized, scoped_server=tracker, vendor=vendor_credential)
@@ -4047,3 +4120,46 @@ async def test_the_register_endpoint_logs_a_rejected_registration(caplog: pytest
     assert _oauth_error_log_lines(caplog) == [
         f"MCP OAuth error response: 400 invalid_redirect_uri: {rejected['error_description']}"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_stamped_assertion_mints_for_its_agent_and_names_it_in_the_response() -> None:
+    stamp: Final = AgentStamp(agent_id="invoice-bot", binding_revision="r1")
+    minter: Final = _Minter()
+    response: Final = await _redeem_assertion_native(
+        minter, _Redeemer(ASSERTED.model_copy(update={"agent": stamp})), cache=DualCache()
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["agent_id"] == "invoice-bot"
+    assert minter.agents == [stamp]
+
+
+@pytest.mark.asyncio
+async def test_an_unstamped_assertion_response_is_unchanged() -> None:
+    minter: Final = _Minter()
+    response: Final = await _redeem_assertion_native(minter, _Redeemer(), cache=DualCache())
+
+    assert set(json.loads(response.body)) == {
+        "access_token",
+        "token_type",
+        "expires_in",
+        "user_id",
+        "team_id",
+        "user_role",
+        "scope",
+    }
+    assert minter.agents == [None]
+
+
+@pytest.mark.asyncio
+async def test_an_agent_refusal_at_redemption_leaves_the_assertion_unused() -> None:
+    cache: Final = DualCache()
+    refused: Final = await _redeem_assertion_native(
+        _Minter(),
+        _Redeemer(SubjectTokenRefusal(error="invalid_grant", description="the assertion could not be redeemed")),
+        cache=cache,
+    )
+    served: Final = await _redeem_assertion_native(_Minter(), _Redeemer(), cache=cache)
+
+    assert (refused.status_code, served.status_code) == (400, 200)

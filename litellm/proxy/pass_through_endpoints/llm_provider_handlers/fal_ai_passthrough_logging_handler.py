@@ -7,12 +7,12 @@ import httpx
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.fal_ai.cost_calculator import (
+from litellm.cost.image.providers.fal_ai import (
     fal_ai_passthrough_cost,
     fal_ai_passthrough_result_cost,
     fal_ai_queue_base,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.types.utils import ImageObject, ImageResponse
 

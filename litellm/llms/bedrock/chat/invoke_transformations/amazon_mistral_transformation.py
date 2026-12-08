@@ -1,15 +1,43 @@
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from itertools import pairwise
 from typing import TYPE_CHECKING, Final
 
+import litellm
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    async_inline_remote_media,
+    inline_remote_image_urls,
+    inline_remote_media,
+)
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
-from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BedrockError,
+    bedrock_invoke_takes_messages,
+    bedrock_invoke_takes_prompt,
+)
+from litellm.types.llms.openai import AllMessageValues
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelResponse
+
+_ROLES_ALLOWED_AFTER: Final = types.MappingProxyType(
+    {
+        "system": frozenset(("system", "user", "assistant")),
+        "user": frozenset(("system", "user", "assistant")),
+        "assistant": frozenset(("user", "assistant", "tool")),
+        "tool": frozenset(("assistant", "tool")),
+    }
+)
+
+
+def _has_custom_prompt(model: str, litellm_params: Mapping[str, object]) -> bool:
+    custom_prompts: Final = litellm_params.get("custom_prompt_dict")
+    hf_model_name: Final = litellm_params.get("hf_model_name")
+    prompt_model: Final = hf_model_name if isinstance(hf_model_name, str) and hf_model_name else model
+    return isinstance(custom_prompts, Mapping) and prompt_model in custom_prompts
 
 
 class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
@@ -60,6 +88,7 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
                     types.BuiltinFunctionType,
                     classmethod,
                     staticmethod,
+                    property,
                 ),
             )
             and v is not None
@@ -87,6 +116,69 @@ class AmazonMistralConfig(AmazonInvokeConfig, BaseConfig):
             if k == "stream":
                 optional_params["stream"] = v
         return optional_params
+
+    @staticmethod
+    def _ends_with_unprefixed_assistant_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+        match messages[-1:]:
+            case [{"role": "assistant", "prefix": True}]:
+                return False
+            case [{"role": "assistant"}]:
+                return True
+            case _:
+                return False
+
+    @staticmethod
+    def _has_role_order_messages_body_rejects(messages: Sequence[Mapping[str, object]]) -> bool:
+        roles: Final = tuple("system" if m.get("role") == "developer" else m.get("role") for m in messages)
+        return any(
+            current not in _ROLES_ALLOWED_AFTER.get(str(previous), frozenset()) for previous, current in pairwise(roles)
+        )
+
+    @staticmethod
+    def sends_messages(model: str, messages: Sequence[Mapping[str, object]], has_custom_prompt: bool) -> bool:
+        if has_custom_prompt or not bedrock_invoke_takes_messages(model):
+            return False
+        return not bedrock_invoke_takes_prompt(model) or not (
+            AmazonMistralConfig._ends_with_unprefixed_assistant_turn(messages)
+            or AmazonMistralConfig._has_role_order_messages_body_rejects(messages)
+        )
+
+    @staticmethod
+    def request_input(
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
+        prompt: str,
+        has_custom_prompt: bool,
+    ) -> Mapping[str, object]:
+        if not AmazonMistralConfig.sends_messages(model, messages, has_custom_prompt):
+            return {"prompt": prompt}
+        inlined: Final = inline_remote_media(messages, should_inline=inline_remote_image_urls)
+        return {"messages": litellm.MistralConfig().transform_messages(inlined, model)}
+
+    @property
+    def uses_async_transform_request(self) -> bool:
+        return True
+
+    async def async_transform_request(
+        self,
+        model: str,
+        messages: list[AllMessageValues],  # mutable-ok: BaseConfig signature
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        litellm_params: dict[str, object],  # mutable-ok: BaseConfig signature
+        headers: dict[str, object],  # mutable-ok: BaseConfig signature
+    ) -> dict[str, object]:  # mutable-ok: BaseConfig signature
+        inlined: Final = (
+            await async_inline_remote_media(messages, should_inline=inline_remote_image_urls)
+            if self.sends_messages(model, messages, _has_custom_prompt(model, litellm_params))
+            else messages
+        )
+        return self.transform_request(
+            model=model,
+            messages=inlined,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
 
     @staticmethod
     def get_outputText(completion_response: dict, model_response: "ModelResponse") -> str:
