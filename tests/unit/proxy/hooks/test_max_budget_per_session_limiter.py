@@ -67,7 +67,9 @@ async def test_background_settlement_after_restart_bills_the_creators_session(mo
         litellm_call_id="call",
         function_id="function",
     )
-    logger.update_environment_variables(litellm_params={"metadata": metadata}, optional_params={})
+    logger.update_environment_variables(
+        litellm_params={"metadata": metadata, "litellm_metadata": {"session_id": "unrelated"}}, optional_params={}
+    )
     persisted: Final = _create_context(logger, "gemini").model_dump_json()
     rebuilt: Final = _rebuild_logging_obj(BackgroundInteractionCreateContext.model_validate_json(persisted))
     monkeypatch.setattr(global_agent_registry, "get_agent_by_id", lambda agent_id: _make_mock_agent(0.1))
@@ -554,8 +556,9 @@ async def test_session_spend_follows_the_authenticated_owner_across_transports(
     cache: Final = DualCache()
     handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(cache))
     agent: Final = _make_mock_agent(max_budget_per_session=1.0)
-    payer: Final = UserAPIKeyAuth(api_key="payer", agent_id=agent.agent_id)
-    other: Final = payer.model_copy(update={"api_key": "other"})
+    payer: Final = UserAPIKeyAuth(api_key="payer", key_id="original-key", agent_id=agent.agent_id)
+    other: Final = payer.model_copy(update={"api_key": "other", "key_id": "other-key"})
+    rotated: Final = payer.model_copy(update={"api_key": "rotated"})
     request: Final = {"metadata": {"session_id": "shared-trace"}}
     charge: Final = {
         "call_type": charge_type,
@@ -573,7 +576,33 @@ async def test_session_spend_follows_the_authenticated_owner_across_transports(
 
         assert await handler.async_pre_call_hook(other, cache, request, next_call_type) is None
         with pytest.raises(HTTPException) as exceeded:
-            await handler.async_pre_call_hook(payer, cache, request, next_call_type)
+            await handler.async_pre_call_hook(rotated, cache, request, next_call_type)
+        assert exceeded.value.status_code == 429
+    finally:
+        global_agent_registry.deregister_agent(agent_name=agent.agent_name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_metadata",
+    [
+        {"metadata": {"session_id": "shared-trace"}, "litellm_metadata": {"session_id": None}},
+        {"metadata": {"session_id": None}, "litellm_metadata": {"session_id": "shared-trace"}},
+        {"metadata": {"session_id": "shared-trace"}, "litellm_metadata": {"session_id": "another-trace"}},
+    ],
+)
+async def test_passthrough_checks_the_session_it_will_charge(
+    request_metadata: dict[str, object],
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(cache))
+    agent: Final = _make_mock_agent(max_budget_per_session=1.0)
+    payer: Final = UserAPIKeyAuth(api_key="payer", agent_id=agent.agent_id)
+    await handler._increment_spend(handler._make_cache_key("shared-trace", payer), 1.5)
+    global_agent_registry.register_agent(agent)
+    try:
+        with pytest.raises(HTTPException) as exceeded:
+            await handler.async_pre_call_hook(payer, cache, request_metadata, "pass_through_endpoint")
         assert exceeded.value.status_code == 429
     finally:
         global_agent_registry.deregister_agent(agent_name=agent.agent_name)

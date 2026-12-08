@@ -65,6 +65,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_
 from litellm.litellm_core_utils.session_limits import (
     SESSION_BUDGET_SETTLEMENT_KEY,
     SessionBudgetSettlement,
+    session_limit_metadata,
     snapshot_session_budget_counter,
 )
 from litellm.types.interactions import InteractionsAPIResponse
@@ -354,8 +355,17 @@ def _request_tags(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _create_context(logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str) -> BackgroundInteractionCreateContext:
-    metadata: Final = spend_metadata(logging_obj)
     litellm_params: Final = _OBJECT_MAPPING.validate_python(logging_obj.litellm_params)
+    session_metadata: Final = session_limit_metadata(litellm_params)
+    session_budget_counter: Final = snapshot_session_budget_counter(session_metadata)
+    metadata: Final = {
+        **spend_metadata(logging_obj),
+        **(
+            {field: session_metadata[field] for field in ("session_id", "agent_id") if field in session_metadata}
+            if session_budget_counter is not None
+            else {}
+        ),
+    }
     model: Final = logging_obj.model_call_details.get("model")
     return BackgroundInteractionCreateContext(
         model=model if isinstance(model, str) else logging_obj.model,
@@ -366,7 +376,7 @@ def _create_context(logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str) 
         start_time=_as_datetime(logging_obj.start_time),
         custom_llm_provider=custom_llm_provider,
         metadata=json_values((key, value) for key, value in metadata.items() if is_carried_metadata_key(key)),
-        session_budget_counter=snapshot_session_budget_counter(metadata),
+        session_budget_counter=session_budget_counter,
         custom_pricing=json_values(
             (key, value) for key, value in litellm_params.items() if key in _CUSTOM_PRICING_KEYS and value is not None
         ),

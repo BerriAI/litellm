@@ -6,11 +6,20 @@ Canonical definition for ``litellm_verificationtoken``. Re-exported from
 """
 
 from datetime import datetime
+from typing import Final
+from uuid import UUID, uuid5
 
 from pydantic import ConfigDict
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
+
+_LEGACY_KEY_NAMESPACE: Final = UUID("96edc5d5-c8f1-4e5c-8ab9-bf726f6e039d")
+
+
+def legacy_virtual_key_id(token_hash: str) -> str:
+    """Derive the same ID before and when a key created without an ID first gets one."""
+    return str(uuid5(_LEGACY_KEY_NAMESPACE, token_hash))
 
 
 class LiteLLM_VerificationToken(LiteLLMPydanticObjectBase):

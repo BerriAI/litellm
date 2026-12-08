@@ -71,6 +71,7 @@ from litellm.litellm_core_utils.duration_parser import (
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
+from litellm.models.verification_token import legacy_virtual_key_id
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
@@ -7158,19 +7159,13 @@ async def _execute_virtual_key_regeneration(
         upsert=object_permission_upsert,
         prisma_client=prisma_client,
     )
-    aliasless_key_id: Final = (
-        str(uuid.uuid4())
-        if key_in_db.key_id is None
-        and not key_in_db.key_alias
-        and KeyManagementEventHooks.stored_virtual_key_secret_manager() is not None
-        else None
-    )
+    new_key_id: Final = legacy_virtual_key_id(hashed_api_key) if key_in_db.key_id is None else None
     update_data: Final = MappingProxyType(
         {
             "token": new_token_hash,
             "key_name": new_token_key_name,
             **update_values,
-            **({"key_id": aliasless_key_id} if aliasless_key_id is not None else {}),
+            **({"key_id": new_key_id} if new_key_id is not None else {}),
         }
     )
 
@@ -7184,7 +7179,7 @@ async def _execute_virtual_key_regeneration(
     )
 
     await persist_deleted_verification_tokens(
-        keys=[key_in_db.model_copy(update={"key_id": aliasless_key_id}) if aliasless_key_id is not None else key_in_db],
+        keys=[key_in_db.model_copy(update={"key_id": new_key_id}) if new_key_id is not None else key_in_db],
         prisma_client=prisma_client,
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,

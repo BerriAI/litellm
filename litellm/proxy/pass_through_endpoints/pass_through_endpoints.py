@@ -98,6 +98,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.session_limits import session_limit_metadata
 from litellm.litellm_core_utils.socket_logging import SocketLogging
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
@@ -873,6 +874,9 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _metadata["user_api_key_team_metadata"] = strip_callback_config(user_api_key_dict.team_metadata)
         if customer_usage is not None:
             _metadata[CUSTOMER_USAGE_METADATA_KEY] = customer_usage.attribution.model_dump_json()
+        session_id: Final = session_limit_metadata(litellm_keys_in_body).get("session_id")
+        if session_id is not None:
+            _metadata["session_id"] = session_id
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
             _metadata["agent_id"] = user_api_key_dict.agent_id

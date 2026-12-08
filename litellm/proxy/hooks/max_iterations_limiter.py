@@ -21,7 +21,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import RateLimitType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import int_of
-from litellm.litellm_core_utils.session_limits import session_limit_cache_key
+from litellm.litellm_core_utils.session_limits import session_limit_cache_key, session_limit_metadata
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
@@ -102,7 +102,8 @@ class _PROXY_MaxIterationsHandler(CustomLogger):
         agent litellm_params. If the session has exceeded max_iterations, raises 429.
         """
         # Extract session_id from request data
-        session_id: Final = self._get_session_id(data)
+        raw_session_id: Final = session_limit_metadata(data).get("session_id")
+        session_id: Final = str(raw_session_id) if raw_session_id is not None else None
         if session_id is None:
             return None
 
@@ -138,21 +139,6 @@ class _PROXY_MaxIterationsHandler(CustomLogger):
             current_count,
             max_iterations,
         )
-
-        return None
-
-    def _get_session_id(self, data: dict) -> str | None:
-        """Extract session_id from request metadata."""
-        metadata: Final = data.get("metadata") or {}
-        session_id = metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        # Also check litellm_metadata (used for /thread and /assistant endpoints)
-        litellm_metadata: Final = data.get("litellm_metadata") or {}
-        session_id = litellm_metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
 
         return None
 

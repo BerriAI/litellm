@@ -13,7 +13,14 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from integration._support.client import Gateway, eventually, gateway_from_environment, string_value
+from integration._support.client import (
+    Gateway,
+    delete_key_if_present,
+    eventually,
+    gateway_from_environment,
+    string_value,
+)
+from integration._support.database import write_rows
 from integration._support.openai_wire import chat_reply
 from integration._support.process import graceful_stop_seconds, owned_proxy, private_state
 from integration._support.redis_process import owned_redis
@@ -337,7 +344,8 @@ async def check_shared_session_iterations(proxy: Gateway, endpoint: str, chat_mo
             assert refused.status_code == 429, refused.text
 
 
-async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy_key", [False, True], ids=["assigned_key_id", "legacy_key_without_id"])
+async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path, legacy_key: bool) -> None:
     async def soniox(upstream: ServerConnection) -> None:
         await upstream.recv()
         await upstream.recv()
@@ -365,11 +373,27 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
             session_budget: Final = 0.000001
             agent: Final = proxy.post(
                 "/v1/agents",
-                {"agent_name": f"session-spend-{uuid4().hex}", "litellm_params": {"max_budget_per_session": session_budget}},
+                {
+                    "agent_name": f"session-spend-{uuid4().hex}",
+                    "litellm_params": {"max_budget_per_session": session_budget},
+                },
             )
             agent_id: Final = string_value(agent["agent_id"])
             scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/agents/{agent_id}")
-            key: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
+            key: Final = string_value(
+                proxy.post("/key/generate", {"models": [MODEL, chat_model], "agent_id": agent_id})["key"]
+            )
+            scenario.cleanups.callback(delete_key_if_present, proxy, key)
+            key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
+            if legacy_key:
+                write_rows(
+                    'UPDATE "LiteLLM_VerificationToken" SET key_id = NULL WHERE token = %s',
+                    (key_hash,),
+                    database_url=proxy.database_url,
+                )
+            identity_query: Final = 'SELECT key_id FROM "LiteLLM_VerificationToken" WHERE token = %s'
+            original_key_id: Final = proxy.rows(identity_query, (key_hash,))[0]["key_id"]
+            assert (original_key_id is None) is legacy_key
             other: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
             first_trace: Final = uuid4().hex
@@ -397,6 +421,16 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
                 other_headers: Final = {**socket_first, "Authorization": f"Bearer {other}"}
                 independent: Final = await client.post("/v1/chat/completions", json=request, headers=other_headers)
                 assert independent.status_code == 200, independent.text
+                rotated: Final = string_value(proxy.post("/key/regenerate", {"key": key, "grace_period": "0s"})["key"])
+                scenario.cleanups.callback(scenario.delete_key, rotated)
+                rotated_key_id: Final = proxy.rows(identity_query, (hashlib.sha256(rotated.encode()).hexdigest(),))[0][
+                    "key_id"
+                ]
+                assert isinstance(rotated_key_id, str)
+                assert original_key_id in (None, rotated_key_id)
+                rotated_headers: Final = {**socket_first, "Authorization": f"Bearer {rotated}"}
+                after_rotation: Final = await client.post("/v1/chat/completions", json=request, headers=rotated_headers)
+                assert after_rotation.status_code == 429, after_rotation.text
 
 
 async def wait_for_recorded_session_spend(proxy: Gateway, trace: str, budget: float) -> None:

@@ -1,4 +1,5 @@
 SELECT v.token,
+       v.key_id,
        v.key_name,
        v.key_alias,
        v.soft_budget_cooldown,

@@ -38,8 +38,8 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.litellm_core_utils.session_limits import (
     SESSION_BUDGET_SETTLEMENT_KEY,
     SessionBudgetSettlement,
-    session_budget_metadata,
     session_limit_cache_key,
+    session_limit_metadata,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
@@ -153,7 +153,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         """
         max_budget = self._get_max_budget_per_session(user_api_key_dict)
 
-        session_id: Final = session_budget_metadata(data).get("session_id")
+        session_id: Final = session_limit_metadata(data).get("session_id")
 
         if max_budget is None or session_id is None:
             return None
@@ -191,7 +191,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         """
         try:
             callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
-            metadata: Final = session_budget_metadata(as_str_mapping(callback_fields.get("litellm_params")) or {})
+            metadata: Final = session_limit_metadata(as_str_mapping(callback_fields.get("litellm_params")) or {})
             session_id: Final = metadata.get("session_id")
             if session_id is None:
                 return
