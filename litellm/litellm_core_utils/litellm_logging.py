@@ -4716,6 +4716,11 @@ class Logging(LiteLLMLoggingBaseClass):
         )
         return None if recorded is None else RecordedBatchCost.model_validate(recorded)
 
+    def _batch_apart_from_the_response_sent_to_the_client(self, result: object) -> object:
+        if isinstance(result, LiteLLMBatch) and self._recorded_batch_cost() is not None:
+            return result.model_copy()
+        return result
+
     def _is_batch_poll_without_logging(self, result: object) -> bool:
         return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")
 
@@ -5300,7 +5305,11 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             with post_response_phase(), outside_mirrored_call(), self._parent_otel_span_anchored():
                 return await self._async_success_handler_body(
-                    result=result, start_time=start_time, end_time=end_time, cache_hit=cache_hit, **kwargs
+                    result=self._batch_apart_from_the_response_sent_to_the_client(result),
+                    start_time=start_time,
+                    end_time=end_time,
+                    cache_hit=cache_hit,
+                    **kwargs,
                 )
         finally:
             self._restore_correlation_context()
@@ -5328,8 +5337,6 @@ class Logging(LiteLLMLoggingBaseClass):
                 return
 
             recorded_cost: Final = self._recorded_batch_cost()
-            if recorded_cost is not None:
-                result = result.model_copy()
             batch_cost: Final = recorded_cost.cost if recorded_cost else kwargs.get("batch_cost", None)
             batch_usage = recorded_cost.usage if recorded_cost else kwargs.get("batch_usage", None)
             batch_models = list(recorded_cost.models) if recorded_cost else kwargs.get("batch_models", None)
