@@ -755,6 +755,7 @@ def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are
 ) -> None:
     state: Final = relay.state
     state.marker.unlink()
+    (state.marker.parent / "relay.lock").touch()
     ordinary_vault: Final = secret_vault_factory(blob=json.dumps({"base_url": _BASE, "key": "ordinary-cli-key"}))
     with monkeypatch.context() as disabled:
         disabled.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
@@ -861,17 +862,19 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     assert repeated.output == "Logged out successfully. Authentication token cleared.\n"
 
 
-@pytest.mark.parametrize("occupied", [False, True])
+@pytest.mark.parametrize("relay_path", ["missing", "file", "directory"])
 def test_file_only_logout_ignores_an_unused_relay_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, occupied: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relay_path: str
 ) -> None:
     monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
     token_file: Final = tmp_path / ".litellm" / "token.json"
     token_file.parent.mkdir()
     token_file.write_text(json.dumps({"base_url": _BASE, "key": "ordinary-cli-key"}))
     state: Final = local_proxy._state_directory()
-    if occupied:
+    if relay_path == "file":
         state.write_text("unrelated file")
+    elif relay_path == "directory":
+        state.mkdir()
 
     result: Final = CliRunner().invoke(logout)
 
@@ -882,8 +885,43 @@ def test_file_only_logout_ignores_an_unused_relay_path(
         "Unset LITELLM_CLI_DISABLE_KEYRING and run 'lite logout' again to clear it.\n"
     )
     assert not token_file.exists()
-    assert (state.read_text() if occupied else None) == ("unrelated file" if occupied else None)
-    assert not state.is_dir()
+    if relay_path == "file":
+        assert state.read_text() == "unrelated file"
+    elif relay_path == "directory":
+        assert not local_proxy._state_marker().exists()
+    else:
+        assert not state.exists()
+
+
+@pytest.mark.parametrize("previous_logout", [False, True])
+def test_failed_relay_start_does_not_strand_an_empty_keychain(
+    monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker, previous_logout: bool
+) -> None:
+    path: Final = local_proxy._state_directory()
+    if previous_logout:
+        path.mkdir()
+        (path / "run.lock").touch()
+        local_proxy._logout_complete_marker().touch()
+    args: Final = ["--base-url", _BASE, "local-proxy", "--allow-http-listener"]
+    runner: Final = CliRunner()
+    discovery: Final = requests_mock.get(f"{_BASE}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
+    with monkeypatch.context() as disabled:
+        disabled.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+        failed: Final = runner.invoke(cli, args)
+    assert failed.exit_code == 1
+    assert "restore the OS keychain" in failed.output
+    assert not discovery.called
+
+    monkeypatch.setattr(local_proxy, "_GATEWAY_LOGIN", _MemoryVault(None))
+    monkeypatch.setattr(local_proxy, "_LOCAL_KEY", _MemoryVault(None))
+    monkeypatch.setattr(local_proxy, "_PENDING_REVOCATIONS", _MemoryVault(None))
+    result: Final = runner.invoke(logout)
+    assert result.exit_code == 0, result.output
+    assert not local_proxy._state_marker().exists()
+    restarted: Final = runner.invoke(cli, args)
+    assert "Gateway sign-in failed" in restarted.output
+    assert discovery.call_count == 1
+    assert not local_proxy._logout_complete_marker().exists()
 
 
 def test_logout_revokes_readable_relay_login_when_the_state_directory_is_missing(relay: _Relay) -> None:

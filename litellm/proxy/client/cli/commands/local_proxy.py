@@ -131,6 +131,11 @@ def _logout_complete_marker() -> Path:
     return _state_directory() / "logout-complete"
 
 
+def _has_legacy_state(directory: Path) -> bool:
+    # Earlier relay versions may leave only a pending revocation in the OS keychain.
+    return (directory / "run.lock").exists() or (directory / "keychain-backend").exists()
+
+
 def _set_signed_out(marker: Path) -> None:
     # Missing and signed-out markers both block the relay. Never publish an empty marker here.
     try:
@@ -321,10 +326,9 @@ def _route_allowed(method: str, target: str) -> bool:
 
 
 def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
-    # Earlier relay builds could leave a pending revocation as the only keychain entry.
     if (
         isinstance(login, SecretMissing)
-        and marker.exists()
+        and (marker.exists() or (_has_legacy_state(marker.parent) and not _logout_complete_marker().is_file()))
         and not _state_keychain_id().exists()
         and not isinstance(_LOCAL_KEY.read(), SecretFound)
         and not isinstance(_PENDING_REVOCATIONS.read(), SecretFound)
@@ -332,15 +336,16 @@ def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
         raise click.ClickException(_RESTORE_KEYCHAIN)
 
 
-def _clear_current_login(marker: Path) -> bool:
+def _clear_current_login(marker: Path) -> bool | None:
+    """Return None when there is no relay state to clear."""
     login: Final = _GATEWAY_LOGIN.read()
-    # A pending revocation from an older build can outlive the login marker.
-    legacy_state: Final = (marker.parent / "run.lock").exists() or (marker.parent / "keychain-backend").exists()
-    if not marker.exists() and not _state_keychain_id().exists() and not legacy_state:
+    if not marker.exists() and not _state_keychain_id().exists() and not _has_legacy_state(marker.parent):
         saved: Final = (login, _LOCAL_KEY.read(), _PENDING_REVOCATIONS.read())
         if not any(isinstance(result, SecretFound) for result in saved):
-            if all(isinstance(result, SecretMissing) for result in saved):
-                return True
+            if not (marker.parent / "relay.lock").exists() or all(
+                isinstance(result, SecretMissing) for result in saved
+            ):
+                return None
             click.echo(
                 "Could not check for local proxy credentials in your OS keychain. "
                 "Restore access and run 'lite logout' again.",
@@ -396,6 +401,8 @@ def clear_local_proxy_login() -> bool:
                         f"{current_error.format_message()} {pending_error.format_message()}"
                     ) from None
                 raise
+            if cleared is None:
+                return True
             if cleared:
                 _retry_pending_revocations()
                 marker.unlink(missing_ok=True)
@@ -739,9 +746,11 @@ def local_proxy(
     ):
         raise click.ClickException("Pass the gateway URL with --base-url before local-proxy.")
     try:
-        with _lock("run", 0):
+        # Keep an existing legacy lock, but a fresh lock must not imply that older
+        # credentials were saved if this start fails before the keychain can be read.
+        lock_name: Final = "run" if (_state_directory() / "run.lock").exists() else "relay"
+        with _lock(lock_name, 0):
             with _lock("state", 15):
-                _logout_complete_marker().unlink(missing_ok=True)
                 if recover_login:
                     _recover_login()
                 marker: Final = _state_marker()
@@ -751,6 +760,7 @@ def local_proxy(
                 if (saved is not None or marker.exists()) and not _login_active():
                     raise click.ClickException(f"{_RELOGIN} {_RECOVER}")
                 local_key: Final = _key(_LOCAL_KEY)
+                _logout_complete_marker().unlink(missing_ok=True)
                 if saved is None:
                     marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     write_private_bytes(str(marker), b"")
