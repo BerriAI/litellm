@@ -817,6 +817,13 @@ def _user_id_binding(**policy: object) -> MCPOAuthIdentityBinding:
     )
 
 
+def test_identity_binding_saved_without_inline_jwks_loads_back():
+    saved: Final = _user_id_binding(jwks_url="https://idp.example.com/jwks").model_dump(mode="json")
+
+    assert saved["jwks"] is None
+    assert MCPOAuthIdentityBinding.model_validate(saved).jwks is None
+
+
 def _proof_stored_before_inline_jwks(policy: Mapping[str, object], user_id: str, server_id: str) -> str:
     stored_policy: Final = {
         "mode": "enforce",
