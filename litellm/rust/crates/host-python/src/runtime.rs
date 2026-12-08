@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -11,8 +12,11 @@ use litellm_error::Report;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyCFunction;
 use serde::Serialize;
 use tokio::runtime::{Handle, Runtime};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tokio::time::{self, MissedTickBehavior};
 
 pyo3::create_exception!(
@@ -86,14 +90,146 @@ pub fn runtime_handle() -> PyResult<Handle> {
     Ok(runtime()?.handle().clone())
 }
 
+type Conversion = Box<dyn FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send>;
+type Settled = (Py<PyAny>, PyResult<Py<PyAny>>);
+
+/// One finished Rust future and the asyncio future that waits on it.
+struct Delivery {
+    event_loop: Py<PyAny>,
+    awaiter: Py<PyAny>,
+    result: Conversion,
+}
+
+/// Settles every awaiter of one event loop inside a single loop callback.
+fn settle_on_loop(
+    py: Python<'_>,
+    event_loop: &Bound<'_, PyAny>,
+    settled: Vec<Settled>,
+) -> PyResult<()> {
+    let settled = parking_lot::Mutex::new(settled);
+    let callback = PyCFunction::new_closure(py, None, None, move |arguments, _| {
+        let py = arguments.py();
+        std::mem::take(&mut *settled.lock())
+            .into_iter()
+            .for_each(|(awaiter, result)| {
+                let awaiter = awaiter.into_bound(py);
+                let outcome = awaiter
+                    .call_method0(pyo3::intern!(py, "done"))
+                    .and_then(|done| done.is_truthy())
+                    .and_then(|done| {
+                        if done {
+                            Ok(())
+                        } else {
+                            settle(awaiter.clone(), result.map(|value| value.into_bound(py)))
+                                .map(drop)
+                        }
+                    });
+                if let Err(error) = outcome {
+                    error.write_unraisable(py, Some(&awaiter));
+                }
+            });
+    })?;
+    event_loop.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (callback,))?;
+    Ok(())
+}
+
+/// Hands a batch of finished futures to their event loops under one interpreter attachment,
+/// one loop wakeup for each run of awaiters that share a loop.
+fn deliver_batch(py: Python<'_>, batch: Vec<Delivery>) {
+    let mut by_loop: Vec<(Py<PyAny>, Vec<Settled>)> = Vec::new();
+    for Delivery {
+        event_loop,
+        awaiter,
+        result,
+    } in batch
+    {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| result(py)))
+            .map_err(panic_to_pyerr)
+            .flatten();
+        match by_loop.last_mut() {
+            Some((last, settled)) if last.is(&event_loop) => settled.push((awaiter, result)),
+            _ => by_loop.push((event_loop, vec![(awaiter, result)])),
+        }
+    }
+    for (event_loop, settled) in by_loop {
+        let event_loop = event_loop.into_bound(py);
+        if let Err(error) = settle_on_loop(py, &event_loop, settled) {
+            error.write_unraisable(py, Some(&event_loop));
+        }
+    }
+}
+
+/// The queue of finished futures. One task drains it, so results that finish while the
+/// interpreter is busy reach Python together instead of each paying for its own blocking
+/// thread, interpreter attachment and loop wakeup.
+#[expect(clippy::disallowed_methods, reason = "this is the gated door")]
+fn deliveries() -> PyResult<&'static UnboundedSender<Delivery>> {
+    static DELIVERIES: OnceLock<UnboundedSender<Delivery>> = OnceLock::new();
+    let runtime = runtime()?;
+    Ok(DELIVERIES.get_or_init(|| {
+        let (sender, mut finished) = unbounded_channel::<Delivery>();
+        runtime.spawn(async move {
+            let mut batch = Vec::new();
+            while finished.recv_many(&mut batch, usize::MAX).await > 0 {
+                let batch = std::mem::take(&mut batch);
+                let _ = tokio::task::spawn_blocking(move || {
+                    Python::attach(|py| deliver_batch(py, batch));
+                })
+                .await;
+            }
+        });
+        sender
+    }))
+}
+
+/// Runs `future` on the Rust runtime and returns the asyncio future its result settles.
+/// Cancelling that asyncio future drops `future`.
 #[expect(clippy::disallowed_methods, reason = "this is the gated door")]
 fn future_into_py<F, T>(py: Python<'_>, future: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'py> IntoPyObject<'py> + Send + 'static,
 {
-    enter_rust()?;
-    pyo3_async_runtimes::tokio::future_into_py(py, future)
+    let deliveries = deliveries()?.clone();
+    let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+    let event_loop = locals.event_loop(py);
+    let awaiter = event_loop.call_method0(pyo3::intern!(py, "create_future"))?;
+    let (cancel, cancelled) = oneshot::channel::<()>();
+    let cancel = parking_lot::Mutex::new(Some(cancel));
+    awaiter.call_method1(
+        pyo3::intern!(py, "add_done_callback"),
+        (PyCFunction::new_closure(
+            py,
+            None,
+            None,
+            move |arguments, _| {
+                let awaiter = arguments.get_item(0)?;
+                if awaiter
+                    .call_method0(pyo3::intern!(arguments.py(), "cancelled"))?
+                    .is_truthy()?
+                    && let Some(cancel) = cancel.lock().take()
+                {
+                    let _ = cancel.send(());
+                }
+                PyResult::Ok(())
+            },
+        )?,),
+    )?;
+    let delivery = (event_loop.unbind(), awaiter.clone().unbind());
+    runtime()?.spawn(pyo3_async_runtimes::tokio::scope(locals, async move {
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => return,
+            result = catch_future_panic(future) => result.flatten(),
+        };
+        let (event_loop, awaiter) = delivery;
+        let _ = deliveries.send(Delivery {
+            event_loop,
+            awaiter,
+            result: Box::new(move |py| result.and_then(|value| value.into_py_any(py))),
+        });
+    }));
+    Ok(awaiter)
 }
 
 fn loop_future(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
@@ -858,6 +994,89 @@ asyncio.run(exercise())
             .expect("Python source should not contain null bytes");
             py.run(&code, Some(&locals), Some(&locals))
                 .expect("result delivery should leave Tokio workers responsive");
+        });
+    }
+
+    static HELD_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+    static HELD_PROBES_FINISHED: AtomicUsize = AtomicUsize::new(0);
+
+    #[pyfunction]
+    fn held_probe(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        run_async(
+            py,
+            async {
+                HELD_PROBES
+                    .acquire()
+                    .await
+                    .expect("probe gate should stay open")
+                    .forget();
+                HELD_PROBES_FINISHED.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            runtime_error,
+        )
+    }
+
+    #[pyfunction]
+    fn finish_held_probes_while_attached(count: usize) -> bool {
+        HELD_PROBES.add_permits(count);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while HELD_PROBES_FINISHED.load(Ordering::SeqCst) < count {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(100));
+        true
+    }
+
+    #[rstest]
+    fn results_finished_while_the_interpreter_is_busy_share_loop_wakeups(
+        #[from(initialized_python)] python: &InitializedPython,
+    ) {
+        HELD_PROBES_FINISHED.store(0, Ordering::SeqCst);
+        python.attach(|py| {
+            let module = PyModule::new(py, "runtime").expect("module should be created");
+            for function in [
+                wrap_pyfunction!(held_probe, &module).expect("function should wrap"),
+                wrap_pyfunction!(finish_held_probes_while_attached, &module)
+                    .expect("function should wrap"),
+            ] {
+                module
+                    .add_function(function)
+                    .expect("function should register");
+            }
+            let locals = PyDict::new(py);
+            locals
+                .set_item("runtime", &module)
+                .expect("module should enter Python locals");
+            let code = CString::new(
+                r#"
+import asyncio
+
+async def exercise():
+    loop = asyncio.get_running_loop()
+    wakeups = []
+    call_soon_threadsafe = loop.call_soon_threadsafe
+
+    def counted(*args, **kwargs):
+        wakeups.append(args)
+        return call_soon_threadsafe(*args, **kwargs)
+
+    loop.call_soon_threadsafe = counted
+    count = 64
+    awaitables = [runtime.held_probe() for _ in range(count)]
+    assert runtime.finish_held_probes_while_attached(count)
+    assert await asyncio.gather(*awaitables) == [True] * count
+    assert len(wakeups) <= count // 8, len(wakeups)
+
+asyncio.run(exercise())
+"#,
+            )
+            .expect("Python source should not contain null bytes");
+            py.run(&code, Some(&locals), Some(&locals))
+                .expect("busy-interpreter results should share loop wakeups");
         });
     }
 
