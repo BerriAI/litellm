@@ -1994,7 +1994,7 @@ class DBHealthCache(TypedDict):
 
 
 db_health_cache: DBHealthCache = {"status": "unknown", "last_updated": datetime.now()}
-_db_health_probe: asyncio.Task[DBHealthCache] | None = None
+_db_health_probe: asyncio.Task[DBHealthCache] | None = None  # rebind-ok: each worker tracks its latest probe
 _DB_READY_TTL: Final = timedelta(seconds=15)
 _DB_NOT_READY_TTL: Final = timedelta(seconds=2)
 
@@ -2017,7 +2017,7 @@ async def _db_health_readiness_check() -> DBHealthCache:
         return cached
 
     if _db_health_probe is None or _db_health_probe.done():
-        _db_health_probe = asyncio.create_task(_refresh_db_health_cache())
+        _db_health_probe = asyncio.create_task(_refresh_db_health_cache())  # rebind-ok: start a fresh probe
     return await asyncio.shield(_db_health_probe)
 
 
