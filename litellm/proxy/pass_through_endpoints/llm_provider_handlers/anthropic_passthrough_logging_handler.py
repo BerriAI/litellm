@@ -3,6 +3,7 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, cast
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -10,10 +11,13 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
+from litellm.cost.chat.providers.anthropic import ANTHROPIC_API_HOST
 from litellm.litellm_core_utils.core_helpers import (
+    claude_subscription_covers_cost,
     claude_subscription_usage,
     json_contains,
     loads_json_object,
+    mark_upstream_bills_refusals,
     native_messages_reported_cost,
     override_stamped_response_cost,
     response_cost_in_hidden_params,
@@ -143,6 +147,18 @@ def _stamp_upstream_provider(
         logging_obj.model_call_details["custom_llm_provider"] = litellm.LlmProviders.BEDROCK_MANTLE.value
 
 
+def _stamp_refusal_billing(
+    response: ModelResponse | TextCompletionResponse, logging_obj: LiteLLMLoggingObj, url_route: str | None
+) -> None:
+    """Only Anthropic's own API is known to leave a refusal unbilled, so one from any other upstream host keeps its
+    charge."""
+    if not url_route or urlparse(url_route).hostname == ANTHROPIC_API_HOST:
+        return
+    provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
+    if isinstance(response, ModelResponse) and provider in (None, "", litellm.LlmProviders.ANTHROPIC.value):
+        mark_upstream_bills_refusals(response)
+
+
 class AnthropicPassthroughLoggingHandler:
     @staticmethod
     def anthropic_passthrough_handler(
@@ -194,6 +210,7 @@ class AnthropicPassthroughLoggingHandler:
             json_mode=False,
             litellm_params={},
         )
+        _stamp_refusal_billing(litellm_model_response, logging_obj, url_route)
         logging_obj.record_native_bedrock_guardrail(response_body)  # pyright: ignore[reportUnknownArgumentType]  # response_body is an untyped dict param
 
         kwargs = AnthropicPassthroughLoggingHandler._create_anthropic_response_logging_payload(
@@ -351,6 +368,7 @@ class AnthropicPassthroughLoggingHandler:
         usage: Final = cast(Usage | None, getattr(partial_response, "usage", None))
         if partial_response is None or usage is None:
             return
+        _stamp_refusal_billing(partial_response, litellm_logging_obj, url_route)
         litellm_logging_obj.record_partial_usage_for_failure(
             usage=usage,
             response_cost=AnthropicPassthroughLoggingHandler._cost_partial_stream_or_zero(
@@ -430,7 +448,7 @@ class AnthropicPassthroughLoggingHandler:
             },
             litellm_model_response,
         )
-        if subscription_usage is not None and not subscription_usage["is_overage"]:
+        if claude_subscription_covers_cost(subscription_usage):
             return 0.0
         route_cost: Final = logging_obj.route_priced_cost
         if isinstance(route_cost, float):
@@ -663,6 +681,7 @@ class AnthropicPassthroughLoggingHandler:
                 "result": None,
                 "kwargs": {},
             }
+        _stamp_refusal_billing(complete_streaming_response, litellm_logging_obj, url_route)
         litellm_logging_obj.record_native_bedrock_guardrail(_bedrock_trace_payload(all_chunks))
         kwargs: Final = AnthropicPassthroughLoggingHandler._create_anthropic_response_logging_payload(
             litellm_model_response=complete_streaming_response,

@@ -35,6 +35,7 @@ import { CommandPaletteProvider } from "@/components/CommandPalette/CommandPalet
 import { recordUiEvent } from "@/lib/telemetry/uiEvents";
 import TelemetryEnvBanner from "@/app/(dashboard)/telemetry/_components/TelemetryEnvBanner";
 import { GatewayLensNavigationProvider } from "@/components/lens/GatewayLensNavigation";
+import { WrappedProvider } from "@/components/Wrapped/Wrapped";
 
 const pluginApiClient = createApiClient({ getBaseUrl: () => getProxyBaseUrl() ?? "" });
 
@@ -233,31 +234,33 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
         <CloseMobileSidebarOnNavigation navigationKey={navigationKey} />
         <AppSidebar />
         <CommandPaletteProvider>
-          <SidebarInset className="min-w-0 overflow-hidden">
-            <DashboardHeader
-              accessToken={accessToken}
-              navigationTrigger={<SidebarTrigger className="size-11 md:hidden" />}
-              deploymentHealth={<DeploymentHealthIcon handle={deploymentHealthHandle} />}
-              deploymentHealthLink={<DeploymentHealthLink handle={deploymentHealthHandle} />}
-            />
-            <DeploymentHealthBanner handle={deploymentHealthHandle} />
-            <DeploymentHealthPanel handle={deploymentHealthHandle} />
-            <UserBanner accessToken={accessToken} />
-            <div
-              className={
-                routeSegment === "aria"
-                  ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-                  : "min-h-0 min-w-0 flex-1 overflow-y-auto"
-              }
-            >
-              <TelemetryEnvBanner />
-              {pageFrame === undefined ? (
-                children
-              ) : (
-                <Page className={PAGE_FRAME_CLASS_NAMES[pageFrame]}>{children}</Page>
-              )}
-            </div>
-          </SidebarInset>
+          <WrappedProvider accessToken={mode === "ai-gateway" ? accessToken : null}>
+            <SidebarInset className="min-w-0 overflow-hidden">
+              <DashboardHeader
+                accessToken={accessToken}
+                navigationTrigger={<SidebarTrigger className="size-11 md:hidden" />}
+                deploymentHealth={<DeploymentHealthIcon handle={deploymentHealthHandle} />}
+                deploymentHealthLink={<DeploymentHealthLink handle={deploymentHealthHandle} />}
+              />
+              <DeploymentHealthBanner handle={deploymentHealthHandle} />
+              <DeploymentHealthPanel handle={deploymentHealthHandle} />
+              <UserBanner accessToken={accessToken} />
+              <div
+                className={
+                  routeSegment === "aria"
+                    ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                    : "min-h-0 min-w-0 flex-1 overflow-y-auto"
+                }
+              >
+                <TelemetryEnvBanner />
+                {pageFrame === undefined ? (
+                  children
+                ) : (
+                  <Page className={PAGE_FRAME_CLASS_NAMES[pageFrame]}>{children}</Page>
+                )}
+              </div>
+            </SidebarInset>
+          </WrappedProvider>
         </CommandPaletteProvider>
       </SidebarProvider>
     </LiteAdminFrame>
@@ -288,7 +291,7 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   // A session flagged for a forced password reset can only reach the change-password
   // endpoint server-side; keep the UI on the matching page.
   useEffect(() => {
-    if (!authLoading && passwordResetRequired && !pathname?.endsWith("/change-password")) {
+    if (!authLoading && passwordResetRequired && routeSegmentForPathname(pathname) !== "change-password") {
       router.replace(uiHref("change-password"));
     }
   }, [authLoading, passwordResetRequired, pathname, router]);

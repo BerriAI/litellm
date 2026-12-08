@@ -12,6 +12,10 @@ from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.openai.transcriptions.guardrail_translation.handler import (
     OpenAIAudioTranscriptionHandler,
 )
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+    ContentFilterGuardrail,
+)
+from litellm.types.guardrails import BlockedWord, ContentFilterAction
 from litellm.types.utils import CallTypes
 from litellm.utils import TranscriptionResponse
 
@@ -229,6 +233,300 @@ class TestPIIMaskingScenario:
         assert "[EMAIL_REDACTED]" in result.text
 
 
+    @pytest.mark.asyncio
+    async def test_pii_is_masked_in_every_copy_of_the_transcript(self):
+        class SSNMaskingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                import re
+
+                return {
+                    "texts": [
+                        re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
+
+        response = TranscriptionResponse(
+            text="my ssn is 123-45-6789",
+            polished_text="My SSN is 123-45-6789.",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+            ],
+            words=[
+                {"word": "ssn", "start": 0.2, "end": 0.6},
+                {"word": "123-45-6789", "start": 0.9, "end": 2.0},
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, SSNMaskingGuardrail(guardrail_name="mask_ssn")
+        )
+
+        assert "123-45-6789" not in result.model_dump_json()
+        assert result.text == "my ssn is [SSN]"
+        assert result.polished_text == "My SSN is [SSN]."
+        assert result.segments == [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is [SSN]"}
+        ]
+        assert result.words == [
+            {"word": "ssn", "start": 0.2, "end": 0.6},
+            {"word": "[SSN]", "start": 0.9, "end": 2.0},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_long_transcript_reaches_the_guardrail_as_one_text_per_copy(self):
+        received: list[list[str]] = []
+
+        class RecordingSSNGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                import re
+
+                received.append(list(inputs.get("texts", [])))
+                return {
+                    "texts": [
+                        re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
+
+        spoken = ["word"] * 300 + ["123-45-6789"]
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 301.0, "text": " ".join(spoken)}
+        ]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, RecordingSSNGuardrail(guardrail_name="mask_ssn")
+        )
+
+        assert [len(texts) for texts in received] == [3]
+        assert "123-45-6789" not in result.model_dump_json()
+        assert len(result.words) == len(spoken)
+        assert result.words[-1] == {"word": "[SSN]", "start": 300.0, "end": 301.0}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spoken", "masked_words"),
+        [
+            (["hi", "John", "Smith", "called"], ["hi", "[PERSON]", "", "called"]),
+            (["John", "Smith", "John"], ["[PERSON]", "", "John"]),
+            (
+                ["John", "Smith", "met", "John", "Smith", "and", "John"],
+                ["[PERSON]", "", "met", "[PERSON]", "", "and", "John"],
+            ),
+        ],
+    )
+    async def test_a_name_masked_across_words_puts_the_mask_in_the_first_of_those_words(
+        self, spoken: List[str], masked_words: List[str]
+    ):
+        class NameMaskingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                import re
+
+                return {
+                    "texts": [
+                        re.sub(r"John\s+Smith", "[PERSON]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
+
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskingGuardrail(guardrail_name="mask_name")
+        )
+
+        assert "Smith" not in result.model_dump_json()
+        assert result.words == [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(masked_words)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_phrase_spanning_words_is_masked_in_the_words_too(self):
+        guardrail = ContentFilterGuardrail(
+            guardrail_name="mask_name",
+            blocked_words=[BlockedWord(keyword="Dana Smith", action=ContentFilterAction.MASK)],
+        )
+        spoken = ["Hi,", "this", "is", "Dana", "Smith", "calling"]
+        response = TranscriptionResponse(text=" ".join(spoken))
+        response["segments"] = [{"id": 0, "start": 0.0, "end": 6.0, "text": " ".join(spoken)}]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(response, guardrail)
+
+        assert "Smith" not in result.model_dump_json()
+        assert [word["word"] for word in result.words] == ["Hi,", "this", "is", "[KEYWORD_REDACTED]", "", "calling"]
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("masked", "expected_texts"),
+        [
+            (None, ["first\nsecond", "third\nfourth"]),
+            ("second", ["first\n[X]", "third\nfourth"]),
+        ],
+    )
+    async def test_a_segment_with_a_line_break_keeps_its_own_text_and_timings(
+        self, masked: Optional[str], expected_texts: List[str]
+    ):
+        class LineMaskingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                texts = inputs.get("texts", [])
+                if masked is None:
+                    return {"texts": texts}
+                return {"texts": [text.replace(masked, "[X]") for text in texts]}
+
+        response = TranscriptionResponse(text="first second third fourth")
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 1.0, "text": "first\nsecond"},
+            {"id": 1, "start": 1.0, "end": 2.0, "text": "third\nfourth"},
+        ]
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, LineMaskingGuardrail(guardrail_name="mask_line")
+        )
+
+        assert result.segments == [
+            {"id": 0, "start": 0.0, "end": 1.0, "text": expected_texts[0]},
+            {"id": 1, "start": 1.0, "end": 2.0, "text": expected_texts[1]},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kept_text", [0, -1])
+    async def test_a_guardrail_returning_one_text_leaves_no_unmasked_copy(
+        self, kept_text: int
+    ):
+        class SingleTextGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                scanned = inputs["texts"][kept_text]
+                return {"texts": [scanned.replace("123-45-6789", "[SSN]")]}
+
+        response = TranscriptionResponse(
+            text="my ssn is 123-45-6789",
+            polished_text="My SSN is 123-45-6789.",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+            ],
+            words=[
+                {"word": "ssn", "start": 0.2, "end": 0.6},
+                {"word": "123-45-6789", "start": 0.9, "end": 2.0},
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, SingleTextGuardrail(guardrail_name="mask_ssn")
+        )
+
+        assert "123-45-6789" not in result.model_dump_json()
+        assert "[SSN]" in result.text
+        assert [(word["start"], word["end"]) for word in result.words] == [
+            (0.2, 0.6),
+            (0.9, 2.0),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_returning_only_the_first_text_unchanged_keeps_every_copy(
+        self,
+    ):
+        class FirstTextGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": inputs["texts"][:1]}
+
+        response = TranscriptionResponse(
+            text="hello there. how are you",
+            polished_text="Hello there. How are you?",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 1.0, "text": "hello there."},
+                {"id": 1, "start": 1.0, "end": 2.0, "text": "how are you"},
+            ],
+            words=[
+                {"word": "hello", "start": 0.0, "end": 0.4},
+                {"word": "there", "start": 0.4, "end": 1.0},
+                {"word": "how", "start": 1.0, "end": 1.3},
+                {"word": "are", "start": 1.3, "end": 1.6},
+                {"word": "you", "start": 1.6, "end": 2.0},
+            ],
+        )
+        before = response.model_dump_json()
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, FirstTextGuardrail(guardrail_name="scan_first")
+        )
+
+        assert result.model_dump_json() == before
+
+    @pytest.mark.asyncio
+    async def test_a_mask_equal_to_another_copy_is_still_applied(self):
+        class BlankEveryTextGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": ["" for _ in inputs["texts"]]}
+
+        response = TranscriptionResponse(
+            text="call 555-1234",
+            segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": ""}],
+            words=[
+                {"word": "call", "start": 0.0, "end": 0.4},
+                {"word": "555-1234", "start": 0.4, "end": 1.0},
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, BlankEveryTextGuardrail(guardrail_name="blank_all")
+        )
+
+        assert "555-1234" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_returning_no_texts_leaves_the_transcript_unchanged(self):
+        class NoTextsGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {}
+
+        response = TranscriptionResponse(
+            text="hello there",
+            segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": "hello there"}],
+            words=[
+                {"word": "hello", "start": 0.0, "end": 0.5},
+                {"word": "there", "start": 0.5, "end": 1.0},
+            ],
+        )
+        before = response.model_dump_json()
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NoTextsGuardrail(guardrail_name="noop")
+        )
+
+        assert result.model_dump_json() == before
+
+
 class TestContentModerationScenario:
     """Test real-world scenario: Content moderation on transcriptions"""
 
@@ -293,8 +591,20 @@ def _multichannel_response() -> TranscriptionResponse:
     """ElevenLabs use_multi_channel: an empty top-level text, one transcript per channel."""
     response = TranscriptionResponse(text="")
     response["transcripts"] = [
-        {"channel_index": 0, "text": "Hello, how can I help?", "words": [{"text": "Hello,"}]},
-        {"channel_index": 1, "text": "Reach me at john@example.com", "words": [{"text": "john@example.com"}]},
+        {"channel_index": 0, "text": "Hello,", "words": [{"text": "Hello,", "type": "word", "start": 0.1}]},
+        {
+            "channel_index": 1,
+            "text": "Reach me at john@example.com",
+            "words": [
+                {"text": "Reach", "type": "word", "start": 0.2},
+                {"text": " ", "type": "spacing", "start": 0.4},
+                {"text": "me", "type": "word", "start": 0.4},
+                {"text": " ", "type": "spacing", "start": 0.5},
+                {"text": "at", "type": "word", "start": 0.5},
+                {"text": " ", "type": "spacing", "start": 0.6},
+                {"text": "john@example.com", "type": "word", "start": 0.6},
+            ],
+        },
     ]
     return response
 
@@ -324,13 +634,14 @@ class TestMultichannelTranscripts:
             )
 
     @pytest.mark.asyncio
-    async def test_a_masked_channel_loses_its_words_and_the_others_keep_theirs(self):
+    async def test_a_masked_channel_masks_its_words_and_the_others_keep_theirs(self):
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
             _multichannel_response(), _EmailGuardrail(block=False)
         )
 
         caller, callee = result["transcripts"]
         assert callee["text"] == "Reach me at [EMAIL_REDACTED]"
-        assert "words" not in callee, "the words would still spell out the masked address"
-        assert caller == {"channel_index": 0, "text": "Hello, how can I help?", "words": [{"text": "Hello,"}]}
+        assert [word["text"] for word in callee["words"]] == ["Reach", " ", "me", " ", "at", " ", "[EMAIL_REDACTED]"]
+        assert callee["words"][-1]["start"] == 0.6
+        assert caller == _multichannel_response()["transcripts"][0]
         assert result.text == ""

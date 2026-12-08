@@ -6,7 +6,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ROUTE_CALL_TYPE_METADATA_KEY
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import guardrail_share_of_spend
+from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils.safe_json_dumps import safe_json_structure
 from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
@@ -62,6 +62,7 @@ _ACCOUNTING_FIELDS: Final = frozenset(
         "app_group_id",
         "agent_id",
         "request_tags",
+        "ai_tool",
         "status",
         "request_duration_ms",
         "mcp_namespaced_tool_name",

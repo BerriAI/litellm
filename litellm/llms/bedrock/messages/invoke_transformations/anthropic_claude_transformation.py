@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
@@ -41,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
     apply_bedrock_invoke_structured_output,
     bedrock_capability_model,
     bedrock_supports_per_turn_control,
+    bedrock_supports_per_turn_effort,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -92,6 +93,20 @@ class AmazonAnthropicClaudeMessagesConfig(
     @property
     def beta_headers_provider(self) -> str:
         return self.custom_llm_provider or "bedrock"
+
+    def _drop_clear_thinking_edits(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+        custom_llm_provider: str,
+        max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
+    ) -> None:
+        """Keep the clear_thinking edit: it makes
+        ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
+        and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
 
     def should_strip_billing_metadata(self) -> bool:
         return True
@@ -830,6 +845,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             final_request.get("messages"),
             body_betas=filtered_betas,
             drop_params=getattr(litellm_params, "drop_params", None),
+            supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
         log_beta_gated_strips(gated.stripped, model=model, provider="bedrock_invoke")
         if gated.thinking_stripped:

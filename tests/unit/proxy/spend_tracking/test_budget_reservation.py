@@ -75,6 +75,7 @@ def _budgeted_token() -> UserAPIKeyAuth:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions", "/anthropic/v1/messages"])
 @pytest.mark.parametrize("oauth,operator,skip", [(True, False, True), (False, False, False), (True, True, False)])
+@pytest.mark.parametrize("api_rates", [False, True])
 @pytest.mark.parametrize(
     "fallback",
     [
@@ -99,7 +100,9 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
     fallback: str | None,
+    api_rates: bool,
 ):
+    monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", api_rates)
     credential: Final = "sk-ant-oat-test" if oauth else "sk-ant-api-test"
     request: Final = Request(
         {
@@ -170,7 +173,7 @@ async def test_only_forwarded_subscription_oauth_skips_budget_hold(
         proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         request=request,
     )
-    expected_skip: Final = (fallback is None or route.startswith("/anthropic/")) and (
+    expected_skip: Final = (not api_rates and (fallback is None or route.startswith("/anthropic/"))) and (
         skip or (oauth and operator and not route.startswith("/anthropic/"))
     )
     if expected_skip:
@@ -525,11 +528,14 @@ async def test_team_member_reservation_counter_honours_temp_budget_increase(
     [
         (2.0, timedelta(days=1), 3.0),
         (2.0, timedelta(days=-1), 2.0),
-        (0.0, timedelta(days=1), None),
+        (0.0, timedelta(days=1), 1.0),
+        (None, timedelta(days=1), 1.0),
+        (0.0, timedelta(days=-1), None),
+        (None, timedelta(days=-1), None),
     ],
 )
 async def test_team_member_reservation_counter_adds_temp_increase_to_live_team_default(
-    default_cap: float, expiry_offset: timedelta, expected_max_budget: float | None
+    default_cap: float | None, expiry_offset: timedelta, expected_max_budget: float | None
 ) -> None:
     user_id: Final = "member-bare"
     team_id: Final = "team-bare"
@@ -754,7 +760,10 @@ async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat
     gemini: Final = await count_request_input_tokens(
         request_body={
             "contents": [
-                {"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}, {"text": question}]}
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}, {"text": question}],
+                }
             ]
         },
         route="/v1beta/models/pdf-reports:generateContent",
@@ -1235,7 +1244,9 @@ async def test_an_extra_body_that_shrinks_a_gemini_body_keeps_the_hold_of_the_bo
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 
 
-@pytest.mark.parametrize(("small", "large"), [("generationConfig", "generation_config"), ("config", "generationConfig")])
+@pytest.mark.parametrize(
+    ("small", "large"), [("generationConfig", "generation_config"), ("config", "generationConfig")]
+)
 def test_a_gemini_body_sending_its_config_under_two_names_is_held_at_the_larger_output_cap(
     small: str, large: str
 ) -> None:
@@ -1250,7 +1261,9 @@ def test_a_gemini_body_sending_its_config_under_two_names_is_held_at_the_larger_
     )
 
 
-@pytest.mark.parametrize(("uncapped", "capped"), [("config", "generationConfig"), ("generationConfig", "generation_config")])
+@pytest.mark.parametrize(
+    ("uncapped", "capped"), [("config", "generationConfig"), ("generationConfig", "generation_config")]
+)
 def test_a_gemini_config_name_without_an_output_cap_keeps_the_uncapped_hold(uncapped: str, capped: str) -> None:
     uncapped_body: Final = GEMINI_QUESTION | {uncapped: {"temperature": 0.5}}
 
@@ -1266,7 +1279,9 @@ def test_a_gemini_config_name_without_an_output_cap_keeps_the_uncapped_hold(unca
     )
 
 
-@pytest.mark.parametrize(("uncapped", "capped"), [("generationConfig", "config"), ("generation_config", "generationConfig")])
+@pytest.mark.parametrize(
+    ("uncapped", "capped"), [("generationConfig", "config"), ("generation_config", "generationConfig")]
+)
 def test_a_gemini_config_name_without_an_output_cap_keeps_a_larger_cap_from_another_name(
     uncapped: str, capped: str
 ) -> None:
@@ -1518,12 +1533,17 @@ def _wav_base64(seconds: int) -> str:
 @pytest.mark.asyncio
 async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_model_it_serves() -> None:
     served: Final = "gemini/gemini-2.5-flash"
-    router: Final = Router(model_list=[{"model_name": "voice-notes", "litellm_params": {"model": served, "api_key": "k"}}])
+    router: Final = Router(
+        model_list=[{"model_name": "voice-notes", "litellm_params": {"model": served, "api_key": "k"}}]
+    )
     body: Final = {
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": "Transcribe this."}, {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}}],
+                "parts": [
+                    {"text": "Transcribe this."},
+                    {"inlineData": {"mimeType": "audio/wav", "data": _wav_base64(4)}},
+                ],
             }
         ]
     }
@@ -1542,7 +1562,10 @@ async def test_inline_audio_sent_to_an_alias_counts_at_the_rate_of_the_gemini_mo
 @pytest.mark.parametrize(
     ("route", "body"),
     [
-        ("/v1/chat/completions", {"model": GEMINI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}),
+        (
+            "/v1/chat/completions",
+            {"model": GEMINI_MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64},
+        ),
         ("/v1/responses", {"model": GEMINI_MODEL, "input": "hi", "max_output_tokens": 64}),
     ],
     ids=["chat", "responses"],

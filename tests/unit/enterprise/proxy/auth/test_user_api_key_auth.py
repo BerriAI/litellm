@@ -86,3 +86,24 @@ async def test_enterprise_custom_auth_returns_string():
             mock_get_key_object.assert_called_once()
             # The key should be hashed before being passed to the resolver
             assert mock_get_key_object.call_args[0][0] == hash_token("sk-test-key")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_declined_custom_auth_discards_attached_agentcore_token(raises: bool) -> None:
+    from typing import Final
+
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import set_agentcore_caller_token
+    from litellm.proxy.auth.user_api_key_auth import _custom_auth
+
+    async def decline(request: Request, api_key: str) -> None:
+        set_agentcore_caller_token(request, SecretStr("synthetic-marker"))
+        if raises:
+            raise ValueError("declined")
+
+    request: Final = Request({"type": "http"})
+    with patch("litellm_enterprise.proxy.proxy_server.custom_auth_settings", {"mode": "auto"}):
+        assert await _custom_auth(request, "test-key", decline) is None
+    assert not hasattr(request.state, "agentcore_caller_token")

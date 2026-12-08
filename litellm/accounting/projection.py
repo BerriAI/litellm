@@ -13,7 +13,7 @@ from litellm.constants import (
     MODEL_INSIGHTS_DEFAULT_TASK,
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import GuardrailCostByUnitEntry
+from litellm.cost.shared.guardrail_cost import GuardrailCostByUnitEntry
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, daily_spend_entity_ids
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
@@ -283,7 +283,7 @@ def _daily_rows(
                 (
                     (table.entity_id_column, _text(identity)),
                     *(
-                        (column, _text(row.get(column)))
+                        (column, _text(row.get("user" if entity == "team" and column == "user_id" else column)))
                         for column in table.parent_id_columns
                         if column not in ("app_id", "app_group_id") or row.get(column)
                     ),

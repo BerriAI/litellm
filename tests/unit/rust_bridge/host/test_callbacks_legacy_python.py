@@ -12,9 +12,9 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._internal_context import is_internal_call
+from litellm.cost.shared.pricing_bridge import AdjustFacts, CallFacts, price, priced_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import AdjustFacts, CallFacts, price, priced_usage
 from litellm.rust_bridge.host import callbacks_legacy_python as legacy
 from litellm.rust_bridge.host.callbacks_legacy_python import failure_handler, setup
 from litellm.types.utils import ModelResponse, Usage

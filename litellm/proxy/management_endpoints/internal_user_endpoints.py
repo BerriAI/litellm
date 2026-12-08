@@ -45,6 +45,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
+    enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.password_policy import (
@@ -87,6 +88,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     generate_key_helper_fn,
     prepare_metadata_fields,
     raise_on_logging_credential_change,
+    require_model_max_budget_license,
     validated_customer_key_metadata,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
@@ -681,6 +683,7 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
@@ -1192,7 +1195,7 @@ async def _check_user_info_v2_access(
     Access rules:
     1. Proxy admins / proxy admin viewers can access any user
     2. User can access their own info
-    3. Team admins can access info of users in their teams
+    3. Team admins can access info of users in their teams, listing only the teams the caller also belongs to
     4. Org admins can access info of users in their organizations
 
     Raises on unexpected DB errors so they surface as 500s, not silent 404s.
@@ -1234,7 +1237,15 @@ async def _check_user_info_v2_access(
                 if is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
                     # Check if target user is in this team
                     if team.team_id in (target_user.teams or []):
-                        return target_user
+                        if await _target_in_caller_admin_org(
+                            prisma_client=prisma_client,
+                            caller_user_id=user_api_key_dict.user_id,
+                            target_user_id=target_user_id,
+                        ):
+                            return target_user
+                        return target_user.model_copy(
+                            update={"teams": [team_id for team_id in target_user.teams if team_id in caller_user.teams]}
+                        )
 
     if user_api_key_dict.user_id is not None and await _target_in_caller_admin_org(
         prisma_client=prisma_client,
@@ -1543,6 +1554,7 @@ def _update_internal_user_params(
                     _USER_MODEL_BUDGET_ADAPTER.validate_python({} if v is None else v)
                 except ValidationError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
+                require_model_max_budget_license(v)
                 non_default_values[k] = {} if v is None else v
         elif (
             v is not None
@@ -1561,8 +1573,6 @@ def _update_internal_user_params(
     if "rollover_max_budget" in data.model_fields_set and data.rollover_max_budget is None:
         non_default_values["rollover_credit"] = None
 
-    is_internal_user: Final = data.user_role == LitellmUserRoles.INTERNAL_USER
-
     if "budget_duration" in non_default_values:
         validate_budget_duration(non_default_values["budget_duration"])
         non_default_values["budget_reset_at"] = (
@@ -1571,20 +1581,34 @@ def _update_internal_user_params(
             else None
         )
 
-    if "max_budget" not in non_default_values:
-        if (
-            is_internal_user and litellm.max_internal_user_budget is not None
-        ):  # applies internal user limits, if user role updated
-            non_default_values["max_budget"] = litellm.max_internal_user_budget
-
-    if "budget_duration" not in non_default_values:  # applies internal user limits, if user role updated
-        if is_internal_user and litellm.internal_user_budget_duration is not None:
-            non_default_values["budget_duration"] = litellm.internal_user_budget_duration
-            non_default_values["budget_reset_at"] = get_budget_reset_time(
-                budget_duration=non_default_values["budget_duration"]
-            )
-
     return non_default_values
+
+
+def _internal_user_role_defaults(
+    data: UpdateUserRequest | UpdateUserRequestNoUserIDorEmail,
+    requested: Mapping[str, object],
+    stored_role: object,
+) -> Mapping[str, object]:
+    if data.user_role != LitellmUserRoles.INTERNAL_USER or stored_role == LitellmUserRoles.INTERNAL_USER.value:
+        return MappingProxyType({})
+    budget_duration: Final = litellm.internal_user_budget_duration
+    return MappingProxyType(
+        {
+            **(
+                {"max_budget": litellm.max_internal_user_budget}
+                if "max_budget" not in requested and litellm.max_internal_user_budget is not None
+                else {}
+            ),
+            **(
+                {
+                    "budget_duration": budget_duration,
+                    "budget_reset_at": get_budget_reset_time(budget_duration=budget_duration),
+                }
+                if "budget_duration" not in requested and budget_duration is not None
+                else {}
+            ),
+        }
+    )
 
 
 async def _schedule_user_update_audit_log(
@@ -1767,9 +1791,9 @@ async def _update_single_user_helper(
     )
 
     data_json: Final[dict[str, object]] = user_request.model_dump(exclude_unset=True)
-    non_default_values = _update_internal_user_params(data_json=data_json, data=user_request)
+    requested_values: Final = _update_internal_user_params(data_json=data_json, data=user_request)
     await _hash_password_in_dict(
-        non_default_values,
+        requested_values,
         general_settings,
         password_prevalidated=password_prevalidated,
         hibp_client=hibp_client,
@@ -1780,6 +1804,13 @@ async def _update_single_user_helper(
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
     elif user_request.user_email:
         existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
+
+    non_default_values = {
+        **requested_values,
+        **_internal_user_role_defaults(
+            user_request, requested_values, attribute_or_none(existing_user_row, "user_role")
+        ),
+    }
 
     _check_user_update_authz(user_request, user_api_key_dict, existing_user_row)
 
@@ -2286,6 +2317,7 @@ async def bulk_user_update(
         non_default_values.pop("user_email", None)
 
         shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
+        role_defaults: Final = _internal_user_role_defaults(data.user_updates, non_default_values, stored_role=None)
 
         successful_updates = 0
         failed_updates: Final = 0
@@ -2296,10 +2328,15 @@ async def bulk_user_update(
             async with prisma_client.tx() as transaction:
                 _ = await transaction.query_raw(_LOCK_ALL_USERS_SQL)
                 locked_users: Final = await user_tx_db(transaction).find_many(order={"created_at": "desc"})
-                if shared_values.keys() & ROLLOVER_BUDGET_FIELDS:
+                joins_internal_role: Final = frozenset(
+                    user.user_id for user in locked_users if user.user_role != LitellmUserRoles.INTERNAL_USER.value
+                )
+                if (shared_values.keys() | role_defaults.keys()) & ROLLOVER_BUDGET_FIELDS:
                     for stored_user in locked_users:
                         validate_rollover_budget_patch(
-                            shared_values,
+                            {**shared_values, **role_defaults}
+                            if stored_user.user_id in joins_internal_role
+                            else shared_values,
                             {
                                 "max_budget": stored_user.max_budget,
                                 "rollover_max_budget": stored_user.rollover_max_budget,
@@ -2314,11 +2351,18 @@ async def bulk_user_update(
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data=(
-                            {**shared_values, "model_max_budget": json.dumps(shared_values["model_max_budget"])}
-                            if "model_max_budget" in shared_values
-                            else dict(shared_values)
-                        ),
+                        data={
+                            key: json.dumps(value) if key in ("metadata", "model_max_budget") else value
+                            for key, value in shared_values.items()
+                        },
+                    )
+                if role_defaults:
+                    _ = await update_many_in(
+                        user_tx_db(transaction),
+                        "user_id",
+                        joins_internal_role,
+                        data=role_defaults,
+                        atomicity="caller_transaction",
                     )
                 for windows_json in frozenset(windows_by_user.values()):
                     _ = await update_many_in(
@@ -2359,6 +2403,7 @@ async def bulk_user_update(
                         updated_user={
                             "user_id": user.user_id,
                             **non_default_values,
+                            **(role_defaults if user.user_id in joins_internal_role else {}),
                             **(
                                 {"budget_limits": _JSON_VALUE_ADAPTER.validate_json(windows_by_user[user.user_id])}
                                 if user.user_id in windows_by_user
@@ -2379,7 +2424,22 @@ async def bulk_user_update(
                         user_api_key_dict=user_api_key_dict,
                         litellm_proxy_admin_name=litellm_proxy_admin_name,
                         before_value=f"Updated {len(results)} users",
-                        after_value=json.dumps(non_default_values),
+                        after_value=json.dumps(
+                            {
+                                **non_default_values,
+                                **(
+                                    {
+                                        "internal_user_role_defaults": {
+                                            **role_defaults,
+                                            "user_ids": sorted(joins_internal_role),
+                                        }
+                                    }
+                                    if role_defaults and joins_internal_role
+                                    else {}
+                                ),
+                            },
+                            default=str,
+                        ),
                     )
                 )
             except Exception as audit_error:

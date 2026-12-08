@@ -636,9 +636,12 @@ def retrieve_batch(
         #   arn:aws(-[^:]+)?:bedrock:<region>:<account>:model-invocation-job/<id>
         if batch_id.startswith("arn:aws") and ":bedrock:" in batch_id:
             if ":async-invoke/" in batch_id:
-                # Remove aws_region_name from kwargs to avoid duplicate parameter
-                async_kwargs: Final = kwargs.copy()
-                async_kwargs.pop("aws_region_name", None)
+                dropped_keys: Final = (
+                    frozenset({"aws_region_name"})
+                    if custom_llm_provider == "bedrock"
+                    else frozenset({"aws_region_name", "api_base"})
+                )
+                async_kwargs: Final = {key: value for key, value in kwargs.items() if key not in dropped_keys}
 
                 return BedrockBatchesHandler.handle_async_invoke_status(
                     batch_id=batch_id,

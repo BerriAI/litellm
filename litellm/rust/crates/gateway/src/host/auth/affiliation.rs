@@ -3,7 +3,7 @@
 //! compile here until it is copied onto the record, read for nothing or declined. A column that
 //! holds a structure no record field has a type for yet is declined here, naming the field, and
 //! [`unserved`], [`unserved_user`], [`unserved_membership`], [`unserved_org`] and
-//! [`unserved_project`] name the first copied column the native app does not serve yet.
+//! [`unserved_project`] name the first copied column the Rust app does not serve yet.
 
 use litellm_gateway_auth_core::{
     AffiliationRead,
@@ -64,11 +64,15 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
         updated_at: _,
         created_at: _,
         last_refreshed_at: _,
+        budget_scopes,
         unread,
     } = team;
     let unread = &newer(unread);
     let unread_models = ModelList::read(models) == ModelList::Unread;
     let held = unread_models.then_some("models").or_else(|| {
+        if !budget_scopes.as_ref().is_some_and(Vec::is_empty) {
+            return Some("budget_scopes");
+        }
         carried![
             budget_limits,
             router_settings,
@@ -132,11 +136,11 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
     })
 }
 
-/// The first column of `team` that holds something nothing in the native app reads yet, which
+/// The first column of `team` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python. The record is taken apart by name, so a column added to it does
-/// not compile here until it is named as read or listed. Whoever makes the native app honor a
+/// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
 /// column takes it off the list in the same change.
-pub(crate) fn unserved(team: &TeamRecord) -> Option<&'static str> {
+pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
     let TeamRecord {
         team_id: _,
         team_alias: _,
@@ -185,7 +189,7 @@ pub(crate) fn unserved(team: &TeamRecord) -> Option<&'static str> {
     ]
 }
 
-/// The user's record, or the first field it holds that the native gateway cannot handle yet.
+/// The user's record, or the first field it holds that the Rust gateway cannot handle yet.
 pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
     let UserEntry {
         user_id,
@@ -281,7 +285,7 @@ fn scim_deactivated(metadata: Option<&Bag>) -> Option<bool> {
     }
 }
 
-/// The first column of `user` that holds something nothing in the native app reads yet, which
+/// The first column of `user` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python, as [`unserved`] names a team's. The user's email, role and teams
 /// say who it is, and the auth core reads them from the user a JWT names, so they are not listed.
 pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
@@ -382,7 +386,7 @@ pub(super) fn membership(
     })
 }
 
-/// The first column of `membership` that holds something nothing in the native app reads yet,
+/// The first column of `membership` that holds something nothing in the Rust app reads yet,
 /// which sends its caller to Python, taken apart by name as [`unserved`] takes a team.
 pub(crate) fn unserved_membership(membership: &MembershipRecord) -> Option<&'static str> {
     let MembershipRecord {
@@ -533,7 +537,7 @@ fn budget_row(entry: &BudgetEntry, spend: f64) -> Result<BudgetRow, &'static str
     })
 }
 
-/// The first column of `org` that holds something nothing in the native app reads yet, which
+/// The first column of `org` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python, taken apart by name as [`unserved`] takes a team.
 pub(crate) fn unserved_org(org: &OrgRecord) -> Option<&'static str> {
     let OrgRecord {
@@ -614,7 +618,7 @@ pub(super) fn project(project: &ProjectEntry) -> Result<ProjectRecord, &'static 
     })
 }
 
-/// The first column of `project` that holds something nothing in the native app reads yet, which
+/// The first column of `project` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python, taken apart by name as [`unserved`] takes a team.
 pub(crate) fn unserved_project(project: &ProjectRecord) -> Option<&'static str> {
     let ProjectRecord {
@@ -705,10 +709,16 @@ mod tests {
 
     #[test]
     fn a_teams_organization_is_copied_and_named_unserved() {
-        let team = team(&cached(r#"{"team_id": "squad", "organization_id": "org"}"#)).unwrap();
+        let team = team(&cached(
+            r#"{"team_id": "squad", "organization_id": "org", "budget_scopes": []}"#,
+        ))
+        .unwrap();
 
         assert_eq!(
-            (team.row.organization_id.as_deref(), unserved(&team.row)),
+            (
+                team.row.organization_id.as_deref(),
+                unserved_team(&team.row)
+            ),
             (Some("org"), Some("organization_id"))
         );
     }
@@ -716,7 +726,7 @@ mod tests {
     #[test]
     fn a_teams_metadata_limits_and_priority_are_copied() {
         let team = team(&cached(
-            r#"{"team_id": "squad", "metadata": {"model_rpm_limit": {"claude": 2}, "model_tpm_limit": {"claude": 100}, "priority": "prod"}}"#,
+            r#"{"team_id": "squad", "metadata": {"model_rpm_limit": {"claude": 2}, "model_tpm_limit": {"claude": 100}, "priority": "prod"}, "budget_scopes": []}"#,
         ))
         .unwrap();
 
@@ -735,13 +745,28 @@ mod tests {
     }
 
     #[rstest]
-    #[case::that_holds_something(r#"{"team_id": "squad", "future_limit": 1}"#, Some("unread"))]
-    #[case::left_empty(r#"{"team_id": "squad", "future_limit": null}"#, None)]
+    #[case::that_holds_something(
+        r#"{"team_id": "squad", "future_limit": 1, "budget_scopes": []}"#,
+        Some("unread")
+    )]
+    #[case::left_empty(
+        r#"{"team_id": "squad", "future_limit": null, "budget_scopes": []}"#,
+        None
+    )]
     fn a_cached_team_declines_over_a_field_this_build_does_not_name_only_when_it_holds_something(
         #[case] entry: &str,
         #[case] declined: Option<&str>,
     ) {
         assert_eq!(team(&cached(entry)).err(), declined);
+    }
+
+    #[rstest]
+    #[case::none_were_read(r#"{"team_id": "squad"}"#)]
+    #[case::one_applies(
+        r#"{"team_id": "squad", "budget_scopes": [{"scope_id": "s", "budget_id": "b", "match": {"team_id": ["squad"]}, "group_by": [], "max_budget": 5.0, "budget_duration": "1mo"}]}"#
+    )]
+    fn a_cached_team_is_declined_unless_it_is_known_to_have_no_budget_scopes(#[case] entry: &str) {
+        assert_eq!(team(&cached(entry)).err(), Some("budget_scopes"));
     }
 
     fn cached_membership(entry: &str) -> TeamMembershipEntry {

@@ -334,7 +334,7 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
     for charge in deployment_day.charges:
         table.upsert(
             where={
-                "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint": {
+                "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint_user_id_ai_tool": {
                     "team_id": charge.team_id,
                     "date": deployment_day.date_str,
                     "api_key": PTU_SENTINEL_API_KEY,
@@ -342,6 +342,8 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
                     "custom_llm_provider": "",
                     "mcp_namespaced_tool_name": "",
                     "endpoint": "",
+                    "user_id": "",
+                    "ai_tool": "",
                 }
             },
             data={
