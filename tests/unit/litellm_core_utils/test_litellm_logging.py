@@ -5025,6 +5025,7 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
     earlier_chunks: tuple[ModelResponseStream, ...] = (),
     optional_params: Mapping[str, object] = _VLLM_ASKED_FOR_PROMPT_FIELDS,
     text_completion: bool = False,
+    cache_hit: bool = False,
 ) -> tuple[Mapping[str, object], object, ModelResponse | TextCompletionResponse]:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -5078,9 +5079,9 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     for result in (*earlier_chunks, client_response):
         if is_async:
-            await logging_obj.async_success_handler(result=result)
+            await logging_obj.async_success_handler(result=result, cache_hit=cache_hit)
         else:
-            logging_obj.success_handler(result=result, cache_hit=False)
+            logging_obj.success_handler(result=result, cache_hit=cache_hit)
 
     assert len(logged) == 1
     return logged[0][0], logged[0][1], client_response
@@ -5166,6 +5167,27 @@ async def test_a_logging_only_guardrail_that_does_not_mask_keeps_vllm_prompt_fie
 
     assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is asked
     assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is asked
+    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("masks", [True, False])
+async def test_a_logging_only_guardrail_keeps_vllm_prompt_fields_on_a_cache_hit_only_when_it_does_not_mask(
+    is_async: bool, stream: bool, masks: bool
+) -> None:
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async,
+        stream,
+        masks,
+        {"role": "user", "content": f"My phone is {_VLLM_PHONE}"},
+        optional_params={},
+        cache_hit=True,
+    )
+
+    assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is not masks
+    assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is not masks
     assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
 
 

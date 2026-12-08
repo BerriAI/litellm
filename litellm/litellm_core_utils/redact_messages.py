@@ -723,8 +723,12 @@ def _requests_prompt_derived_fields(model_call_details: Mapping[str, object]) ->
     return _sets_prompt_field_param(optional_params) or _sets_prompt_field_param(extra_body)
 
 
+def _may_carry_prompt_derived_fields(model_call_details: Mapping[str, object]) -> bool:
+    return model_call_details.get("cache_hit") is True or _requests_prompt_derived_fields(model_call_details)
+
+
 def logged_content_fingerprint(model_call_details: Mapping[str, object], result: object) -> bytes | None:
-    if not _requests_prompt_derived_fields(model_call_details):
+    if not _may_carry_prompt_derived_fields(model_call_details):
         return None
     try:
         return to_json((model_call_details.get("messages"), result), fallback=repr)
