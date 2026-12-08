@@ -73,6 +73,7 @@ from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.models.user import LiteLLM_UserTable
 from litellm.models.verification_token import LiteLLM_DeletedVerificationToken
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -3085,6 +3086,7 @@ class PrometheusLogger(CustomLogger):
         user_api_team_alias: Final = standard_logging_payload["metadata"]["user_api_key_team_alias"]
         user_api_key_org_id: Final = standard_logging_payload["metadata"].get("user_api_key_org_id")
 
+        request_auth: Final = REQUEST_AUTH.get()
         try:
             enum_values: Final = UserAPIKeyLabelValues(
                 end_user=end_user_id,
@@ -3093,8 +3095,8 @@ class PrometheusLogger(CustomLogger):
                 model=model,
                 team=user_api_team,
                 team_alias=user_api_team_alias,
-                project_id=standard_logging_payload["metadata"].get("user_api_key_project_id"),
-                project_alias=standard_logging_payload["metadata"].get("user_api_key_project_alias"),
+                project_id=request_auth.project_id if request_auth is not None else None,
+                project_alias=request_auth.project_alias if request_auth is not None else None,
                 user=user_id,
                 model_id=standard_logging_payload.get("model_id", ""),
                 requested_model=standard_logging_payload.get("model_group"),
@@ -3542,8 +3544,6 @@ class PrometheusLogger(CustomLogger):
                 "user_api_key_user_email": getattr(_metadata_raw, "user_api_key_user_email", None),
                 "user_api_key_team_id": getattr(_metadata_raw, "user_api_key_team_id", None),
                 "user_api_key_team_alias": getattr(_metadata_raw, "user_api_key_team_alias", None),
-                "user_api_key_project_id": getattr(_metadata_raw, "user_api_key_project_id", None),
-                "user_api_key_project_alias": getattr(_metadata_raw, "user_api_key_project_alias", None),
                 "user_api_key_hash": getattr(_metadata_raw, "user_api_key_hash", None),
                 "requester_ip_address": getattr(_metadata_raw, "requester_ip_address", None),
                 "user_agent": getattr(_metadata_raw, "user_agent", None),
@@ -3552,6 +3552,7 @@ class PrometheusLogger(CustomLogger):
 
         # Extract user_api_key_auth if present (proxy injects this, skipped in merge)
         user_api_key_auth: Final = _litellm_params_metadata.get("user_api_key_auth")
+        request_auth: Final = REQUEST_AUTH.get()
 
         def _get_api_key_alias() -> str | None:
             val = _metadata.get("user_api_key_alias")
@@ -3597,14 +3598,6 @@ class PrometheusLogger(CustomLogger):
                 return getattr(user_api_key_auth, "team_alias", None)
             return None
 
-        def _get_project_label(field: Literal["project_id", "project_alias"]) -> str | None:
-            candidates: Final = (
-                _metadata.get(f"user_api_key_{field}"),
-                _litellm_params_metadata.get(f"user_api_key_{field}"),
-                getattr(user_api_key_auth, field, None),
-            )
-            return next((value for value in candidates if isinstance(value, str)), None)
-
         def _get_hashed_api_key() -> str | None:
             val = _metadata.get("user_api_key_hash")
             if val is not None:
@@ -3621,8 +3614,8 @@ class PrometheusLogger(CustomLogger):
             "user_email": _get_user_email(),
             "team": _get_team_id(),
             "team_alias": _get_team_alias(),
-            "project_id": _get_project_label("project_id"),
-            "project_alias": _get_project_label("project_alias"),
+            "project_id": request_auth.project_id if request_auth is not None else None,
+            "project_alias": request_auth.project_alias if request_auth is not None else None,
             "hashed_api_key": _get_hashed_api_key(),
             "client_ip": _metadata.get("requester_ip_address") or _litellm_params_metadata.get("requester_ip_address"),
             "user_agent": _metadata.get("user_agent") or _litellm_params_metadata.get("user_agent"),
@@ -4328,6 +4321,7 @@ class PrometheusLogger(CustomLogger):
         )
         _new_model: Final = _KWARG_VALUE.validate_python(kwargs.get("model"))
         _tags: Final = cast(list[str], kwargs.get("tags") or [])
+        request_auth: Final = REQUEST_AUTH.get()
 
         enum_values: Final = UserAPIKeyLabelValues(
             requested_model=_bounded_requested_model_label(original_model_group, router_originated=True),
@@ -4336,8 +4330,8 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=standard_metadata["user_api_key_alias"],
             team=standard_metadata["user_api_key_team_id"],
             team_alias=standard_metadata["user_api_key_team_alias"],
-            project_id=standard_metadata["user_api_key_project_id"],
-            project_alias=standard_metadata["user_api_key_project_alias"],
+            project_id=request_auth.project_id if request_auth is not None else None,
+            project_alias=request_auth.project_alias if request_auth is not None else None,
             exception_status=str(getattr(original_exception, "status_code", None)),
             exception_class=self._get_exception_class_name(original_exception),
             tags=_tags,
@@ -4374,6 +4368,7 @@ class PrometheusLogger(CustomLogger):
         standard_metadata: Final[StandardLoggingMetadata] = StandardLoggingPayloadSetup.get_standard_logging_metadata(
             metadata=_metadata
         )
+        request_auth: Final = REQUEST_AUTH.get()
 
         enum_values: Final = UserAPIKeyLabelValues(
             requested_model=_bounded_requested_model_label(original_model_group, router_originated=True),
@@ -4382,8 +4377,8 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=standard_metadata["user_api_key_alias"],
             team=standard_metadata["user_api_key_team_id"],
             team_alias=standard_metadata["user_api_key_team_alias"],
-            project_id=standard_metadata["user_api_key_project_id"],
-            project_alias=standard_metadata["user_api_key_project_alias"],
+            project_id=request_auth.project_id if request_auth is not None else None,
+            project_alias=request_auth.project_alias if request_auth is not None else None,
             exception_status=str(getattr(original_exception, "status_code", None)),
             exception_class=self._get_exception_class_name(original_exception),
             tags=_tags,
