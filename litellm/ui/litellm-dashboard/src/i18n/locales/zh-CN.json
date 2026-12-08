@@ -11660,6 +11660,9 @@
         },
         "airia": {
           "description": "Airia AI 安全与治理平台。提供针对提示词注入、数据泄露防护和负责任 AI 的运行时护栏，作用于每一条提示词和响应。"
+        },
+        "trendai": {
+          "description": "TrendAI Vision One AI Guard。扫描每一条提示词和响应中的提示词攻击、有害内容和敏感数据，并按照您的 Vision One 策略进行脱敏或拦截。"
         }
       },
       "subcategories": {

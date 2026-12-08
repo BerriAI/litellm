@@ -31,7 +31,7 @@ def initialize_guardrail(
         api_key=litellm_params.api_key,
         api_base=litellm_params.api_base,
         app_name=settings.app_name,
-        fallback_on_error=settings.fallback_on_error,
+        unreachable_fallback=settings.unreachable_fallback,
         timeout=settings.timeout,
         stream_overlap_size=settings.stream_overlap_size,
         response_content_chunk_size_bytes=settings.response_content_chunk_size_bytes,

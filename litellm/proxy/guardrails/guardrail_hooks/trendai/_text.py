@@ -1,13 +1,10 @@
 # Derived from tm-v1-ai-guard-litellm-plugin revision 6cafc143f62962a98d4eb5abe9f608c61ff194d4.
 # This file has been modified for integration into LiteLLM.
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from typing import Final
 
-from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts
-from litellm.types.llms.openai import AllMessageValues
-
-from ._models import TrendAIRequestPrompt, TrendAITextWindow
+from ._models import TrendAITextWindow
 
 
 def utf8_windows(content: str, *, chunk_size_bytes: int, overlap_chars: int) -> tuple[TrendAITextWindow, ...]:
@@ -58,40 +55,3 @@ def apply_window_redaction(content: str, window: TrendAITextWindow, redacted: st
     if merged is None:
         return None
     return f"{content[: window.start]}{merged}{content[end:]}"
-
-
-def locate_request_prompt(
-    texts: Sequence[str],
-    structured_messages: Sequence[AllMessageValues] | None,
-) -> TrendAIRequestPrompt | None:
-    """Locate the last user turn and its text slots, or use flat texts when no rows are supplied."""
-    messages: Final = tuple(structured_messages or ())
-    user_index: Final = next(
-        (index for index in reversed(range(len(messages))) if messages[index]["role"] == "user"), None
-    )
-    if messages and user_index is None:
-        return None
-    parts: Final = message_slot_texts(messages[user_index]) if user_index is not None else tuple(texts)
-    prompt: Final = "".join(parts).strip()
-    if not prompt:
-        return None
-    return TrendAIRequestPrompt(prompt=prompt, texts=tuple(parts), message_index=user_index)
-
-
-def redact_request_texts(texts: Sequence[str], redacted: str) -> tuple[str, ...]:
-    """Write a redacted prompt back over the ``texts`` entries the prompt was assembled from.
-
-    A single-part prompt is replaced outright. A multi-part prompt whose redaction kept its length
-    is split back into the original parts; otherwise the first part carries the whole redaction and
-    the rest are blanked, so no original part can leak.
-    """
-    parts: Final = tuple(texts)
-    if len(parts) == 1:
-        return (redacted,)
-    joined: Final = "".join(parts)
-    leading: Final = len(joined) - len(joined.lstrip())
-    aligned: Final = f"{joined[:leading]}{redacted}{joined[len(joined.rstrip()) :]}"
-    if len(aligned) != len(joined):
-        return (redacted, *("" for _ in parts[1:]))
-    offsets: Final = tuple(sum(len(part) for part in parts[:index]) for index in range(len(parts) + 1))
-    return tuple(aligned[offsets[index] : offsets[index + 1]] for index in range(len(parts)))

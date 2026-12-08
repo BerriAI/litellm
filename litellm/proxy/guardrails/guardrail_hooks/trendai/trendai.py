@@ -5,6 +5,7 @@ import asyncio
 import os
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from http import HTTPStatus
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, Protocol
@@ -21,19 +22,21 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # legacy decorator has an untyped signature
 )
-from litellm.llms.base_llm.guardrail_translation.utils import message_with_slot_texts
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy client factory has an untyped params map
     httpxSpecialProvider,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode, SupportedGuardrailIntegrations
+from litellm.types.proxy.guardrails.guardrail_hooks.trendai import TrendAIGuardrailConfigModel
 from litellm.types.utils import GenericGuardrailAPIInputs, GuardrailStatus
 
 from ._models import (
     TrendAIAllow,
     TrendAIBlock,
     TrendAIChatCompletionPayload,
+    TrendAIErrorDetail,
+    TrendAIErrorResponse,
     TrendAIProviderFailure,
     TrendAIRedactedPrompt,
     TrendAIRedactedResponse,
@@ -41,13 +44,15 @@ from ._models import (
     TrendAIScanResult,
     TrendAIWindowScan,
 )
-from ._text import apply_window_redaction, locate_request_prompt, redact_request_texts, utf8_windows
+from ._text import apply_window_redaction, utf8_windows
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 GUARDRAIL_NAME: Final = SupportedGuardrailIntegrations.TRENDAI.value
 OPENAI_CHAT_COMPLETION_RESPONSE_V1: Final = "OpenAIChatCompletionResponseV1"
+SENSITIVE_DATA_ERROR_CODE: Final = "SensitiveDataDetected"
+MAX_CONCURRENT_SCANS: Final = 8
 RESPONSE_CONTENT_CHUNK_SIZE_BYTES: Final = 49_500
 REQUEST_CONTENT_CHUNK_SIZE_BYTES: Final = 49_500
 TMV1_CLIENT_NAME: Final = "litellm"
@@ -79,7 +84,7 @@ class TrendAIGuardrail(CustomGuardrail):
         api_key: str | None = None,
         api_base: str | None = None,
         app_name: str | None = None,
-        fallback_on_error: Literal["block", "allow"] = "block",
+        unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
         timeout: float = 5.0,
         stream_overlap_size: int = 256,
         response_content_chunk_size_bytes: int = RESPONSE_CONTENT_CHUNK_SIZE_BYTES,
@@ -104,8 +109,8 @@ class TrendAIGuardrail(CustomGuardrail):
                 "Trend AI Guard requires an API base URL. Pass api_base or set the "
                 "TRENDAI_AI_GUARD_BASE_URL environment variable."
             )
-        if fallback_on_error not in ("block", "allow"):
-            raise ValueError("fallback_on_error must be 'block' or 'allow'")
+        if unreachable_fallback not in ("fail_closed", "fail_open"):
+            raise ValueError("unreachable_fallback must be 'fail_closed' or 'fail_open'")
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
         if stream_overlap_size < 0:
@@ -118,7 +123,7 @@ class TrendAIGuardrail(CustomGuardrail):
         self.api_key: str = resolved_api_key
         self.api_url: str = _build_apply_guardrails_url(resolved_api_base)
         self.app_name: str = app_name or os.environ.get("TMV1_APPLICATION_NAME", "litellm")
-        self.fallback_on_error: Literal["block", "allow"] = fallback_on_error
+        self.unreachable_fallback: Literal["fail_closed", "fail_open"] = unreachable_fallback
         self.timeout = timeout
         self.stream_overlap_size: int = stream_overlap_size
         self.response_content_chunk_size_bytes: int = response_content_chunk_size_bytes
@@ -135,6 +140,10 @@ class TrendAIGuardrail(CustomGuardrail):
             supported_event_hooks=self.get_supported_event_hooks(),
         )
 
+    @staticmethod
+    def get_config_model() -> type[TrendAIGuardrailConfigModel] | None:
+        return TrendAIGuardrailConfigModel
+
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:  # mutable-ok: CustomGuardrail contract
         return [
@@ -144,7 +153,7 @@ class TrendAIGuardrail(CustomGuardrail):
             GuardrailEventHooks.logging_only,
         ]
 
-    def supports_scan_only_tool_results(self) -> bool:
+    def supports_structured_messages(self) -> bool:
         return False
 
     def _is_during_call_request(self) -> bool:
@@ -175,15 +184,15 @@ class TrendAIGuardrail(CustomGuardrail):
         texts: tuple[str, ...],
         request_data: dict[str, object],  # mutable-ok: CustomGuardrail hook contract is a plain dict
     ) -> GenericGuardrailAPIInputs:
-        messages: Final = tuple(inputs.get("structured_messages") or ())
-        prompt: Final = locate_request_prompt(texts, messages)
-        if prompt is None:
-            verbose_proxy_logger.debug("Trend AI Guard: no user prompt to scan in request inputs")
+        if not any(text.strip() for text in texts):
+            verbose_proxy_logger.debug("Trend AI Guard: no request text to scan")
             return inputs
         started_at: Final = time.time()
-        scans: Final = await self._scan_request_windows(prompt.prompt)
-        verdict: Final = _window_verdict(scans)
-        returned_redaction: Final = any(_is_redacting(scan.result) for scan in scans)
+        limiter: Final = asyncio.Semaphore(MAX_CONCURRENT_SCANS)
+        scans: Final = tuple(await asyncio.gather(*(self._scan_request_windows(text, limiter) for text in texts)))
+        all_scans: Final = tuple(chain.from_iterable(scans))
+        verdict: Final = _window_verdict(all_scans)
+        returned_redaction: Final = any(_is_redacting(scan.result) for scan in all_scans)
         skip_redaction: Final = self._is_during_call_request()
         has_redaction: Final = returned_redaction and not skip_redaction
         event_type: Final = GuardrailEventHooks.during_call if skip_redaction else None
@@ -195,27 +204,15 @@ class TrendAIGuardrail(CustomGuardrail):
             self._record_scan(verdict, request_data, started_at, event_type=event_type, redacted=has_redaction)
             self._enforce(verdict)
             return inputs
-        redacted: Final = _merge_request_redactions(prompt.prompt, scans)
-        if redacted is None:
-            self._raise_redaction_failure(request_data, started_at, event_type=None)
-        redacted_texts: Final = redact_request_texts(prompt.texts, redacted)
-        if prompt.message_index is None:
-            self._record_scan(verdict, request_data, started_at, event_type=None, redacted=True)
-            self._enforce(verdict)
-            return {**inputs, "texts": list(redacted_texts)}
-        rewritten_message: Final = message_with_slot_texts(messages[prompt.message_index], redacted_texts)
-        if rewritten_message is None:
+        redacted_texts: Final = tuple(
+            _merge_request_redactions(text, text_scans) for text, text_scans in zip(texts, scans, strict=True)
+        )
+        merged_texts: Final = tuple(text for text in redacted_texts if text is not None)
+        if len(merged_texts) != len(texts):
             self._raise_redaction_failure(request_data, started_at, event_type=None)
         self._record_scan(verdict, request_data, started_at, event_type=None, redacted=True)
         self._enforce(verdict)
-        return {
-            **inputs,
-            "structured_messages": [
-                *messages[: prompt.message_index],
-                rewritten_message,
-                *messages[prompt.message_index + 1 :],
-            ],
-        }
+        return {**inputs, "texts": list(merged_texts)}
 
     async def _apply_response_guardrail(
         self,
@@ -223,12 +220,15 @@ class TrendAIGuardrail(CustomGuardrail):
         texts: tuple[str, ...],
         request_data: dict[str, object],  # mutable-ok: CustomGuardrail hook contract is a plain dict
     ) -> GenericGuardrailAPIInputs:
-        if not texts:
+        if not any(text.strip() for text in texts):
             verbose_proxy_logger.debug("Trend AI Guard: no response text to scan")
             return inputs
         model: Final = inputs.get("model") or _RESPONSE_MODEL
         started_at: Final = time.time()
-        scans: Final = tuple([await self._scan_response_windows(text, model) for text in texts])
+        limiter: Final = asyncio.Semaphore(MAX_CONCURRENT_SCANS)
+        scans: Final = tuple(
+            await asyncio.gather(*(self._scan_response_windows(text, model, limiter) for text in texts))
+        )
         all_scans: Final = tuple(chain.from_iterable(scans))
         verdict: Final = _window_verdict(all_scans)
         has_redaction: Final = any(_is_redacting(scan.result) for scan in all_scans)
@@ -250,19 +250,25 @@ class TrendAIGuardrail(CustomGuardrail):
         }
         return redacted_inputs
 
-    async def _scan_request_windows(self, prompt: str) -> tuple[TrendAIWindowScan, ...]:
+    async def _scan_request_windows(
+        self, prompt: str, limiter: asyncio.Semaphore | None = None
+    ) -> tuple[TrendAIWindowScan, ...]:
         return await self._scan_text_windows(
             prompt,
             _prompt_payload,
             chunk_size_bytes=self.request_content_chunk_size_bytes,
+            limiter=limiter,
         )
 
-    async def _scan_response_windows(self, content: str, model: str) -> tuple[TrendAIWindowScan, ...]:
+    async def _scan_response_windows(
+        self, content: str, model: str, limiter: asyncio.Semaphore | None = None
+    ) -> tuple[TrendAIWindowScan, ...]:
         return await self._scan_text_windows(
             content,
             lambda window: _chat_completion_payload(window, model),
             chunk_size_bytes=self.response_content_chunk_size_bytes,
             request_type=OPENAI_CHAT_COMPLETION_RESPONSE_V1,
+            limiter=limiter,
         )
 
     async def _scan_text_windows(
@@ -272,7 +278,10 @@ class TrendAIGuardrail(CustomGuardrail):
         *,
         chunk_size_bytes: int,
         request_type: str | None = None,
+        limiter: asyncio.Semaphore | None = None,
     ) -> tuple[TrendAIWindowScan, ...]:
+        if not content.strip():
+            return ()
         return tuple(
             [
                 scan
@@ -281,6 +290,7 @@ class TrendAIGuardrail(CustomGuardrail):
                     payload_builder,
                     chunk_size_bytes=chunk_size_bytes,
                     request_type=request_type,
+                    limiter=limiter,
                 )
             ]
         )
@@ -292,6 +302,7 @@ class TrendAIGuardrail(CustomGuardrail):
         *,
         chunk_size_bytes: int,
         request_type: str | None = None,
+        limiter: asyncio.Semaphore | None = None,
     ) -> AsyncIterator[TrendAIWindowScan]:
         """Scan ``content`` window by window, stopping at the first block or provider failure."""
         for window in utf8_windows(
@@ -302,6 +313,7 @@ class TrendAIGuardrail(CustomGuardrail):
             result = await self._scan_payload(
                 payload_builder(window.text),
                 request_type=request_type,
+                limiter=limiter,
             )
             yield TrendAIWindowScan(window=window, result=result)
             if not isinstance(result, TrendAIAllow):
@@ -329,7 +341,7 @@ class TrendAIGuardrail(CustomGuardrail):
             case TrendAIBlock():
                 return True
             case TrendAIProviderFailure():
-                return self.fallback_on_error != "allow"
+                return self.unreachable_fallback != "fail_open"
             case _:
                 assert_never(result)
 
@@ -347,15 +359,17 @@ class TrendAIGuardrail(CustomGuardrail):
                     blocked_content=True,
                 )
             case TrendAIProviderFailure(reason=reason, status_code=status_code):
-                if self.fallback_on_error == "allow":
+                if self.unreachable_fallback == "fail_open":
                     verbose_proxy_logger.warning(
-                        "Trend AI Guard: %s (status=%s); allowing traffic (fallback_on_error=allow)",
+                        "Trend AI Guard: %s (status=%s); allowing traffic (unreachable_fallback=fail_open)",
                         reason,
                         status_code,
                     )
                     return None
                 verbose_proxy_logger.error(
-                    "Trend AI Guard: %s (status=%s); blocking traffic (fallback_on_error=block)", reason, status_code
+                    "Trend AI Guard: %s (status=%s); blocking traffic (unreachable_fallback=fail_closed)",
+                    reason,
+                    status_code,
                 )
                 raise GuardrailRaisedException(
                     guardrail_name=self.guardrail_name,
@@ -403,7 +417,11 @@ class TrendAIGuardrail(CustomGuardrail):
             case TrendAIProviderFailure(reason=reason, status_code=status_code):
                 self._record(
                     MappingProxyType(
-                        {"description": reason, "status_code": status_code, "fallback_on_error": self.fallback_on_error}
+                        {
+                            "description": reason,
+                            "status_code": status_code,
+                            "unreachable_fallback": self.unreachable_fallback,
+                        }
                     ),
                     "guardrail_failed_to_respond",
                     request_data,
@@ -468,21 +486,15 @@ class TrendAIGuardrail(CustomGuardrail):
         self,
         payload: Mapping[str, object],
         request_type: str | None = None,
+        *,
+        limiter: asyncio.Semaphore | None = None,
     ) -> TrendAIScanResult:
         try:
-            response: Final = await self.async_handler.post(
-                self.api_url,
-                json=dict(payload),
-                headers=dict(self._build_request_headers(request_type)),
-                timeout=self.timeout,
-            )
+            response: Final = await self._post_scan(payload, request_type, limiter)
             response.raise_for_status()
             parsed: Final = TrendAIResponse.model_validate_json(response.content)
         except httpx.HTTPStatusError as error:
-            return TrendAIProviderFailure(
-                reason="Trend AI Guard returned an HTTP error",
-                status_code=error.response.status_code,
-            )
+            return _classify_http_status_error(error.response)
         except (httpx.RequestError, Timeout, asyncio.TimeoutError) as error:
             return TrendAIProviderFailure(reason=f"Trend AI Guard request failed: {type(error).__name__}")
         except ValidationError:
@@ -520,6 +532,45 @@ class TrendAIGuardrail(CustomGuardrail):
             masked_entity_count=entity_counts,
             detected_categories=detected_categories,
         )
+
+    async def _post_scan(
+        self,
+        payload: Mapping[str, object],
+        request_type: str | None,
+        limiter: asyncio.Semaphore | None,
+    ) -> httpx.Response:
+        if limiter is None:
+            return await self.async_handler.post(
+                self.api_url,
+                json=dict(payload),
+                headers=dict(self._build_request_headers(request_type)),
+                timeout=self.timeout,
+            )
+        async with limiter:
+            return await self.async_handler.post(
+                self.api_url,
+                json=dict(payload),
+                headers=dict(self._build_request_headers(request_type)),
+                timeout=self.timeout,
+            )
+
+
+def _parse_error_detail(content: bytes) -> TrendAIErrorDetail:
+    try:
+        return TrendAIErrorResponse.model_validate_json(content).error
+    except ValidationError:
+        return TrendAIErrorDetail()
+
+
+def _classify_http_status_error(response: httpx.Response) -> TrendAIScanResult:
+    if response.status_code == HTTPStatus.FORBIDDEN:
+        detail: Final = _parse_error_detail(response.content)
+        if detail.code == SENSITIVE_DATA_ERROR_CODE:
+            return TrendAIBlock(reason=detail.message or "Sensitive data detected")
+    return TrendAIProviderFailure(
+        reason="Trend AI Guard returned an HTTP error",
+        status_code=response.status_code,
+    )
 
 
 def _prompt_payload(content: str) -> Mapping[str, object]:

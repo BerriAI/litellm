@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class TrendAISettings(BaseModel, frozen=True):
     app_name: str | None = None
-    fallback_on_error: Literal["block", "allow"] = "block"
+    unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed"
     timeout: float = 5.0
     stream_overlap_size: int = 256
     response_content_chunk_size_bytes: int = 49_500
@@ -107,6 +107,19 @@ class TrendAIResponse(BaseModel, frozen=True):
     harmful_content: tuple[TrendAIHarmfulContent, ...] | None = Field(default=None, alias="harmfulContent")
 
 
+class TrendAIErrorDetail(BaseModel, frozen=True):
+    model_config = ConfigDict(extra="ignore")
+
+    code: str = ""
+    message: str = ""
+
+
+class TrendAIErrorResponse(BaseModel, frozen=True):
+    model_config = ConfigDict(extra="ignore")
+
+    error: TrendAIErrorDetail = TrendAIErrorDetail()
+
+
 @dataclass(frozen=True, slots=True)
 class TrendAIAllow:
     kind: Literal["allow"] = "allow"
@@ -142,10 +155,3 @@ class TrendAITextWindow:
 class TrendAIWindowScan:
     window: TrendAITextWindow
     result: TrendAIScanResult
-
-
-@dataclass(frozen=True, slots=True)
-class TrendAIRequestPrompt:
-    prompt: str
-    texts: tuple[str, ...]
-    message_index: int | None
