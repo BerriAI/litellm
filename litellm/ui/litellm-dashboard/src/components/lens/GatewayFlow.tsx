@@ -22,15 +22,20 @@ const swarmRows = Array.from({ length: 15 }, (_, row) => ({
 
 const organizedColumns = Array.from({ length: 60 }, (_, column) => column - 10);
 
-export const GatewayFlow = memo(function GatewayFlow() {
+export const GatewayFlow = memo(function GatewayFlow({ gatewaySetup = false }: { gatewaySetup?: boolean }) {
   const { t } = useTranslation();
   const id = useId();
   return (
-    <div className="mt-5 sm:mt-6">
-      <div className="grid grid-cols-3 gap-3 font-mono text-xs">
+    <div className={gatewaySetup ? "" : "mt-5 sm:mt-6"}>
+      <div className="grid grid-cols-3 gap-3 text-left text-xs">
         <div>
-          <p className="font-semibold">{t("lensWorkspace.introduction.agents")}</p>
-          <p className="mt-0.5 hidden leading-4 text-muted-foreground sm:block">
+          <p className="font-semibold">
+            {gatewaySetup ? t("lensCollection.yourApps") : t("lensWorkspace.introduction.agents")}
+          </p>
+          <p
+            hidden={gatewaySetup}
+            className={gatewaySetup ? "hidden" : "mt-0.5 hidden leading-4 text-muted-foreground sm:block"}
+          >
             {t("lensWorkspace.introduction.agentSteps")}
           </p>
         </div>
@@ -38,13 +43,19 @@ export const GatewayFlow = memo(function GatewayFlow() {
           <p className="font-semibold text-indigo-700 dark:text-indigo-300">
             {t("lensWorkspace.introduction.gateway")}
           </p>
-          <p className="mt-0.5 hidden leading-4 text-muted-foreground sm:block">
+          <p
+            hidden={gatewaySetup}
+            className={gatewaySetup ? "hidden" : "mt-0.5 hidden leading-4 text-muted-foreground sm:block"}
+          >
             {t("lensWorkspace.introduction.infrastructure")}
           </p>
         </div>
         <div className="text-right">
           <p className="font-semibold">{t("lensWorkspace.frameTitle")}</p>
-          <p className="mt-0.5 hidden leading-4 text-muted-foreground sm:block">
+          <p
+            hidden={gatewaySetup}
+            className={gatewaySetup ? "hidden" : "mt-0.5 hidden leading-4 text-muted-foreground sm:block"}
+          >
             {t("lensWorkspace.introduction.findProblems")}
           </p>
         </div>
@@ -169,7 +180,11 @@ export const GatewayFlow = memo(function GatewayFlow() {
         <circle cx="500" cy="80" r="5" className="fill-background" stroke="currentColor" strokeWidth="1.5" />
         <circle cx="500" cy="80" r="2" fill="currentColor" />
       </svg>
-      <p className="ml-auto w-1/2 text-center font-mono text-xs text-indigo-700  dark:text-indigo-300">
+      <p
+        className={
+          gatewaySetup ? "hidden" : "ml-auto w-1/2 text-center font-mono text-xs text-indigo-700 dark:text-indigo-300"
+        }
+      >
         {t("lensWorkspace.introduction.nextRun")}
       </p>
     </div>

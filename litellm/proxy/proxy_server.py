@@ -410,6 +410,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyRespons
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.integrations.lens.proxy.adapter import router as lens_router
+from litellm.integrations.lens.proxy.collection_endpoints import router as lens_collection_router
 from litellm.integrations.lens.proxy.pages import router as lens_pages_router
 from litellm.integrations.lens.proxy.privacy_endpoints import router as lens_privacy_router
 from litellm.integrations.otel.runtime import background_job_span, traced_background_job
@@ -23789,6 +23790,7 @@ app.include_router(auto_router_management_router)
 app.include_router(tag_management_router)
 app.include_router(workflow_management_router)
 app.include_router(memory_router)
+app.include_router(lens_collection_router)
 app.include_router(lens_privacy_router)
 app.include_router(lens_router)
 app.include_router(lens_pages_router)

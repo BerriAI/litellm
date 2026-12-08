@@ -51,6 +51,8 @@ describe("ViewSwitcher", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
+        if ((input instanceof Request ? input.url : String(input)).endsWith("/lens/service"))
+          return Response.json({ connected: true, configured: true });
         if (String(input) === "/api/plugins") return Response.json(state.plugins);
         throw new Error(`Unexpected switcher request: ${String(input)}`);
       }),

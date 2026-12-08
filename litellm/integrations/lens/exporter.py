@@ -17,7 +17,13 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.policy import lens_owner_restrictions, lens_policy_for_call
+from litellm.integrations.lens.collection import LensSubject
+from litellm.integrations.lens.policy import (
+    lens_owner_restrictions,
+    lens_policy_for_call,
+    managed_collection_active,
+    managed_decisions,
+)
 
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
@@ -151,6 +157,7 @@ def lens_export_counters() -> ExportCounters:
 class _QueuedRecord:
     data: bytes
     owner: str | None
+    subject: LensSubject | None = None
 
 
 class LensExporter(CustomLogger):
@@ -186,7 +193,7 @@ class LensExporter(CustomLogger):
         self.rows_dropped += count
         self.counters.add_dropped(count)
 
-    def enqueue(self, record: bytes, owner: str | None = None) -> bool:
+    def enqueue(self, record: bytes, owner: str | None = None, subject: LensSubject | None = None) -> bool:
         if (
             self.closed
             or len(record) > MAX_EVENT_BYTES
@@ -195,7 +202,7 @@ class LensExporter(CustomLogger):
         ):
             self._drop(1)
             return False
-        self.queue.append(_QueuedRecord(data=record, owner=owner))
+        self.queue.append(_QueuedRecord(data=record, owner=owner, subject=subject))
         self.buffered_events += 1
         self.buffered_bytes += len(record)
         self.wake.set()
@@ -214,7 +221,9 @@ class LensExporter(CustomLogger):
     def _log(self, kwargs: Mapping[str, object]) -> None:
         raw: Final = kwargs.get("standard_logging_object")
         policy: Final = lens_policy_for_call(kwargs)
-        if raw is None or self.closed or not policy.enabled:
+        if policy.admission is not None and not policy.admission.enabled:
+            return
+        if raw is None or self.closed or (not policy.enabled and not (policy.subject and managed_collection_active())):
             return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)
@@ -227,7 +236,7 @@ class LensExporter(CustomLogger):
                 self._drop(1)
                 self._log_failure(record.value)
                 return
-            self.enqueue(record, policy.owner_id)
+            self.enqueue(record, policy.owner_id, policy.subject)
         except ValidationError as error:
             self._drop(1)
             fields: Final = tuple(
@@ -256,6 +265,14 @@ class LensExporter(CustomLogger):
         return tuple(records)
 
     async def _allowed_records(self, batch: tuple[_QueuedRecord, ...]) -> tuple[_QueuedRecord, ...]:
+        if managed_collection_active():
+            subjects: Final = tuple(record.subject or LensSubject(user_id=record.owner) for record in batch)
+            decisions: Final = await managed_decisions(tuple(dict.fromkeys(subjects)))
+            return tuple(
+                record
+                for record, subject in zip(batch, subjects, strict=True)
+                if (decision := decisions.get(subject)) is not None and decision.enabled
+            )
         owners: Final = frozenset(record.owner for record in batch if record.owner is not None)
         if not owners:
             return batch

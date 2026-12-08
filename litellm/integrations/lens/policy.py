@@ -1,13 +1,15 @@
 import asyncio
+import re
 from collections.abc import Awaitable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm.integrations.lens.collection import CollectionDecision, LensSubject, collection_decisions
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 
 if TYPE_CHECKING:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -22,6 +24,8 @@ LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
 class LensLoggingPolicy:
     enabled: bool
     owner_id: str | None = None
+    subject: LensSubject | None = field(default=None, compare=False)
+    admission: CollectionDecision | None = field(default=None, compare=False)
 
 
 class LensLoggingSettings(BaseModel):
@@ -73,7 +77,20 @@ def _authenticated_key(metadata: object) -> UserAPIKeyAuth | None:
 
 def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     owner: Final = auth.user_id if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
-    return LensLoggingPolicy(enabled=lens_logging_enabled(auth), owner_id=owner)
+    metadata: Final = _AuthMetadata.model_validate(auth)
+    key: Final = auth.api_key if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
+    subject: Final = LensSubject(
+        key_id=hash_token(key) if key and not re.fullmatch(r"(?:hashed-jwt-)?[a-f0-9]{64}", key) else key,
+        user_id=owner,
+        team_id=auth.team_id,
+        org_id=auth.org_id,
+        key_setting=_enabled_override(metadata.metadata),
+        team_setting=_enabled_override(metadata.team_metadata),
+        org_setting=_enabled_override(auth.organization_metadata),
+    )
+    return LensLoggingPolicy(
+        enabled=lens_logging_enabled(auth), owner_id=owner, subject=subject, admission=auth.lens_admission
+    )
 
 
 def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
@@ -166,7 +183,44 @@ async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
     return frozenset(owner for owner, blocked in decisions.items() if blocked)
 
 
-async def lens_export_allowed(policy: LensLoggingPolicy) -> bool:
+def managed_collection_active() -> bool:
+    import sys
+
+    proxy: Final = sys.modules.get("litellm.proxy.proxy_server")
+    return getattr(getattr(getattr(proxy, "app", None), "state", None), "lens_collection_managed", False) is True
+
+
+async def managed_decisions(
+    subjects: tuple[LensSubject, ...],
+    *,
+    automatic: bool = False,
+) -> Mapping[LensSubject, CollectionDecision]:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        return {}
+    decisions: Final = await _read_privacy(collection_decisions(prisma_client.writer_db, subjects, automatic=automatic))
+    return decisions or {}
+
+
+async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
+    subject: Final = lens_policy_for_auth(auth).subject
+    if subject is not None:
+        decision: Final = (await managed_decisions((subject,))).get(subject)
+        auth.record_lens_admission(decision or CollectionDecision(enabled=False, source="unconfigured"))
+
+
+async def lens_export_allowed(policy: LensLoggingPolicy, *, automatic: bool = False) -> bool:
+    if policy.admission is not None and not policy.admission.enabled:
+        return False
+    if managed_collection_active():
+        if policy.subject is None and (automatic or not policy.enabled):
+            return False
+        subject: Final = policy.subject or LensSubject(user_id=policy.owner_id)
+        decision: Final = (await managed_decisions((subject,), automatic=automatic)).get(subject)
+        return decision is not None and decision.enabled
+    if automatic:
+        return False
     if not policy.enabled or not policy.owner_id:
         return policy.enabled
     blocked: Final = await blocked_lens_owners(frozenset((policy.owner_id,)))

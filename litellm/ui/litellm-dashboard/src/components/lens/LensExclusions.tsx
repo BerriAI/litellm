@@ -46,7 +46,11 @@ export function LensExclusions({ adminId }: { adminId: string }) {
         setUserId("");
         setAddedUserId(targetId);
       }
-      await queryClient.invalidateQueries({ queryKey });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey }),
+        queryClient.invalidateQueries({ queryKey: ["get", "/lens/collection/rules"] }),
+        queryClient.invalidateQueries({ queryKey: ["get", "/lens/collection/me"] }),
+      ]);
     },
     onError: (error) => toast.fromError(error),
   });

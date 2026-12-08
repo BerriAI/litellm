@@ -388,6 +388,7 @@ const menuGroups: MenuGroup[] = [
       {
         key: "lens",
         page: "lens",
+        route: "lens-settings",
         label: (
           <span className="flex items-center gap-2">
             {productNames.lens} <BetaBadge />

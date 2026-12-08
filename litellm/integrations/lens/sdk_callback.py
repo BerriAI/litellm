@@ -16,6 +16,7 @@ from litellm.integrations.lens.policy import (
     lens_export_allowed,
     lens_policy_for_auth,
     lens_policy_for_call,
+    managed_collection_active,
 )
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -36,11 +37,19 @@ def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
 
 
 class LensLogger(OpenTelemetry):
-    def __init__(self, url: str, key: str, settings: Mapping[str, object] = MappingProxyType({})) -> None:
+    def __init__(
+        self,
+        url: str,
+        key: str,
+        settings: Mapping[str, object] = MappingProxyType({}),
+        *,
+        service_name: str | None = None,
+    ) -> None:
         self._span_locks: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], asyncio.Lock]] = (
             WeakValueDictionary()
         )
-        endpoint: Final = f"{url.removesuffix('/v1/traces')}/v1/traces"
+        self._lens_base_url: Final = url.rstrip("/").removesuffix("/v1/traces")
+        endpoint: Final = self._lens_base_url + "/v1/traces"
         message_logging: Final = settings.get("message_logging") is not False
         turn_off_message_logging: Final = settings.get("turn_off_message_logging") is True
         config: Final = OpenTelemetryConfig(
@@ -49,6 +58,7 @@ class LensLogger(OpenTelemetry):
             headers=f"Authorization=Bearer {key}",
             ignore_context_propagation=False,
             skip_set_global=True,
+            service_name=service_name,
             always_create_request_span=True,
             capture_message_content="false" if turn_off_message_logging or not message_logging else None,
         )
@@ -62,11 +72,21 @@ class LensLogger(OpenTelemetry):
             attributes=settings.get("attributes"),
         )
 
+    def close(self) -> None:
+        self._tracer_provider.shutdown()
+
     def _init_otel_logger_on_litellm_proxy(self) -> None:
         return None
 
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app
+
+        if (
+            policy.admission is not None
+            and policy.admission.configured
+            and self._lens_base_url == os.getenv("LITELLM_LENS_URL", "").rstrip("/")
+        ):
+            return
 
         async def export_if_allowed() -> None:
             if await lens_export_allowed(policy):
@@ -104,9 +124,9 @@ class LensLogger(OpenTelemetry):
         from opentelemetry import trace
 
         policy: Final = lens_policy_for_call(kwargs)
-        if not policy.enabled:
+        if not policy.enabled and not managed_collection_active():
             return
-        if policy.owner_id:
+        if policy.owner_id or managed_collection_active():
             context, span = self._get_span_context(kwargs)  # pyright: ignore[reportUnknownMemberType]  # OTel leaves context untyped.
             self._queue_owner_export(policy, export, span or trace.get_current_span(context))
         else:
@@ -156,10 +176,11 @@ class LensLogger(OpenTelemetry):
     ) -> LLMResponseTypes:
         if data.get("litellm_logging_obj") is None:
             return response
-        policy: Final = lens_policy_for_auth(user_api_key_dict)
-        if policy.enabled:
+        checked: Final = lens_policy_for_call({"litellm_params": data})
+        policy: Final = checked if checked.subject is not None else lens_policy_for_auth(user_api_key_dict)
+        if policy.enabled or managed_collection_active():
             export: Final = partial(super().async_post_call_success_hook, data, user_api_key_dict, response)
-            if policy.owner_id:
+            if policy.owner_id or managed_collection_active():
                 self._queue_owner_export(policy, export, user_api_key_dict.parent_otel_span)
             else:
                 await export()
@@ -174,12 +195,13 @@ class LensLogger(OpenTelemetry):
     ) -> None:
         if user_api_key_dict.parent_otel_span is None:
             return
-        policy: Final = lens_policy_for_auth(user_api_key_dict)
-        if policy.enabled:
+        checked: Final = lens_policy_for_call({"litellm_params": request_data})
+        policy: Final = checked if checked.subject is not None else lens_policy_for_auth(user_api_key_dict)
+        if policy.enabled or managed_collection_active():
             export: Final = partial(
                 super().async_post_call_failure_hook, request_data, original_exception, user_api_key_dict, traceback_str
             )
-            if policy.owner_id:
+            if policy.owner_id or managed_collection_active():
                 self._queue_owner_export(policy, export, user_api_key_dict.parent_otel_span)
             else:
                 await export()

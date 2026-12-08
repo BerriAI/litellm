@@ -1,5 +1,5 @@
-import { LensCreateField } from "@/components/lens/LensControls";
-import { lensCreationMetadata, readLensPolicy, type LensPolicy } from "@/components/lens/lensPolicy";
+import { LensCreateField, useLensScopeMode } from "@/components/lens/LensControls";
+import { lensCreationMetadata, type LensPolicy } from "@/components/lens/lensPolicy";
 import { PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import useCan from "@/app/(dashboard)/hooks/useCan";
@@ -288,6 +288,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
   const canViewPolicies = useCan("viewPolicies");
   const [policiesList, setPoliciesList] = useState<string[]>([]);
   const [loggingSettings, setLoggingSettings] = useState<any[]>([]);
+  const lensMode = useLensScopeMode(isProxyAdminRole(userRole ?? "") && !isViewOnly);
   const [lensPolicy, setLensPolicy] = useState<LensPolicy>(null);
   const [modelAliases, setModelAliases] = useState<{ [key: string]: string }>({});
   const [modelMaxBudget, setModelMaxBudget] = useState<ModelMaxBudget>({});
@@ -455,7 +456,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
               ? { logging: loggingSettings.filter((config) => config.callback_name) }
               : {}),
           },
-          lensPolicy,
+          lensMode === "selected" ? lensPolicy : null,
         );
         formValues.metadata = Object.keys(metadataObject).length > 0 ? JSON.stringify(metadataObject) : undefined;
 
@@ -755,15 +756,12 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
             <TooltipProvider>
               <form onSubmit={form.handleSubmit(onCreateSubmit)}>
                 <FieldGroup>
-                  <LensCreateField
-                    policy={lensPolicy ?? readLensPolicy(metadataPairsToObject(form.watch("metadata")))}
-                    onChange={setLensPolicy}
-                  />
                   <FormField control={form.control} name="team_alias" label={t("teams.page.create.fields.teamName")}>
                     {({ ref, value, ...field }) => (
                       <UIInput {...field} ref={ref} value={value ?? ""} data-testid="team-name-input" />
                     )}
                   </FormField>
+                  <LensCreateField mode={lensMode} policy={lensPolicy} onChange={setLensPolicy} />
                   {(() => {
                     const isSingleOrg = adminOrgs.length === 1;
                     const hasNoOrgs = adminOrgs.length === 0;

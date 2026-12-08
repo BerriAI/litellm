@@ -1,3 +1,4 @@
+import { useLensService } from "@/components/lens/LensProductLink";
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
 import React from "react";
@@ -111,6 +112,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   const pathname = usePathname();
   const router = useRouter();
 
+  const lens = useLensService();
   const chatEnabled = Boolean(uiSettings?.values?.enable_chat_ui);
   const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
 
@@ -206,6 +208,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
     chatItem,
     {
       key: LENS,
+      disabled: !lens.data?.connected,
       label: (
         <div className="flex w-full items-center justify-between gap-6 py-0.5">
           <span className="flex flex-col">
@@ -219,7 +222,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
           {isLensRoute && <Check className="size-4 text-info" />}
         </div>
       ),
-      onClick: openLens,
+      onClick: lens.data?.connected ? openLens : undefined,
     },
   ];
 

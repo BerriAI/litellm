@@ -53,16 +53,9 @@ const buildSettingsResponse = (overrides?: Partial<Record<string, unknown>>) => 
 });
 
 describe("UISettings", () => {
-  it("lets a proxy admin enable Lens self-service", () => {
-    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
-    const mutate = vi.fn();
-    mockUseUpdateUISettings.mockReturnValue({ mutate, isPending: false, error: null });
+  it("keeps Lens privacy controls on the Lens settings page", () => {
     render(<UISettings />);
-
-    const toggle = screen.getByRole("switch", { name: "Allow users to opt out of Lens collection" });
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
-    expect(mutate).toHaveBeenCalledWith({ allow_lens_self_opt_out: true }, expect.any(Object));
+    expect(screen.queryByRole("switch", { name: "Allow users to opt out of Lens collection" })).not.toBeInTheDocument();
   });
 
   it.each([

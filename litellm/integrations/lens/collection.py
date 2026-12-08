@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from enum import Enum
+from typing import Final, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+DecisionSource = Literal[
+    "gateway", "key", "user", "team", "organization", "paused", "excluded", "optedOut", "unconfigured"
+]
+CollectionMode = Literal["selected", "everyone", "paused"]
+Scope = Literal["key", "user", "team", "organization"]
+CONFIG_NAME: Final = "lens_gateway_collection"
+
+
+class CollectionSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    mode: CollectionMode | None = None
+    message_content: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LensSubject:
+    key_id: str | None = None
+    user_id: str | None = None
+    team_id: str | None = None
+    org_id: str | None = None
+    key_setting: bool | None = None
+    team_setting: bool | None = None
+    org_setting: bool | None = None
+
+
+class CollectionDecision(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    enabled: bool
+    configured: bool = Field(default=True, exclude=True)
+    source: DecisionSource
+    message_content: bool | None = None
+
+
+def resolve_collection(
+    mode: CollectionMode | None,
+    key: bool | None,
+    user: bool | None,
+    team: bool | None,
+    organization: bool | None,
+    excluded: bool = False,
+    opted_out: bool = False,
+) -> CollectionDecision:
+    if excluded:
+        return CollectionDecision(enabled=False, source="excluded")
+    if opted_out:
+        return CollectionDecision(enabled=False, source="optedOut")
+    if mode == "paused":
+        return CollectionDecision(enabled=False, source="paused")
+    rules: tuple[tuple[Scope, bool | None], ...] = (
+        ("key", key),
+        ("user", user),
+        ("team", team),
+        ("organization", organization),
+    )
+    for source, value in rules:
+        if value is not None:
+            return CollectionDecision(enabled=value, source=source)
+    return CollectionDecision(enabled=mode in (None, "everyone"), source="gateway")
+
+
+class Writer(Protocol):
+    async def query_raw(self, query: str, *args: object) -> object: ...
+
+
+class _Row(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    idx: int
+    message_content: bool | None = None
+    mode: CollectionMode | None
+    key_setting: bool | None
+    user_setting: bool | None
+    team_setting: bool | None
+    org_setting: bool | None
+    excluded: bool
+    opted_out: bool
+
+    def decision(self) -> CollectionDecision:
+        return resolve_collection(
+            self.mode,
+            self.key_setting,
+            self.user_setting,
+            self.team_setting,
+            self.org_setting,
+            self.excluded,
+            self.opted_out,
+        ).model_copy(update={"message_content": self.message_content, "configured": self.mode is not None})
+
+
+_ROWS: Final = TypeAdapter(tuple[_Row, ...])
+
+
+def _boolean(table: str) -> str:
+    field: Final = f"{table}.metadata->'lens_enabled'"
+    return f"CASE WHEN jsonb_typeof({field})='boolean' THEN ({field})::boolean END"
+
+
+_DECISIONS: Final = f"""
+SELECT s.idx, c.param_value->>'mode' AS mode, (c.param_value->>'message_content')::boolean AS message_content,
+ CASE WHEN k.token IS NULL THEN s.key_setting ELSE {_boolean("k")} END AS key_setting,
+ {_boolean("u")} AS user_setting,
+ CASE WHEN t.team_id IS NULL THEN s.team_setting ELSE {_boolean("t")} END AS team_setting,
+ CASE WHEN o.organization_id IS NULL THEN s.org_setting ELSE {_boolean("o")} END AS org_setting,
+ COALESCE(u.lens_admin_excluded, false) AS excluded, COALESCE(u.lens_self_opted_out, false) AS opted_out
+FROM jsonb_to_recordset($1::jsonb) AS s(idx int, key_id text, user_id text, team_id text, org_id text,
+                                         key_setting boolean, team_setting boolean, org_setting boolean)
+LEFT JOIN "LiteLLM_Config" c ON c.param_name='lens_gateway_collection'
+LEFT JOIN "LiteLLM_VerificationToken" k ON k.token=s.key_id
+LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(k.user_id,s.user_id)
+LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=COALESCE(k.team_id,s.team_id)
+LEFT JOIN "LiteLLM_OrganizationTable" o ON o.organization_id=COALESCE(k.organization_id,t.organization_id,s.org_id,u.organization_id)
+"""
+
+
+async def collection_decisions(
+    writer: Writer, subjects: Sequence[LensSubject], *, automatic: bool = False
+) -> Mapping[LensSubject, CollectionDecision]:
+    data: Final = json.dumps([{**asdict(subject), "idx": idx} for idx, subject in enumerate(subjects)])
+    rows: Final = _ROWS.validate_python(await writer.query_raw(_DECISIONS, data))
+    return {
+        subjects[row.idx]: CollectionDecision(enabled=False, source="unconfigured")
+        if automatic and row.mode is None
+        else row.decision()
+        for row in rows
+    }
+
+
+class Entity(Enum):
+    key = ('"LiteLLM_VerificationToken"', "token", "COALESCE(key_alias, key_name, 'Unnamed key')")
+    user = ('"LiteLLM_UserTable"', "user_id", "COALESCE(user_email, user_alias, user_id)")
+    team = ('"LiteLLM_TeamTable"', "team_id", "COALESCE(team_alias, team_id)")
+    organization = ('"LiteLLM_OrganizationTable"', "organization_id", "COALESCE(organization_alias, organization_id)")
+
+
+class CollectionEntity(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    kind: Scope
+    id: str
+    name: str
+    setting: bool | None
+    user_id: str | None = None
+    team_id: str | None = None
+    org_id: str | None = None
+
+    def subject(self) -> LensSubject:
+        return LensSubject(self.id if self.kind == "key" else None, self.user_id, self.team_id, self.org_id)
+
+
+_ENTITIES: Final = TypeAdapter(tuple[CollectionEntity, ...])
+
+
+def _select_entity(entity: Entity) -> str:
+    table, key, label = entity.value
+    user: Final = "user_id" if entity in (Entity.key, Entity.user) else "NULL::text"
+    team: Final = "team_id" if entity in (Entity.key, Entity.team) else "NULL::text"
+    org: Final = (
+        "organization_id" if entity in (Entity.organization, Entity.team, Entity.key, Entity.user) else "NULL::text"
+    )
+    return f"""SELECT '{entity.name}' AS kind, {key} AS id, {label} AS name, {_boolean("e")} AS setting,
+            {user} AS user_id, {team} AS team_id, {org} AS org_id FROM {table} e"""
+
+
+async def find_entities(
+    writer: Writer,
+    query: str,
+    *,
+    rules_only: bool,
+    offset: int,
+    limit: int,
+    kind: Scope | None = None,
+    entity_id: str | None = None,
+    owner_id: str | None = None,
+) -> tuple[CollectionEntity, ...]:
+    source: Final = " UNION ALL ".join(
+        _select_entity(entity) for entity in Entity if kind is None or entity.name == kind
+    )
+    return _ENTITIES.validate_python(
+        await writer.query_raw(
+            f"""SELECT * FROM ({source}) entities
+        WHERE (NOT $1 OR setting IS NOT NULL) AND ($2::text IS NULL OR id=$2)
+          AND (strpos(lower(name),lower($3))>0 OR id=$3) AND ($6::text IS NULL OR user_id=$6)
+        ORDER BY lower(name),kind,id LIMIT $4 OFFSET $5""",
+            rules_only,
+            entity_id,
+            query,
+            limit,
+            offset,
+            owner_id,
+        )
+    )
+
+
+async def write_rule(writer: Writer, kind: Scope, entity_id: str, enabled: bool | None) -> bool:
+    table, key, _ = Entity[kind].value
+    updated: Final = await writer.query_raw(
+        f"""WITH updated AS (UPDATE {table} SET metadata=CASE WHEN $2::boolean IS NULL THEN COALESCE(metadata,'{{}}'::jsonb)-'lens_enabled'
+              ELSE jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{lens_enabled}}',to_jsonb($2::boolean)) END
+            WHERE {key}=$1 RETURNING TRUE AS updated),
+            initialize AS (
+              INSERT INTO "LiteLLM_Config" (param_name,param_value)
+              SELECT 'lens_gateway_collection','{{"mode":"selected"}}'::jsonb FROM updated WHERE $2::boolean IS NOT NULL
+              ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value || "LiteLLM_Config".param_value
+              WHERE NOT ("LiteLLM_Config".param_value ? 'mode')
+            ) SELECT updated FROM updated""",
+        entity_id,
+        enabled,
+    )
+    return bool(updated)
+
+
+async def update_collection(writer: Writer, change: CollectionSettings) -> CollectionSettings:
+    values: Final = await writer.query_raw(
+        """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, $2::jsonb)
+        ON CONFLICT (param_name) DO UPDATE SET param_value =
+        COALESCE("LiteLLM_Config".param_value,'{}'::jsonb) || EXCLUDED.param_value
+        RETURNING param_value""",
+        CONFIG_NAME,
+        change.model_dump_json(exclude_unset=True),
+    )
+    rows: Final = TypeAdapter(tuple[dict[str, CollectionSettings], ...]).validate_python(values)
+    return rows[0]["param_value"]

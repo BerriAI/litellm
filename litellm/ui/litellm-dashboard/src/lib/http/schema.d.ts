@@ -9736,6 +9736,109 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lens/collection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read Collection */
+        get: operations["read_collection_lens_collection_get"];
+        /** Set Collection */
+        put: operations["set_collection_lens_collection_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Message Content */
+        put: operations["set_message_content_lens_collection_content_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Latest Gateway Trace */
+        get: operations["latest_gateway_trace_lens_collection_latest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** My Collection */
+        get: operations["my_collection_lens_collection_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Collection Rules */
+        get: operations["collection_rules_lens_collection_rules_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lens/collection/rules/{kind}/{entity_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Set Collection Rule */
+        put: operations["set_collection_rule_lens_collection_rules__kind___entity_id__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lens/login": {
         parameters: {
             query?: never;
@@ -33202,6 +33305,38 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** CollectionDecision */
+        CollectionDecision: {
+            /** Enabled */
+            enabled: boolean;
+            /** Message Content */
+            message_content?: boolean | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "gateway" | "key" | "user" | "team" | "organization" | "paused" | "excluded" | "optedOut" | "unconfigured";
+        };
+        /** CollectionEntity */
+        CollectionEntity: {
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "key" | "user" | "team" | "organization";
+            /** Name */
+            name: string;
+            /** Org Id */
+            org_id?: string | null;
+            /** Setting */
+            setting: boolean | null;
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id?: string | null;
+        };
         /**
          * ComparisonFilter
          * @description A filter used to compare a specified attribute key to a given value using a defined comparison operation.
@@ -34494,6 +34629,11 @@ export interface components {
             type: "reasoning_text";
         } & {
             [key: string]: unknown;
+        };
+        /** ContentChange */
+        ContentChange: {
+            /** Enabled */
+            enabled: boolean;
         };
         /**
          * ContentFilterAction
@@ -36270,6 +36410,27 @@ export interface components {
             /** Template Id */
             template_id: string;
         };
+        /** EntityRule */
+        EntityRule: {
+            effective: components["schemas"]["CollectionDecision"];
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "key" | "user" | "team" | "organization";
+            /** Name */
+            name: string;
+            /** Org Id */
+            org_id?: string | null;
+            /** Setting */
+            setting: boolean | null;
+            /** Team Id */
+            team_id?: string | null;
+            /** User Id */
+            user_id?: string | null;
+        };
         /** EntraIdentityConfig */
         EntraIdentityConfig: {
             /** Client Id */
@@ -36818,6 +36979,15 @@ export interface components {
          * @enum {string}
          */
         GUARDRAIL_DEFINITION_LOCATION: "db" | "config";
+        /** GatewayCollection */
+        GatewayCollection: {
+            /** Content Locked */
+            content_locked: boolean;
+            /** Message Content */
+            message_content: boolean;
+            /** Mode */
+            mode: ("selected" | "everyone" | "paused") | null;
+        };
         /**
          * GatewayRequestActivityResponse
          * @description Response for GET /gateway/daily/activity.
@@ -38378,6 +38548,21 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** LatestGatewayTrace */
+        LatestGatewayTrace: {
+            /** Input Tokens */
+            input_tokens?: number | null;
+            /** Model */
+            model?: string | null;
+            /** Output Tokens */
+            output_tokens?: number | null;
+            /** Start Ms */
+            start_ms?: number | null;
+            /** Trace Id */
+            trace_id?: string | null;
+            /** Trace Ref */
+            trace_ref?: string | null;
+        };
         /** LatestReleaseInfo */
         LatestReleaseInfo: {
             /** Bug Fixes */
@@ -39381,12 +39566,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
             /** Mcp Tool Search Ranking */
             mcp_tool_search_ranking?: ("keyword" | "embedding") | null;
-            /** Mcp Tool Search Embedding Model */
-            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /** Models */
@@ -39438,12 +39623,12 @@ export interface components {
             mcp_tool_permissions?: {
                 [key: string]: string[];
             } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Tool Search Enabled */
             mcp_tool_search_enabled?: boolean | null;
             /** Mcp Tool Search Ranking */
             mcp_tool_search_ranking?: string | null;
-            /** Mcp Tool Search Embedding Model */
-            mcp_tool_search_embedding_model?: string | null;
             /** Mcp Toolsets */
             mcp_toolsets?: string[] | null;
             /**
@@ -43133,6 +43318,14 @@ export interface components {
             tags: {
                 [key: string]: string | string[];
             };
+        };
+        /** ModeChange */
+        ModeChange: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "selected" | "everyone" | "paused";
         };
         /** ModelAccessWindow */
         ModelAccessWindow: {
@@ -49945,6 +50138,11 @@ export interface components {
             routing_strategy_args?: {
                 [key: string]: unknown;
             } | null;
+        };
+        /** RuleChange */
+        RuleChange: {
+            /** Enabled */
+            enabled: boolean | null;
         };
         /**
          * Run
@@ -72052,6 +72250,204 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LensExclusion"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    read_collection_lens_collection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+        };
+    };
+    set_collection_lens_collection_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModeChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_message_content_lens_collection_content_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContentChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GatewayCollection"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    latest_gateway_trace_lens_collection_latest_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LatestGatewayTrace"];
+                };
+            };
+        };
+    };
+    my_collection_lens_collection_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CollectionDecision"];
+                };
+            };
+        };
+    };
+    collection_rules_lens_collection_rules_get: {
+        parameters: {
+            query?: {
+                query?: string;
+                rules_only?: boolean;
+                offset?: number;
+                limit?: number;
+                kind?: ("key" | "user" | "team" | "organization") | null;
+                entity_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntityRule"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_collection_rule_lens_collection_rules__kind___entity_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "key" | "user" | "team" | "organization";
+                entity_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuleChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CollectionEntity"];
                 };
             };
             /** @description Validation Error */

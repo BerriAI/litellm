@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from typing import Final
 
 import httpx
@@ -10,6 +10,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.lens import TraceReceiver
 from litellm.integrations.lens.exporter import LensExporter
+from litellm.integrations.lens.gateway_callback import GatewayLensLogger
 from litellm.integrations.lens.remote import LensConnection, RemoteTraceStore
 from litellm.integrations.lens.storage import LensTraceStorage
 
@@ -56,22 +57,41 @@ async def manage_tracing(
             if receiver_factory
             else TraceReceiver(storage=LensTraceStorage(RemoteTraceStore(client)))
         )
-        async with _export_requests(LensExporter(client)):
-            yield tracing
+        from litellm.proxy import proxy_server
+
+        with ExitStack() as resources:
+            if proxy_server.prisma_client is not None:
+                proxy_server.app.state.lens_collection_managed = True
+                resources.callback(delattr, proxy_server.app.state, "lens_collection_managed")
+                logger: Final = GatewayLensLogger(connection, gateway_logger_settings())
+                resources.callback(logger.close)
+                register_exporter(logger)
+                resources.callback(litellm.logging_callback_manager.remove_callback_from_all_lists, logger)
+            async with _export_requests(LensExporter(client)):
+                yield tracing
+
+
+def gateway_logger_settings() -> Mapping[str, object]:
+    settings: Final = (litellm.callback_settings or {}).get("lens", {})
+    return {"message_logging": False, **settings}
+
+
+def register_exporter(logger: GatewayLensLogger | LensExporter) -> None:
+    manager: Final = litellm.logging_callback_manager
+    manager.add_litellm_callback(logger)
+    manager.add_litellm_success_callback(logger)
+    manager.add_litellm_failure_callback(logger)
+    manager.add_litellm_async_success_callback(logger)
+    manager.add_litellm_async_failure_callback(logger)
 
 
 @asynccontextmanager
 async def _export_requests(spend_logger: LensExporter) -> AsyncGenerator[None, None]:
     spend_logger.start()
-    manager: Final = litellm.logging_callback_manager
-    manager.add_litellm_callback(spend_logger)
-    manager.add_litellm_success_callback(spend_logger)
-    manager.add_litellm_failure_callback(spend_logger)
-    manager.add_litellm_async_success_callback(spend_logger)
-    manager.add_litellm_async_failure_callback(spend_logger)
+    register_exporter(spend_logger)
     verbose_proxy_logger.info("Agent tracing enabled (store=lens)")
     try:
         yield None
     finally:
-        manager.remove_callback_from_all_lists(spend_logger)
+        litellm.logging_callback_manager.remove_callback_from_all_lists(spend_logger)
         await spend_logger.aclose()
