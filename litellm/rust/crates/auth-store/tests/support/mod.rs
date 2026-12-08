@@ -26,7 +26,7 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
         port: options.get_port(),
         socket: None,
         username: "postgres".to_owned(),
-        password: Some(SecretValue::new("postgres")),
+        password: Some(SecretValue::new(postgres.password())),
         database: "postgres".to_owned(),
         ssl_mode: SslMode::Disable,
         ssl_root_cert: None,
@@ -41,12 +41,8 @@ pub fn database(postgres: &MigratedPostgres) -> Database {
             socket_timeout_seconds: None,
         },
     };
-    database_on(&endpoint)
-}
-
-pub fn database_on(endpoint: &Endpoint) -> Database {
     Database::new(
-        Pools::new(endpoint, None).unwrap(),
+        Pools::new(&endpoint, None).unwrap(),
         Arc::new(NoEvents),
         None,
         endpoint.names_statements(),

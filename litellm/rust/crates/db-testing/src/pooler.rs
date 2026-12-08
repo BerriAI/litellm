@@ -8,7 +8,7 @@ use testcontainers_modules::testcontainers::{
 
 use crate::{
     Error, MigratedPostgres,
-    postgres::{DATABASE, PASSWORD, PORT, USER, connection_url},
+    postgres::{DATABASE, PORT, USER, connection_url},
 };
 
 const PGBOUNCER_IMAGE: &str = "ghcr.io/cloudnative-pg/pgbouncer";
@@ -35,9 +35,11 @@ pub enum PoolerImage {
     Supavisor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
 pub enum PoolMode {
+    #[strum(serialize = "session")]
     Session,
+    #[strum(serialize = "transaction")]
     Transaction,
 }
 
@@ -64,19 +66,16 @@ impl Pooler {
 }
 
 async fn pgbouncer(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler, Error> {
-    let pool_mode = match mode {
-        PoolMode::Session => "session",
-        PoolMode::Transaction => "transaction",
-    };
+    let password = postgres.password();
     let config = format!(
         "[databases]\n\
-         * = host={} port={PORT} user={USER} password={PASSWORD}\n\
+         * = host={} port={PORT} user={USER} password={password}\n\
          [pgbouncer]\n\
          listen_addr = 0.0.0.0\n\
          listen_port = {PGBOUNCER_PORT}\n\
-         auth_type = trust\n\
+         auth_type = scram-sha-256\n\
          auth_file = /pool/users.txt\n\
-         pool_mode = {pool_mode}\n",
+         pool_mode = {mode}\n",
         postgres.bridge_address(),
     );
     let container = GenericImage::new(PGBOUNCER_IMAGE, PGBOUNCER_TAG)
@@ -87,13 +86,14 @@ async fn pgbouncer(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         .with_copy_to("/pool/pgbouncer.ini", config.into_bytes())
         .with_copy_to(
             "/pool/users.txt",
-            format!("\"{USER}\" \"{PASSWORD}\"\n").into_bytes(),
+            format!("\"{USER}\" \"{password}\"\n").into_bytes(),
         )
         .start()
         .await?;
     let url = connection_url(
         "postgresql",
         USER,
+        password,
         container.get_host().await?,
         container.get_host_port_ipv4(PGBOUNCER_PORT).await?,
     );
@@ -128,7 +128,10 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         // Unset, the entry script exits when it cannot raise the open-file limit, which a CI runner forbids.
         .with_env_var("RLIMIT_NOFILE", "")
         .with_env_var("PORT", "4000")
-        .with_env_var("DATABASE_URL", connection_url("ecto", USER, upstream, PORT))
+        .with_env_var(
+            "DATABASE_URL",
+            connection_url("ecto", USER, postgres.password(), upstream, PORT),
+        )
         .with_env_var("CLUSTER_POSTGRES", "true")
         .with_env_var("REGION", "local")
         .with_env_var("ERL_AFLAGS", "-proto_dist inet_tcp")
@@ -142,7 +145,7 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         .with_env_var("UPSTREAM_PORT", PORT.to_string())
         .with_env_var("UPSTREAM_DATABASE", DATABASE)
         .with_env_var("UPSTREAM_USER", USER)
-        .with_env_var("UPSTREAM_PASSWORD", PASSWORD)
+        .with_env_var("UPSTREAM_PASSWORD", postgres.password())
         .start()
         .await?;
     let port = match mode {
@@ -152,6 +155,7 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
     let url = connection_url(
         "postgresql",
         &format!("{USER}.{SUPAVISOR_TENANT}"),
+        postgres.password(),
         container.get_host().await?,
         container.get_host_port_ipv4(port).await?,
     );
@@ -159,4 +163,31 @@ async fn supavisor(mode: PoolMode, postgres: &MigratedPostgres) -> Result<Pooler
         _container: container,
         url,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use sqlx::{ConnectOptions, PgPool, postgres::PgConnectOptions};
+
+    use super::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
+
+    #[rstest]
+    #[tokio::test]
+    async fn pgbouncer_requires_the_fixture_password() {
+        let postgres = MigratedPostgres::start().await.unwrap();
+        let pooler = Pooler::start(PoolerImage::PgBouncer, PoolMode::Session, &postgres)
+            .await
+            .unwrap();
+        let valid = pooler
+            .url()
+            .parse::<PgConnectOptions>()
+            .unwrap()
+            .extra_float_digits(None);
+        let pool = PgPool::connect_with(valid.clone()).await.unwrap();
+        pool.close().await;
+
+        let rejected = valid.password("incorrect").connect().await;
+        assert!(matches!(rejected, Err(sqlx::Error::Database(_))));
+    }
 }

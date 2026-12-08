@@ -3647,7 +3647,6 @@ dependencies = [
  "chrono",
  "jiff",
  "litellm-db",
- "litellm-db-resolve",
  "litellm-db-testing",
  "litellm-error",
  "litellm-gateway-auth-core",
@@ -4197,10 +4196,12 @@ version = "0.1.0"
 dependencies = [
  "rstest",
  "sqlx",
+ "strum",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -5165,6 +5166,8 @@ dependencies = [
  "litellm-call-scope",
  "litellm-core-utils",
  "litellm-db",
+ "litellm-db-resolve",
+ "litellm-db-testing",
  "litellm-error",
  "litellm-python-compat",
  "macro_rules_attribute",

@@ -19,7 +19,6 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-litellm-db-resolve.workspace = true
 litellm-db-testing.workspace = true
 litellm-secret-value.workspace = true
 rstest.workspace = true

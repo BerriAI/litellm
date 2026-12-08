@@ -2,16 +2,19 @@
 //! operator points at that pooler. A pooler refuses a connection over rules a direct Postgres does not have,
 //! so only the pooler itself shows whether the pool's startup packet gets through.
 
-mod support;
+use std::sync::Arc;
 
+use litellm_db::{Observer, Pools, QueryEvent};
 use litellm_db_resolve::{Limits, Overlay, Rule, WRITER_URL, interpret};
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
-use litellm_repositories::{KeyRepository, Side};
+use litellm_repositories::{Database, KeyRepository, Side};
 use rstest::rstest;
 
-use support::{database_on, execute};
+struct NoEvents;
 
-const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+impl Observer for NoEvents {
+    fn record(&self, _: QueryEvent) {}
+}
 
 /// What the Python host lays over its `DATABASE_URL`.
 fn host_overlay() -> Overlay {
@@ -36,12 +39,16 @@ fn host_overlay() -> Overlay {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_is_read_through_a_pooler(#[case] image: PoolerImage, #[case] mode: PoolMode) {
     let postgres = MigratedPostgres::start().await.unwrap();
-    execute(
-        postgres.pool(),
-        r#"INSERT INTO "LiteLLM_VerificationToken" (token, key_name)
-           VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sk-...abcd')"#,
-    )
-    .await;
+    let token = "a".repeat(64);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the insert seeds the test fixture"
+    )]
+    sqlx::query(r#"INSERT INTO "LiteLLM_VerificationToken" (token) VALUES ($1)"#)
+        .bind(&token)
+        .execute(postgres.pool())
+        .await
+        .unwrap();
     let pooler = Pooler::start(image, mode, &postgres).await.unwrap();
     let url = match mode {
         PoolMode::Session => pooler.url().to_owned(),
@@ -49,13 +56,16 @@ async fn a_key_is_read_through_a_pooler(#[case] image: PoolerImage, #[case] mode
     };
     let (endpoint, _) = interpret(WRITER_URL, &url, &host_overlay()).await.unwrap();
 
-    let found = KeyRepository::new(database_on(&endpoint))
-        .find(TOKEN, Side::Writer)
+    let database = Database::new(
+        Pools::new(&endpoint, None).unwrap(),
+        Arc::new(NoEvents),
+        None,
+        endpoint.names_statements(),
+    );
+    let found = KeyRepository::new(database)
+        .find(&token, Side::Writer)
         .await
         .unwrap();
 
-    assert_eq!(
-        found.map(|key| key.view().token.clone()),
-        Some(TOKEN.to_owned())
-    );
+    assert_eq!(found.map(|key| key.view().token.clone()), Some(token));
 }
