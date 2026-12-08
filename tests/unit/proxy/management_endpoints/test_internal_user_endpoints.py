@@ -20,6 +20,7 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLM_UserTableFiltered,
     LitellmUserRoles,
+    Member,
     NewUserRequest,
     NewUserResponse,
     ProxyErrorTypes,
@@ -3614,24 +3615,13 @@ async def test_user_info_v2_team_admin_can_query_team_member(mocker):
     mock_caller.teams = ["shared-team-id"]
 
     # Target user (team member)
-    mock_target = mocker.MagicMock()
-    mock_target.teams = ["shared-team-id"]
-    mock_target.model_dump.return_value = {
-        "user_id": "target-member",
-        "user_email": "member@example.com",
-        "user_alias": None,
-        "user_role": "internal_user",
-        "spend": 0.0,
-        "max_budget": None,
-        "models": [],
-        "budget_duration": None,
-        "budget_reset_at": None,
-        "metadata": None,
-        "created_at": None,
-        "updated_at": None,
-        "sso_user_id": None,
-        "teams": ["shared-team-id"],
-    }
+    mock_target: Final = LiteLLM_UserTable(
+        user_id="target-member",
+        user_email="member@example.com",
+        user_role="internal_user",
+        teams=["shared-team-id"],
+        organization_memberships=[],
+    )
 
     async def mock_find_unique(*args, **kwargs):
         uid = kwargs.get("where", {}).get("user_id")
@@ -3659,6 +3649,8 @@ async def test_user_info_v2_team_admin_can_query_team_member(mocker):
         return [mock_team]
 
     mock_prisma_client.db.litellm_teamtable.find_many = mocker.AsyncMock(side_effect=mock_find_many_teams)
+
+    mock_prisma_client.db.litellm_organizationmembership.find_many = mocker.AsyncMock(return_value=[])
 
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 

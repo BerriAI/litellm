@@ -1055,7 +1055,15 @@ async def _check_user_info_v2_access(
                 if is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
                     # Check if target user is in this team
                     if team.team_id in (target_user.teams or []):
-                        return target_user
+                        if await _target_in_caller_admin_org(
+                            prisma_client=prisma_client,
+                            caller_user_id=user_api_key_dict.user_id,
+                            target_user_id=target_user_id,
+                        ):
+                            return target_user
+                        return target_user.model_copy(
+                            update={"teams": [team_id for team_id in target_user.teams if team_id in caller_user.teams]}
+                        )
 
     return None
 
