@@ -723,7 +723,6 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
         "attempted_fallbacks",
         "client_seen_attempt",
         "failed_fallback_attempts",
-        "model_group",
         "original_model_group",
         "previous_models",
         "rate_limit_fallback",
@@ -1096,12 +1095,17 @@ def strip_client_guardrail_information(data: dict[str, object]) -> None:  # muta
 
 def _strip_router_reserved_metadata(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
+    *,
+    is_inference_request: bool,
 ) -> None:
-    """Drop the router-owned fallback stamps from any client-supplied metadata bucket."""
+    """Drop router-owned stamps from both metadata buckets."""
+    reserved_fields: Final = (
+        ROUTER_RESERVED_METADATA_FIELDS | {"model_group"} if is_inference_request else ROUTER_RESERVED_METADATA_FIELDS
+    )
     for metadata_key in ("metadata", "litellm_metadata"):
         if not isinstance(metadata := data.get(metadata_key), dict):
             continue
-        for field in ROUTER_RESERVED_METADATA_FIELDS & metadata.keys():
+        for field in reserved_fields & metadata.keys():
             metadata.pop(field)
             verbose_proxy_logger.debug(
                 "Stripped router-reserved metadata field from request body: %s.%s", metadata_key, field
@@ -3309,7 +3313,7 @@ async def add_litellm_data_to_request(
         for field, price in usd_prices.items():
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
-    _strip_router_reserved_metadata(data)
+    _strip_router_reserved_metadata(data, is_inference_request=_is_llm_inference_route(request))
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
