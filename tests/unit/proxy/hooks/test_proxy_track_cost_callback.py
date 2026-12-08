@@ -4197,6 +4197,49 @@ async def _spend_row_written_by(run) -> tuple[SpendLogsPayload, dict, tuple[str,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("passthrough", (True, False), ids=("passthrough", "authenticated_completion"))
+async def test_spend_collector_keeps_scope_charges(socket_path: Path, passthrough: bool) -> None:
+    from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
+
+    started: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    scope: Final = ScopeCounter(
+        counter_key="scope:billing",
+        entity_id="billing",
+        max_budget=10.0,
+        window_duration="1d",
+        window_start=started,
+        reset_at=started + timedelta(days=1),
+    )
+    kwargs: Final = _offload_kwargs()
+    metadata: Final = kwargs["litellm_params"]["metadata"]
+    if passthrough:
+        kwargs["call_type"] = "pass_through_endpoint"
+        del metadata["user_api_key_auth"]
+        metadata["user_api_key_scope_counters"] = (scope,)
+    else:
+        metadata["user_api_key_auth"] = UserAPIKeyAuth(api_key="hash-1", budget_scope_counters=(scope,))
+
+    consumer: Final = SpendEventConsumer(run_spend_event)
+    address: Final = UnixAddress(path=str(socket_path))
+    server: Final = await consumer.serve(address)
+    producer: Final = SpendEventProducer(
+        address=address, on_unavailable="fallback", buffer_size=10, connect_timeout=1.0, fallback=_no_fallback
+    )
+
+    async def settle() -> None:
+        await ProxyDBLogger(producer).async_log_success_event(
+            kwargs, _offload_response(), started, started + timedelta(seconds=2)
+        )
+        await producer.close(drain_timeout=5.0)
+        server.close()
+        assert await consumer.drain(timeout=5.0) == 0
+
+    row, counted, _ = await _spend_row_written_by(settle)
+    assert row["spend"] == 0.0125
+    assert counted.get("customer_counters") == (scope.for_accounting(),)
+
+
+@pytest.mark.asyncio
 async def test_sidecar_writes_the_same_spend_row_and_counters_as_the_in_process_path():
     start_time = datetime(2026, 1, 1, 0, 0, 0)
     end_time = datetime(2026, 1, 1, 0, 0, 2)
