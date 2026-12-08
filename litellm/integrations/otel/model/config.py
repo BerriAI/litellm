@@ -1,5 +1,6 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
+import os
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
@@ -498,6 +499,13 @@ def excluded_db_systems_from(value: object) -> frozenset[str]:
     return _normalize_excluded_services(excluded_service_names(value))
 
 
+def operator_excluded_db_systems_from_env() -> frozenset[str]:
+    return _normalize_excluded_services(
+        excluded_service_names(os.getenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES")),
+        setting="LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES",
+    )
+
+
 def invalid_excluded_service_names(value: str) -> tuple[str, ...]:
     names: Final = tuple(service.strip().lower() for service in value.split(","))
     return tuple(
@@ -540,7 +548,7 @@ def _service_name(item: object) -> str:
     return item.strip().lower()
 
 
-def _normalize_excluded_services(services: frozenset[str]) -> frozenset[str]:
+def _normalize_excluded_services(services: frozenset[str], *, setting: str = "excluded_services") -> frozenset[str]:
     """Fold each accepted spelling to its ``db.system.name`` value.
 
     ``postgres`` and ``postgresql`` name the same system, as do every
@@ -549,17 +557,15 @@ def _normalize_excluded_services(services: frozenset[str]) -> frozenset[str]:
     are logged and dropped so a typo cannot take the proxy down.
     """
     resolved: Final = frozenset(
-        system for service in services if (system := _db_system_for_excluded_service(service)) is not None
+        system for service in services if (system := _db_system_for_excluded_service(service, setting)) is not None
     )
     return resolved
 
 
-def _db_system_for_excluded_service(service: str) -> str | None:
+def _db_system_for_excluded_service(service: str, setting: str) -> str | None:
     resolved: Final = _resolved_db_system_for_excluded_service(service)
     if resolved is None:
-        verbose_logger.error(
-            "excluded_services: %r is not a datastore service; ignored. Allowed: postgres, redis", service
-        )
+        verbose_logger.error("%s: %r is not a datastore service; ignored. Allowed: postgres, redis", setting, service)
     return resolved
 
 

@@ -302,7 +302,7 @@ nothing here imports outside it:
   reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
   made after the response, like a shadow eval's classifier call, stays in its request's trace.
   `excluded_services` withholds datastore spans from key/team `callback_vars`
-  destinations while the operator's own exporters keep them: set
+  destinations independently of the operator's own exporters: set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`
   (a YAML list) under `callback_settings.otel`, naming the datastore services
   to withhold (`redis`, `postgres`, `batch_write_to_db`, `redis_*`, or their
@@ -315,6 +315,18 @@ nothing here imports outside it:
   means no datastore spans are excluded, while an omitted value follows the
   global set. These destination overrides require OTel v2 and are accepted only
   on `langfuse_otel`, `arize`, `weave_otel`, `newrelic` and `mixpanel` callbacks.
+  To filter the proxy operator's own OTel v2 exporters, set
+  `LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES=redis,postgres` in the process environment
+  or as a string under the top-level `environment_variables` in `config.yaml`.
+  That YAML value replaces the process value at startup. The default is empty, and
+  the setting accepts the same datastore names and aliases listed above. Unknown
+  names are logged and ignored. It applies to generic OTLP and vendor presets, and
+  keeps request, auth, route, cache phase, and model spans under the default full
+  scope. It only filters LiteLLM service calls, not third-party instrumentation.
+  To also suppress standalone LiteLLM service and job traces, set
+  `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`. Tenant exclusions still apply
+  separately. If an operator and a tenant export to the same account, the account
+  can still receive one tenant-authorized copy of a span the operator excludes.
 - [`baggage.py`](./model/baggage.py) — the single definition of which request-identity
   values are promoted into Baggage (so child spans inherit them) and under which
   attribute keys. A team or key destination can list extra `requester_metadata.<key>`

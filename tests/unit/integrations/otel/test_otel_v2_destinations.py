@@ -60,6 +60,8 @@ from litellm.integrations.otel.model.payloads import (
     MCPToolCallSpanData,
     RequestIdentity,
     ServerInfo,
+    ServiceSpanData,
+    SpanError,
     ToolDefinition,
 )
 from litellm.integrations.otel.model.spans import SpanRole
@@ -69,6 +71,7 @@ from litellm.integrations.otel.plumbing.context import (
     destination_backends,
     request_destinations,
     request_user_id,
+    reset_request_destinations,
     set_request_destinations,
     set_request_metadata,
     set_request_user_id,
@@ -3624,6 +3627,112 @@ class _ExporterCapture:
                 if exporter.get_finished_spans()
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("policy", "operator", "count", "expected"),
+    [
+        pytest.param("", True, "128", ("redis get", "postgres query", "redis get"), id="default"),
+        pytest.param("postgres", True, "128", ("redis get", "redis get"), id="truncated-postgres"),
+        pytest.param("redis", True, "0", ("postgres query", "redis get"), id="no-attributes"),
+        pytest.param("redis,postgres", True, "0", ("redis get",), id="both-datastores"),
+        pytest.param("redis,postgres", False, "0", ("redis get", "postgres query", "redis get"), id="tenant-provider"),
+    ],
+)
+def test_datastore_policy_applies_only_to_operator_service_spans(
+    monkeypatch: pytest.MonkeyPatch, policy: str, operator: bool, count: str, expected: tuple[str, ...]
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", policy)
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "8")
+    monkeypatch.setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", count)
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "in_memory", capture.build)
+    config: Final = OpenTelemetryV2Config(exporter="in_memory", capture_message_content=CaptureMessageContent.SPAN_ONLY)
+    provider: Final = build_tracer_provider(config, tenant_overrides=operator, use_simple_processor=True)
+    tracer: Final = provider.get_tracer(__name__)
+    emitter: Final = SpanEmitter(tracer, config)
+    try:
+        emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+        emitter.emit(
+            SpanRole.DB_CALL,
+            ServiceSpanData("postgres", call_type="query", error=SpanError(message="database offline")),
+        )
+        tracer.start_span("redis get").end()
+        assert capture.received() == {None: expected}
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("vendor", ["arize", "langfuse"])
+def test_datastore_policy_filters_vendor_and_generic_specs_built_together(
+    monkeypatch: pytest.MonkeyPatch, vendor: str
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", "redis_queue,batch_write_to_db")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "public")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "private")
+    monkeypatch.setenv("ARIZE_SPACE_ID", "space")
+    monkeypatch.setenv("ARIZE_API_KEY", "local")
+    monkeypatch.setenv("ARIZE_HTTP_ENDPOINT", "https://arize.example/v1/traces")
+    capture: Final = _ExporterCapture()
+    for kind in ("in_memory", "otlp_http", "otlp_grpc"):
+        monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)
+    preset: Final = arize_preset if vendor == "arize" else langfuse_preset
+    config: Final = preset(config_overrides=OpenTelemetryV2Config(exporter="in_memory"))
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    tracer: Final = provider.get_tracer(__name__)
+    emitter: Final = SpanEmitter(tracer, config)
+    try:
+        with tracer.start_as_current_span("request"):
+            emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis_queue"))
+            emitter.emit(SpanRole.DB_CALL, ServiceSpanData("batch_write_to_db"))
+        assert tuple(capture.received().values()) == (("request",), ("request",))
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("tenant_host", "tenant_exclusions", "expected_tenant"),
+    [
+        pytest.param("operator.example", None, ("redis get",), id="same-sink"),
+        pytest.param("operator.example", frozenset({"redis"}), (), id="both-exclude"),
+        pytest.param("tenant.example", None, ("redis get", "request"), id="distinct-sink"),
+    ],
+)
+def test_tenant_receives_datastore_spans_the_operator_drops_when_eligible(
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_host: str,
+    tenant_exclusions: frozenset[str] | None,
+    expected_tenant: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
+    monkeypatch.delenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", raising=False)
+    capture: Final = _ExporterCapture()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", capture.build)
+    config: Final = OpenTelemetryV2Config(
+        exporters=[ExporterSpec(kind="otlp_http", endpoint="https://operator.example/v1/traces")]
+    )
+    provider: Final = build_tracer_provider(config, tenant_overrides=True, use_simple_processor=True)
+    attach_tenant_fan_out(provider, config)
+    tracer: Final = provider.get_tracer(__name__)
+    emitter: Final = SpanEmitter(tracer, config)
+    destination: Final = OtelDestination(
+        endpoint=f"https://{tenant_host}",
+        headers=MappingProxyType({}),
+        callback_name="arize",
+        excluded_db_systems=tenant_exclusions,
+    )
+    token: Final = set_request_destinations((destination,))
+    try:
+        with tracer.start_as_current_span("request"):
+            emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis", call_type="get"))
+        assert provider.force_flush()
+        assert tuple(tuple(span.name for span in exporter.get_finished_spans()) for _, exporter in capture.built) == (
+            (("request",), expected_tenant) if expected_tenant else (("request",),)
+        )
+    finally:
+        reset_request_destinations(token)
+        provider.shutdown()
 
 
 class TestArizeTenantOnly:

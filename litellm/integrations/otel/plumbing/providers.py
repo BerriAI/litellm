@@ -62,6 +62,7 @@ from litellm.integrations.otel.model.config import (
     capture_message_content_from_env,
     captures_span_content,
     is_unconfigured_placeholder,
+    operator_excluded_db_systems_from_env,
 )
 from litellm.integrations.otel.model.semconv import (
     DB,
@@ -77,6 +78,7 @@ from litellm.integrations.otel.model.semconv import (
 from litellm.integrations.otel.model.spans import LiteLLMSpanKind
 from litellm.integrations.otel.plumbing.context import (
     claimed_server_span,
+    ending_datastore_for,
     ending_span_masked_observations,
     request_destinations,
     request_metadata,
@@ -1016,8 +1018,11 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         pending_drains: int = _MAX_PENDING_DRAINS,
         drain_pool: _DrainPool | None = None,
         langfuse_mapped: bool = True,
+        *,
+        operator_excluded_db_systems: frozenset[str] = frozenset(),
     ) -> None:
         self._operator_sinks: Final = operator_sinks
+        self._operator_excluded_db_systems: Final = operator_excluded_db_systems
         self._langfuse_mapped: Final = langfuse_mapped
         self._excluded_db_systems: Final = excluded_db_systems
         self._default_capture: Final = default_capture
@@ -1232,7 +1237,11 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         if destination.callback_name in suppressed or sink is None:
             return False
         operator_scope: Final = self._operator_sinks.get(sink)
-        return operator_scope is not None and _in_scope(span, operator_scope)
+        return (
+            operator_scope is not None
+            and _in_scope(span, operator_scope)
+            and not _operator_excludes_datastore(span, self._operator_excluded_db_systems)
+        )
 
     def shutdown(self) -> None:
         """Close every destination processor, once the spans in flight have landed.
@@ -1431,6 +1440,10 @@ def _shutdown_quietly(processor: SpanProcessor) -> None:
         verbose_logger.debug("OTel V2 fan-out: discarding processor failed: %s", exc)
 
 
+def _operator_excludes_datastore(span: ReadableSpan, systems: frozenset[str]) -> bool:
+    return bool(systems) and ending_datastore_for(span.context) in systems
+
+
 class _OverriddenBackendFilter(SpanProcessor):
     """Hold a span back from ``owner``'s operator-level exporter when the request
     pointed ``owner`` at a tenant's own account.
@@ -1457,6 +1470,8 @@ class _OverriddenBackendFilter(SpanProcessor):
         sink: _SinkKey | None = None,
         global_captures: bool = True,
         filter_content: bool = True,
+        *,
+        excluded_db_systems: frozenset[str] = frozenset(),
     ) -> None:
         self._inner: Final = inner
         self._owner: Final = owner
@@ -1464,12 +1479,17 @@ class _OverriddenBackendFilter(SpanProcessor):
         self._sink: Final = sink
         self._global_captures: Final = global_captures
         self._filter_content: Final = filter_content
+        self._excluded_db_systems: Final = excluded_db_systems
 
     def on_start(self, span: SDKSpan, parent_context: Context | None = None) -> None:
         self._inner.on_start(span, parent_context)
 
     def on_end(self, span: ReadableSpan) -> None:
-        if self._owner in suppressed_backends() or not _in_scope(span, self._scope):
+        if (
+            self._owner in suppressed_backends()
+            or not _in_scope(span, self._scope)
+            or _operator_excludes_datastore(span, self._excluded_db_systems)
+        ):
             return
         scoped: Final = _scoped(span, self._account_scope())
         self._inner.on_end(
@@ -1946,6 +1966,7 @@ def build_tracer_provider(
         provider.add_span_processor(_processor_for(exporter, use_simple_processor))
         return provider
 
+    excluded_db_systems: Final = operator_excluded_db_systems_from_env() if tenant_overrides else frozenset()
     langfuse_mapped: Final = _maps_langfuse(config)
     # ``config._normalize`` guarantees at least one spec (it folds the top-level
     # ``exporter``/``endpoint``/``headers`` fields in when ``exporters`` is empty).
@@ -1972,10 +1993,12 @@ def build_tracer_provider(
                 sink,
                 config.capture_span_content,
                 tenant_overrides,
+                excluded_db_systems=excluded_db_systems,
             )
             if owner is not None
             or scope != "full"
             or sink is not None
+            or excluded_db_systems
             or (tenant_overrides and not config.capture_span_content)
             else processor
         )
@@ -2006,6 +2029,7 @@ def attach_tenant_fan_out(
         provider.add_span_processor(
             TenantFanOutSpanProcessor(
                 operator_sinks=operator_sink_scopes(*configs),
+                operator_excluded_db_systems=operator_excluded_db_systems_from_env(),
                 excluded_db_systems=excluded_db_systems,
                 default_capture=_operator_capture_mode(configs),
                 default_capture_by_backend=MappingProxyType(dict(_owned_capture_modes(configs))),

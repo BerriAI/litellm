@@ -2690,6 +2690,34 @@ def test_disabled_background_service_spans_drop_parentless_successes_and_failure
     assert exporter.get_finished_spans() == ()
 
 
+@pytest.mark.asyncio
+async def test_operator_filter_preserves_request_postgres_with_background_spans_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS", "false")
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", "redis")
+    exporter: Final = InMemorySpanExporter()
+    monkeypatch.setitem(providers._EXPORTER_FACTORIES, "in_memory", lambda _spec: exporter)
+    logger: Final = OpenTelemetryV2(config=OpenTelemetryV2Config(exporter="in_memory"))
+    tracer: Final = logger.tracer_provider.get_tracer(__name__)
+    postgres: Final = _ServicePayload("postgres", "query")
+    try:
+        await logger.async_service_success_hook(payload=postgres, start_time=1.0, end_time=2.0)
+        with tracer.start_as_current_span("request"):
+            await logger.async_service_success_hook(payload=_ServicePayload(), start_time=1.0, end_time=2.0)
+            await logger.async_service_failure_hook(payload=postgres, error="failed", start_time=1.0, end_time=2.0)
+        assert logger.tracer_provider.force_flush()
+        failure, request = exporter.get_finished_spans()
+        assert (failure.name, failure.parent, failure.status.status_code, request.name) == (
+            "postgres query",
+            request.context,
+            StatusCode.ERROR,
+            "request",
+        )
+    finally:
+        logger.tracer_provider.shutdown()
+
+
 def _logger_without_background_service_spans() -> tuple[OpenTelemetryV2, InMemorySpanExporter]:
     return _logger(config=OpenTelemetryV2Config(exporter="in_memory", emit_background_service_spans=False))
 

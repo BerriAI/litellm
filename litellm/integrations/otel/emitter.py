@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from types import MappingProxyType
 from typing import Final
 
@@ -31,13 +32,18 @@ from litellm.integrations.otel.model.semconv import Error, ExceptionEvent, LiteL
 from litellm.integrations.otel.model.spans import (
     SPAN_REGISTRY,
     SpanRole,
+    db_system,
     guardrail_span_name,
     llm_call_span_name,
     mcp_list_tools_span_name,
     mcp_tool_call_span_name,
     service_span_name,
 )
-from litellm.integrations.otel.plumbing.context import destination_backends, ending_with_masked_observations
+from litellm.integrations.otel.plumbing.context import (
+    destination_backends,
+    ending_with_datastore,
+    ending_with_masked_observations,
+)
 from litellm.integrations.otel.plumbing.events import GenAIEventRecorder
 from litellm.integrations.otel.plumbing.providers import span_limits, to_otel_span_kind
 
@@ -341,5 +347,7 @@ class SpanEmitter:
         # forcing OK — that matches the FastAPI server span and avoids implying a
         # span-level health signal litellm doesn't actually evaluate. Only a
         # genuine error sets a status.
-        with ending_with_masked_observations(masked_observations(mapped)):
+        system: Final = db_system(data.service_name) if isinstance(data, ServiceSpanData) else None
+        datastore: Final = ending_with_datastore(span.get_span_context(), system) if system else nullcontext()
+        with ending_with_masked_observations(masked_observations(mapped)), datastore:
             span.end(end_time=end_time_ns)

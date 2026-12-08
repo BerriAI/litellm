@@ -29,7 +29,10 @@ from litellm.integrations.otel.model.baggage import (  # noqa: E402
     BAGGAGE_PROMOTED_KEYS,
     DEFAULT_BAGGAGE_METADATA_KEYS,
 )
-from litellm.integrations.otel.model.config import excluded_db_systems_from  # noqa: E402
+from litellm.integrations.otel.model.config import (  # noqa: E402
+    excluded_db_systems_from,
+    operator_excluded_db_systems_from_env,
+)
 from litellm.integrations.otel.model.payloads import GuardrailSpanData  # noqa: E402
 from litellm.integrations.otel.model.spans import (  # noqa: E402
     LITELLM_PROXY_REQUEST_SPAN_NAME,
@@ -109,6 +112,20 @@ def test_excluded_services_normalize_to_db_system_names(given, expected):
 def test_excluded_services_from_env_csv(monkeypatch):
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis, postgres")
     assert OpenTelemetryV2Config().excluded_services == frozenset({"redis", "postgresql"})
+
+
+def test_operator_exclusions_read_only_the_namespaced_env_and_log_unknown_entries(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.delenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", raising=False)
+    assert operator_excluded_db_systems_from_env() == frozenset()
+
+    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", " PostgreSQL , batch_write_to_db, auth ")
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        assert operator_excluded_db_systems_from_env() == frozenset({"postgresql"})
+    assert "LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES: 'auth' is not a datastore service" in caplog.text
+    assert OpenTelemetryV2Config().excluded_services == frozenset({"redis"})
 
 
 @pytest.mark.parametrize("name", ["EXCLUDED_SERVICES", "excluded_services", "Excluded_Services"])
