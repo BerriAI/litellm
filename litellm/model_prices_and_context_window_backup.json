@@ -34065,6 +34065,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_part_media_resolution": false,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
