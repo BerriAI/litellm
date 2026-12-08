@@ -57,19 +57,7 @@ class ZeroDataRetentionPolicy:
     PASSTHROUGH_REFUSAL: Final = (
         "Zero Data Retention does not support provider pass-through; use a supported routed endpoint."
     )
-
-    @staticmethod
-    def blocks_passthrough(gateway: bool, *, route: str = "", provider: str | None = None) -> bool:
-        providers: Final = {
-            "anthropic",
-            "elevenlabs",
-            "gemini",
-            "openai",
-            "openai_passthrough",
-            "vertex_ai",
-            "vertex-ai",
-        }
-        return gateway and (provider in providers or route.lstrip("/").partition("/")[0] in providers)
+    UPLOAD_REFUSAL: Final = "Zero Data Retention does not support file uploads or batch creation."
 
     @staticmethod
     def requires_enforcement(gateway: bool, deployment: Mapping[str, object]) -> bool:

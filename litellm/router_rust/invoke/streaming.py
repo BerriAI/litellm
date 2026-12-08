@@ -158,6 +158,7 @@ class StreamAttempt:
     counted_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
+    zdr_required: bool = False
     outcome_reported: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
@@ -210,17 +211,29 @@ class StreamAttempt:
             self.origin(),
             trigger,
             caller_key_origin=self.caller_key_origin,
+            zdr_required=self.zdr_required,
         )
 
     def fallback_sync(self, trigger: BaseException) -> object:
         return self.core.recover_stream_sync(
-            "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            "fallback",
+            self.op,
+            self.request,
+            self.origin(),
+            trigger,
+            caller_key_origin=self.caller_key_origin,
+            zdr_required=self.zdr_required,
         )
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         return await self.core.retry_stream(
-            self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            self.op,
+            self.request,
+            self.origin(),
+            trigger,
+            caller_key_origin=self.caller_key_origin,
+            zdr_required=self.zdr_required,
         )
 
     # -- the stream's outcome, reported once when it ends --------------------------------------

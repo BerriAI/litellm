@@ -1688,8 +1688,8 @@ async def _opaque_passthrough_response(
     )
 
 
-def require_zdr_compatible_passthrough(route: str = "", *, provider: str | None = None) -> None:
-    if ZeroDataRetentionPolicy.blocks_passthrough(litellm.zdr is True, route=route, provider=provider):
+def require_zdr_compatible_passthrough() -> None:
+    if litellm.zdr is True:
         raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.PASSTHROUGH_REFUSAL)
 
 
@@ -1758,7 +1758,7 @@ async def pass_through_request(
     #########################################################
     # Initialize variables
     #########################################################
-    require_zdr_compatible_passthrough(get_request_route(request), provider=custom_llm_provider)
+    require_zdr_compatible_passthrough()
     litellm_call_id: Final = str(uuid.uuid4())
     builtin_provider_route: Final = not request_dispatched_to_pass_through_endpoint(request)
     url: httpx.URL | None = None
@@ -2840,6 +2840,7 @@ def create_pass_through_route(
             user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
             subpath: str = "",  # captures sub-paths when include_subpath=True
         ):
+            require_zdr_compatible_passthrough()
             return await chat_completion_pass_through_endpoint(
                 fastapi_response=fastapi_response,
                 request=request,
@@ -2864,7 +2865,7 @@ def create_pass_through_route(
             )
 
             path: Final = get_request_route(request)
-            require_zdr_compatible_passthrough(path, provider=custom_llm_provider)
+            require_zdr_compatible_passthrough()
 
             # Parse request data based on content type
             (
@@ -3444,10 +3445,8 @@ async def refuse_websocket(websocket: WebSocket, refusal: WebsocketFrameModelRef
     await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=_refusal_close_reason(refusal.message))
 
 
-async def refuse_zdr_websocket(
-    websocket: WebSocket, *, route: str = "", provider: str | None = None, accept: bool
-) -> bool:
-    if not ZeroDataRetentionPolicy.blocks_passthrough(litellm.zdr is True, route=route, provider=provider):
+async def refuse_zdr_websocket(websocket: WebSocket, *, accept: bool) -> bool:
+    if litellm.zdr is not True:
         return False
     if accept:
         await websocket.accept()
@@ -3655,7 +3654,7 @@ async def websocket_passthrough_request(
         PassthroughStandardLoggingPayload,
     )
 
-    if await refuse_zdr_websocket(websocket, route=endpoint or "", accept=accept_websocket):
+    if await refuse_zdr_websocket(websocket, accept=accept_websocket):
         return
 
     # Initialize tracking variables

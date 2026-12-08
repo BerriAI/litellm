@@ -5,10 +5,11 @@ from typing import Final
 import httpx
 import pytest
 
-from litellm.exceptions import BadGatewayError, BadRequestError
+from litellm.exceptions import BadGatewayError, BadRequestError, NotFoundError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.router_config import build_router_config
 from litellm.router_rust.core import RustCore
+from litellm.router_rust.invoke.streaming import StreamAttempt
 from litellm.zero_data_retention import ZeroDataRetentionPolicy
 from litellm.zero_data_retention.receipt import (
     accept_retention_response,
@@ -186,6 +187,36 @@ def test_zdr_requires_attestation_without_request_control(provider: str) -> None
         request={}, deployment={"zdr": True}, provider=provider, model="example", route="acompletion"
     )
     assert control == f"{provider}:deployment-attested"
+
+
+@pytest.mark.asyncio
+async def test_zdr_stream_fallback_requires_wire_evidence_from_an_unmarked_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.zdr", False)
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment("a", zdr=True), _deployment("b")], num_retries=0, fallbacks=[{"a": ["b"]}]
+    )
+    attempt: Final = StreamAttempt(
+        core=core,
+        op="acompletion",
+        request={"model": "a", "messages": [{"role": "user", "content": "hi"}]},
+        kwargs={},
+        group="a",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="a",
+        attempted_retries=0,
+        routed="a",
+        zdr_required=True,
+    )
+    with pytest.raises(NotFoundError, match="no such model"):
+        await attempt.fallback(not_found())
+    (fallback,) = host.calls_to("acompletion")
+    assert fallback.kwargs["model"] == "openai/b"
+    assert fallback.kwargs["store"] is False
 
 
 def _deployment(name: str, **cache_params: object) -> Mapping[str, object]:  # kwargs-ok: litellm_params

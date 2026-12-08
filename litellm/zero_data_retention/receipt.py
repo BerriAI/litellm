@@ -176,9 +176,10 @@ async def hash_retention_request(request: httpx.Request) -> None:
 
 def _reject_vertex_outbound_cache(request: httpx.Request, provider: str) -> None:
     try:
-        if "cachedContents" not in request.url.path.split("/"):
-            if request.method != "POST" or "cachedContent" not in _RECORD.validate_json(request.content):
-                return
+        if "cachedContents" not in request.url.path.split("/") and (
+            request.method != "POST" or "cachedContent" not in _RECORD.validate_json(request.content)
+        ):
+            return
     except (httpx.RequestNotRead, ValidationError):
         raise BadRequestError(
             message="Zero Data Retention: could not verify the outbound request body", model="", llm_provider=provider

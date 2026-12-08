@@ -3155,6 +3155,7 @@ class RustCore(
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> "tuple[_Driver, Mapping[str, object]]":
         """Drive ``call`` to its ``done`` or ``failed`` step, answering every step on the host.
         ``cut_deployment`` is the attempt whose stream failed, for a recovery call, and
@@ -3170,6 +3171,7 @@ class RustCore(
             fresh=fresh,
             passthrough=passthrough,
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         try:
             return await self._run_steps(driver, call)
@@ -3240,6 +3242,7 @@ class RustCore(
         *,
         fresh: bool = False,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> "tuple[_Driver, Mapping[str, object]]":
         driver: Final = _Driver(
             self,
@@ -3250,6 +3253,7 @@ class RustCore(
             sync=True,
             fresh=fresh,
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         try:
             return self._run_sync_steps(driver, call)
@@ -3336,6 +3340,7 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> object:
         """The fallback walk for a stream that failed before content: the fallback's response with the
         router's headers, or the error the walk ended on. ``caller_key_origin`` is where the failed stream's
@@ -3348,6 +3353,7 @@ class RustCore(
             origin.get("deployment_id"),
             (_origin_level(origin), failure),
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         if step["kind"] == "failed":
             raise driver.failed(step)
@@ -3362,6 +3368,7 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> object:
         call: Final = self._recovery_call(recovery, op, request, origin, failure)
         driver, step = self._run_sync(
@@ -3371,6 +3378,7 @@ class RustCore(
             origin.get("deployment_id"),
             (_origin_level(origin), failure),
             caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         if step["kind"] == "failed":
             raise driver.failed(step)
@@ -3384,13 +3392,19 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> "tuple[object, int, int] | BaseException":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
         when no retry ran)."""
         call: Final = self._recovery_call("retry", op, request, origin, failure)
         driver, step = await self._run(
-            plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
+            plan_for(op),
+            call,
+            request,
+            origin.get("deployment_id"),
+            caller_key_origin=caller_key_origin,
+            zdr_required=zdr_required,
         )
         try:
             await await_all(driver.outcomes.take_pending())
@@ -4751,6 +4765,7 @@ class _Driver:
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
         caller_key_origin: str | None = None,
+        zdr_required: bool = False,
     ) -> None:
         self._core: Final = core
         self._sync: Final = sync
@@ -4793,7 +4808,7 @@ class _Driver:
         # or a recovery call from a failed stream whose deployment is not among them).
         self._cache_lock: Mapping[str, object] | None = None
         self._cache_lock_known: bool = False
-        self._zdr_required: bool = False
+        self._zdr_required: bool = zdr_required
         # A sync attempt's stream is reading its first chunk, so a failure now is the stream's to log.
         self._reading_first_chunk: bool = False
         self._attempts: int = 0
@@ -5441,6 +5456,7 @@ class _Driver:
             slot=slot,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
+            zdr_required=self._zdr_required,
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:

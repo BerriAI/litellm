@@ -140,6 +140,7 @@ from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileI
 from litellm.types.proxy.auth.user_api_key_auth import user_api_key_has_admin_view
 from litellm.types.router import Deployment
 from litellm.types.utils import LlmProviders
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 router: Final = APIRouter()
 
@@ -719,6 +720,8 @@ async def create_file(
     )
 
     data: dict = {}
+    if litellm.zdr is True:
+        raise HTTPException(status_code=400, detail=ZeroDataRetentionPolicy.UPLOAD_REFUSAL)
     # Spools this request owns. Starlette owns the upload handle; anything the guardrail scan
     # opens is ours, and a batch upload that fails after the scan would otherwise hold the
     # descriptor and its disk blocks until the collector runs.

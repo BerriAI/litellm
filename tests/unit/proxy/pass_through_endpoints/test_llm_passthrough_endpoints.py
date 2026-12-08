@@ -36,6 +36,15 @@ pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
         "/openai/v1/chat/completions",
         "/openai_passthrough/v1/responses",
         "/elevenlabs/v1/speech-to-text",
+        "/azure/openai/deployments/chat/completions",
+        "/bedrock/model/example/invoke",
+        "/cohere/v2/chat",
+        "/mistral/v1/chat/completions",
+        "/openrouter/api/v1/chat/completions",
+        "/vllm/v1/chat/completions",
+        "/assemblyai/v2/transcript",
+        "/configured-relay",
+        "/unlisted-provider-relay",
     ],
 )
 def test_global_zdr_rejects_provider_passthrough(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,11 +62,39 @@ def test_global_zdr_rejects_provider_passthrough(path: str, monkeypatch: pytest.
         create_pass_through_route("/elevenlabs/v1/speech-to-text", "https://api.elevenlabs.io/v1/speech-to-text"),
         methods=["POST"],
     )
+    app.add_api_route(
+        "/configured-relay", create_pass_through_route("/configured-relay", "https://example.com"), methods=["POST"]
+    )
+    app.add_api_route(
+        "/unlisted-provider-relay",
+        create_pass_through_route("/unlisted-provider-relay", "https://example.com", custom_llm_provider="unlisted"),
+        methods=["POST"],
+    )
     response: Final = TestClient(app).post(path, json={})
     assert response.status_code == 400, response.text
     assert response.json() == {
         "detail": "Zero Data Retention does not support provider pass-through; use a supported routed endpoint."
     }
+
+
+@pytest.mark.parametrize("path", ["/v1/files", "/v1/batches"])
+def test_global_zdr_rejects_uploads(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.batches_endpoints.endpoints import router as batches_router
+    from litellm.proxy.openai_files_endpoints.files_endpoints import router as files_router
+
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    app: Final = FastAPI()
+    app.include_router(batches_router)
+    app.include_router(files_router)
+    client: Final = TestClient(app)
+    response: Final = (
+        client.post(path, data={"purpose": "batch"}, files={"file": ("requests.jsonl", b"{}")})
+        if path == "/v1/files"
+        else client.post(path, json={})
+    )
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "Zero Data Retention does not support file uploads or batch creation."}
 
 
 def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
