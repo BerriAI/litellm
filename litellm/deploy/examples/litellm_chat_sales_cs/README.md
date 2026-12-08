@@ -7,13 +7,13 @@ From the repository root, in two terminals (Python 3.12 and Node 22.12+):
 **Server** (export `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` first to enable all model choices):
 
 ```sh
-uv run --extra proxy --directory cookbook/litellm_chat_sales_cs uvicorn app:app --host 127.0.0.1 --port 8015
+uv run --extra proxy --directory litellm/deploy/examples/litellm_chat_sales_cs uvicorn app:app --host 127.0.0.1 --port 8015
 ```
 
 **App**:
 
 ```sh
-cd cookbook/litellm_chat_sales_cs && npm ci && npm run dev
+cd litellm/deploy/examples/litellm_chat_sales_cs && npm ci && npm run dev
 ```
 
 Open <http://127.0.0.1:5173>. The app uses the same SQLite file across reloads; set `SALES_CHAT_DB` to use a different file. Try “Use the renewal playbook to plan an account renewal” to see server tool activity and a source pill. The playbook is sample data; the agents are local assistant profiles with different instructions. Edit and Regenerate create a new conversation with the history before that turn, leaving the original intact.
