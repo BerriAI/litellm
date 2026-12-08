@@ -15,6 +15,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import CollectionDecision, GatewayReceipt, LensSubject, Writer
+from litellm.integrations.lens.passthrough import MAX_EVENT_BYTES, lens_request_payload
 from litellm.integrations.lens.policy import lens_policy_for_call, managed_decisions
 from litellm.integrations.opentelemetry import (
     CAPTURE_MODE_SPAN_AND_EVENT,
@@ -80,7 +81,7 @@ _CONTENT_ATTRIBUTES: Final = frozenset(("gen_ai.input.messages", "gen_ai.output.
 
 
 def _within_budget(attributes: Mapping[str, str | int]) -> bool:
-    return sum(len(v) * 4 for v in attributes.values() if isinstance(v, str)) <= 1024 * 1024
+    return sum(len(v) * 4 for v in attributes.values() if isinstance(v, str)) <= MAX_EVENT_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +170,11 @@ class GatewayLensLogger(CustomLogger):
         if self.closed or len(self.pending) >= 32:
             self._drop()
             return
-        event: Final = LLMCallEvent.from_dict(kwargs)
+        raw: Final = kwargs.get("standard_logging_object")
+        payload: Final = lens_request_payload(raw)
+        event: Final = LLMCallEvent.from_dict(
+            kwargs if payload is raw else {**kwargs, "standard_logging_object": payload}
+        )
         if event.payload is None:
             return
         default_content: Final = default_gateway_message_content(self.settings)

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, Mock
@@ -216,3 +217,39 @@ async def test_delivery_releases_the_callback_and_rechecks_exclusions_before_sen
             await first
             await logger.aclose()
         received.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and_reply() -> None:
+    allowed: Final = CollectionDecision(enabled=True, source="gateway", message_content=True)
+    native: Final = {
+        "object": "response",
+        "id": "response-id",
+        "model": "returned-model",
+        "status": "completed",
+        "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The reply"}]}],
+    }
+    data: Final = {
+        "call_type": "pass_through_endpoint",
+        "litellm_params": {
+            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", LensSubject(user_id="owner"), allowed)
+        },
+        "standard_logging_object": {
+            "call_type": "pass_through_endpoint",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "response": {"response": json.dumps(native)},
+        },
+    }
+    received: Final = Mock(return_value=httpx.Response(200))
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(received)) as client:
+        logger: Final = GatewayLensLogger(client, AsyncMock(), {}, AsyncMock(return_value=allowed))
+        await logger.async_log_success_event(data, None, None, None)
+        await logger.aclose()
+    trace: Final = ExportTraceServiceRequest.FromString(received.call_args.args[0].content)
+    attrs: Final = {a.key: a.value for a in trace.resource_spans[0].scope_spans[0].spans[0].attributes}
+    assert attrs["gen_ai.usage.input_tokens"].int_value == 12
+    assert attrs["gen_ai.usage.output_tokens"].int_value == 8
+    assert attrs["gen_ai.response.model"].string_value == "returned-model"
+    assert "The reply" in attrs["gen_ai.output.messages"].string_value

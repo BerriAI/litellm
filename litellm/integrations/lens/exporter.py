@@ -18,6 +18,7 @@ from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_ro
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import LensSubject
+from litellm.integrations.lens.passthrough import MAX_EVENT_BYTES, lens_request_payload
 from litellm.integrations.lens.policy import (
     lens_owner_restrictions,
     lens_policy_for_call,
@@ -29,7 +30,6 @@ from litellm.litellm_core_utils.logging_utils import is_no_log_call
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
 
-MAX_EVENT_BYTES: Final = 1024 * 1024
 MAX_BUFFER_BYTES: Final = 32 * 1024 * 1024
 MAX_BUFFER_EVENTS: Final = 1000
 MAX_BATCH_BYTES: Final = 4 * 1024 * 1024
@@ -242,7 +242,7 @@ class LensExporter(CustomLogger):
             self._drop(1)
             return
         try:
-            record: Final = _encoded(_exported_fields(raw), kwargs)
+            record: Final = _encoded(_exported_fields(lens_request_payload(raw)), kwargs)
             if record is None:
                 return
             if isinstance(record, ExportFailure):
