@@ -142,6 +142,7 @@ from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy modul
     canonicalize_url_identity,
     get_byok_www_authenticate,
     needs_cimd_discovery,
+    oauth_client_registration_matches,
     redact_mcp_resource_url,
 )
 from litellm.proxy.mcp_server.outbound_credentials import (
@@ -376,6 +377,13 @@ def _requires_oauth_discovery(
     return _has_oauth_discovery_source(server_url, use_issuer_anchor) and oauth_endpoints_unresolved(server)
 
 
+CONFIG_OAUTH_CLIENT_FIELDS: Final = (
+    "client_id",
+    "client_secret",
+    "token_endpoint_auth_method",
+    "dcr_issuer",
+    "dcr_server_url",
+)
 _StringList: TypeAlias = list[str]
 _StringMap: TypeAlias = dict[str, str]
 _ToolParamMap: TypeAlias = dict[str, list[str]]
@@ -2259,6 +2267,7 @@ class MCPServerManager:
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
+        self._config_oauth_clients: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3119,6 +3128,12 @@ class MCPServerManager:
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
             _warn_config_id_jag_server_outruns_sso(new_server)
             self.invalidate_server_definition_caches(server_id)
+            self._config_oauth_clients = MappingProxyType(
+                {
+                    **self._config_oauth_clients,
+                    server_id: MappingProxyType(new_server.model_dump(include=set(CONFIG_OAUTH_CLIENT_FIELDS))),
+                }
+            )
             self.config_mcp_servers[server_id] = new_server
             self._set_oauth_discovery_deferred(
                 server_id,
@@ -3145,6 +3160,19 @@ class MCPServerManager:
 
         self.initialize_tool_name_to_mcp_server_name_mapping()
 
+    def stage_config_server_for_dcr_hydration(self, server: MCPServer) -> MCPServer:
+        return server.model_copy(deep=True, update=self._config_oauth_clients.get(server.server_id))
+
+    def publish_config_server_dcr_client(self, live: MCPServer, staged: MCPServer) -> MCPServer:
+        same_issuer: Final = (staged.issuer or live.issuer) == live.issuer
+        same_endpoint: Final = (staged.effective_token_url or live.effective_token_url) == live.effective_token_url
+        same_registration: Final = oauth_client_registration_matches(
+            staged.dcr_issuer, staged.dcr_server_url, live.issuer, live.url
+        )
+        if not (same_issuer and same_endpoint and same_registration):
+            return self.stage_config_server_for_dcr_hydration(live)
+        return live.model_copy(update=staged.model_dump(include=set(CONFIG_OAUTH_CLIENT_FIELDS)))
+
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:
         """Overlay each config-declared server's persisted DCR client (from the server-scoped
         store) onto its in-memory object so token refresh authenticates after a restart. A
@@ -3153,8 +3181,9 @@ class MCPServerManager:
             hydrate_config_dcr_clients,
         )
 
+        candidates: Final = servers if servers is not None else self.config_mcp_servers.values()
         return await hydrate_config_dcr_clients(
-            servers if servers is not None else tuple(self.config_mcp_servers.values())
+            tuple(server for server in candidates if server.auth_type in UPSTREAM_OAUTH_DISCOVERY_AUTH_TYPES)
         )
 
     async def _register_openapi_tools(self, spec_path: str, server: MCPServer, base_url: str):
@@ -4643,6 +4672,7 @@ class MCPServerManager:
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
     ) -> MCPClient:
+        self.catalog.require_oauth_client_available(server)
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
         resolved_server: Final = await self.ensure_oauth_metadata_discovered(server)
@@ -6487,6 +6517,7 @@ class MCPServerManager:
             global_mcp_tool_registry,
         )
 
+        self.catalog.require_oauth_client_available(server)
         # Registration used add_server_prefix_to_name(base, get_server_prefix(server)),
         # and tool_name is the bare base name by the time call_tool reaches here, so
         # rebuilding the key the same way reproduces it exactly

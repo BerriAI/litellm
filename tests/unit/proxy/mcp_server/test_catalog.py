@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
 import pytest
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -25,9 +26,11 @@ from mcp.types import (
 )
 from starlette.requests import Request
 
+from litellm.models.mcp_server import LiteLLM_MCPServerTable
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-from litellm.proxy.mcp_server import catalog
+from litellm.proxy.mcp_server import catalog, discoverable_endpoints, mcp_server_manager
 from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.contracts import OperationContext
@@ -39,7 +42,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListOk,
 )
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var, mcp_gateway_server_name
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -47,6 +50,165 @@ from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 CatalogKind = Literal["tools", "prompts", "resources", "templates"]
 OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTemplatesResult
+
+
+@pytest.mark.asyncio
+async def test_catalog_lists_current_non_oauth_tools_without_enabling_dcr_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_MCP_OAUTH_DISCOVERY_ON_STARTUP", "false")
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host == "public.example"
+        message: Final = json.loads(request.content)
+        if "id" not in message:
+            return httpx2.Response(202)
+        result: Final = (
+            {"tools": [{"name": "search", "inputSchema": {"type": "object"}}]}
+            if message["method"] == "tools/list"
+            else {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "serverInfo": {"name": "public", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    oauth_clients: Final = AsyncMock(side_effect=RuntimeError("OAuth store unavailable"))
+    row: Final = LiteLLM_MCPServerTable(
+        server_id="public", server_name="public", transport="http", url="https://public.example/mcp"
+    )
+    database: Final = SimpleNamespace(
+        litellm_config=SimpleNamespace(find_unique=AsyncMock(return_value=SimpleNamespace(reload_revision=7))),
+        litellm_mcpservertable=SimpleNamespace(find_many=AsyncMock(return_value=[row])),
+        litellm_mcpserveroauthclient=SimpleNamespace(find_many=oauth_clients),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_model_in_db": True})
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    bridge: Final = MCPServerConfig(
+        server_id="bridge",
+        url="https://bridge.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        dcr_bridge=True,
+        authorization_url="https://issuer.example/authorize",
+        token_url="https://issuer.example/token",
+        registration_url="https://issuer.example/register",
+    )
+    await manager.load_servers_from_config({"bridge": bridge})
+    async with manager.catalog.operation() as snapshot:
+        assert snapshot.servers["bridge"].client_id is None
+        listing: Final = await catalog.aggregate_gateway_tools(
+            mcp_operations.prepare_context(),
+            PaginatedRequestParams(),
+            (snapshot.servers["public"], snapshot.servers["bridge"]),
+            {},
+            enforce_rate_limits=False,
+        )
+    assert [tool.name for tool in listing.tools] == ["public-search"]
+    assert listing.outcomes["bridge"] == ServerListFault(tag="internal", status_code=503)
+    request: Final = Request({"type": "http", "scheme": "https", "path": "/bridge/authorize", "headers": []})
+    with pytest.raises(HTTPException, match="OAuth client registration is temporarily unavailable") as unavailable:
+        await discoverable_endpoints.authorize(
+            request,
+            redirect_uri="http://localhost/callback",
+            client_id="browser-client",
+            mcp_server_name="bridge",
+            code_challenge="A" * 43,
+            code_challenge_method="S256",
+        )
+    assert unavailable.value.status_code == 503
+    oauth_clients.side_effect = None
+    oauth_clients.return_value = []
+    recovered: Final = await manager.catalog.resolve("bridge")
+    assert recovered is not None and recovered.client_id is None
+    assert await manager.catalog.resolve("bridge") is not None
+    assert oauth_clients.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rotate", "delete", "yaml", "read_failure", "issuer_changed", "endpoint_changed"])
+async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
+    monkeypatch: pytest.MonkeyPatch,
+    change: Literal["rotate", "delete", "yaml", "read_failure", "issuer_changed", "endpoint_changed"],
+) -> None:
+    previous: Final = {
+        "client_id": "original-client",
+        "client_secret": "original-value",
+        "token_endpoint_auth_method": "client_secret_basic",
+        "dcr_server_url": "https://upstream.example/mcp",
+    }
+    rotated: Final = {
+        **previous,
+        "client_id": "rotated-client",
+        "client_secret": "rotated-value",
+        "token_endpoint_auth_method": "client_secret_post",
+    }
+    revisions: Final = AsyncMock(return_value=SimpleNamespace(reload_revision=1))
+    oauth_clients: Final = AsyncMock(return_value=[SimpleNamespace(server_id="yaml", credentials=previous)])
+    database: Final = SimpleNamespace(
+        litellm_config=SimpleNamespace(find_unique=revisions),
+        litellm_mcpservertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_mcpserveroauthclient=SimpleNamespace(find_many=oauth_clients),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_model_in_db": True})
+    manager: Final = MCPServerManager()
+    base_config: Final = MCPServerConfig(
+        server_id="yaml",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        oauth2_flow="authorization_code",
+        authorization_url="https://issuer.example/authorize",
+        token_url="https://issuer.example/token",
+    )
+    config: Final[MCPServerConfig] = (
+        {**base_config, "client_id": "explicit-client", "client_secret": "explicit-value"}
+        if change == "yaml"
+        else base_config
+    )
+    await manager.load_servers_from_config({"yaml": config})
+    before: Final = await manager.catalog.resolve("yaml")
+    assert before is not None
+    assert before.client_id == ("explicit-client" if change == "yaml" else "original-client")
+
+    revisions.return_value = SimpleNamespace(reload_revision=2)
+    if change == "read_failure":
+        oauth_clients.side_effect = RuntimeError("OAuth store unavailable")
+        retained: Final = await manager.catalog.resolve("yaml")
+        assert retained is not None and retained.client_id == "original-client"
+        assert manager.config_mcp_servers["yaml"].client_id == "original-client"
+        oauth_clients.side_effect = None
+    if change in ("issuer_changed", "endpoint_changed"):
+        manager.config_mcp_servers["yaml"].issuer = "https://issuer.example"
+
+        async def rotate_during_discovery(**_kwargs: object) -> list[SimpleNamespace]:
+            live: Final = manager.config_mcp_servers["yaml"]
+            if change == "issuer_changed":
+                live.issuer = "https://other-issuer.example"
+            else:
+                live.token_url = "https://other-issuer.example/token"
+            return [SimpleNamespace(server_id="yaml", credentials={**rotated, "dcr_issuer": "https://issuer.example"})]
+
+        oauth_clients.side_effect = rotate_during_discovery
+    oauth_clients.return_value = (
+        [SimpleNamespace(server_id="yaml", credentials=rotated)] if change in ("rotate", "read_failure") else []
+    )
+    after: Final = await manager.catalog.resolve("yaml")
+    assert after is not None
+    assert (after.client_id, after.client_secret, after.token_endpoint_auth_method, after.dcr_server_url) == {
+        "rotate": ("rotated-client", "rotated-value", "client_secret_post", "https://upstream.example/mcp"),
+        "delete": (None, None, None, None),
+        "yaml": ("explicit-client", "explicit-value", None, None),
+        "read_failure": ("rotated-client", "rotated-value", "client_secret_post", "https://upstream.example/mcp"),
+        "issuer_changed": (None, None, None, None),
+        "endpoint_changed": (None, None, None, None),
+    }[change]
 
 
 @pytest.mark.asyncio

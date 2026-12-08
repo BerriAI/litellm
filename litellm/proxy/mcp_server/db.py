@@ -43,6 +43,7 @@ from litellm.proxy.mcp_server.oauth_identity_binding import (
 )
 from litellm.proxy.mcp_server.oauth_utils import (
     build_upstream_oauth2_token_request,
+    oauth_client_registration_matches,
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.chunked_in import find_many_in
@@ -2382,6 +2383,14 @@ async def refresh_user_oauth_token(
     server_id: Final[str] = getattr(server, "server_id", "")
     client_id: Final[str | None] = getattr(server, "client_id", None)
     client_secret: Final[str | None] = getattr(server, "client_secret", None)
+
+    if not oauth_client_registration_matches(
+        getattr(server, "dcr_issuer", None),
+        getattr(server, "dcr_server_url", None),
+        getattr(server, "issuer", None),
+        getattr(server, "url", None),
+    ):
+        return None
 
     if not refresh_token:
         verbose_proxy_logger.debug(

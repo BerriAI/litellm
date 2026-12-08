@@ -26,7 +26,11 @@ from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     enforce_oauth_identity_binding,
 )
-from litellm.proxy.mcp_server.oauth_utils import build_upstream_oauth2_token_request, get_cimd_client_id
+from litellm.proxy.mcp_server.oauth_utils import (
+    build_upstream_oauth2_token_request,
+    get_cimd_client_id,
+    oauth_client_registration_matches,
+)
 from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     OAuthToken,
 )
@@ -147,6 +151,13 @@ class AuthorizationCodeRefresher:
         token_url: Final = server.effective_token_url
         if not token_url:
             return Error(CredError.of_misconfigured("OAuth server configuration is missing a token endpoint"))
+        if not oauth_client_registration_matches(
+            getattr(server, "dcr_issuer", None),
+            getattr(server, "dcr_server_url", None),
+            getattr(server, "issuer", None),
+            server.url,
+        ):
+            return Error(CredError.of_misconfigured("OAuth client belongs to a different issuer"))
 
         cimd_client_id: Final = token.cimd_client_id or get_cimd_client_id(server)
         try:

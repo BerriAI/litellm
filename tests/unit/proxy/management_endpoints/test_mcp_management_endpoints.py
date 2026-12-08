@@ -9395,6 +9395,7 @@ def _mock_mcp_resolution_prisma_client(
     prisma: Final = MagicMock()
     prisma.writer_db = prisma.db
     prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_mcpserveroauthclient.find_many = AsyncMock(return_value=[])
     prisma.db.litellm_verificationtoken.find_unique = AsyncMock(
         return_value=SimpleNamespace(object_permission=key_permission)
     )
