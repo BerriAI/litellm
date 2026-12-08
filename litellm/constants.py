@@ -2001,13 +2001,15 @@ CLI_SESSION_KEY_PREFIX: Final = "cli-session"
 CLI_LOCAL_PROXY_RESOURCE_PATH: Final = "/v1/inference"
 CLI_LOCAL_PROXY_TOKEN_TTL: Final = 600
 CLI_LOCAL_PROXY_ROUTE_GRANT: Final = "cli_local_proxy_inference"
-CLI_LOCAL_PROXY_ROUTE_METHODS: Final = {
-    "/v1/chat/completions": "POST",
-    "/v1/responses": "POST",
-    "/v1/messages": "POST",
-    "/v1/models": "GET",
-    "/v1/embeddings": "POST",
-}
+CLI_LOCAL_PROXY_ROUTE_METHODS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "/v1/chat/completions": "POST",
+        "/v1/responses": "POST",
+        "/v1/messages": "POST",
+        "/v1/models": "GET",
+        "/v1/embeddings": "POST",
+    }
+)
 CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS: Final = frozenset(
     ("client_version", "fallback_type", "healthy_only", "include_metadata", "return_wildcard_routes")
 )
