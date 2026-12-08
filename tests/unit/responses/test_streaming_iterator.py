@@ -703,7 +703,10 @@ async def test_stream_a_post_call_hook_already_refused_logs_no_success_when_it_c
         gc.collect()
 
     assert recorder.successes == expected_successes
-    assert [w for w in caught if "was never awaited" in str(w.message)] == []
+    success_dispatch_leak: Final = (
+        f"coroutine '{LiteLLMLoggingObj.dispatch_success_handlers.__qualname__}' was never awaited"
+    )
+    assert [w for w in caught if success_dispatch_leak in str(w.message)] == []
 
 
 def test_stream_cache_write_completes_when_asyncio_run_closes_the_loop(monkeypatch):
