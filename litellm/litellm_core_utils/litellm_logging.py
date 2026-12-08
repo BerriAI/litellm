@@ -7458,9 +7458,7 @@ def build_custom_logger_compatible_class(
                     return callback
             otel_settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
             otel_logger_v2: Final = build_otel_v2_logger(
-                config=OpenTelemetryV2Config(
-                    **otel_settings,  # pyright: ignore[reportUnknownArgumentType]  # Pydantic validates dynamic settings
-                ),
+                config=OpenTelemetryV2Config.model_validate(dict(otel_settings)),
                 settings=otel_settings,
                 console_default=True,
             )
