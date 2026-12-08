@@ -4618,7 +4618,7 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
 
 def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target: str, api_key: str) -> bool:
     params: Final = deployment["litellm_params"]
-    if params.get("litellm_credential_name") is not None:
+    if params.get("litellm_credential_name") is not None or params.get("max_budget") is not None:
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:
@@ -4640,8 +4640,11 @@ def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target:
 
 
 def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None, target: str, api_key: str) -> bool:
-    """The native route must agree with every eligible proxy-wide deployment's upstream."""
+    """Require matching upstream settings and reject router budgets this route cannot track."""
     if llm_router is None:
+        return False
+    provider_budgets: Final = llm_router.settings().provider_budget_config
+    if provider_budgets is not None and "soniox" in provider_budgets:
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
     available: Final = filter_reserved_deployments(deployments, team_id, datetime.now(timezone.utc))

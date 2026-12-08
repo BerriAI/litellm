@@ -272,6 +272,32 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
             assert accepted.qsize() == 1
 
 
+async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp_path: Path) -> None:
+    proxy_config: Final = tmp_path / "proxy.yaml"
+    proxy_config.write_text(
+        PROXY_CONFIG.read_text().replace(
+            "router_settings:\n",
+            "router_settings:\n  provider_budget_config:\n    soniox:\n      max_budget: 1.0\n      budget_duration: 1d\n",
+        )
+    )
+    provider_env: Final = {
+        "SONIOX_API_KEY": PROVIDER_KEY,
+        "SONIOX_REALTIME_API_BASE": "ws://127.0.0.1:9/transcribe-websocket",
+    }
+    with (
+        gateway_from_environment() as base,
+        owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
+        proxy.scenario() as scenario,
+    ):
+        scenario.model(name=MODEL, model=MODEL)
+        key: Final = scenario.key(models=[MODEL])
+        endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+        with pytest.raises(InvalidStatus) as refused:
+            async with connect(endpoint, additional_headers={"Authorization": f"Bearer {key}"}):
+                pytest.fail("Soniox upgraded a socket with an untracked provider budget")
+        assert refused.value.response.status_code == 403
+
+
 async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_path: Path) -> None:
     async def soniox(upstream: ServerConnection) -> None:
         await upstream.recv()
@@ -365,6 +391,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 {"api_base": f"ws://127.0.0.1:{port}/regional-transcription"},
                 {"api_key": "<deployment credential>"},
                 {"api_key": "oidc/env/MISSING_SONIOX_CREDENTIAL"},
+                {"max_budget": 1.0, "budget_duration": "1d"},
             ):
                 conflicting_id = uuid4().hex
                 proxy.post(
@@ -378,7 +405,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 try:
                     with pytest.raises(InvalidStatus) as conflicting_upstream:
                         async with connect(endpoint, additional_headers=first_headers):
-                            pytest.fail("Soniox accepted a deployment with different upstream settings")
+                            pytest.fail(f"Soniox accepted a deployment with unsupported settings {overrides}")
                     assert conflicting_upstream.value.response.status_code == 403
                 finally:
                     scenario.delete_model(conflicting_id)
