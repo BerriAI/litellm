@@ -164,18 +164,11 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if "documents" not in optional_rerank_params:
             raise ValueError("documents is required for Fireworks AI rerank")
 
-        # Handle model name - Fireworks AI expects model name like "fireworks/qwen3-reranker-8b"
-        # Remove fireworks_ai/ prefix if present
-        if model.startswith("fireworks_ai/"):
-            model = model.replace("fireworks_ai/", "")
+        model_name: Final = model.replace("fireworks_ai/", "") if model.startswith("fireworks_ai/") else model
+        is_resource_path: Final = model_name.startswith(("fireworks/", "accounts/"))
 
-        # If model doesn't start with "fireworks/", add it
-        # But don't add if it already has the prefix
-        if not model.startswith("fireworks/"):
-            model = f"fireworks/{model}"
-
-        request_data: Final = {
-            "model": model,
+        request_data: Final[dict[str, object]] = {
+            "model": model_name if is_resource_path else f"fireworks/{model_name}",
             "query": optional_rerank_params["query"],
             "documents": optional_rerank_params["documents"],
         }
