@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     should_convert_tool_call_to_json_mode,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    assistant_message_without_anthropic_reasoning,
     drop_tool_reference_parts_from_tool_messages,
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
@@ -553,11 +554,15 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
         async def _async_transform():
-            return [await self._async_user_message_for_openai(message) for message in hoisted_messages]
+            prepared: Final = [await self._async_user_message_for_openai(message) for message in hoisted_messages]
+            return [assistant_message_without_anthropic_reasoning(message) for message in prepared]
 
         if is_async:
             return _async_transform()
-        return [self._user_message_for_openai(message) for message in hoisted_messages]
+        return [
+            assistant_message_without_anthropic_reasoning(self._user_message_for_openai(message))
+            for message in hoisted_messages
+        ]
 
     @staticmethod
     def _user_content_parts(message: AllMessageValues) -> Sequence[OpenAIMessageContentListBlock] | None:

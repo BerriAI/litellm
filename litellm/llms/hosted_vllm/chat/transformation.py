@@ -10,6 +10,7 @@ from typing import Final, Literal, cast, overload
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    assistant_message_without_anthropic_reasoning,
     fill_empty_content_on_reasoning_only_assistant_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
@@ -37,9 +38,6 @@ from ...openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
     OpenAIGPTConfig,
 )
-
-_THINKING_KEYS: Final = frozenset({"thinking_blocks"})
-_THINKING_AND_REASONING_KEYS: Final = frozenset({"thinking_blocks", "reasoning_content"})
 
 
 def _content_part_type(part: object) -> object:
@@ -81,13 +79,13 @@ def _tool_calls_update(
 
 
 def _vllm_assistant_message(message: ChatCompletionAssistantMessage) -> AllMessageValues:
-    dropped_keys: Final = (
-        _THINKING_KEYS if isinstance(message.get("reasoning_content"), str) else _THINKING_AND_REASONING_KEYS
-    )
-    kept: Final = {key: value for key, value in message.items() if key not in dropped_keys}
+    stripped: Final = assistant_message_without_anthropic_reasoning(message)
     content: Final = message.get("content")
     if not isinstance(content, list):
-        return cast(AllMessageValues, kept)  # cast-ok: only keys vLLM rejects are removed
+        return stripped
+    fields: Final = as_str_mapping(stripped)
+    if fields is None:
+        return stripped
     parts: Final[tuple[object, ...]] = tuple(content)
     mappings: Final = tuple(mapping for mapping in map(as_str_mapping, parts) if mapping is not None)
     texts: Final = tuple(
@@ -103,7 +101,7 @@ def _vllm_assistant_message(message: ChatCompletionAssistantMessage) -> AllMessa
     return cast(  # cast-ok: content and tool_calls keep the shapes vLLM takes
         AllMessageValues,
         {
-            **kept,
+            **dict(fields),
             "content": kept_parts if has_structured_content else "\n".join(texts),
             **_tool_calls_update(message.get("tool_calls"), tool_calls),
         },

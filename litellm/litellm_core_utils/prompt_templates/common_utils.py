@@ -1949,6 +1949,55 @@ def fill_empty_content_on_reasoning_only_assistant_messages(
     ]
 
 
+def _is_anthropic_thinking_part(part: object) -> bool:
+    mapping: Final = as_str_mapping(part)
+    if mapping is None:
+        return False
+    part_type: Final = mapping.get("type")
+    if part_type == "redacted_thinking":
+        return True
+    if part_type != "thinking":
+        return False
+    return isinstance(mapping.get("thinking"), str) or "signature" in mapping
+
+
+def _content_without_anthropic_thinking(content: object) -> object:
+    if not isinstance(content, list):
+        return content
+    listed: Final = cast(object, content)  # cast-ok: list narrowing would type the elements Unknown
+    parts: Final[Sequence[object]] = content_parts({"content": listed})
+    kept: Final[tuple[object, ...]] = tuple(part for part in parts if not _is_anthropic_thinking_part(part))
+    if len(kept) == len(parts):
+        return listed
+    sent: Final[Sequence[object] | str] = list(kept) if kept else ""
+    return sent
+
+
+def assistant_message_without_anthropic_reasoning(message: AllMessageValues) -> AllMessageValues:
+    """Drop Anthropic thinking blocks and reasoning that is not a plain string.
+
+    Strict OpenAI-compatible chat servers reject ``thinking_blocks`` and a thinking
+    part that carries a signature. A string ``reasoning_content`` is what DeepSeek,
+    vLLM and similar servers replay, so it stays. A think chunk whose ``thinking``
+    value is a list and that has no signature stays too.
+    """
+    fields: Final = as_str_mapping(message)
+    if fields is None or fields.get("role") != "assistant":
+        return message
+    reasoning: Final = fields.get("reasoning_content")
+    drops_structured_reasoning: Final = not isinstance(reasoning, str) and "reasoning_content" in fields
+    content: Final = _content_without_anthropic_thinking(fields.get("content"))
+    content_changed: Final = content is not fields.get("content")
+    if not content_changed and "thinking_blocks" not in fields and not drops_structured_reasoning:
+        return message
+    dropped: Final = frozenset(
+        ("thinking_blocks", "reasoning_content") if drops_structured_reasoning else ("thinking_blocks",)
+    )
+    kept: Final[Mapping[str, object]] = {key: value for key, value in fields.items() if key not in dropped}
+    sent: Final[Mapping[str, object]] = kept if not content_changed else {**kept, "content": content}
+    return cast(AllMessageValues, sent)  # cast-ok: same message minus thinking the target cannot read
+
+
 INSTRUCTION_MESSAGE_ROLES: Final = frozenset({"system", "developer"})
 
 
