@@ -22,6 +22,7 @@ import httpx
 import pytest
 import respx
 from jsonschema import validate
+from openai import OpenAI
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError
@@ -48,6 +49,7 @@ from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
 )
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, headers
@@ -61,12 +63,15 @@ from litellm.types.router import CredentialLiteLLMParams, GenericLiteLLMParams, 
 from litellm.types.utils import (
     ADDRESSED_RESPONSE_ID_FIELD,
     CallTypes,
+    ChatCompletionMessageToolCall,
     Choices,
     Delta,
     EmbeddingResponse,
+    Function,
     ImageResponse,
     LlmProviders,
     LLMResponseTypes,
+    Message,
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
@@ -804,6 +809,7 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_character",
         "input_cost_per_image",
         "output_cost_per_image",
+        "output_cost_per_billable_unit",
         "output_cost_per_image_512",
         "output_cost_per_image_1024",
         "output_cost_per_image_1536",
@@ -1089,6 +1095,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "output_cost_per_character": {"type": "number"},
                 "output_cost_per_character_above_128k_tokens": {"type": "number"},
                 "output_cost_per_image": {"type": "number"},
+                "output_cost_per_billable_unit": {"type": "number"},
                 "output_cost_per_image_512": {"type": "number"},
                 "output_cost_per_image_1024": {"type": "number"},
                 "output_cost_per_image_1536": {"type": "number"},
@@ -1166,13 +1173,18 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 },
                 "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
                 "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
+                "supports_bedrock_converse_reasoning_effort_block": {"type": "boolean"},
+                "supports_bedrock_chat_completions_minimal_reasoning_effort": {"type": "boolean"},
                 "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
                 "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
                 "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+                "supports_bedrock_invoke_messages": {"type": "boolean"},
+                "supports_bedrock_invoke_prompt": {"type": "boolean"},
                 "supports_url_context": {"type": "boolean"},
                 "supports_multimodal": {"type": "boolean"},
                 "uses_embed_content": {"type": "boolean"},
                 "supports_logprobs": {"type": "boolean"},
+                "supports_logit_bias": {"type": "boolean"},
                 "supports_reasoning": {"type": "boolean"},
                 "supports_minimal_reasoning_effort": {"type": "boolean"},
                 "supports_low_reasoning_effort": {"type": "boolean"},
@@ -1195,6 +1207,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "thinking_on_by_default": {"type": "boolean"},
                 "supports_mid_conversation_system": {"type": "boolean"},
                 "supports_sampling_params": {"type": "boolean"},
+                "supports_stop_sequences": {"type": "boolean"},
                 "supports_search_tools_with_functions": {"type": "boolean"},
                 "supports_output_config": {"type": "boolean"},
                 "supports_speed": {"type": "boolean"},
@@ -1215,6 +1228,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                     "enum": ["low", "medium", "high", "max", "xhigh"],
                 },
                 "bedrock_converse_supports_strict_tools": {"type": "boolean"},
+                "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
                 "supports_regex_lookaround": {"type": "boolean"},
                 "supports_all_json_schema_keywords": {"type": "boolean"},
                 "tpm": {"type": "number"},
@@ -1540,7 +1554,7 @@ def test_openai_models_in_model_info(monkeypatch):
     violated_models = []
     for model, info in model_map.items():
         if info.get("litellm_provider") == "openai" and info.get("supports_vision") is True:
-            if info.get("supports_pdf_input") is not True:
+            if info.get("mode") != "realtime" and info.get("supports_pdf_input") is not True:
                 violated_models.append(model)
     assert len(violated_models) == 0, f"The following models should support pdf input: {violated_models}"
 
@@ -10394,3 +10408,194 @@ async def test_pre_call_deployment_hook_hands_responses_compact_its_call_type(mo
     await async_pre_call_deployment_hook({"model": "gpt-5.4-mini"}, "acompact_responses")
 
     assert hook.seen_call_types == (CallTypes.acompact_responses,)
+
+
+def test_completion_keeps_the_role_and_tool_calls_of_the_callers_messages() -> None:
+    tool_call: Final = ChatCompletionMessageToolCall(
+        id="call_1", type="function", function=Function(name="get_weather", arguments='{"city": "Paris"}')
+    )
+    assistant_turn: Final = Message(role="assistant", content=None, tool_calls=[tool_call])
+    roleless_turn: Final = {
+        "content": None,
+        "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+    }
+    roleless_tool_calls: Final = roleless_turn["tool_calls"]
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            assistant_turn,
+            {"role": "tool", "tool_call_id": "call_1", "content": "18C and sunny"},
+            roleless_turn,
+            {"role": "tool", "tool_call_id": "call_2", "content": "18C and sunny"},
+        ],
+        mock_response="It is sunny",
+    )
+
+    assert assistant_turn.tool_calls is not None
+    assert assistant_turn.tool_calls[0] is tool_call
+    assert "role" not in roleless_turn
+    assert roleless_turn["tool_calls"] is roleless_tool_calls
+
+
+def _chat_completion_response(_request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-5.6",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": "It is sunny"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def _openai_client(openai_api: Mock) -> OpenAI:
+    return OpenAI(api_key="<API_KEY>", http_client=httpx.Client(transport=httpx.MockTransport(openai_api)))
+
+
+def _sent_body(openai_api: Mock) -> object:
+    return json.loads(openai_api.call_args.args[0].content)
+
+
+def test_completion_sends_tool_calls_given_as_a_generator() -> None:
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
+    tool_call: Final = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": (call for call in [tool_call])},
+            {"role": "tool", "tool_call_id": "call_1", "content": "18C and sunny"},
+        ],
+        client=_openai_client(openai_api),
+    )
+
+    assert _sent_body(openai_api)["messages"][1]["tool_calls"] == [tool_call]
+
+
+
+def test_completion_cuts_signatures_from_tool_calls_given_as_a_generator() -> None:
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
+    signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
+    tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="gpt-5.6",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": (call for call in [tool_call])},
+            {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
+        ],
+        client=_openai_client(openai_api),
+    )
+
+    sent_body: Final = _sent_body(openai_api)
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == ["call_1", "call_1"]
+
+
+@pytest.mark.parametrize(
+    ("call_metadata", "keeps_signature"),
+    [
+        ({"metadata": {"deployment_model_name": "gemini-flash"}}, True),
+        ({"litellm_metadata": {"deployment_model_name": "gemini-flash"}}, True),
+        ({"metadata": {"deployment_model_name": "proxy-o56"}}, False),
+        ({"metadata": {"deployment_model_name": None}}, False),
+        (
+            {
+                "metadata": {"deployment_model_name": "gemini-flash"},
+                "litellm_metadata": {"deployment_model_name": "proxy-o56"},
+            },
+            False,
+        ),
+        (
+            {"metadata": {"deployment_model_name": "gemini-flash"}, "litellm_metadata": {"user_api_key_hash": "k"}},
+            True,
+        ),
+    ],
+)
+def test_completion_to_a_litellm_proxy_keeps_signatures_only_under_a_proxy_model_name_with_gemini(
+    call_metadata: dict[str, dict[str, str | None]], keeps_signature: bool
+) -> None:
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
+    signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
+    tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+
+    completion(
+        model="litellm_proxy/flash",
+        api_base="https://gateway.example.com/v1",
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
+        ],
+        client=_openai_client(openai_api),
+        **call_metadata,
+    )
+
+    sent_id: Final = signed_id if keeps_signature else "call_1"
+    sent_body: Final = _sent_body(openai_api)
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+
+
+@pytest.mark.parametrize(
+    ("requested_model", "team_id", "keeps_signature"),
+    [
+        ("gemini-latest", None, False),
+        ("proxy-o41", None, False),
+        ("chain", None, True),
+        ("gemini-chain", None, True),
+        ("gpt-team", "gemini-squad", False),
+        ("gemini-team", "team-a", True),
+    ],
+)
+def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_alias_called(
+    requested_model: str, team_id: str | None, keeps_signature: bool
+) -> None:
+    openai_api: Final = Mock(side_effect=_chat_completion_response)
+    signed_id: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln"
+    tool_call: Final = {"id": signed_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "proxy-o41",
+                "litellm_params": {"model": "litellm_proxy/gpt-4.1", "api_base": "https://gateway.example.com/v1"},
+            },
+            {
+                "model_name": "gemini-chain",
+                "litellm_params": {"model": "litellm_proxy/flash", "api_base": "https://gateway.example.com/v1"},
+            },
+            {
+                "model_name": "model_name_gemini-squad_1",
+                "litellm_params": {"model": "litellm_proxy/gpt-4.1", "api_base": "https://gateway.example.com/v1"},
+                "model_info": {"team_id": "gemini-squad", "team_public_model_name": "gpt-team"},
+            },
+            {
+                "model_name": "model_name_team-a_2",
+                "litellm_params": {"model": "litellm_proxy/flash", "api_base": "https://gateway.example.com/v1"},
+                "model_info": {"team_id": "team-a", "team_public_model_name": "gemini-team"},
+            },
+        ],
+        model_group_alias={"gemini-latest": "proxy-o41", "chain": "gemini-chain"},
+    )
+
+    router.completion(
+        model=requested_model,
+        messages=[
+            {"role": "user", "content": "What's the weather in Paris?"},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": signed_id, "content": "18C and sunny"},
+        ],
+        client=_openai_client(openai_api),
+        metadata={"user_api_key_team_id": team_id},
+    )
+
+    sent_id: Final = signed_id if keeps_signature else "call_1"
+    sent_body: Final = _sent_body(openai_api)
+    assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]

@@ -148,6 +148,21 @@ def test_response_cost_calculator_preserves_dynamic_call_details(logging_obj, mo
     assert logging_obj.response_cost_calculator(result=result) == 0.0
 
 
+def test_vertex_cost_logging_keeps_cached_cost_when_region_metadata_is_invalid(logging_obj, monkeypatch):
+    model: Final = "vertex_ai/invalid-region-metadata"
+    monkeypatch.setitem(litellm.model_cost, model, {"supported_regions": 42})
+    logging_obj.model_call_details["custom_llm_provider"] = "vertex_ai"
+    logging_obj.optional_params = {}
+    fresh_response: Final = ModelResponse(model=model)
+    cached_response: Final = ModelResponse(model=model)
+    cached_response.hidden_params["response_cost"] = 5.0
+
+    assert (
+        logging_obj.response_cost_calculator(result=fresh_response, litellm_model_name=model),
+        logging_obj.response_cost_calculator(result=cached_response, litellm_model_name=model),
+    ) == (None, 5.0)
+
+
 @pytest.mark.asyncio
 async def test_async_post_mcp_tool_call_hook_chains_every_callback(logging_obj):
     from litellm.types.mcp import MCPPostCallResponseObject

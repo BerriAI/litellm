@@ -1800,6 +1800,12 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
         try:
             async with AsyncExitStack() as admin_mcp_stack:
+                from litellm.proxy.pass_through_endpoints.llm_provider_handlers.fal_ai_job_settlement import (
+                    fal_ai_job_settlement,
+                )
+
+                if prisma_client is not None:
+                    await admin_mcp_stack.enter_async_context(fal_ai_job_settlement.lifespan())
                 try:
                     admin_mcp_stack.enter_context(GracefulShutdownManager.capture_sigterm())
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
