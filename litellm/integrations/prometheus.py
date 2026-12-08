@@ -3121,7 +3121,12 @@ class PrometheusLogger(CustomLogger):
                     billed_usage,
                     _response_cost_of(_LOGGED_FIELDS.validate_python(standard_logging_payload)),
                     _logged_fields(standard_logging_payload),
-                    replace(enum_values, org_id=user_api_key_org_id),
+                    replace(
+                        enum_values,
+                        org_id=user_api_key_org_id,
+                        user_email=standard_logging_payload["metadata"]["user_api_key_user_email"],
+                        service_tier=get_service_tier_from_standard_logging_payload(standard_logging_payload),
+                    ),
                 )
             failure_metadata: Final = _REQUEST_METADATA_ADAPTER.validate_python(
                 get_litellm_metadata_from_kwargs(kwargs)

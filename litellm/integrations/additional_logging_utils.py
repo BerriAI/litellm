@@ -17,7 +17,7 @@ from litellm.types.utils import EmbeddingResponse, ModelResponse, Usage
 
 
 def billed_stream_failure_usage(kwargs: Mapping[str, object]) -> Usage | None:
-    if kwargs.get("stream_success_refused") is not True:
+    if kwargs.get("stream_guardrail_refused") is not True:
         return None
     cost: Final = kwargs.get("response_cost")
     usage: Final = kwargs.get("combined_usage_object")

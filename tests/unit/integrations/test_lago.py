@@ -64,12 +64,12 @@ def test_lago_event_bills_the_response_token_usage_to_the_end_user(lago_env: Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("refused", "cost", "expected"),
+    ("guardrail_refusal", "cost", "expected"),
     ((True, 0.002, True), (True, 0.0, False), (False, 0.002, False)),
-    ids=("billed-refusal", "unbilled-refusal", "other-failure"),
+    ids=("billed-refusal", "unbilled-refusal", "billed-non-guardrail-failure"),
 )
 async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
-    lago_env: None, monkeypatch: pytest.MonkeyPatch, refused: bool, cost: float, expected: bool
+    lago_env: None, monkeypatch: pytest.MonkeyPatch, guardrail_refusal: bool, cost: float, expected: bool
 ) -> None:
     monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
     monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
@@ -104,10 +104,12 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
             "litellm_call_id": "call-refused",
         }
     )
-    if refused:
-        request.refuse_stream_success()
+    request.refuse_stream_success()
+    monkeypatch.setattr(request, "dynamic_success_callbacks", [{"invalid": "selector"}])
+    monkeypatch.setattr(request, "dynamic_async_success_callbacks", [{"invalid": "selector"}])
+    request.model_call_details["stream_guardrail_refused"] = guardrail_refusal
     request.record_partial_usage_for_failure(Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17), cost)
-    error: Final = GuardrailRaisedException("blocked") if refused else RuntimeError("stream ended")
+    error: Final = GuardrailRaisedException("blocked") if guardrail_refusal else RuntimeError("stream ended")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
         lago.async_http_handler = AsyncHTTPHandler(client=client)
