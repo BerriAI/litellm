@@ -6296,7 +6296,11 @@ class Logging(LiteLLMLoggingBaseClass):
                 await callback.async_log_failure_event(
                     kwargs=redacted_model_call_details_for_custom_logger(
                         model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                            model_call_details=self.model_call_details
+                            model_call_details=(
+                                self._model_call_details_with_request_messages()
+                                if callback.exempt_from_message_redaction()
+                                else self.model_call_details
+                            )
                         ),
                         custom_logger=callback,
                     ),
@@ -6383,7 +6387,7 @@ class Logging(LiteLLMLoggingBaseClass):
         executor.submit(self.success_handler, result, start_time, end_time, cache_hit)
 
     def _model_call_details_with_request_messages(self) -> dict[str, object]:  # mutable-ok: loggers take a dict
-        """The success-event payload with the request messages put back where `turn_off_message_logging`
+        """The success or failure event payload with the request messages put back where `turn_off_message_logging`
         redacted them in place, for a callback that routes on the request and never logs it."""
         request_messages: Final = cast(object, self.messages)  # cast-ok: the request messages are only put back as-is
         standard_logging_object: Final = self.model_call_details.get("standard_logging_object")

@@ -18,7 +18,6 @@ from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
 from litellm.utils import get_utc_datetime
-from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
 MODEL_GROUP: Final = "lowest-tpm-router"
@@ -227,6 +226,7 @@ def frozen_minute() -> Iterator[None]:
 
 
 def _billed_failure(deployment_id: str, total_tokens: int) -> dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
     return {
         "litellm_params": {"metadata": {"model_group": MODEL_GROUP, "deployment": "gpt-4o"}},
         "standard_logging_object": {

@@ -17,7 +17,6 @@ from typing import Dict, Final, Iterator
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 from unittest.mock import patch
 
@@ -1400,6 +1399,7 @@ def frozen_minute() -> Iterator[None]:
 def _logged_call(
     deployment_id: str, total_tokens: int, extra: Dict[str, object] | None = None, **metadata: object
 ) -> Dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
     payload: Final = create_standard_logging_payload()
     return {
         "litellm_params": {"metadata": {"model_group": _POOL, "deployment": _POOL_MODEL, **metadata}},
