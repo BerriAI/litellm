@@ -7,6 +7,8 @@ from fastapi import Response
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
+from litellm.proxy.deps.database import DatabaseDep
+
 READINESS_BODY: Final = TypeAdapter(dict[str, object])
 
 
@@ -16,11 +18,11 @@ def configure_executor() -> None:
     )
 
 
-async def worker_readiness() -> JSONResponse:
+async def worker_readiness(database: DatabaseDep) -> JSONResponse:
     from litellm.proxy.health_endpoints._health_endpoints import health_readiness
 
     response: Final = Response()
-    body: Final = READINESS_BODY.validate_python(await health_readiness(response))
+    body: Final = READINESS_BODY.validate_python(await health_readiness(response, database))
     return JSONResponse(
         content=body, status_code=response.status_code, headers={"x-integration-worker-pid": str(os.getpid())}
     )

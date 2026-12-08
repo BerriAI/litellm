@@ -156,18 +156,22 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
 
 ## Validation Suite
 
-External contributors can omit this section and share their test results under Screenshots / Proof of Fix. LiteLLM maintainers add this section when they run the checks
+This section is for internal LiteLLM contributors only. If you're an external contributor, remove this section from your PR and share your test results under Screenshots / Proof of Fix
 
 <!-- Keep one checkbox per skill. Replace the row when a new run finishes.
      Example: - [x] /qa PASSED on <full tested SHA>
-     Put a collapsed Proof block immediately below each finished checkbox within Details.
+     Put each finished skill's proof immediately below its checkbox in a
+     plain <details> block with GitHub's default Details label.
      Use the commit the run tested. A passing pre-merge run must cover the latest
      production-code-changing commit or later. Leave the box unchecked until the skill passes.
+     Self-stamp fills the Bugbot row at the current PR head and links the clean GitHub review:
+     - [x] Bugbot NO CONCERNS on <full PR head SHA> [Details](<Bugbot GitHub review URL>)
      The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
 
 - [ ] /live-pr-risk Pending
 - [ ] /qa Pending
 - [ ] /caveats Pending
+- [ ] Bugbot Pending
 - [ ] /audit Pending after merge
 - [ ] /gauntlet Pending nightly review
 

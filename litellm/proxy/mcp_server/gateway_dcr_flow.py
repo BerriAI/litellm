@@ -804,15 +804,22 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
+_MOYAI_NOT_CONNECTED: Final = "the Moyai deployment this sign-in was issued to is not connected"
+
+
+MOYAI_SIGN_IN_CALLBACK_PATH: Final = "/auth/litellm/callback"
+
+
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
-    """The connected hosted app's URL when every one of ``redirect_uris`` returns to its origin. A
-    sign-in does not record which callback it used, so a client that also lists any other address is
-    not that app's."""
+    """The connected hosted app's URL when every one of ``redirect_uris`` is exactly that app's sign-in
+    callback, so another deployment on the same host is not it. A sign-in does not record which
+    callback it used, so a client that also lists any other address is not that app's."""
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
-    origin: Final = _origin_only(connected)
-    return connected if origin and {_origin_only(uri) for uri in redirect_uris} == {origin} else None
+    callback: Final = connected + MOYAI_SIGN_IN_CALLBACK_PATH
+    exact: Final = urlparse(callback).path == urlparse(connected).path + MOYAI_SIGN_IN_CALLBACK_PATH
+    return connected if _origin_only(connected) and exact and set(redirect_uris) == {callback} else None
 
 
 async def native_client_authorize(
@@ -825,6 +832,7 @@ async def native_client_authorize(
     response_type: str | None,
     session_user_id: str | None,
     lookup_consent_teams: LookupConsentTeams,
+    lookup_teams_from_database: LookupConsentTeams,
     lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]] = _no_hosted_redirect_origin,
 ) -> Response:
     """The authorize verb for a native client that named the proxy API itself as its
@@ -834,28 +842,29 @@ async def native_client_authorize(
     ``lookup_hosted_redirect_origin`` answers, the one hosted app an admin connected, whose
     credential is limited to :data:`HOSTED_CLIENT_ROUTES`. Then the consent page rendered right here (no
     connect-page interlude, since there is no per-server vaulting to do) with the flow sealed
-    into the per-flow cookie and its handle carried only in the form, never in a URL."""
+    into the per-flow cookie and its handle carried only in the form, never in a URL. Connecting
+    that hosted app was the admin's approval of its sign-in callback, so a user returning to exactly
+    that callback is not asked again: they go straight back, or first pick a team when they have several.
+    Nobody reviews a team picked that way, so those teams are read from the database row the minter
+    re-checks instead of the cached user."""
     rejected: Final = _rejected_authorize_request(
         client_id, redirect_uri, state, code_challenge, code_challenge_method, response_type
     )
     if rejected is not None:
         return rejected
-    if (
-        not is_loopback_redirect_host(urlparse(redirect_uri))
-        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
-    ):
+    base_url: Final = get_request_base_url(request)
+    if session_user_id is None:
+        return _login_redirect(base_url, request)
+    hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
+    if hosted and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None:
         return _oauth_error(
             400,
             "invalid_request",
             "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
         )
-    base_url: Final = get_request_base_url(request)
-    if session_user_id is None:
-        return _login_redirect(base_url, request)
-    teams: Final = await lookup_consent_teams(session_user_id)
+    teams: Final = await (lookup_teams_from_database if hosted else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
-    handle: Final = secrets.token_urlsafe(24)
     flow: Final = _new_connect_flow(
         session_user_id=session_user_id,
         client_id=client_id,
@@ -865,12 +874,17 @@ async def native_client_authorize(
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
     )
+    if hosted and len(teams) <= 1:
+        team_id: Final = teams[0].team_id if teams else None
+        return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
+    handle: Final = secrets.token_urlsafe(24)
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
         user_id=session_user_id,
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
+        team_choice_only=hosted,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
@@ -1407,7 +1421,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
     if manual_delivery:
         return _manual_delivery_response(callback_url)
-    return RedirectResponse(callback_url, status_code=303)
+    return RedirectResponse(callback_url, status_code=303, headers=TOKEN_NO_CACHE_HEADERS)
 
 
 def _manual_delivery_response(callback_url: str) -> Response:
@@ -1757,6 +1771,7 @@ async def aggregate_token(
             resource=resource,
             now=signing.now,
             issue=issue,
+            lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
         )
     if grant_type == "refresh_token":
         return await _refresh_token_grant(
@@ -1992,6 +2007,7 @@ async def _authorization_code_grant(
     resource: str | None,
     now: datetime,
     issue: _GrantIssuer,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
 ) -> Response:
     if not code or not redirect_uri or not code_verifier:
         return _oauth_error(400, "invalid_request", "code, redirect_uri, and code_verifier are required")
@@ -2012,6 +2028,8 @@ async def _authorization_code_grant(
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
+    if hosted and await _connected_app_for((parsed.redirect_uri,), lookup_hosted_redirect_origin) is None:
+        return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
     return await issue(
@@ -2099,9 +2117,7 @@ async def _refresh_token_grant(
     if bound_key is not None:
         client: Final = open_gateway_dcr_client(client_id)
         if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
-            return _oauth_error(
-                400, "invalid_grant", "the Moyai deployment this sign-in was issued to is not connected"
-            )
+            return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

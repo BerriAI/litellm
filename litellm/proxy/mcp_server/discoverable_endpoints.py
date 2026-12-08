@@ -127,6 +127,7 @@ from litellm.proxy.mcp_server.oauth_utils import (
 )
 from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams,
+    lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
 from litellm.secret_managers.main import get_secret_bool
@@ -501,12 +502,14 @@ async def _session_cookie_user_id(request: Request) -> str | None:
 
 
 async def _connected_moyai_url() -> str | None:
-    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to."""
+    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to.
+    Read from the primary database on every call, so a disconnect ends sign-ins on every worker at once."""
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # circular import at module load
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (  # noqa: PLC0415  # circular import at module load
-        get_ui_settings_cached,
+        ui_setting_from_primary,
     )
 
-    moyai_url: Final = (await get_ui_settings_cached()).get("moyai_url")
+    moyai_url: Final = None if prisma_client is None else await ui_setting_from_primary(prisma_client, "moyai_url")
     return moyai_url if isinstance(moyai_url, str) and moyai_url else None
 
 
@@ -1090,20 +1093,22 @@ async def _managed_authorization_scope(
         if scope_user_id and prisma_client is not None
         else None
     )
+    prior_scopes: Final = (prior_grant.get("scopes") if prior_grant is not None else None) or ()
+    metadata: Final = (
+        OAuthMetadata.model_validate(server.authorization_server_metadata)
+        if server.authorization_server_metadata is not None and (prior_grant is not None or scope is not None)
+        else None
+    )
+    requestable: Final = frozenset((*(server.scopes or ()), *((metadata.scopes_supported if metadata else None) or ())))
     kept_scope: Final = (
-        None if prior_grant is None or asks_for_wildcard(scope) else " ".join(prior_grant.get("scopes") or ())
+        None
+        if prior_grant is None or asks_for_wildcard(scope)
+        else " ".join(name for name in prior_scopes if not requestable or requestable.issuperset(name.split(",")))
     )
     refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
     merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
     selected_scope: Final = (
-        get_client_metadata_scopes(
-            merged_scope,
-            None,
-            OAuthMetadata.model_validate(server.authorization_server_metadata)
-            if server.authorization_server_metadata is not None
-            else None,
-            ["authorization_code", "refresh_token"],
-        )
+        get_client_metadata_scopes(merged_scope, None, metadata, ["authorization_code", "refresh_token"])
         if merged_scope is not None
         else None
     )
@@ -2494,6 +2499,7 @@ async def authorize(
                 response_type=response_type,
                 session_user_id=await _session_cookie_user_id(request),
                 lookup_consent_teams=lookup_consent_teams,
+                lookup_teams_from_database=lookup_consent_teams_from_database,
                 lookup_hosted_redirect_origin=_connected_moyai_url,
             )
         return aggregate_authorize(
