@@ -7390,8 +7390,8 @@ class TestMCPDcrBridgeDelegateAdmission:
 
     async def test_envelope_for_personal_scoped_key_is_rejected_403(self):
         """A personal key cannot call MCP routes, so an envelope minted under it is refused like the key itself."""
-        envelope = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
-        scope = {
+        envelope: Final = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
+        scope: Final = {
             "type": "http",
             "method": "POST",
             "path": "/mcp/bridge_delegate_server",

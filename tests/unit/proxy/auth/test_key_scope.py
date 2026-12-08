@@ -146,7 +146,7 @@ def test_personal_key_is_denied_everything_else(method: str, route: str, query: 
 
 
 def test_personal_key_without_an_owner_reads_no_daily_activity():
-    ownerless = UserAPIKeyAuth(token=OWN_TOKEN)
+    ownerless: Final = UserAPIKeyAuth(token=OWN_TOKEN)
     assert personal_scope_denial("/user/daily/activity", "GET", {}, ownerless) is not None
 
 
@@ -163,7 +163,7 @@ def test_personal_key_without_an_owner_reads_no_daily_activity():
     ],
 )
 def test_personal_key_is_served_on_the_routes_its_scope_covers(method: str, route: str, query: bytes):
-    key = _key(allowed_scope="personal")
+    key: Final = _key(allowed_scope="personal")
     assert enforce_key_scope(key, route, method, query, False) is key
 
 
@@ -178,7 +178,7 @@ def test_personal_key_is_served_on_the_routes_its_scope_covers(method: str, rout
     ],
 )
 def test_personal_key_is_refused_outside_its_scope_and_an_unscoped_key_is_not(method: str, route: str, query: bytes):
-    unscoped = _key()
+    unscoped: Final = _key()
     assert enforce_key_scope(unscoped, route, method, query, False) is unscoped
     with pytest.raises(ProxyException) as denied:
         enforce_key_scope(_key(allowed_scope="personal"), route, method, query, False)
@@ -187,7 +187,7 @@ def test_personal_key_is_refused_outside_its_scope_and_an_unscoped_key_is_not(me
 
 @pytest.mark.parametrize(("method", "route"), [("GET", "/key/info"), ("GET", "/v1/models"), ("POST", "/v1/messages")])
 def test_personal_key_cannot_impersonate_even_on_routes_it_may_call(method: str, route: str):
-    unscoped = _key()
+    unscoped: Final = _key()
     assert enforce_key_scope(unscoped, route, method, b"", True) is unscoped
     with pytest.raises(ProxyException) as denied:
         enforce_key_scope(_key(allowed_scope="personal"), route, method, b"", True)
@@ -263,7 +263,7 @@ def test_owner_row_of_a_scoped_key_is_checked_as_an_internal_user_with_its_own_g
 
 
 def test_session_token_is_not_held_to_a_key_scope():
-    session = _key(allowed_scope="personal", is_session_token=True)
+    session: Final = _key(allowed_scope="personal", is_session_token=True)
     assert enforce_key_scope(session, "/user/list", "GET", b"", False) is session
 
 
@@ -298,7 +298,7 @@ def test_scope_needs_a_user_owned_key(user_id: str | None, metadata: dict[str, o
 
 
 def test_member_updating_a_personal_key_must_preserve_its_owner():
-    member = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
+    member: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
     check_allowed_scope_change(member, False, None, None, {})
     check_allowed_scope_change(member, False, "personal", "owner", {})
     with pytest.raises(ProxyException) as refused:
