@@ -1,10 +1,11 @@
-import hmac
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -15,6 +16,7 @@ from litellm.generation_3d import (
     adelete_3d_generation,
     aget_3d_generation,
     download_3d_generation,
+    validate_3d_generation,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
@@ -119,7 +121,11 @@ def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
     encryption_secret: Final = get_salt_key()
     if not isinstance(encryption_secret, str) or not encryption_secret:
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
-    job_id_key: Final = hmac.new(encryption_secret.encode(), _AUDIENCE.encode(), sha256).hexdigest()
+    job_id_key: Final = (
+        HKDF(algorithm=SHA256(), length=32, salt=None, info=b"litellm/3d-generation/job-id/v1")
+        .derive(encryption_secret.encode())
+        .hex()
+    )
     owner: Final = auth.token if auth else None
     if not owner:
         raise HTTPException(status_code=403, detail="3D generation requires an authenticated proxy key")
@@ -143,6 +149,41 @@ def _secret(value: str | None) -> str | None:
     if value and value.startswith("os.environ/"):
         return get_secret_str(value.removeprefix("os.environ/"))
     return value
+
+
+def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> float | None:
+    settings: Final = deployment.litellm_params
+    output_rate: Final = (
+        deployment.model_info.output_cost_per_token
+        if deployment.model_info.output_cost_per_token is not None
+        else settings.output_cost_per_token
+    )
+    if generation_3d_output_rate(settings.model, output_rate) is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Set output_cost_per_token on this 3D generation deployment, LiteLLM has no price for its model",
+        )
+    if (params.extra_body or {}).keys() & {
+        "api_key",
+        "api_base",
+        "client",
+        "timeout",
+        "model",
+        "image",
+        "prompt",
+        "detail",
+        "output_format",
+    }:
+        raise HTTPException(status_code=400, detail="extra_body cannot override unified fields or provider credentials")
+    validate_3d_generation(
+        settings.model,
+        image=params.image,
+        prompt=params.prompt,
+        output_format=params.output_format,
+        detail=params.detail,
+        **(params.extra_body or {}),
+    )
+    return output_rate
 
 
 async def _run_3d(
@@ -170,30 +211,7 @@ async def _run_3d(
         if llm_router.health().is_blocked(deployment):
             raise HTTPException(status_code=503, detail="The 3D generation deployment is unavailable")
         settings: Final = deployment.litellm_params
-        output_rate: Final = (
-            deployment.model_info.output_cost_per_token
-            if deployment.model_info.output_cost_per_token is not None
-            else settings.output_cost_per_token
-        )
-        if generation_3d_output_rate(settings.model, output_rate) is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Set output_cost_per_token on this 3D generation deployment, LiteLLM has no price for its model",
-            )
-        if (params.extra_body or {}).keys() & {
-            "api_key",
-            "api_base",
-            "client",
-            "timeout",
-            "model",
-            "image",
-            "prompt",
-            "detail",
-            "output_format",
-        }:
-            raise HTTPException(
-                status_code=400, detail="extra_body cannot override unified fields or provider credentials"
-            )
+        output_rate: Final = _validated_output_rate(params, deployment)
         with llm_router.health().deployment_slot(selected, data):
             await llm_router.async_routing_strategy_pre_call_checks(deployment=dict(selected), parent_otel_span=None)
             response: Final = await acreate_3d_generation(

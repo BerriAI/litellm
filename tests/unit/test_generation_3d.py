@@ -367,6 +367,34 @@ async def test_create_holds_the_deployment_slot_until_the_upstream_request_finis
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_create_refused_for_bad_input_does_not_use_the_deployment_rpm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "seed3d",
+                "litellm_params": {"model": f"volcengine/{_MODEL}", "api_key": "<API_KEY>", "rpm": 1},
+                "model_info": {"id": "deployment", "output_cost_per_token": 0.003},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+    )
+    auth: Final = UserAPIKeyAuth(token="owner")
+    endpoint: Final = respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    with pytest.raises(BadRequestError):
+        await dispatch_3d(
+            "acreate_3d_generation", {"model": "seed3d", "image": "ftp://example.com/a.png"}, router, auth
+        )
+    assert isinstance(
+        await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth), Generation3D
+    )
+    assert endpoint.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_create_counts_against_the_deployment_rpm_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

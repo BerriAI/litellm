@@ -1,10 +1,12 @@
-from asyncio import to_thread
-from collections.abc import Callable, Iterator, Mapping
+from asyncio import wrap_future
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import islice
 from tempfile import TemporaryFile
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 from time import time
-from typing import IO, BinaryIO, Final, Literal
+from typing import BinaryIO, Final, Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
@@ -28,6 +30,7 @@ _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
 _MAX_CONCURRENT_DOWNLOADS: Final = 4
 _downloads: Final = BoundedSemaphore(_MAX_CONCURRENT_DOWNLOADS)
+_extractors: Final = ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="3d-extract")
 
 
 class _Created(BaseModel):
@@ -121,6 +124,29 @@ class Ark3DConfig:
         message: Final = f"{error.code}: {error.message}" if error else "Ark rejected the 3D task request"
         raise self.upstream_error(model, message, response.status_code)
 
+    def payload(
+        self,
+        model: str,
+        image: str | None,
+        prompt: str | None,
+        output_format: OutputFormat3D,
+        detail: Detail3D,
+        provider_options: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        if not image or not image.startswith(("https://", "data:image/")):
+            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
+        if prompt is not None:
+            raise self.bad_request(model, "Seed3D does not accept a text prompt")
+        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
+            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        return {
+            **provider_options,
+            "model": model,
+            "content": [{"type": "image_url", "image_url": {"url": image}}],
+            "file_format": output_format,
+            "subdivision_level": detail,
+        }
+
     async def create(
         self,
         client: httpx.AsyncClient,
@@ -133,20 +159,8 @@ class Ark3DConfig:
         api_key: str | None,
         provider_options: Mapping[str, object],
     ) -> Generation3D:
-        if not image or not image.startswith(("https://", "data:image/")):
-            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
-        if prompt is not None:
-            raise self.bad_request(model, "Seed3D does not accept a text prompt")
-        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
-            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        payload: Final = self.payload(model, image, prompt, output_format, detail, provider_options)
         url, key = self.credentials(api_base, api_key, model)
-        payload: Final = {
-            **provider_options,
-            "model": model,
-            "content": [{"type": "image_url", "image_url": {"url": image}}],
-            "file_format": output_format,
-            "subdivision_level": detail,
-        }
         raw: Final = await self._request(client, "POST", url, key, model, payload)
         try:
             created: Final = _Created.model_validate_json(raw)
@@ -233,7 +247,7 @@ class Ark3DConfig:
         return await self._download_model(client, download_url, job)
 
     async def _download_model(self, client: httpx.AsyncClient, download_url: httpx.URL, job: Generation3DId) -> bytes:
-        handed_to_worker = False
+        handed_to_worker: Final = Event()
         try:
             async with client.stream("GET", download_url, follow_redirects=False) as response:
                 response.raise_for_status()
@@ -242,21 +256,15 @@ class Ark3DConfig:
                         if archive.tell() + len(chunk) > _MAX_ASSET_BYTES:
                             raise self.upstream_error(job.model, "Ark's 3D archive is too large")
                         _ = archive.write(chunk)
-                    extraction: Final = to_thread(_extract_then_release, archive, job.output_format)
-                    handed_to_worker = True
-                    return await extraction
+                    extraction: Final = _extractors.submit(_model_from_archive, archive, job.output_format)
+                    extraction.add_done_callback(lambda _: _downloads.release())
+                    handed_to_worker.set()
+                    return await wrap_future(extraction)
         except (httpx.HTTPError, OSError, BadZipFile, ValueError, RuntimeError) as exc:
             raise self.upstream_error(job.model, "Could not read Ark's 3D output archive") from exc
         finally:
-            if not handed_to_worker:
+            if not handed_to_worker.is_set():
                 _downloads.release()
-
-
-def _extract_then_release(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
-    try:
-        return _model_from_archive(archive, output_format)
-    finally:
-        _downloads.release()
 
 
 def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
@@ -267,17 +275,12 @@ def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> byt
         if assets[0].compress_type not in (ZIP_STORED, ZIP_DEFLATED):
             raise ValueError("The 3D archive uses an unsupported compression method")
         with files.open(assets[0]) as model:
-            chunks: Final = tuple(_bounded_chunks(model))
+            chunks: Final = tuple(
+                islice(iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""), _MAX_ASSET_BYTES // _ASSET_CHUNK_BYTES + 1)
+            )
+            if sum(map(len, chunks)) > _MAX_ASSET_BYTES or model.read(1):
+                raise ValueError("The 3D model is too large")
         return b"".join(chunks)
-
-
-def _bounded_chunks(model: IO[bytes]) -> Iterator[bytes]:
-    remaining = _MAX_ASSET_BYTES
-    for chunk in iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""):
-        remaining -= len(chunk)
-        if remaining < 0:
-            raise ValueError("The 3D model is too large")
-        yield chunk
 
 
 VOLCENGINE_3D: Final = Ark3DConfig(
