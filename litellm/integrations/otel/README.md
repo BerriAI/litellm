@@ -332,6 +332,10 @@ nothing here imports outside it:
   allows it. Tenant exclusions still identify datastores by span attributes, so
   this can happen even when both exclude the datastore if SDK limits drop or
   truncate the identifying attributes.
+  If you embed LiteLLM, keep this setting constant across operator logger
+  instances. With different policies in one process, shared-account deduplication
+  can skip the tenant copy based on a sibling logger that does not receive service
+  events, leaving the account without that datastore span.
 - [`baggage.py`](./model/baggage.py) — the single definition of which request-identity
   values are promoted into Baggage (so child spans inherit them) and under which
   attribute keys. A team or key destination can list extra `requester_metadata.<key>`
