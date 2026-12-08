@@ -15,6 +15,7 @@ from litellm.interactions.background_cost_polling import is_carried_metadata_key
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, proxy_request_headers
 from litellm.litellm_core_utils.internal_call_metadata import BUDGET_RESERVATION_METADATA_KEYS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.session_limits import snapshot_session_budget_counter
 from litellm.repositories.table_repositories import BackgroundResponseCreatorRepository
 
 
@@ -30,6 +31,7 @@ class BackgroundResponseCreateContext(BaseModel):
     no_log: bool = False
     disabled_callbacks: tuple[str, ...] = ()
     key_or_team_logging: bool = False
+    session_budget_counter: str | None = None
 
 
 class BackgroundResponseCreator(BaseModel):
@@ -91,6 +93,7 @@ def background_response_creator(
             litellm_trace_id=logging_obj.litellm_trace_id,
             start_time=start_time,
             metadata=json_values((key, value) for key, value in metadata.items() if _carries(key)),
+            session_budget_counter=snapshot_session_budget_counter(metadata),
             no_log=(litellm_params or {}).get("no-log") is True,
             disabled_callbacks=_disabled_callbacks(
                 litellm_params, logging_obj.standard_callback_dynamic_params.get("litellm_disabled_callbacks")

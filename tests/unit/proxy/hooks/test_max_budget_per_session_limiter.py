@@ -10,7 +10,7 @@ Tests that session-scoped budget tracking works correctly:
 
 import time
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import patch
@@ -26,6 +26,11 @@ from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.caching.redis_cache import _redis_circuit_breaker_guard
+from litellm.interactions.background_cost_polling import (
+    BackgroundInteractionCreateContext,
+    _create_context,
+    _rebuild_logging_obj,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.hooks.max_budget_per_session_limiter import (
@@ -43,6 +48,40 @@ def _make_mock_agent(max_budget_per_session: float) -> AgentResponse:
         agent_name="budget-agent",
         litellm_params={"max_budget_per_session": max_budget_per_session},
         agent_card_params={"name": "budget-agent", "version": "1.0.0"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_background_settlement_after_restart_bills_the_creators_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = DualCache()
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(InternalUsageCache(cache))
+    auth: Final = UserAPIKeyAuth(api_key="test-key", agent_id="agent-budget-123")
+    metadata: Final = {"session_id": "trace", "agent_id": auth.agent_id, "user_api_key_auth": auth}
+    timestamp: Final = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    logger: Final = LitellmLogging(
+        model="gemini-3-pro-preview",
+        messages=[],
+        stream=False,
+        call_type="acreate_interaction",
+        start_time=timestamp,
+        litellm_call_id="call",
+        function_id="function",
+    )
+    logger.update_environment_variables(litellm_params={"metadata": metadata}, optional_params={})
+    persisted: Final = _create_context(logger, "gemini").model_dump_json()
+    rebuilt: Final = _rebuild_logging_obj(BackgroundInteractionCreateContext.model_validate_json(persisted))
+    monkeypatch.setattr(global_agent_registry, "get_agent_by_id", lambda agent_id: _make_mock_agent(0.1))
+
+    await handler.async_log_success_event(
+        {**rebuilt.model_call_details, "response_cost": 0.2}, None, timestamp, timestamp
+    )
+
+    assert "user_api_key_auth" not in persisted
+    assert "test-key" not in persisted
+    with pytest.raises(HTTPException, match="Session budget exceeded"):
+        await handler.async_pre_call_hook(auth, cache, {"metadata": {"session_id": "trace"}}, "acreate_interaction")
+    await handler.async_pre_call_hook(
+        auth.model_copy(update={"api_key": "another-key"}), cache, {"metadata": {"session_id": "trace"}}, "acreate_interaction"
     )
 
 

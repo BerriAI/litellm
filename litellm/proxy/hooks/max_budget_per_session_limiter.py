@@ -35,10 +35,15 @@ from litellm.litellm_core_utils.batch_utils import (
     job_to_charge_once,
 )
 from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.session_limits import (
+    SESSION_BUDGET_SETTLEMENT_KEY,
+    SessionBudgetSettlement,
+    session_limit_cache_key,
+)
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit, session_limit_cache_key
+from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
 from litellm.router_strategy.budget_limiter import cost_left_after_failed_attempts
 
 if TYPE_CHECKING:
@@ -218,7 +223,12 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
                 return
 
             auth: Final = metadata.get("user_api_key_auth")
-            cache_key: Final = self._make_cache_key(str(session_id), auth if isinstance(auth, UserAPIKeyAuth) else None)
+            settlement: Final = metadata.get(SESSION_BUDGET_SETTLEMENT_KEY)
+            cache_key: Final = (
+                settlement.cache_key
+                if isinstance(settlement, SessionBudgetSettlement)
+                else self._make_cache_key(str(session_id), auth if isinstance(auth, UserAPIKeyAuth) else None)
+            )
             job: Final = job_to_charge_once(callback_fields, response_obj, response_cost)
             if job is None:
                 await self._increment_spend(cache_key, response_cost)

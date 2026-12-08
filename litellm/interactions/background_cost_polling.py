@@ -61,7 +61,12 @@ from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
     BACKGROUND_INTERACTION_SETTLEMENT_CLAIM_LEASE_SECONDS,
 )
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.session_limits import (
+    SESSION_BUDGET_SETTLEMENT_KEY,
+    SessionBudgetSettlement,
+    snapshot_session_budget_counter,
+)
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import CredentialLiteLLMParams
@@ -103,6 +108,7 @@ class BackgroundInteractionCreateContext(LiteLLMBaseModel):
     custom_llm_provider: str
     metadata: Mapping[str, JsonValue]
     custom_pricing: Mapping[str, JsonValue]
+    session_budget_counter: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +366,7 @@ def _create_context(logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str) 
         start_time=_as_datetime(logging_obj.start_time),
         custom_llm_provider=custom_llm_provider,
         metadata=json_values((key, value) for key, value in metadata.items() if is_carried_metadata_key(key)),
+        session_budget_counter=snapshot_session_budget_counter(metadata),
         custom_pricing=json_values(
             (key, value) for key, value in litellm_params.items() if key in _CUSTOM_PRICING_KEYS and value is not None
         ),
@@ -378,6 +385,8 @@ def rebuild_logging_obj(
     dynamic_success_callbacks: "Sequence[DynamicCallback] | None" = None,
     dynamic_failure_callbacks: "Sequence[DynamicCallback] | None" = None,
     logging_kwargs: Mapping[str, object] | None = None,
+    *,
+    session_budget_counter: str | None = None,
 ) -> "LiteLLMLoggingObj":
     from litellm.litellm_core_utils.litellm_logging import Logging
 
@@ -394,8 +403,14 @@ def rebuild_logging_obj(
         dynamic_failure_callbacks=None if dynamic_failure_callbacks is None else [*dynamic_failure_callbacks],
         kwargs=None if logging_kwargs is None else dict(logging_kwargs),
     )
+    rebuilt_params: Final = dict(litellm_params)
+    if session_budget_counter is not None:
+        rebuilt_params["metadata"] = {
+            **(as_str_mapping(rebuilt_params.get("metadata")) or {}),
+            SESSION_BUDGET_SETTLEMENT_KEY: SessionBudgetSettlement(session_budget_counter),
+        }
     logging_obj.update_environment_variables(
-        litellm_params=dict(litellm_params),
+        litellm_params=rebuilt_params,
         optional_params={},
         model=model,
         custom_llm_provider=custom_llm_provider,
@@ -413,6 +428,7 @@ def _rebuild_logging_obj(create_context: BackgroundInteractionCreateContext) -> 
         litellm_trace_id=create_context.litellm_trace_id,
         start_time=create_context.start_time,
         litellm_params={"metadata": dict(create_context.metadata), **create_context.custom_pricing},
+        session_budget_counter=create_context.session_budget_counter,
     )
 
 
