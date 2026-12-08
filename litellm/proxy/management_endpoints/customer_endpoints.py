@@ -108,6 +108,8 @@ if TYPE_CHECKING:
             data: Mapping[str, Mapping[str, object]],
         ) -> _RowT_co: ...
 
+        async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
+
         async def delete_many(self, where: Mapping[str, object]) -> int: ...
 
 
@@ -219,51 +221,48 @@ async def block_user(data: BlockUsers):
     dependencies=[Depends(user_api_key_auth)],
     response_model=UnblockUsersResponse,
 )
-async def unblock_user(data: BlockUsers):
+async def unblock_user(data: BlockUsers) -> Mapping[str, tuple[str, ...]]:
     """
     [BETA] Unblock calls with this user id
 
+    Clears the stored `blocked` flag that /customer/block sets, and removes the ids from
+    `litellm_settings.blocked_user_list` when that list is configured.
+
     Example
     ```
-    curl -X POST "http://0.0.0.0:8000/user/unblock"
+    curl -X POST "http://0.0.0.0:8000/customer/unblock"
     -H "Authorization: Bearer $LITELLM_MASTER_KEY"
     -d '{
     "user_ids": [<user_id>, ...]
     }'
     ```
     """
-    try:
-        from litellm.enterprise.enterprise_hooks.blocked_user_list import (
-            ENTERPRISE_BlockedUserList,
-        )
-    except ImportError:
+    from litellm.proxy.proxy_server import prisma_client
+
+    blocked_user_list: Final[str | list[object] | None] = litellm.blocked_user_list  # mutable-ok: hook shares it
+    if isinstance(blocked_user_list, str):
         raise HTTPException(
             status_code=400,
-            detail={
-                "error": "Blocked user check was never set. This call has no effect."
-                + CommonProxyErrors.missing_enterprise_package_docker.value
-            },
+            detail={"error": "`blocked_user_list` is loaded from a file and can't be updated. Edit the file instead."},
         )
-
-    if (
-        not any(isinstance(x, ENTERPRISE_BlockedUserList) for x in litellm.callbacks)
-        or litellm.blocked_user_list is None
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail={"error": "Blocked user check was never set. This call has no effect."},
-        )
-
-    if isinstance(litellm.blocked_user_list, list):
-        for id in data.user_ids:
-            litellm.blocked_user_list.remove(id)
-    else:
+    if prisma_client is None and blocked_user_list is None:
         raise HTTPException(
             status_code=500,
-            detail={"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."},
+            detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    return {"blocked_users": litellm.blocked_user_list}
+    if prisma_client is not None:
+        await _typed_table(EndUserRepository(prisma_client)).update_many(
+            where={"user_id": {"in": data.user_ids}, "blocked": True},
+            data={"blocked": False},
+        )
+        await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
+
+    if blocked_user_list is None:
+        return {"blocked_users": ()}
+    unblocked_ids: Final = frozenset(data.user_ids)
+    blocked_user_list[:] = [user_id for user_id in blocked_user_list if user_id not in unblocked_ids]
+    return {"blocked_users": tuple(str(user_id) for user_id in blocked_user_list)}
 
 
 def new_budget_request(data: NewCustomerRequest) -> BudgetNewRequest | None:

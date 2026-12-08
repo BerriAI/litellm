@@ -734,6 +734,101 @@ def test_block_customer_success_serializes_through_response_model(mock_prisma_cl
     assert body["blocked_users"][0]["blocked"] is True
 
 
+@contextmanager
+def _patched_end_user_cache_eviction():
+    with patch(
+        "litellm.proxy.management_endpoints.customer_endpoints._evict_end_user_cache_keys",
+        new_callable=AsyncMock,
+    ) as evict:
+        yield evict
+
+
+def test_unblock_customer_clears_the_stored_blocked_flag_without_the_enterprise_hook(
+    mock_prisma_client, mock_user_api_key_auth, monkeypatch
+):
+    """
+    /customer/block stores blocked=True on the end-user row, so /customer/unblock must store
+    blocked=False there too, and evict the same cache entries, even when the enterprise
+    blocked-user-list hook is not configured (#35564).
+    """
+    monkeypatch.setattr(litellm, "blocked_user_list", None)
+    mock_prisma_client.db.litellm_endusertable.update_many = AsyncMock(return_value=1)
+
+    with _patched_end_user_cache_eviction() as evict:
+        response = client.post(
+            "/customer/unblock",
+            json={"user_ids": ["blocked-1"]},
+            headers={"Authorization": "Bearer test-key"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"blocked_users": []}
+    mock_prisma_client.db.litellm_endusertable.update_many.assert_awaited_once_with(
+        where={"user_id": {"in": ["blocked-1"]}, "blocked": True},
+        data={"blocked": False},
+    )
+    evict.assert_awaited_once()
+    evicted_keys = evict.await_args.args[0]
+    assert "end_user_id:blocked-1" in evicted_keys
+    assert "end_user_restricted_registry" in evicted_keys
+
+
+def test_unblock_customer_updates_the_configured_list_and_skips_ids_it_does_not_hold(
+    mock_prisma_client, mock_user_api_key_auth, monkeypatch
+):
+    """
+    An id blocked through /customer/block lives only in the database, so unblocking it must not
+    fail because the configured in-memory list does not contain it.
+    """
+    monkeypatch.setattr(litellm, "blocked_user_list", ["listed-1", "listed-2"])
+    mock_prisma_client.db.litellm_endusertable.update_many = AsyncMock(return_value=1)
+
+    with _patched_end_user_cache_eviction():
+        response = client.post(
+            "/customer/unblock",
+            json={"user_ids": ["listed-1", "db-only-1"]},
+            headers={"Authorization": "Bearer test-key"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"blocked_users": ["listed-2"]}
+    assert litellm.blocked_user_list == ["listed-2"]
+    mock_prisma_client.db.litellm_endusertable.update_many.assert_awaited_once_with(
+        where={"user_id": {"in": ["listed-1", "db-only-1"]}, "blocked": True},
+        data={"blocked": False},
+    )
+
+
+def test_unblock_customer_refuses_a_file_backed_list_before_writing_anything(
+    mock_prisma_client, mock_user_api_key_auth, monkeypatch
+):
+    """A list loaded from a file can't be edited, so the call fails without a partial unblock."""
+    monkeypatch.setattr(litellm, "blocked_user_list", "/etc/litellm/blocked_users.txt")
+    mock_prisma_client.db.litellm_endusertable.update_many = AsyncMock(return_value=1)
+
+    response = client.post(
+        "/customer/unblock",
+        json={"user_ids": ["blocked-1"]},
+        headers={"Authorization": "Bearer test-key"},
+    )
+
+    assert response.status_code == 400
+    mock_prisma_client.db.litellm_endusertable.update_many.assert_not_awaited()
+
+
+def test_unblock_customer_without_a_database_or_a_list_fails(mock_user_api_key_auth, monkeypatch):
+    monkeypatch.setattr(litellm, "blocked_user_list", None)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", None):
+        response = client.post(
+            "/customer/unblock",
+            json={"user_ids": ["blocked-1"]},
+            headers={"Authorization": "Bearer test-key"},
+        )
+
+    assert response.status_code == 500
+
+
 def test_delete_customer_success_serializes_through_response_model(mock_prisma_client, mock_user_api_key_auth):
     """
     /customer/delete returns {"deleted_customers": <int>, "message": <str>}.
