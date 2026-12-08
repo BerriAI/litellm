@@ -7265,6 +7265,34 @@ def test_vertex_ai_usage_metadata_video_tokens_with_caching():
     assert result.prompt_tokens_details.audio_tokens == 200
 
 
+def test_vertex_ai_usage_metadata_never_reports_negative_uncached_video_tokens():
+    v = VertexGeminiConfig()
+
+    result = v.calculate_usage(
+        completion_response={
+            "usageMetadata": {
+                "promptTokenCount": 40615,
+                "candidatesTokenCount": 8,
+                "totalTokenCount": 41326,
+                "cachedContentTokenCount": 20483,
+                "promptTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 19472},
+                    {"modality": "VIDEO", "tokenCount": 660},
+                ],
+                "cacheTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 19453},
+                    {"modality": "AUDIO", "tokenCount": 320},
+                    {"modality": "VIDEO", "tokenCount": 710},
+                ],
+                "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 8}],
+                "thoughtsTokenCount": 703,
+            }
+        }
+    )
+
+    assert result.prompt_tokens_details.video_tokens == 0
+
+
 def test_vertex_ai_usage_metadata_with_document_tokens_in_prompt():
     """Test promptTokensDetails with DOCUMENT modality for PDF inputs.
 
