@@ -108,7 +108,7 @@ def test_cursor_forwards_the_first_authorization_header(client: TestClient, resp
     bearer: Final = _HEADERS["authorization"]
     response: Final = client.post(
         f"/cursor-cli/{_RUN}",
-        headers=[*_HEADERS.items(), ("authorization", "Basic ignored-duplicate")],
+        headers=[*_HEADERS.items(), ("authorization", "ignored-duplicate")],
         content=b"\xff",
     )
     assert response.status_code == 200, response.text
