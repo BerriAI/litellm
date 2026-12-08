@@ -1,4 +1,4 @@
-use sqlx::Connection;
+use sqlx::{Connection, pool::PoolConnection};
 
 use crate::{Error, Pools};
 
@@ -14,8 +14,24 @@ pub async fn health_check(pools: &Pools) -> Result<Reachability, Error> {
     if pools.writer_is_saturated() {
         return Ok(Reachability::Busy);
     }
-    pools.writer_only().await?.ping().await?;
+    writer_connection_outliving_the_caller(pools)
+        .await?
+        .ping()
+        .await?;
     Ok(Reachability::Pinged)
+}
+
+/// Opening the connection runs on its own task, so a caller that gives up still leaves it in the pool. Otherwise
+/// a server slower to connect to than the caller's deadline is dialed from scratch on every check and never passes.
+async fn writer_connection_outliving_the_caller(
+    pools: &Pools,
+) -> Result<PoolConnection<sqlx::Postgres>, Error> {
+    let pools = pools.clone();
+    match litellm_call_scope::spawn_detached(async move { pools.writer_only().await }).await {
+        Ok(acquired) => acquired,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(sqlx::Error::PoolClosed.into()),
+    }
 }
 
 #[cfg(test)]
@@ -25,6 +41,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use futures_util::FutureExt;
     use rstest::rstest;
 
     use super::{Reachability, health_check};
@@ -70,6 +87,32 @@ mod tests {
         assert_eq!(
             (while_saturated, after_one_is_released),
             (Reachability::Busy, Reachability::Pinged)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_connection_still_opening_when_the_caller_gives_up_joins_the_pool()
+    -> Result<(), Box<dyn StdError>> {
+        let pools = Pools::new(&database_endpoint()?, None)?;
+
+        let gave_up = health_check(&pools).now_or_never().is_none();
+        let joined = tokio::time::timeout(Duration::from_secs(5), async {
+            while pools.writer().num_idle() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        assert!(
+            gave_up,
+            "the first poll should still be opening the connection"
+        );
+        assert!(
+            joined.is_ok(),
+            "the connection was abandoned with the caller"
         );
         Ok(())
     }
