@@ -33945,12 +33945,6 @@ export interface components {
              */
             mcp_allowed_clients?: components["schemas"]["MCPAllowedClient"][] | null;
             /**
-             * Mcp Background List Spend Logging
-             * @description Run MCP tools/list success logging in the background. At capacity the request waits for logging. Background logs can be lost if the worker exits before the callback completes.
-             * @default false
-             */
-            mcp_background_list_spend_logging: boolean;
-            /**
              * Mcp Client Id Header
              * @description Request header whose value names the calling MCP client application (for example 'x-mcp-client') for callers that did not authenticate with a JWT, used only while mcp_allowed_clients is set. The client picks this value itself, so it is a policy control rather than a security boundary; prefer litellm_jwtauth.mcp_client_id_jwt_field where callers use JWTs.
              */

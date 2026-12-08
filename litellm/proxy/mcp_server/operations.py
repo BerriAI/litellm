@@ -172,7 +172,6 @@ from litellm.proxy.mcp_server.utils import (
 from litellm.proxy.mcp_server.utils import (
     server_answers_to as _server_answers_to,
 )
-from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.mcp import (
     DEFAULT_CREDENTIAL_HEADER,
     MCP_LEGACY_VERSIONS,
@@ -1351,10 +1350,6 @@ async def find_mcp_proxy_tool(
             lookup.cancel()
 
 
-_MAX_BACKGROUND_LIST_LOGS: Final = 64
-_background_list_logs: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: track outstanding list logging jobs
-
-
 async def _log_tool_listing_success(
     logging_obj: LiteLLMLoggingObj, tools: Sequence[object], start_time: datetime, end_time: datetime
 ) -> None:
@@ -1577,26 +1572,10 @@ async def _get_tools_from_mcp_servers(
                 }
 
             end_time: Final = datetime.now()
-            log_success: Final = _log_tool_listing_success(
-                litellm_logging_obj, tuple(all_tools), list_tools_start_time, end_time
-            )
-            from litellm.proxy import proxy_server  # noqa: PLC0415  # proxy import cycle
-
-            raw_settings: Final[object] = getattr(proxy_server, "general_settings", None)
-            background_logging: Final = raw_settings is not None and (
-                _GENERAL_SETTINGS_ADAPTER.validate_python(raw_settings).get("mcp_background_list_spend_logging") is True
-            )
-            if not background_logging or len(_background_list_logs) >= _MAX_BACKGROUND_LIST_LOGS:
-                try:
-                    await log_success
-                except Exception as log_exc:  # noqa: BLE001  # logging failure must not discard the listing
-                    verbose_logger.warning("MCP list_tools success logging failed (continuing): %s", log_exc)
-            else:
-                task: Final = spawn_logging_task(
-                    asyncio.get_running_loop(), log_success, task_name="mcp.list_tools.success"
-                )
-                _background_list_logs.add(task)
-                task.add_done_callback(_background_list_logs.discard)
+            try:
+                await _log_tool_listing_success(litellm_logging_obj, all_tools, list_tools_start_time, end_time)
+            except Exception as log_exc:  # noqa: BLE001  # logging failure must not discard the listing
+                verbose_logger.warning("MCP list_tools success logging failed (continuing): %s", log_exc)
 
         verbose_logger.info("Successfully fetched %s tools total from all MCP servers", len(all_tools))
 
