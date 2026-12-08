@@ -579,8 +579,9 @@ async def test_an_alias_to_an_unlisted_model_a_listing_callback_hides_is_not_des
 
 @pytest.mark.asyncio
 @_LISTING_GATES
+@pytest.mark.parametrize("models", [["gpt-4.1-mini", "gpt-4.1"], ["gpt-4.1-mini", "gpt-4.1", "legacy"]])
 async def test_an_alias_named_like_a_router_alias_to_a_hidden_model_is_listed_as_its_own_target(
-    router: Router, monkeypatch: pytest.MonkeyPatch, gate: type[_ListingGate | _V2ListingGate]
+    router: Router, monkeypatch: pytest.MonkeyPatch, gate: type[_ListingGate | _V2ListingGate], models: list[str]
 ) -> None:
     monkeypatch.setattr(litellm, "callbacks", [gate(frozenset({"gpt-4.1"}))])
     ProxyLogging._callback_capabilities_cache.clear()
@@ -588,7 +589,7 @@ async def test_an_alias_named_like_a_router_alias_to_a_hidden_model_is_listed_as
         api_key="sk-test",
         user_id="u",
         user_role=LitellmUserRoles.INTERNAL_USER,
-        models=["gpt-4.1-mini", "gpt-4.1"],
+        models=models,
         aliases={"legacy": "gpt-4.1-mini"},
     )
 

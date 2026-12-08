@@ -20142,12 +20142,9 @@ async def model_group_info(
 
 
 def _names_a_model_group_row_reads(model_group: str, aliases: CallerAliases, router_aliases: object) -> frozenset[str]:
-    dispatched: Final = dispatched_model(model_group, aliases)
-    return frozenset(
-        name
-        for name in (model_group, dispatched, resolve_model_group_alias(router_aliases, dispatched))
-        if name is not None
-    )
+    names: Final = frozenset((model_group, dispatched_model(model_group, aliases)))
+    router_targets: Final = (resolve_model_group_alias(router_aliases, name) for name in names)
+    return names | frozenset(target for target in router_targets if target is not None)
 
 
 def _listing_with_aliases_to_unpaused_models(
