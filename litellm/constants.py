@@ -2374,6 +2374,7 @@ SENTRY_DENYLIST: Final = [
     "x-api-key",
     "x-api-key-id",
     "x-goog-api-key",
+    "api-subscription-key",
     "ocp-apim-subscription-key",
     "x-litellm-api-key",
     "x-litellm-claude-connection-token",
@@ -2480,6 +2481,7 @@ HTTP_FRAMING_HEADERS: Final[frozenset[str]] = frozenset(
 CREDENTIAL_HEADER_NAMES: Final[frozenset[str]] = frozenset(
     {
         "api-key",
+        "api-subscription-key",
         "authorization",
         "cookie",
         "ocp-apim-subscription-key",
