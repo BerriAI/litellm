@@ -508,12 +508,16 @@ impl StreamWatch {
     }
 
     fn merge(&mut self, usage: Option<Map<String, Value>>) {
-        self.usage.extend(
-            usage
-                .into_iter()
-                .flatten()
-                .filter(|(_, count)| !count.is_null() && count.as_u64() != Some(0)),
-        );
+        const PROMPT_COUNTS: [&str; 3] = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ];
+        self.usage
+            .extend(usage.into_iter().flatten().filter(|(name, count)| {
+                !count.is_null()
+                    && !(count.as_u64() == Some(0) && PROMPT_COUNTS.contains(&name.as_str()))
+            }));
     }
 
     /// Prices the stream's merged usage at its `message_stop`, which a caller may stop reading at, or else where the
@@ -1453,6 +1457,7 @@ mod tests {
     const FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n";
     const NULLED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":null,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
     const ZEROED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
+    const NO_OUTPUT_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n";
     const STOPPED: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
@@ -1525,6 +1530,11 @@ mod tests {
         frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, ZEROED_FINAL_USAGE, STOPPED]),
         usize::MAX,
         Some((1_100e-6, Some(50)))
+    )]
+    #[case::final_usage_reporting_no_output_replaces_the_placeholder(
+        frames(&[STARTED, NO_OUTPUT_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((1_000e-6, Some(0)))
     )]
     #[case::more_content_after_its_final_usage_keeps_the_reported_output(
         frames(&[STARTED, TEXT_BLOCK, HELLO, FINAL_USAGE, WORLD]),
