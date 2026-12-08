@@ -6948,7 +6948,9 @@ def completion(
                 deployment_model_info=typed_deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
             )
-            reasoning_drop_warnings.log_unless_dropped_effort_sent(bridge_optional_params)
+            reasoning_drop_warnings.log_unless_effort_sent(
+                responses_api_bridge.transformation_handler.sent_reasoning_effort(bridge_optional_params)
+            )
             bridged: Final = responses_api_bridge.completion(
                 model=model,
                 messages=messages,

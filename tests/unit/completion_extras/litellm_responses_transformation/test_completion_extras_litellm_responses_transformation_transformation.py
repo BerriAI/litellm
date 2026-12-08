@@ -2492,6 +2492,80 @@ def test_extract_extra_body_params_reasoning_effort_override():
     assert "extra_body" not in result
 
 
+@pytest.mark.parametrize(
+    ("optional_params", "expected_reasoning", "expected_sent_effort"),
+    [
+        pytest.param({}, None, None, id="no-reasoning"),
+        pytest.param({"reasoning_effort": "low"}, {"effort": "low"}, "low", id="effort"),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": {"effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="reasoning-object-after-effort",
+        ),
+        pytest.param(
+            {"reasoning": {"effort": "high"}, "reasoning_effort": "low"},
+            {"effort": "low"},
+            "low",
+            id="effort-after-reasoning-object",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "reasoning": None}, {"effort": "low"}, "low", id="unset-reasoning-object"
+        ),
+        pytest.param(
+            {
+                "reasoning_effort": {"effort": "low", "summary": "auto"},
+                "extra_body": {"reasoning": {"summary": "auto"}},
+            },
+            {"summary": "auto"},
+            None,
+            id="summary-only-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": "low", "extra_body": {"reasoning_effort": "high", "reasoning": {"effort": "medium"}}},
+            {"effort": "medium"},
+            "medium",
+            id="reasoning-object-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            {"extra_body": {"reasoning": {"effort": "medium"}, "reasoning_effort": "high"}},
+            {"effort": "high"},
+            "high",
+            id="effort-after-reasoning-object-in-extra-body",
+        ),
+        pytest.param(
+            {"reasoning_effort": {"summary": "auto"}, "extra_body": {"reasoning_effort": "high"}},
+            {"effort": "high", "summary": "auto"},
+            "high",
+            id="effort-in-extra-body-keeps-the-requested-summary",
+        ),
+        pytest.param({"extra_body": {"reasoning": "high"}}, "high", None, id="reasoning-that-is-not-an-object"),
+    ],
+)
+def test_sent_reasoning_effort_is_the_effort_transform_request_sends(
+    optional_params: Mapping[str, object],
+    expected_reasoning: object,
+    expected_sent_effort: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    handler: Final = LiteLLMResponsesTransformationHandler()
+    bridge_params: Final = copy.deepcopy(dict(optional_params))
+
+    sent_effort: Final = handler.sent_reasoning_effort(bridge_params)
+    request: Final = handler.transform_request(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hello"}],
+        optional_params=bridge_params,
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=Mock(),
+    )
+
+    assert request.get("reasoning") == expected_reasoning
+    assert sent_effort == expected_sent_effort
+
+
 def test_transform_request_system_only_message_maps_to_system_input_item():
     """System-only requests must not send input=[] to the Responses API.
 
