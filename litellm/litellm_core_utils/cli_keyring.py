@@ -22,6 +22,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Protocol, TypeAlias
+from uuid import uuid4
 
 from litellm.litellm_core_utils.private_json import write_private_bytes
 
@@ -33,6 +34,7 @@ DISABLE_KEYRING_ENV_VAR: Final = "LITELLM_CLI_DISABLE_KEYRING"
 _DISABLED_VALUES: Final = frozenset(("1", "true", "yes", "on"))
 _PREFLIGHT_VALUE: Final = "preflight"
 _PREFLIGHT_TIMEOUT_SECONDS: Final = 5.0
+_KEYCHAIN_ID_ACCOUNT: Final = "local-proxy-keychain-id"
 _SYSTEM_BACKENDS: Final = frozenset(
     (
         ("keyring.backends.macOS", "Keyring"),
@@ -163,13 +165,13 @@ class KeyringVault:
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
     account: str = KEYRING_ACCOUNT
     require_system_backend: bool = False
-    system_backend_path: Callable[[], Path] | None = None
+    keychain_id_path: Callable[[], Path] | None = None
     _preflight: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
 
     def _api(self, *, for_write: bool = False) -> KeyringApi | KeyringUnusable:
         if self._preflight.locked():
             return KeyringUnreachable()
-        path_for: Final = self.system_backend_path
+        path_for: Final = self.keychain_id_path
         api: Final = _keyring_api(self.require_system_backend or path_for is not None)
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled, KeyringUnreachable)):
             return api
@@ -178,25 +180,31 @@ class KeyringVault:
         return KeyringUnreachable() if for_write and not self._answers_a_write(api) else api
 
     def _bound_api(self, api: KeyringApi, path: Path, *, for_write: bool) -> KeyringApi | KeyringUnreachable:
-        backend: Final = type(api)
-        identity: Final = f"{backend.__module__}.{backend.__name__}".encode("ascii")
         try:
-            saved = path.read_bytes()
+            saved = path.read_text(encoding="ascii")
         except FileNotFoundError:
             saved = None
-        except OSError:
+        except (OSError, UnicodeError):
             return KeyringUnreachable()
-        if saved is not None and saved != identity:
-            return KeyringUnreachable()
-        if for_write and not self._answers_a_write(api):
-            return KeyringUnreachable()
-        if for_write and saved is None:
-            # Record the backend before sending secrets. Callers serialize writes and keep
-            # the record until they have cleared all slots using it.
-            try:
-                write_private_bytes(str(path), identity)
-            except OSError:
+        if saved is None and not for_write:
+            return api
+        try:
+            # The backend class can be the same across different keychain collections.
+            current: Final = api.get_password(KEYRING_SERVICE, _KEYCHAIN_ID_ACCOUNT)
+            if saved is not None and (not saved or current != saved):
                 return KeyringUnreachable()
+            if for_write and not self._answers_a_write(api):
+                return KeyringUnreachable()
+            if saved is None:
+                identifier: Final = current or uuid4().hex
+                if not current:
+                    api.set_password(KEYRING_SERVICE, _KEYCHAIN_ID_ACCOUNT, identifier)
+                    if api.get_password(KEYRING_SERVICE, _KEYCHAIN_ID_ACCOUNT) != identifier:
+                        return KeyringUnreachable()
+                # Bind the relay to this collection before any credential can be written.
+                write_private_bytes(str(path), identifier.encode("ascii"))
+        except Exception:  # noqa: BLE001  # keyring and file failures both leave the collection unverified
+            return KeyringUnreachable()
         return api
 
     def _answers_a_write(self, api: KeyringApi) -> bool:

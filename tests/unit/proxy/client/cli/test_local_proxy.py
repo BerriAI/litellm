@@ -782,8 +782,9 @@ def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are
 
 
 @pytest.mark.parametrize("legacy_marker", [False, True])
+@pytest.mark.parametrize("same_backend", [False, True])
 def test_local_logout_requires_the_keychain_used_for_sign_in(
-    relay: _Relay, monkeypatch: pytest.MonkeyPatch, legacy_marker: bool
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, legacy_marker: bool, same_backend: bool
 ) -> None:
     state: Final = relay.state
 
@@ -801,7 +802,11 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
             del self.entries[service, account]
 
     secret_service = type("Keyring", (Backend,), {"__module__": "keyring.backends.SecretService"})()
-    kwallet = type("DBusKeyring", (Backend,), {"__module__": "keyring.backends.kwallet"})()
+    alternate = (
+        type(secret_service)()
+        if same_backend
+        else type("DBusKeyring", (Backend,), {"__module__": "keyring.backends.kwallet"})()
+    )
     monkeypatch.delenv("LITELLM_CLI_DISABLE_KEYRING", raising=False)
     monkeypatch.setattr(keyring, "get_keyring", lambda: secret_service)
     for name, account in (
@@ -812,11 +817,11 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
         monkeypatch.setattr(local_proxy, name, local_proxy._system_vault(account))
     assert local_proxy._GATEWAY_LOGIN.write(json.dumps(state.record)) == SecretStored()
     assert local_proxy._LOCAL_KEY.write(relay.key) == SecretStored()
-    backend_state: Final = local_proxy._state_backend()
-    assert backend_state.read_text() == "keyring.backends.SecretService.Keyring"
+    keychain_id: Final = local_proxy._state_keychain_id()
+    assert keychain_id.read_text() == secret_service.entries[KEYRING_SERVICE, "local-proxy-keychain-id"]
     if legacy_marker:
-        backend_state.unlink()
-    monkeypatch.setattr(keyring, "get_keyring", lambda: kwallet)
+        keychain_id.unlink()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: alternate)
 
     result: Final = CliRunner().invoke(logout)
 
@@ -833,8 +838,10 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     assert state.oauth_requests == (
         ("/revoke", {"token": ["initial-refresh"], "token_type_hint": ["refresh_token"], "client_id": [_CLIENT_ID]}),
     )
-    assert secret_service.entries == kwallet.entries == {}
-    assert not backend_state.exists()
+    assert (KEYRING_SERVICE, "local-proxy-login") not in secret_service.entries
+    assert (KEYRING_SERVICE, "local-proxy-key") not in secret_service.entries
+    assert alternate.entries == {}
+    assert not keychain_id.exists()
 
 
 @pytest.mark.parametrize("marker_exists", [False, True])

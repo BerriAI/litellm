@@ -104,12 +104,12 @@ def _state_directory() -> Path:
     return Path(get_cli_token_file_path()).parent.with_name(".litellm-local-proxy")
 
 
-def _state_backend() -> Path:
-    return _state_directory() / "keychain-backend"
+def _state_keychain_id() -> Path:
+    return _state_directory() / "keychain-id"
 
 
 def _system_vault(account: str) -> KeyringVault:
-    return KeyringVault(account=account, system_backend_path=_state_backend)
+    return KeyringVault(account=account, keychain_id_path=_state_keychain_id)
 
 
 _LOCAL_KEY: Final[SecretVault] = _system_vault("local-proxy-key")
@@ -321,7 +321,7 @@ def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
     if (
         isinstance(login, SecretMissing)
         and marker.exists()
-        and not _state_backend().exists()
+        and not _state_keychain_id().exists()
         and not isinstance(_LOCAL_KEY.read(), SecretFound)
     ):
         raise click.ClickException(_RESTORE_KEYCHAIN)
@@ -329,7 +329,7 @@ def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
 
 def _clear_current_login(marker: Path) -> bool:
     login: Final = _GATEWAY_LOGIN.read()
-    if not marker.exists() and not _state_backend().exists():
+    if not marker.exists() and not _state_keychain_id().exists():
         saved: Final = (login, _LOCAL_KEY.read())
         if not any(isinstance(result, SecretFound) for result in saved):
             if all(isinstance(result, SecretMissing) for result in saved):
@@ -384,7 +384,7 @@ def clear_local_proxy_login() -> bool:
                 raise
             if cleared:
                 _retry_pending_revocations()
-                _state_backend().unlink(missing_ok=True)
+                _state_keychain_id().unlink(missing_ok=True)
             return cleared
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
