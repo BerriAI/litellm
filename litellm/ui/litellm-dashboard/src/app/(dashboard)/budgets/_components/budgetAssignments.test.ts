@@ -91,12 +91,8 @@ describe("budget assignment", () => {
       { budget_duration: "1mo", max_budget: 20 },
       { budget_duration: "12mo", max_budget: 100 },
     ];
-    const windowedBudget = {
-      ...budget,
-      max_budget: null,
-      budget_duration: null,
-      budget_limits: windows.map((window) => ({ ...window, reset_at: "2026-10-01T00:00:00Z" })),
-    };
+    const budgetLimits = windows.map((window) => ({ ...window, reset_at: "2026-10-01T00:00:00Z" }));
+    const windowedBudget = { ...budget, max_budget: null, budget_duration: null, budget_limits: budgetLimits };
     await assignBudget(api.client, "qa-token", windowedBudget, { kind: "team", teamId: "qa-team" });
     expect(api.writes()).toEqual([
       {

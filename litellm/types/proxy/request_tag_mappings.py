@@ -3,7 +3,6 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
-
 PATTERN_BUDGET_TAG_PREFIX: Final = "litellm:budget:"
 
 
