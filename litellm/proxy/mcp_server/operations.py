@@ -1340,7 +1340,6 @@ async def find_mcp_proxy_tool(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
-        preflight_token=False,
     )
     allowed_mcp_servers: Final = list(
         (
