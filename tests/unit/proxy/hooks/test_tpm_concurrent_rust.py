@@ -1347,6 +1347,16 @@ async def test_responses_api_not_misclassified_as_embedding_for_output_estimate(
     )
 
 
+@pytest.mark.asyncio
+async def test_an_http_responses_request_with_generate_false_keeps_its_output_estimate(rate_limiter):
+    handler, _cache = rate_limiter
+    data: Final = {"input": "describe this image in detail"}
+
+    assert estimate_input_and_output_tokens(
+        handler, data={**data, "generate": False}, call_type="aresponses"
+    ) == estimate_input_and_output_tokens(handler, data=data, call_type="aresponses")
+
+
 @pytest.mark.parametrize(
     ("data", "call_type", "expected_output_tokens"),
     [

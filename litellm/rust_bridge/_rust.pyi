@@ -64,6 +64,7 @@ class RustDatabaseFailure(Exception):
     kind: str
     unavailable: bool
     requeue_safe: bool
+    tls_rejected: bool
 
 def trace_encode_error(message: str) -> bytes: ...
 def bundled_model_cost_map() -> bytes: ...
@@ -161,6 +162,10 @@ class RustProvenance:
 
 @final
 class RustPrices:
+    @staticmethod
+    def is_unit_price(value: object) -> bool: ...
+    @staticmethod
+    def token_tiers_price_input(tiers: tuple[Mapping[str, object], ...]) -> bool: ...
     def __new__(cls, row: Mapping[str, object], provider: str | None) -> RustPrices: ...
     def calculate(self, usage: RustTokenUsage, call: RustCallContext) -> RustPriced: ...
     def quote(self, prompt_tokens: int, call: RustCallContext) -> RustQuote: ...
@@ -2687,6 +2692,23 @@ class ModelCapacity:
         key: Mapping[str, object],
         model: str,
         facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def reserve_turn(
+        self,
+        connection: ModelCapacityState,
+        key: Mapping[str, object],
+        model: str,
+        turn: str,
+        history_tokens: int,
+        call_type: str | None,
+        facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def refund_turn(
+        self,
+        connection: ModelCapacityState,
+        turn: str,
         request: RequestRedis | None = None,
     ) -> Future[dict[str, object]]: ...
     def charge_turn(

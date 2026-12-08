@@ -11,6 +11,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.utils import hash_token
 
 _TOKEN_INFO_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True, hide_input_in_errors=True))
 
@@ -189,11 +190,7 @@ class Oauth2Handler:
             # If we get here, the request was successful
             data = _TOKEN_INFO_RESPONSE.validate_python(response.json())
 
-            verbose_proxy_logger.debug(
-                "Oauth2 token validation for token=%s, response from endpoint=%s",
-                token,
-                data,
-            )
+            verbose_proxy_logger.debug("OAuth2 token info endpoint returned a response")
 
             # For introspection endpoints, check if token is active
             if is_introspection_endpoint and not data.get("active", True):
@@ -208,7 +205,7 @@ class Oauth2Handler:
             )
 
             return UserAPIKeyAuth(
-                api_key=token,
+                api_key=hash_token(token),
                 team_id=user_team_id,
                 user_id=user_id,
                 user_role=cast(LitellmUserRoles, user_role),

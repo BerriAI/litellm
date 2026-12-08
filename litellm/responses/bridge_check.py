@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
@@ -148,8 +149,73 @@ def _targets_openai_api(api_base: str | None) -> bool:
     return resolved_api_base == "" or _is_openai_backed_api_base(resolved_api_base)
 
 
+def _catalog_candidates(name: str) -> tuple[str, ...]:
+    """The catalog keys a model name can be listed under: itself, or for a fine-tune (``ft:<base>:<org>:...``)
+    the fine-tune row of its base model and the base model."""
+    bare: Final = name.removeprefix("openai/")
+    parts: Final = bare.split(":")
+    return (f"ft:{parts[1]}", parts[1]) if parts[0].casefold() == "ft" and len(parts) > 1 else (bare,)
+
+
+def _catalog_rows(name: object) -> tuple[Mapping[str, object], ...]:
+    """The loaded catalog's rows for the name, matched ignoring case as other catalog lookups are. A key a
+    concurrent catalog refresh just added has no row in this snapshot and yields nothing."""
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    candidates: Final = _catalog_candidates(name) if isinstance(name, str) else ()
+    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in candidates)
+    rows: Final = (catalog.get(key) for key in keys if key is not None)
+    return tuple(row for row in rows if row is not None)
+
+
+def _is_another_providers_chat_only_row(row: Mapping[str, object]) -> bool:
+    """True for a catalog row of a provider other than OpenAI whose ``supported_endpoints`` are declared and
+    leave out ``/v1/responses``. OpenAI's models listed under Azure, Bedrock or a router either declare
+    ``/v1/responses`` or declare nothing, and are not a match."""
+    supported_endpoints: Final = row.get("supported_endpoints")
+    return (
+        row.get("litellm_provider") != LlmProviders.OPENAI.value
+        and isinstance(supported_endpoints, Sequence)
+        and not isinstance(supported_endpoints, str)
+        and "/v1/responses" not in supported_endpoints
+    )
+
+
+def _is_another_providers_chat_only_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
+    """True when the loaded catalog lists the model, or the deployment's ``base_model``, and every row it lists
+    is another provider's with endpoints that leave out Responses. A name the catalog does not know is not a
+    match."""
+    rows: Final = _catalog_rows(model) + _catalog_rows((deployment_model_info or {}).get("base_model"))
+    return bool(rows) and all(_is_another_providers_chat_only_row(row) for row in rows)
+
+
+def openai_compatible_backend_is_pinned_to_chat(
+    model: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    shared_model_info: Mapping[str, object],
+) -> bool:
+    """True when an ``openai/`` deployment serving another provider's model pins ``model_info.mode: chat`` and
+    its backend serves chat completions, so a route that only OpenAI's models need must leave it on chat.
+
+    The deployment serves another provider's model when it targets a host other than OpenAI's and the catalog
+    lists its model, or its ``base_model``, under another provider with endpoints that leave out Responses. An
+    OpenAI model reached through a gateway host, under OpenAI's name or another provider's, and a custom name
+    the catalog does not know, keep the route OpenAI's models need."""
+    return (
+        "responses/" not in model
+        and not _targets_openai_api(api_base)
+        and _is_another_providers_chat_only_model(model, deployment_model_info)
+        and deployment_routing_mode(deployment_model_info, "openai") == "chat"
+        and backend_serves_chat_completions(shared_model_info)
+    )
+
+
 def _reaches_openai(custom_llm_provider: str, api_base: str | None) -> bool:
     return custom_llm_provider == "openai" and _targets_openai_api(api_base)
+
+
+def is_openai_compatible_backend(custom_llm_provider: str, api_base: str | None) -> bool:
+    return custom_llm_provider == "openai" and not _targets_openai_api(api_base)
 
 
 _AZURE_CHAT_PROVIDERS: Final = frozenset({LlmProviders.AZURE.value, LlmProviders.AZURE_AI.value})
