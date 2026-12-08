@@ -58,7 +58,7 @@ async fn provider(content: Value, usage: Value) -> MockServer {
 /// model group named for `model` from a provider that answers `content` and reports `usage` on
 /// every answer.
 struct Gateway {
-    _held: keys::Held,
+    held: keys::Held,
     upstream: MockServer,
     config: Config,
     state: AppState,
@@ -98,7 +98,7 @@ impl Gateway {
             litellm_gateway::Companion::Python,
         ));
         Self {
-            _held: held,
+            held,
             upstream,
             config,
             state,
@@ -209,6 +209,35 @@ async fn a_key_at_or_over_its_budget_is_refused_in_rust_with_pythons_error(
         outcome_of(columns, model, true).await,
         (Outcome::Rust(422, over_budget(spend)), 0)
     );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_can_spend_again_after_its_budget_window_resets_without_redis() {
+    let gateway = Gateway::start(
+        json!({"max_budget": 10.0, "spend": 11.0, "budget_duration": "1d", "budget_reset_at": "2000-01-01T00:00:00"}),
+        PRICED,
+        json!({"input_tokens": 1, "output_tokens": 1}),
+        true,
+    )
+    .await;
+    assert_eq!(
+        refusal(&gateway.send_with(json!({})).await),
+        Some((422, Some("budget_exceeded".to_owned())))
+    );
+    gateway
+        .held
+        .execute(r#"UPDATE "LiteLLM_VerificationToken" SET spend = 0, budget_reset_at = CURRENT_TIMESTAMP + INTERVAL '1 day'"#)
+        .await;
+
+    let after_reset = gateway.send_with(json!({})).await;
+    let sent = gateway.close().await;
+
+    assert!(
+        matches!(after_reset, Outcome::Rust(200, _)),
+        "{after_reset:?}"
+    );
+    assert_eq!(sent, 1);
 }
 
 fn web_search() -> Value {
