@@ -52,7 +52,7 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
         default_team_member_models,
         spend,
         max_parallel_requests,
-        budget_reset_at,
+        budget_reset_at: _,
         model_id,
         model_spend: _,
         model_max_budget,
@@ -76,7 +76,6 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
         carried![
             budget_limits,
             router_settings,
-            budget_reset_at,
             model_id,
             model_max_budget,
             litellm_model_table,
@@ -139,7 +138,11 @@ pub(super) fn team(team: &TeamEntry) -> Result<Team<TeamRecord>, &'static str> {
 /// The first column of `team` that holds something nothing in the Rust app reads yet, which
 /// sends its caller to Python. The record is taken apart by name, so a column added to it does
 /// not compile here until it is named as read or listed. Whoever makes the Rust app honor a
-/// column takes it off the list in the same change.
+/// column takes it off the list in the same change. The `max_budget` of a team, a user and a
+/// membership, and a team's default member budget, are served as a key's own is: `BudgetCheck`
+/// checks each, the spend log callback charges each counter, and `admit` sends a caller that holds
+/// one to Python while the budget reservation is on. `budget_duration` and `budget_reset_at` only
+/// say when Python's reset job zeroes the spend those checks read, so they are served with them.
 pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
     let TeamRecord {
         team_id: _,
@@ -152,12 +155,9 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         },
         tpd_limit,
         max_parallel_requests,
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
+        budget: Budget { max: _, spend: _ },
         soft_budget,
-        budget_duration,
+        budget_duration: _,
         blocked,
         access_group_ids,
         default_team_member_models,
@@ -166,7 +166,7 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         model_rpm_limit,
         model_tpm_limit,
         priority,
-        member_max_budget,
+        member_max_budget: _,
     } = team;
     carried![
         organization_id,
@@ -174,9 +174,7 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         rpm_limit,
         tpd_limit,
         max_parallel_requests,
-        max_budget,
         soft_budget,
-        budget_duration,
         blocked,
         access_group_ids,
         default_team_member_models,
@@ -185,7 +183,6 @@ pub(crate) fn unserved_team(team: &TeamRecord) -> Option<&'static str> {
         model_rpm_limit,
         model_tpm_limit,
         priority,
-        member_max_budget,
     ]
 }
 
@@ -214,7 +211,7 @@ pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
         tpm_limit,
         rpm_limit,
         budget_duration,
-        budget_reset_at,
+        budget_reset_at: _,
         allowed_cache_controls,
         policies,
         model_spend: _,
@@ -230,7 +227,6 @@ pub(super) fn user(user: &UserEntry) -> Result<User<UserRecord>, &'static str> {
     let held = carried![
         object_permission_id,
         budget_limits,
-        budget_reset_at,
         model_max_budget,
         organization_memberships,
         object_permission,
@@ -303,13 +299,10 @@ pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
             tpm: tpm_limit,
         },
         max_parallel_requests,
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
+        budget: Budget { max: _, spend: _ },
         rollover_max_budget,
         rollover_credit,
-        budget_duration,
+        budget_duration: _,
         allowed_cache_controls,
         policies,
     } = user;
@@ -320,10 +313,8 @@ pub(crate) fn unserved_user(user: &UserRecord) -> Option<&'static str> {
         tpm_limit,
         rpm_limit,
         max_parallel_requests,
-        max_budget,
         rollover_max_budget,
         rollover_credit,
-        budget_duration,
         allowed_cache_controls,
         policies,
     ]
@@ -396,25 +387,20 @@ pub(crate) fn unserved_membership(membership: &MembershipRecord) -> Option<&'sta
             rpm: rpm_limit,
             tpm: tpm_limit,
         },
-        budget: Budget {
-            max: max_budget,
-            spend: _,
-        },
+        budget: Budget { max: _, spend: _ },
         rollover_credit,
         soft_budget,
         tpd_limit,
         max_parallel_requests,
-        budget_duration,
+        budget_duration: _,
     } = membership;
     carried![
         rollover_credit,
-        max_budget,
         soft_budget,
         rpm_limit,
         tpm_limit,
         tpd_limit,
-        max_parallel_requests,
-        budget_duration
+        max_parallel_requests
     ]
 }
 
@@ -662,7 +648,6 @@ mod tests {
         r#"{"budget_limits": [{"budget_duration": "30d", "max_budget": 5.0}]}"#,
         "budget_limits"
     )]
-    #[case::budget_reset_at(r#"{"budget_reset_at": "2100-01-01T00:00:00"}"#, "budget_reset_at")]
     #[case::model_max_budget(r#"{"model_max_budget": {"claude": 1.0}}"#, "model_max_budget")]
     #[case::organization_memberships(
         r#"{"organization_memberships": [{
@@ -744,6 +729,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_teams_budget_its_window_and_reset_are_served() {
+        let team = team(&cached(
+            r#"{"team_id": "squad", "max_budget": 10.0, "spend": 2.0, "budget_duration": "30d", "budget_reset_at": "2100-01-01T00:00:00"}"#,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            (team.row.budget, unserved_team(&team.row)),
+            (
+                Budget {
+                    max: Some(10.0),
+                    spend: 2.0
+                },
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn a_teams_soft_budget_stays_unserved() {
+        let team = team(&cached(r#"{"team_id": "squad", "soft_budget": 5.0}"#)).unwrap();
+
+        assert_eq!(unserved_team(&team.row), Some("soft_budget"));
+    }
+
+    #[test]
+    fn a_users_budget_its_window_and_reset_are_served() {
+        let user = user(&cached_user(
+            r#"{"user_id": "u1", "max_budget": 10.0, "spend": 2.0, "budget_duration": "30d", "budget_reset_at": "2100-01-01T00:00:00"}"#,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            (user.row.budget, unserved_user(&user.row)),
+            (
+                Budget {
+                    max: Some(10.0),
+                    spend: 2.0
+                },
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn a_users_rollover_stays_unserved() {
+        let user = user(&cached_user(
+            r#"{"user_id": "u1", "max_budget": 10.0, "rollover_max_budget": 20.0}"#,
+        ))
+        .unwrap();
+
+        assert_eq!(unserved_user(&user.row), Some("rollover_max_budget"));
+    }
+
     #[rstest]
     #[case::that_holds_something(
         r#"{"team_id": "squad", "future_limit": 1, "budget_scopes": []}"#,
@@ -793,6 +833,31 @@ mod tests {
         assert_eq!(
             membership(&cached_membership(&entry), AffiliationRead::Jwt),
             Err(field)
+        );
+    }
+
+    #[test]
+    fn a_key_members_budget_and_its_window_are_served_but_not_its_soft_budget() {
+        let entry = r#"{"user_id": "user-1", "team_id": "team", "spend": 2.0, "budget_id": "b1", "litellm_budget_table": {"max_budget": 5.0, "budget_duration": "7d", "created_at": "2026-01-01T00:00:00"}}"#;
+        let budgeted = membership(&cached_membership(entry), AffiliationRead::Key).unwrap();
+        let soft = r#"{"user_id": "user-1", "team_id": "team", "budget_id": "b1", "litellm_budget_table": {"max_budget": 5.0, "soft_budget": 4.0, "created_at": "2026-01-01T00:00:00"}}"#;
+
+        assert_eq!(
+            (
+                budgeted.budget,
+                unserved_membership(&budgeted),
+                unserved_membership(
+                    &membership(&cached_membership(soft), AffiliationRead::Key).unwrap()
+                )
+            ),
+            (
+                Budget {
+                    max: Some(5.0),
+                    spend: 2.0
+                },
+                None,
+                Some("soft_budget")
+            )
         );
     }
 

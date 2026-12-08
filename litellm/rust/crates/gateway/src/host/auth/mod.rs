@@ -54,6 +54,8 @@ pub(crate) use affiliation::{
 pub(crate) use end_user::{find_end_user, unserved_end_user};
 pub use jwt_io::{JwtIo, client_config as jwt_client_config};
 pub use key::Key;
+#[cfg(test)]
+pub(crate) use key::{OwnerCopy, TeamBudgetCopy};
 pub(crate) use models::{allowed_models, layers};
 use sign_in::Owed;
 pub use sign_in::UserRow;
@@ -1315,7 +1317,6 @@ mod tests {
     #[case::metadata(json!({"metadata": {"guardrails": ["pii"]}}))]
     #[case::metadata_beside_a_model_limit(json!({"metadata": {"model_rpm_limit": {"claude": 2}, "tags": ["a"]}}))]
     #[case::a_priority_that_is_no_text(json!({"metadata": {"priority": 5}}))]
-    #[case::budget_reset_at(json!({"budget_reset_at": "1970-01-01T00:00:09"}))]
     #[case::budget_limits(json!({"budget_limits": [{"a": 1}]}))]
     #[case::model_max_budget(json!({"model_max_budget": {"claude": 1}}))]
     #[case::router_settings(json!({"router_settings": {"a": 1}}))]
@@ -1337,9 +1338,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::max_budget(json!({"max_budget": 5.0}), "max_budget")]
     #[case::soft_budget(json!({"soft_budget": 1.0}), "soft_budget")]
-    #[case::budget_duration(json!({"budget_duration": "30d"}), "budget_duration")]
     #[case::tpm_limit(json!({"tpm_limit": 100}), "tpm_limit")]
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]
     #[case::a_limit_of_zero(json!({"rpm_limit": 0}), "rpm_limit")]
@@ -1395,10 +1394,8 @@ mod tests {
     #[case::rpm_limit(json!({"rpm_limit": 10}), "rpm_limit")]
     #[case::a_limit_of_zero(json!({"rpm_limit": 0}), "rpm_limit")]
     #[case::max_parallel_requests(json!({"max_parallel_requests": 1}), "max_parallel_requests")]
-    #[case::max_budget(json!({"max_budget": 5.0}), "max_budget")]
     #[case::rollover_max_budget(json!({"rollover_max_budget": 5.0}), "rollover_max_budget")]
     #[case::rollover_credit(json!({"rollover_credit": 1.5}), "rollover_credit")]
-    #[case::budget_duration(json!({"budget_duration": "30d"}), "budget_duration")]
     #[case::allowed_cache_controls(
         json!({"allowed_cache_controls": ["no-cache"]}),
         "allowed_cache_controls"
@@ -1417,6 +1414,42 @@ mod tests {
             panic!("the key holds no owner row");
         };
         assert_eq!(unserved_user(&owner.record), Some(column));
+    }
+
+    #[rstest]
+    #[case::max_budget(json!({"max_budget": 5.0}))]
+    #[case::budget_duration(json!({"budget_duration": "30d"}))]
+    #[case::budget_reset_at(json!({"budget_reset_at": "2100-01-01T00:00:00"}))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_in_a_team_whose_budget_columns_are_set_keeps_no_caller_with_python(
+        #[case] team: Columns,
+    ) {
+        let held = in_team(json!({}), team).await;
+
+        let caller = presenting(held.database(), VIRTUAL_KEY).await.unwrap();
+
+        let Some(Team::Row(team)) = caller.affiliation.holder.team() else {
+            panic!("the key holds no team row");
+        };
+        assert_eq!(unserved_team(team), None);
+    }
+
+    #[rstest]
+    #[case::max_budget(json!({"max_budget": 5.0}))]
+    #[case::budget_duration(json!({"budget_duration": "30d"}))]
+    #[case::budget_reset_at(json!({"budget_reset_at": "2100-01-01T00:00:00"}))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_whose_owners_budget_columns_are_set_keeps_no_caller_with_python(
+        #[case] owner: Columns,
+    ) {
+        let held = owned_by(owner).await;
+
+        let caller = presenting(held.database(), VIRTUAL_KEY).await.unwrap();
+
+        let Some(Named::Stored(owner)) = caller.affiliation.holder.user() else {
+            panic!("the key holds no owner row");
+        };
+        assert_eq!(unserved_user(&owner.record), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
