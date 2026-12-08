@@ -372,12 +372,12 @@ async def _guarded_inference_body(
     callbacks: Final = ProxyLogging.callback_capabilities().resolved_callbacks
     has_post_call: Final = any(
         isinstance(callback, CustomGuardrail)
-        and callback.should_run_guardrail(data=hook_data, event_type=GuardrailEventHooks.post_call)
+        and callback.should_run_guardrail(data=hook_data, event_type=GuardrailEventHooks.post_call)  # pyright: ignore[reportUnknownMemberType]  # legacy callback accepts the typed hook data
         for callback in callbacks
     )
     if (is_streaming and has_post_call) or any(
         isinstance(callback, CustomGuardrail)
-        and callback.should_run_guardrail(data=hook_data, event_type=GuardrailEventHooks.during_call)
+        and callback.should_run_guardrail(data=hook_data, event_type=GuardrailEventHooks.during_call)  # pyright: ignore[reportUnknownMemberType]  # legacy callback accepts the typed hook data
         for callback in callbacks
     ):
         raise HTTPException(403, "This Code Assist method cannot enforce the configured guardrails.")
