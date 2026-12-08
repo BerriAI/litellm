@@ -8,6 +8,7 @@ import hashlib
 import io
 import math
 import os
+import re
 import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -466,9 +467,19 @@ def _speech_media_type_for_response_format(response_format: str) -> str | None:
     return FILE_MIME_TYPES[file_type]
 
 
+_SINGLE_MEDIA_TYPE: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")
+
+
+def _single_media_type(content_type: str | None) -> str | None:
+    candidate: Final = (content_type or "").split(";", 1)[0].strip().lower()
+    return candidate if _SINGLE_MEDIA_TYPE.fullmatch(candidate) else None
+
+
 def resolve_speech_media_type(upstream_content_type: str | None, response_format: str | None) -> str:
-    upstream_media_type: Final = (upstream_content_type or "").split(";", 1)[0].strip().lower()
-    if upstream_media_type.startswith("audio/") or upstream_media_type in SUBTITLE_SPEECH_MEDIA_TYPES.values():
+    upstream_media_type: Final = _single_media_type(upstream_content_type)
+    if upstream_media_type is not None and (
+        upstream_media_type.startswith("audio/") or upstream_media_type in SUBTITLE_SPEECH_MEDIA_TYPES.values()
+    ):
         return upstream_media_type
     requested_format: Final = response_format.lower() if response_format is not None else None
     subtitle_media_type: Final = SUBTITLE_SPEECH_MEDIA_TYPES.get(requested_format) if requested_format else None
