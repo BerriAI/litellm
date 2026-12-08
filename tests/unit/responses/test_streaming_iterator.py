@@ -5,9 +5,11 @@ completion_start_time = end_time."""
 
 import asyncio
 import functools
+import gc
 import importlib
 import json
 import threading
+import warnings
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime
@@ -667,6 +669,39 @@ async def test_completed_stream_success_deployment_hook_runs_on_the_iterating_lo
 
     assert recorder.hook_finished is True
     assert recorder.hook_loop is asyncio.get_running_loop()
+
+
+class _SuccessCountingLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.successes = 0
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.successes += 1
+
+
+@pytest.mark.parametrize("refused, expected_successes", [(True, 0), (False, 1)])
+@pytest.mark.asyncio
+async def test_stream_a_post_call_hook_already_refused_logs_no_success_when_it_completes(
+    monkeypatch, refused, expected_successes
+):
+    recorder: Final = _SuccessCountingLogger()
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    logging_obj: Final = _real_logging_obj()
+    if refused:
+        logging_obj.refuse_stream_success()
+    iterator: Final = _make_iterator(sse_events=_COMPLETE_STREAM_EVENTS, logging_obj=logging_obj)
+    existing_tasks: Final = asyncio.all_tasks()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        async for _ in iterator:
+            pass
+        await _await_tasks_spawned_since(existing_tasks)
+        gc.collect()
+
+    assert recorder.successes == expected_successes
+    assert [w for w in caught if "was never awaited" in str(w.message)] == []
 
 
 def test_stream_cache_write_completes_when_asyncio_run_closes_the_loop(monkeypatch):
@@ -1446,6 +1481,12 @@ class _FakeLoggingObj:
     def update_completion_start_time(self, completion_start_time):
         self.completion_start_time = completion_start_time
         self.model_call_details["completion_start_time"] = completion_start_time
+
+    def claim_stream_success(self) -> bool:
+        return True
+
+    def track_stream_success_log(self, success_log: asyncio.Task[None]) -> None:
+        pass
 
 async def _await_tasks_spawned_since(existing: set["asyncio.Task[object]"]) -> None:
     spawned: Final = asyncio.all_tasks() - existing
