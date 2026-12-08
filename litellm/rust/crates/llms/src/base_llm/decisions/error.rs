@@ -3,7 +3,7 @@
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DecisionsRefusal {
-    #[error("Invalid Decisions request: {0}")]
+    #[error("Invalid Decisions request: {}", litellm_error::Report::new(.0))]
     Invalid(RequestFault),
     #[error("A model name is required for the Decisions API")]
     MissingModel,
@@ -68,6 +68,9 @@ pub enum DecisionsRefusal {
 /// A request that breaks the Decisions format's own rules
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestFault {
+    /// A body that is not a request of the caller's format, as the route's types read it
+    #[error("the body is not a request of its format")]
+    Unreadable(#[source] litellm_error::Source),
     #[error("questions must name at least 1 question")]
     NoQuestions,
     #[error("questions can hold at most {max} questions")]

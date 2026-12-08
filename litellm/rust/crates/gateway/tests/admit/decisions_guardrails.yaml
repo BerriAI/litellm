@@ -1,0 +1,33 @@
+# Python runs its unified guardrails on `/v1/decisions` and `/v1/systemone` (the Decisions guardrail
+# translation), and the Rust Decisions route runs none, so a config that declares guardrails sends
+# every Decisions call to Python, as it does every Messages call.
+config:
+  model_list:
+    - model_name: luna
+      litellm_params:
+        model: openai/luna
+        api_key: provider-key
+  guardrails:
+    - guardrail_name: pii
+      litellm_params:
+        guardrail: presidio
+        mode: pre_call
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: an openai format call
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: python
+    reason: settings
+    over: guardrails
+
+  - name: a system one call
+    path: /v1/systemone
+    headers: {authorization: Bearer gateway-key}
+    body: {model: luna, state: s, questions: {q: {type: noul, instructions: "?"}}}
+    expect: python
+    reason: settings
+    over: guardrails
