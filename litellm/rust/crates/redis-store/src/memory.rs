@@ -88,18 +88,11 @@ impl<V: Clone> Memory<V> {
             .map(drop)
     }
 
-    /// Writes `value` when memory holds nothing for `key` or `replaces` what it holds.
-    pub fn set_if(
-        &self,
-        key: &str,
-        value: V,
-        ttl: Option<Duration>,
-        replaces: impl FnOnce(&V) -> bool,
-    ) -> Result<(), Error> {
-        let _guard = self.guard();
-        self.cache.update(key, Expiry::KeepExisting(ttl), |held| {
-            Ok((held.is_none_or(replaces).then_some(value), ()))
-        })
+    /// Writes `value` with a deadline `ttl`, or the default TTL, from now, even over a live key.
+    pub fn renew(&self, key: &str, value: V, ttl: Option<Duration>) -> Result<(), Error> {
+        self.cache
+            .set_cache(key, value, Expiry::Refresh(ttl))
+            .map(drop)
     }
 
     /// Returns the value chosen while holding the same lock as local writers.
@@ -236,10 +229,8 @@ mod tests {
         memory.set("key", Number::Int(2), ttl(50)).unwrap();
     }
 
-    fn set_if(memory: &Memory<Number>) {
-        memory
-            .set_if("key", Number::Int(2), ttl(50), |_| true)
-            .unwrap();
+    fn renew(memory: &Memory<Number>) {
+        memory.renew("key", Number::Int(2), ttl(50)).unwrap();
     }
 
     fn update(memory: &Memory<Number>) {
@@ -258,10 +249,10 @@ mod tests {
 
     #[rstest]
     #[case::set(set, 10)]
-    #[case::set_if(set_if, 10)]
     #[case::update(update, 10)]
     #[case::increment(increment, 10)]
     #[case::refresh(refresh, 55)]
+    #[case::renew(renew, 55)]
     fn a_write_to_a_held_key_keeps_its_deadline_unless_it_refreshes(
         #[case] write: Write,
         #[case] expires_after: u64,
@@ -279,10 +270,10 @@ mod tests {
 
     #[rstest]
     #[case::set(set)]
-    #[case::set_if(set_if)]
     #[case::update(update)]
     #[case::increment(increment)]
     #[case::refresh(refresh)]
+    #[case::renew(renew)]
     fn a_write_to_a_new_key_takes_its_ttl(#[case] write: Write) {
         let (now, _) = clock();
         let memory = Memory::new(None, &now);
@@ -291,28 +282,6 @@ mod tests {
 
         assert_eq!(memory.get("key").unwrap(), Some(Number::Int(2)));
         assert_eq!(memory.expires_at("key").unwrap(), after(50));
-    }
-
-    #[rstest]
-    #[case::nothing_held(None, false, 2)]
-    #[case::a_value_it_replaces(Some(Number::Int(1)), true, 2)]
-    #[case::a_value_it_does_not_replace(Some(Number::Int(1)), false, 1)]
-    fn set_if_writes_over(
-        #[case] held: Option<Number>,
-        #[case] replaces: bool,
-        #[case] expected: i64,
-    ) {
-        let (now, _) = clock();
-        let memory = Memory::new(None, &now);
-        if let Some(held) = held {
-            memory.set("key", held, None).unwrap();
-        }
-
-        memory
-            .set_if("key", Number::Int(2), None, |_| replaces)
-            .unwrap();
-
-        assert_eq!(memory.get("key").unwrap(), Some(Number::Int(expected)));
     }
 
     #[rstest]

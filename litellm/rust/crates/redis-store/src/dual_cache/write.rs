@@ -162,10 +162,17 @@ impl<V: Clone, R> DualCache<V, R> {
             async move { Ok(deleted.resolve().await.map(drop)?) },
         ))
     }
+}
 
-    /// `DualCache.async_delete_cache_keys`: memory, then one multi-key `DEL` per chunk, in order.
+impl<V: Clone, R> DualCache<V, R> {
+    /// `DualCache.async_delete_cache_keys`: memory, then [`Self::delete_remote`].
     pub(crate) async fn delete_keys(&self, keys: &[String]) -> Result<(), Error> {
         keys.iter().try_for_each(|key| self.memory.delete(key))?;
+        self.delete_remote(keys).await
+    }
+
+    /// The Redis half of `delete_keys`: one multi-key `DEL` per chunk, in order.
+    pub(crate) async fn delete_remote(&self, keys: &[String]) -> Result<(), Error> {
         let Some(client) = self.redis.client() else {
             return Ok(());
         };

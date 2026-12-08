@@ -21,7 +21,6 @@ pub enum CustomerScope {
 }
 
 const FLOOR_PREFIX: &str = "spend_db_floor:";
-const PERIOD_PREFIX: &str = "spend_budget_reset_at:";
 
 /// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -132,13 +131,6 @@ impl SpendCounter {
     /// row for a few seconds.
     pub fn floor_key(&self) -> String {
         format!("{FLOOR_PREFIX}{}", self.key())
-    }
-
-    /// `spend_budget_reset_at:{key}`, where a process keeps the `budget_reset_at` of the row whose
-    /// budget period its memory copy of the counter holds. Only this process reads it, so it has no
-    /// Python spelling to match.
-    pub fn period_key(&self) -> String {
-        format!("{PERIOD_PREFIX}{}", self.key())
     }
 
     /// The counter a `spend_db_floor:` key keeps the row's spend for.

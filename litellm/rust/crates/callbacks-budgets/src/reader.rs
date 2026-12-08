@@ -20,8 +20,9 @@
 //! Python's budget reset job zeroes a row, or leaves it a carried spend, advances its
 //! `budget_reset_at` and deletes the counter from its own process and Redis, so without Redis
 //! nothing reaches this process's memory copy. A read that names its row's `budget_reset_at`
-//! keeps it beside the copy, and a later read whose row names a later one, or a copy with none
-//! kept beside it, drops the copy and its floor and seeds the counter from the row again. The
+//! keeps it in the copy's own memory entry, so it expires and is evicted with the copy, and a later
+//! read whose row names a later one, or a copy with none kept with it, drops the copy and its floor
+//! and seeds the counter from the row again. The
 //! shared Redis counter is left to the reset job, since deleting it again here would drop charges
 //! other pods made in the new period that the row does not hold yet.
 
@@ -73,8 +74,10 @@ impl SpendReader {
         max_budget: Option<f64>,
         budget_reset_at: Option<IsoDateTime>,
     ) -> f64 {
-        if let Some(reset_at) = budget_reset_at {
-            self.follow_period(counter, reset_at);
+        if let Some(reset_at) = budget_reset_at
+            && let Err(error) = self.store.follow_period(counter, reset_at)
+        {
+            tracing::debug!(%error, "following a spend counter's budget period in memory failed");
         }
         let current = match self.read_cached_spend(counter).await {
             Some(current) => current,
@@ -94,27 +97,6 @@ impl SpendReader {
             }
             Some(_) => current,
             None => fallback_spend,
-        }
-    }
-
-    /// Drops this process's copy of `counter` and its floor when the copy may hold spend from
-    /// before the period that ends at `reset_at`, and keeps the latest period seen beside it.
-    fn follow_period(&self, counter: &SpendCounter, reset_at: IsoDateTime) {
-        let latest = match self.store.period(counter).ok().flatten() {
-            Some(kept) if kept.utc_microseconds() >= reset_at.utc_microseconds() => kept,
-            _ => {
-                if let Err(error) = self
-                    .store
-                    .delete_local(counter)
-                    .and_then(|()| self.store.delete_floor(counter))
-                {
-                    tracing::debug!(%error, "dropping a spend counter's copy from an earlier budget period failed");
-                }
-                reset_at
-            }
-        };
-        if let Err(error) = self.store.keep_period(counter, latest) {
-            tracing::debug!(%error, "keeping a spend counter's budget period in memory failed");
         }
     }
 
@@ -189,7 +171,7 @@ mod tests {
         collections::HashMap,
         sync::{
             Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -197,18 +179,20 @@ mod tests {
     use litellm_redis_client::{
         Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Target, Timeouts,
     };
-    use litellm_redis_store::Remote;
+    use litellm_redis_store::{Clock, Remote};
     use litellm_redis_testing::RedisServer;
     use litellm_secret_value::SecretValue;
     use rstest::{fixture, rstest};
 
     use super::*;
 
-    /// The spend each counter's row holds, by key, counting the reads.
+    /// The spend each counter's row holds, by key, counting the reads. Each read moves `clock` on
+    /// by a second when there is one.
     #[derive(Default)]
     struct Rows {
         spend: Mutex<HashMap<String, f64>>,
         reads: AtomicUsize,
+        clock: Option<Arc<AtomicU64>>,
     }
 
     impl Rows {
@@ -221,6 +205,20 @@ mod tests {
                         .collect(),
                 ),
                 reads: AtomicUsize::new(0),
+                clock: None,
+            })
+        }
+
+        /// `holding`, with every read taking a second of `seconds`.
+        fn taking_a_second(
+            counter: &SpendCounter,
+            spend: f64,
+            seconds: Arc<AtomicU64>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                spend: Mutex::new([(counter.key(), spend)].into_iter().collect()),
+                reads: AtomicUsize::new(0),
+                clock: Some(seconds),
             })
         }
 
@@ -239,6 +237,9 @@ mod tests {
             Box::pin(async move {
                 self.reads.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
+                if let Some(seconds) = &self.clock {
+                    seconds.fetch_add(1, Ordering::SeqCst);
+                }
                 self.spend.lock().unwrap().get(&counter.key()).copied()
             })
         }
@@ -272,6 +273,14 @@ mod tests {
         let store = Arc::new(SpendCounters::new(None));
         let rows = Rows::holding(&key(), Some(12.5));
         (SpendReader::new(store.clone(), rows.clone()), store, rows)
+    }
+
+    /// A memory clock at zero seconds that a test moves through the counter.
+    fn clock() -> (Clock, Arc<AtomicU64>) {
+        let seconds = Arc::new(AtomicU64::new(0));
+        let read = seconds.clone();
+        let clock: Clock = Arc::new(move || Duration::from_secs(read.load(Ordering::SeqCst)));
+        (clock, seconds)
     }
 
     #[fixture]
@@ -568,6 +577,43 @@ mod tests {
         let latest = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
 
         assert_eq!((stale, latest), (3.0, 3.0));
+    }
+
+    /// A cold counter's copy is seeded once its row read returns, after the read named its period,
+    /// so the copy outlives a read that kept the period apart from it. A charge on the copy that the
+    /// row does not hold yet is still read once the period's 600 seconds from that read have passed.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_a_charge_on_a_copy_seeded_after_its_period_was_kept_is_not_dropped() {
+        let (clock, seconds) = clock();
+        let store = Arc::new(SpendCounters::with_clock(None, clock));
+        let rows = Rows::taking_a_second(&key(), 1.0, seconds.clone());
+        let reader = SpendReader::new(store.clone(), rows);
+        let seeded = reader.current(&key(), 1.0, Some(10.0), Some(day(1))).await;
+        store.increment_local(&key(), Number::Float(3.0)).unwrap();
+        seconds.store(600, Ordering::SeqCst);
+
+        let read = reader.current(&key(), 1.0, Some(10.0), Some(day(1))).await;
+
+        assert_eq!((seeded, read), (1.0, 4.0));
+    }
+
+    /// Python's invalidation drops this process's copy but not the period kept with it, so a read
+    /// under an older period, from an auth copy read before the reset, still keeps a charge made
+    /// since from the next read under the latest period.
+    #[rstest]
+    #[tokio::test]
+    async fn without_redis_a_dropped_copy_keeps_the_latest_period_seen() {
+        let (reader, store, rows) = over_budget_without_redis();
+        rows.reset(&key(), 0.0);
+        reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+        store.delete_local(&key()).unwrap();
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        store.increment_local(&key(), Number::Float(3.0)).unwrap();
+
+        let read = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
+
+        assert_eq!(read, 3.0);
     }
 
     /// With Redis the reset job deletes the shared counter itself, so a later period leaves what

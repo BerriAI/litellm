@@ -16,6 +16,7 @@ use litellm_python_compat::{datetime::IsoDateTime, repr::to_str};
 use litellm_redis_client::{Declared, Expiry, RedisBatch, commands};
 
 pub use self::keys::{NotASpendCounter, SpendCounter};
+use self::types::Local;
 pub use self::types::{LostSeed, Reading};
 use crate::{
     Error, Number, Pending, RequestRedis, Send,
@@ -40,9 +41,9 @@ const SET_MAX: &str = concat!(
 /// window.
 pub const FLOOR_TTL: Duration = Duration::from_secs(5);
 
-/// How long a process keeps the budget period it last saw beside a counter. Every read moves it out
-/// again, so it outlives the memory copy it describes, which `InMemoryCache` keeps for its default
-/// 600 seconds from when the copy was made.
+/// How long a read that names a counter's budget period keeps the counter's memory entry, which
+/// holds the period and this process's copy of the spend together. It matches the 600 seconds
+/// `InMemoryCache` gives a new copy, so a read never shortens the life of the copy it keeps.
 const PERIOD_TTL: Duration = Duration::from_secs(600);
 
 /// How many locks [`SpendCounters::lock_seeds`] spreads the counters over. Two counters share one
@@ -69,7 +70,7 @@ impl SeedLocks<'_> {
 /// only when Redis cannot. Like `spend_counter_cache`'s callers in Python, most ops reach past
 /// `DualCache` to its Redis and its memory.
 pub struct SpendCounters {
-    cache: DualCache<Number>,
+    cache: DualCache<Local>,
     committed_ttl_millis: AtomicU64,
     /// `SpendCounterReseed._get_lock`'s per counter locks, striped: a seed in this process holds
     /// its counter's lock from the cold read to the write, and a memory-only increment waits for it.
@@ -232,11 +233,7 @@ impl SpendCounters {
             Some(Expiry::Refresh(self.ttl(counter, remote.default_ttl))),
         );
         match remote.client.send(increment).await {
-            Ok(total) => {
-                let total = Number::Float(total);
-                self.cache.memory().set(&key, total, None)?;
-                Ok(total)
-            }
+            Ok(total) => self.write_local(&key, None, |_| Number::Float(total)),
             Err(error) => {
                 self.invalidate(std::slice::from_ref(counter)).await;
                 Err(error.into())
@@ -272,8 +269,7 @@ impl SpendCounters {
             .zip(totals)
             .map(|((counter, _), total)| {
                 let total = Number::Float(total?);
-                self.cache.memory().set(&counter.key(), total, None)?;
-                Ok(total)
+                self.write_local(&counter.key(), None, |_| total)
             })
             .collect()
     }
@@ -311,10 +307,7 @@ impl SpendCounters {
                 match total.await_reply().await {
                     Ok(total) => {
                         if let Err(error) =
-                            store
-                                .cache
-                                .memory()
-                                .set(&counter.key(), Number::Float(total), None)
+                            store.write_local(&counter.key(), None, |_| Number::Float(total))
                         {
                             tracing::warn!(%error, "mirroring a spend counter total into memory failed");
                         }
@@ -348,9 +341,11 @@ impl SpendCounters {
         spend: Number,
     ) -> Result<Option<Number>, Error> {
         let key = counter.key();
-        self.cache
-            .memory()
-            .set_if(&key, spend, None, |cached| cached.as_f64() < spend.as_f64())?;
+        self.write_local(&key, None, |held| match held {
+            Some(cached) if cached.as_f64() < spend.as_f64() => spend,
+            Some(cached) => cached,
+            None => spend,
+        })?;
         let Some(remote) = self.cache.redis().get() else {
             return Ok(None);
         };
@@ -380,14 +375,10 @@ impl SpendCounters {
             default_ttl,
         }) = self.cache.redis().get()
         else {
-            return Ok(self.cache.memory().update(&key, None, |cached| {
-                Ok(match cached {
-                    Some(cached) if cached.as_f64() > spend.as_f64() => {
-                        Number::Float(cached.as_f64())
-                    }
-                    _ => spend,
-                })
-            })?);
+            return self.write_local(&key, None, |held| match held {
+                Some(cached) if cached.as_f64() > spend.as_f64() => Number::Float(cached.as_f64()),
+                _ => spend,
+            });
         };
         let ttl = self.ttl(counter, *default_ttl);
         let current = if client
@@ -411,8 +402,7 @@ impl SpendCounters {
                 },
             }
         };
-        self.cache.memory().set(&key, current, None)?;
-        Ok(current)
+        self.write_local(&key, None, |_| current)
     }
 
     /// A spend reset: memory, then Redis, each for `ttl` or its own default.
@@ -423,7 +413,7 @@ impl SpendCounters {
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
         let key = counter.key();
-        self.cache.memory().set(&key, spend, ttl)?;
+        self.write_local(&key, ttl, |_| spend)?;
         let Some(remote) = self.cache.redis().get() else {
             return Ok(());
         };
@@ -435,10 +425,12 @@ impl SpendCounters {
         Ok(())
     }
 
-    /// Drop counters from memory, then from Redis in one round trip.
+    /// Drop counters from memory, keeping each one's budget period, then from Redis in one round
+    /// trip.
     pub async fn delete(&self, counters: &[SpendCounter]) -> Result<(), Error> {
         let keys: Vec<String> = counters.iter().map(SpendCounter::key).collect();
-        self.cache.delete_keys(&keys).await
+        keys.iter().try_for_each(|key| self.forget_local(key))?;
+        self.cache.delete_remote(&keys).await
     }
 
     /// `refresh_spend_counter_ttl`: `false` without Redis or for a counter Redis no longer holds.
@@ -458,7 +450,11 @@ impl SpendCounters {
     /// The row spend this process last read for `counter`, or a spend reset announced for it, kept
     /// in memory beside the counter for `ttl` as `spend_db_floor:{key}`.
     pub fn floor(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
-        Ok(self.cache.memory().get(&counter.floor_key())?)
+        Ok(self
+            .cache
+            .memory()
+            .get(&counter.floor_key())?
+            .and_then(|floor| floor.spend))
     }
 
     pub fn set_floor(
@@ -467,33 +463,49 @@ impl SpendCounters {
         spend: Number,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        Ok(self.cache.memory().set(&counter.floor_key(), spend, ttl)?)
+        Ok(self
+            .cache
+            .memory()
+            .set(&counter.floor_key(), Local::spend(spend), ttl)?)
     }
 
     pub fn delete_floor(&self, counter: &SpendCounter) -> Result<(), Error> {
         Ok(self.cache.memory().delete(&counter.floor_key())?)
     }
 
-    /// The `budget_reset_at` of the row whose budget period this process's copy of `counter` was
-    /// last read under, kept in memory beside it as `spend_budget_reset_at:{key}` and never in Redis.
-    pub fn period(&self, counter: &SpendCounter) -> Result<Option<IsoDateTime>, Error> {
-        Ok(match self.cache.memory().get(&counter.period_key())? {
-            Some(Number::Int(utc)) => Some(IsoDateTime::utc(utc)),
-            Some(Number::Float(_)) | None => None,
-        })
-    }
-
-    /// Keeps `reset_at` as [`Self::period`] for another [`PERIOD_TTL`].
-    pub fn keep_period(&self, counter: &SpendCounter, reset_at: IsoDateTime) -> Result<(), Error> {
-        Ok(self.cache.memory().refresh(
-            &counter.period_key(),
-            Number::Int(reset_at.utc_microseconds()),
-            PERIOD_TTL,
-        )?)
+    /// Keeps `reset_at`, a `budget_reset_at` a read of `counter`'s row named, as the budget period
+    /// of this process's copy of the counter, in the copy's own memory entry and never in Redis,
+    /// for another [`PERIOD_TTL`]. A copy kept under an earlier period, or under none, may hold
+    /// spend from before `reset_at`, so it is dropped with its floor. A copy kept under `reset_at`
+    /// or a later one stays, and so does that later period.
+    pub fn follow_period(
+        &self,
+        counter: &SpendCounter,
+        reset_at: IsoDateTime,
+    ) -> Result<(), Error> {
+        let key = counter.key();
+        let memory = self.cache.memory();
+        let _guard = memory.guard();
+        let held = memory.get(&key)?.unwrap_or_default();
+        let kept = match held.period {
+            Some(period) if period.utc_microseconds() >= reset_at.utc_microseconds() => held,
+            _ => {
+                memory.delete(&counter.floor_key())?;
+                Local {
+                    spend: None,
+                    period: Some(reset_at),
+                }
+            }
+        };
+        Ok(memory.refresh(&key, kept, PERIOD_TTL)?)
     }
 
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
-        Ok(self.cache.memory().get(&counter.key())?)
+        Ok(self
+            .cache
+            .memory()
+            .get(&counter.key())?
+            .and_then(|local| local.spend))
     }
 
     pub fn set_local(
@@ -502,27 +514,79 @@ impl SpendCounters {
         spend: Number,
         ttl: Option<Duration>,
     ) -> Result<(), Error> {
-        Ok(self.cache.memory().set(&counter.key(), spend, ttl)?)
+        self.write_local(&counter.key(), ttl, |_| spend).map(drop)
     }
 
+    /// Drops this process's copy of `counter`, keeping its budget period.
     pub fn delete_local(&self, counter: &SpendCounter) -> Result<(), Error> {
-        Ok(self.cache.memory().delete(&counter.key())?)
+        self.forget_local(&counter.key())
     }
 
     /// `DualCache.async_increment_cache(local_only=True)`, which passes `InMemoryCache` no TTL.
     pub fn increment_local(&self, counter: &SpendCounter, amount: Number) -> Result<Number, Error> {
-        Ok(self
-            .cache
-            .memory()
-            .increment(&counter.key(), amount, None)?)
+        self.write_local(&counter.key(), None, |held| {
+            held.unwrap_or(Number::Int(0)) + amount
+        })
     }
 
     pub fn flush_local(&self) -> Result<(), Error> {
         Ok(self.cache.memory().flush()?)
     }
 
+    /// The spend copies and floors memory holds, by key.
     pub fn snapshot(&self) -> Result<Vec<(String, Number)>, Error> {
-        Ok(self.cache.memory().entries()?)
+        Ok(self
+            .cache
+            .memory()
+            .entries()?
+            .into_iter()
+            .filter_map(|(key, local)| local.spend.map(|spend| (key, spend)))
+            .collect())
+    }
+
+    /// Writes the copy at `key` as `spend` makes it from the copy memory held, keeping the budget
+    /// period beside it. A copy written into an entry that held none starts a fresh `ttl`, so a
+    /// period a read kept first never shortens the copy's life.
+    fn write_local(
+        &self,
+        key: &str,
+        ttl: Option<Duration>,
+        spend: impl FnOnce(Option<Number>) -> Number,
+    ) -> Result<Number, Error> {
+        let memory = self.cache.memory();
+        let _guard = memory.guard();
+        let held = memory.get(key)?.unwrap_or_default();
+        let written = spend(held.spend);
+        let local = Local {
+            spend: Some(written),
+            period: held.period,
+        };
+        match held.spend {
+            Some(_) => memory.set(key, local, ttl)?,
+            None => memory.renew(key, local, ttl)?,
+        }
+        Ok(written)
+    }
+
+    /// Drops the copy at `key`, keeping the entry while it holds a budget period.
+    fn forget_local(&self, key: &str) -> Result<(), Error> {
+        let memory = self.cache.memory();
+        let _guard = memory.guard();
+        let kept = match memory.get(key)? {
+            Some(Local {
+                period: Some(period),
+                ..
+            }) => memory.set(
+                key,
+                Local {
+                    spend: None,
+                    period: Some(period),
+                },
+                None,
+            ),
+            _ => memory.delete(key),
+        };
+        Ok(kept?)
     }
 
     /// `invalidate_spend_counter`: memory always, Redis best effort.

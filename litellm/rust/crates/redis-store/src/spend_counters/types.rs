@@ -1,4 +1,4 @@
-use litellm_python_compat::Value;
+use litellm_python_compat::{Value, datetime::IsoDateTime};
 
 use super::keys::SpendCounter;
 use crate::{DecodeError, FromValue, Number, codec};
@@ -45,4 +45,22 @@ pub(super) fn decode(raw: Option<Vec<u8>>) -> Result<Option<Number>, DecodeError
     raw.as_deref()
         .map(|raw| codec::number(raw, "a spend counter is a number"))
         .transpose()
+}
+
+/// What this process keeps in memory under a counter's key: its own copy of the spend, and the
+/// `budget_reset_at` of the budget period a read last named for the counter. One entry holds both,
+/// so the period expires and is evicted with the copy it describes. A floor is kept as a spend.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Local {
+    pub(super) spend: Option<Number>,
+    pub(super) period: Option<IsoDateTime>,
+}
+
+impl Local {
+    pub(super) fn spend(spend: Number) -> Self {
+        Self {
+            spend: Some(spend),
+            period: None,
+        }
+    }
 }
