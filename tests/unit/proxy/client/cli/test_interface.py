@@ -7,6 +7,7 @@ from click.testing import CliRunner, Result
 
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.interface import run_shell_line
+from litellm.proxy.client.cli.presentation import _color_tool_marks, _split_menu_columns, show_next
 
 GATEWAY: Final = "https://gateway.example.com"
 
@@ -25,6 +26,58 @@ def credentials_endpoint(requests_mock):
         f"{GATEWAY}/credentials",
         json={"credentials": [{"credential_name": "shared-openai", "credential_info": {}}]},
     )
+
+
+def test_welcome_shows_the_configured_gateway_and_keeps_the_command_catalog_behind_help():
+    welcome = _shell()
+    help_screen = _shell("help")
+
+    assert welcome.exit_code == help_screen.exit_code == 0
+    assert "Gateway console" in welcome.output
+    assert GATEWAY in welcome.output
+    assert "login   |   models list   |   configure   |   help" in welcome.output
+    assert "lite > " in welcome.output
+    assert "Available commands:" not in welcome.output
+    assert "Set up Claude Code, Codex, or Antigravity" in help_screen.output
+
+
+def test_welcome_remains_readable_on_a_legacy_windows_encoding():
+    result: Final = CliRunner(charset="cp1252").invoke(cli, ["--base-url", GATEWAY], input="quit\n")
+
+    assert result.exit_code == 0, result.output
+    assert "##  LiteLLM   Gateway console" in result.output
+    assert f"Connected to LiteLLM server: {GATEWAY}" in result.output
+
+
+def test_tool_mark_colors_preserve_the_selected_row_style():
+    assert _color_tool_marks(
+        [("class:pointer", "✻  Claude Code"), ("", "⌘  Codex"), ("", "Λ  Antigravity"), ("", "□  OpenCode")]
+    ) == [
+        ("class:pointer #d97757", "✻"),
+        ("class:pointer", "  Claude Code"),
+        (" #e8e8e8", "⌘"),
+        ("", "  Codex"),
+        (" #749bff", "Λ"),
+        ("", "  Antigravity"),
+        (" #cfcecd", "□"),
+        ("", "  OpenCode"),
+    ]
+
+
+def test_menu_columns_dim_the_description_without_dimmed_selection():
+    assert _split_menu_columns([("class:pointer", "Λ  Antigravity   \tGoogle subscription or gateway")]) == [
+        ("class:pointer", "Λ  Antigravity   "),
+        ("#858d9e", "Google subscription or gateway"),
+    ]
+
+
+def test_setup_next_panel_explains_how_to_reuse_or_remove_saved_routing():
+    result: Final = CliRunner().invoke(click.command()(lambda: show_next("03")))
+
+    assert result.exit_code == 0, result.output
+    assert "03  Next" in result.output
+    assert "agy                            Open Antigravity with saved routing" in result.output
+    assert "lite unconfigure antigravity   Remove saved routing" in result.output
 
 
 def test_a_group_typed_alone_prints_its_own_usage_and_opens_a_prompt_inside_it(credentials_endpoint):

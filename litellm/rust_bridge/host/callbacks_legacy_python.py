@@ -664,9 +664,19 @@ def stream_success(
     from litellm.llms.anthropic.messages.native.streaming_iterator import (
         GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ,
     )
+    from litellm.llms.custom_httpx.stream_close import cut_at_first_output_deadline
     from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
     from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 
+    if cut_at_first_output_deadline():
+        PassThroughStreamingHandler._record_partial_usage_for_failure(  # pyright: ignore[reportPrivateUsage]  # the abandoned attempt's own partial usage record
+            litellm_logging_obj=logger,
+            endpoint_type=EndpointType(endpoint_type),
+            request_body=request_body,
+            raw_bytes=tuple(chunks),
+            stream_context=None,
+        )
+        return
     if first_chunk is not None:
         logger.completion_start_time = first_chunk
         logger.model_call_details["completion_start_time"] = first_chunk
