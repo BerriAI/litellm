@@ -155,6 +155,20 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
+def _is_image_part(part: PartType) -> bool:
+    media: Final = part.get("inline_data") or part.get("file_data")
+    mime_type: Final = media.get("mime_type") if media is not None else None
+    return isinstance(mime_type, str) and mime_type.startswith("image/")
+
+
+def _sized_for_original_detail(
+    part: PartType, detail: str | None, model: str | None, custom_llm_provider: str | None
+) -> PartType:
+    if detail != "original" or not _is_image_part(part):
+        return part
+    return _apply_gemini_metadata(part, model, {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}, None, custom_llm_provider)
+
+
 def changes_gemini_media_settings(detail: str | None, video_metadata: Mapping[str, object] | None) -> bool:
     return _convert_detail_to_media_resolution_enum(detail) is not None or bool(
         gemini_video_metadata_from_openai(video_metadata or {})
@@ -1015,7 +1029,8 @@ def _assistant_image_part(
         vertex_credentials=vertex_credentials,
         custom_llm_provider=target.custom_llm_provider,
     )
-    return part if thought_signature is None else {**part, "thoughtSignature": thought_signature}
+    sized_part: Final = _sized_for_original_detail(part, source.detail, target.model, target.custom_llm_provider)
+    return sized_part if thought_signature is None else {**sized_part, "thoughtSignature": thought_signature}
 
 
 def _signed_text_and_image_parts(
@@ -1186,7 +1201,14 @@ def gemini_convert_messages_with_history(
                                 vertex_credentials=vertex_credentials,
                                 custom_llm_provider=custom_llm_provider,
                             )
-                            _parts.append(_part)
+                            _parts.append(
+                                _sized_for_original_detail(
+                                    _part,
+                                    raw_image_url.get("detail") if isinstance(raw_image_url, dict) else None,
+                                    model,
+                                    custom_llm_provider,
+                                )
+                            )
                         elif element["type"] == "video_url":
                             if (video_part := video_url_part(element.get("video_url"))) is not None:
                                 _parts.append(video_part)
@@ -1252,7 +1274,17 @@ def gemini_convert_messages_with_history(
                                     vertex_credentials=vertex_credentials,
                                     custom_llm_provider=custom_llm_provider,
                                 )
-                                _parts.append({**_part, **encode_gemini_file_inspection_metadata(file_dict)})
+                                _parts.append(
+                                    {
+                                        **_sized_for_original_detail(
+                                            _part,
+                                            detail if isinstance(detail, str) else None,
+                                            model,
+                                            custom_llm_provider,
+                                        ),
+                                        **encode_gemini_file_inspection_metadata(file_dict),
+                                    }
+                                )
                             except litellm.BadRequestError:
                                 raise
                             except Exception as e:

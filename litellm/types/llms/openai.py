@@ -848,7 +848,7 @@ class ChatCompletionFileObjectFile(TypedDict, total=False):
     file_id: str
     filename: str
     format: str
-    detail: str  # For video/image resolution control (low, medium, high, ultra_high)
+    detail: str  # For video/image resolution control (low, medium, high, ultra_high, original for images)
     video_metadata: dict[str, Any]  # For video-specific metadata (fps, start_offset, end_offset)
 
 

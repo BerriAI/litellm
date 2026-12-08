@@ -20,7 +20,8 @@ from litellm.llms.vertex_ai.gemini.transformation import (
     gemini_convert_messages_with_history,
     transform_request_body,
 )
-from litellm.types.llms.openai import AllMessageValues
+from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+from litellm.types.llms.openai import AllMessageValues, ChatCompletionFileObject, ChatCompletionVideoObject
 from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType
 from litellm.types.utils import Message
 
@@ -90,6 +91,55 @@ def test_files_api_reference_in_gemini_tool_result(version: str) -> None:
             }
         ],
     }
+
+
+
+def _original_detail_messages(surface: str) -> list[AllMessageValues]:
+    if surface == "chat":
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "original"}}
+                ],
+            }
+        ]
+    image: Final = {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U=", "detail": "original"}
+    return LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        [{"role": "user", "content": [image]}], {}
+    )
+
+
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str, surface: str) -> None:
+    result: Final = gemini_convert_messages_with_history(
+        _original_detail_messages(surface), model="gemini-4-argon", custom_llm_provider=custom_llm_provider
+    )
+    assert {
+        "inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"},
+        "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+    } in result[-1]["parts"]
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(
+    "video",
+    [
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA", "detail": "original"}},
+        {"type": "file", "file": {"file_data": "data:video/mp4;base64,AAAA", "detail": "original"}},
+    ],
+)
+def test_original_detail_leaves_video_resolution_unset(
+    custom_llm_provider: str, video: ChatCompletionVideoObject | ChatCompletionFileObject
+) -> None:
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [video]}]
+
+    result: Final = gemini_convert_messages_with_history(
+        messages, model="gemini-4-argon", custom_llm_provider=custom_llm_provider
+    )
+
+    assert result[-1]["parts"][0] == {"inline_data": {"data": "AAAA", "mime_type": "video/mp4"}}
 
 
 @pytest.mark.parametrize(("part_resolution", "nested_media"), [(False, True), (True, False)])
@@ -1629,6 +1679,26 @@ class TestMediaResolution:
         assert "generationConfig" in result
         assert "mediaResolution" in result["generationConfig"]
         assert result["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_LOW"
+
+    def test_transform_request_body_gemini_2x_original_images_set_no_global_resolution(self) -> None:
+        image: Final = {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "original"}
+        messages: Final[list[AllMessageValues]] = [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": image}, {"type": "image_url", "image_url": image}],
+            }
+        ]
+
+        result: Final = transform_request_body(
+            messages=messages,
+            model="gemini-2.5-flash",
+            optional_params={},
+            custom_llm_provider="vertex_ai",
+            litellm_params={},
+            cached_content=None,
+        )
+
+        assert "mediaResolution" not in result.get("generationConfig", {})
 
     def test_transform_request_body_gemini_3_no_global_media_resolution(self):
         """Test that Gemini 3 models don't add media_resolution to generationConfig (they use per-part)"""
