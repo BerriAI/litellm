@@ -56,13 +56,11 @@ from .pkce_login import (
     run_pkce_login,
 )
 
-_LOCAL_KEY: Final = KeyringVault(account="local-proxy-key", require_system_backend=True)
-_GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login", require_system_backend=True)
-_PENDING_REVOCATIONS: Final = KeyringVault(account="local-proxy-pending-revocations", require_system_backend=True)
 _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in again."
 _RECOVER: Final = "To recover sign-in, run lite --base-url URL local-proxy --recover-login --show-key."
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
+_RESTORE_KEYCHAIN: Final = "Unlock or restore the OS keychain used to sign in."
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
 _MAX_CONNECTIONS: Final = 32
 _ServerRequest: TypeAlias = socket.socket | tuple[bytes, socket.socket]
@@ -106,6 +104,19 @@ def _state_directory() -> Path:
     return Path(get_cli_token_file_path()).parent.with_name(".litellm-local-proxy")
 
 
+def _state_backend() -> Path:
+    return _state_directory() / "keychain-backend"
+
+
+def _system_vault(account: str) -> KeyringVault:
+    return KeyringVault(account=account, system_backend_path=_state_backend)
+
+
+_LOCAL_KEY: Final[SecretVault] = _system_vault("local-proxy-key")
+_GATEWAY_LOGIN: Final[SecretVault] = _system_vault("local-proxy-login")
+_PENDING_REVOCATIONS: Final[SecretVault] = _system_vault("local-proxy-pending-revocations")
+
+
 def _lock(name: str, timeout: float) -> FileLock:
     directory: Final = _state_directory()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -142,7 +153,7 @@ def _parse_login(result: SecretRead) -> CliTokenRecord | None:
             return CliTokenRecord.model_validate_json(result.blob)
         except ValidationError:
             raise click.ClickException(f"{_RELOGIN} {_RECOVER}") from None
-    raise click.ClickException("Unlock your OS keychain to use the local proxy.")
+    raise click.ClickException(_RESTORE_KEYCHAIN)
 
 
 def _write_login(vault: SecretVault, record: CliTokenData) -> None:
@@ -190,7 +201,7 @@ def _pending_revocations() -> tuple[_PendingRevocation, ...]:
             return _REVOCATIONS.validate_json(pending.blob)
         except ValidationError:
             raise click.ClickException("Could not read pending local proxy revocations from the OS keychain.") from None
-    raise click.ClickException("Unlock your OS keychain to check pending local proxy revocations.")
+    raise click.ClickException(f"Could not check pending local proxy revocations. {_RESTORE_KEYCHAIN}")
 
 
 def _save_pending_revocations(pending: tuple[_PendingRevocation, ...]) -> None:
@@ -261,7 +272,8 @@ def _recover_login() -> None:
     marker: Final = _state_marker()
     login: Final = _GATEWAY_LOGIN.read()
     if not isinstance(login, (SecretFound, SecretMissing)):
-        raise click.ClickException("Unlock your OS keychain to use the local proxy.")
+        raise click.ClickException(_RESTORE_KEYCHAIN)
+    _check_legacy_keychain(marker, login)
     active: Final = _login_active()
     if isinstance(login, SecretMissing) and (active or not marker.exists()):
         return
@@ -304,9 +316,20 @@ def _route_allowed(method: str, target: str) -> bool:
     return all(name in CLI_LOCAL_PROXY_MODEL_LIST_OPTIONS for name, _ in options)
 
 
+def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
+    # An older marker cannot tell an empty keychain from a different backend.
+    if (
+        isinstance(login, SecretMissing)
+        and marker.exists()
+        and not _state_backend().exists()
+        and not isinstance(_LOCAL_KEY.read(), SecretFound)
+    ):
+        raise click.ClickException(_RESTORE_KEYCHAIN)
+
+
 def _clear_current_login(marker: Path) -> bool:
     login: Final = _GATEWAY_LOGIN.read()
-    if not marker.exists():
+    if not marker.exists() and not _state_backend().exists():
         saved: Final = (login, _LOCAL_KEY.read())
         if not any(isinstance(result, SecretFound) for result in saved):
             if all(isinstance(result, SecretMissing) for result in saved):
@@ -319,6 +342,7 @@ def _clear_current_login(marker: Path) -> bool:
             return False
     # Retain the latest refresh token until the gateway confirms revocation.
     _set_signed_out(marker)
+    _check_legacy_keychain(marker, login)
     record: Final = _parse_login(login)
     if record is not None:
         if _valid_gateway_url(record.base_url) and not _gateway_url_allowed(record.base_url):
@@ -360,6 +384,7 @@ def clear_local_proxy_login() -> bool:
                 raise
             if cleared:
                 _retry_pending_revocations()
+                _state_backend().unlink(missing_ok=True)
             return cleared
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
@@ -663,7 +688,8 @@ def local_proxy(
 ) -> None:
     """Serve a local endpoint for Copilot using a scoped gateway PKCE login.
 
-    Upgrade all gateway replicas before setting LITELLM_ENABLE_CLI_LOCAL_PROXY=true.
+    Upgrade all gateway replicas and configure shared Redis with persistence and
+    no eviction before setting LITELLM_ENABLE_CLI_LOCAL_PROXY=true.
     The relay is available on macOS and Linux with a supported OS keychain.
     Run with --show-key on first setup, then paste the printed URL and key
     into your client's provider settings. Add /chat/completions to the URL
@@ -700,12 +726,14 @@ def local_proxy(
             with _lock("state", 15):
                 if recover_login:
                     _recover_login()
-                saved: Final = _parse_login(_GATEWAY_LOGIN.read())
-                if (saved is not None or _state_marker().exists()) and not _login_active():
+                marker: Final = _state_marker()
+                stored: Final = _GATEWAY_LOGIN.read()
+                _check_legacy_keychain(marker, stored)
+                saved: Final = _parse_login(stored)
+                if (saved is not None or marker.exists()) and not _login_active():
                     raise click.ClickException(f"{_RELOGIN} {_RECOVER}")
                 local_key: Final = _key(_LOCAL_KEY)
                 if saved is None:
-                    marker: Final = _state_marker()
                     marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     write_private_bytes(str(marker), b"")
             if (
@@ -791,7 +819,7 @@ def _login(ctx: click.Context) -> CliTokenRecord:
     with _oauth_session() as http:
         grant: Final = run_pkce_login(base_url, http, echo=click.echo, inference_only=True)
         if isinstance(grant, PkceFailure):
-            raise click.ClickException("Gateway sign-in failed. Check the URL and local proxy setting.")
+            raise click.ClickException("Gateway sign-in failed. Check the URL, local proxy setting, and shared Redis.")
         token: Final = pkce_token_record(base_url, grant)
         with _lock("state", 15):
             if _login_active():

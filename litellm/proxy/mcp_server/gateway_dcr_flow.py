@@ -59,6 +59,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTE_GRANT, CLI_LOCAL_PROXY_TOKEN_TTL
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -1498,22 +1499,28 @@ class _SingleUseGuard:
     The id's own TTL is the outer bound. For the auth code, PKCE binding is the primary defense against
     interception; this makes the RFC 6749 4.1.2 single-use property reliable on top of it."""
 
-    def __init__(self, cache: DualCache) -> None:
+    def __init__(self, cache: DualCache, *, require_shared: bool = False) -> None:
         self._cache = cache
+        self._require_shared = require_shared
+
+    def requiring_shared(self) -> _SingleUseGuard:
+        return _SingleUseGuard(self._cache, require_shared=True)
+
+    def _shared_backend(self) -> RedisCache | None:
+        from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
+
+        # The default MCP state cache has no Redis unless Redis auth caching is enabled.
+        return redis_usage_cache or self._cache.redis_cache
+
+    def has_shared_backend(self) -> bool:
+        return self._shared_backend() is not None
 
     @with_service_target(_DCR_CLAIMS_TARGET)
     async def claim(self, key: str, ttl_seconds: int) -> ClaimOutcome:
         """Atomically claim ``key``. ``"first"`` iff this caller is the first (increment to 1),
         ``"replayed"`` on a replay (>1), and ``"unavailable"`` when the claim could not be recorded in
         the shared backend, which every caller treats as a refusal (fail closed)."""
-        from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
-
-        # Resolve the shared authority HERE rather than trusting the injected cache: callers pass
-        # mcp_state_cache, which only carries a redis_cache when enable_redis_auth_cache is set
-        # (off by default), so a guard that read its injected cache silently degraded every claim to
-        # a per-worker count on a stock multi-worker deployment. redis_usage_cache is the store the
-        # proxy already treats as cross-worker, so no call site can wire the guarantee away.
-        redis_cache: Final = redis_usage_cache or getattr(self._cache, "redis_cache", None)
+        redis_cache: Final = self._shared_backend()
         if redis_cache is not None:
             # Shared, atomic authority for multi-replica deployments. Claim ONLY against Redis and fail
             # CLOSED on any Redis fault (async_increment re-raises) rather than fall back to the
@@ -1526,6 +1533,8 @@ class _SingleUseGuard:
                 )
                 return "unavailable"
             return "first" if count == 1 else "replayed"
+        if self._require_shared:
+            return "unavailable"
         # No shared backend configured (single-replica): the in-memory increment is authoritative.
         count = await self._cache.async_increment_cache(key, 1, ttl=ttl_seconds, local_only=True)
         return "first" if count == 1 else "replayed"
@@ -1539,9 +1548,7 @@ class _SingleUseGuard:
         into ``None``, and ``None`` here would pass as unclaimed. The key is namespaced exactly as the
         wrapper namespaces every write, or a ``namespace`` configured under ``coordination_redis`` or
         ``cache_params`` would hide the marker."""
-        from litellm.proxy.proxy_server import redis_usage_cache  # noqa: PLC0415  # circular import at module load
-
-        redis_cache: Final = redis_usage_cache or getattr(self._cache, "redis_cache", None)
+        redis_cache: Final = self._shared_backend()
         if redis_cache is not None:
             try:
                 value = await redis_cache.init_async_client().get(redis_cache.check_and_fix_namespace(key=key))
@@ -1549,6 +1556,8 @@ class _SingleUseGuard:
                 verbose_logger.warning("mcp gateway single-use peek: shared cache backend unavailable: %s", e)
                 return "unavailable"
             return "unclaimed" if value is None else "claimed"
+        if self._require_shared:
+            return "unavailable"
         local: Final = await self._cache.async_get_cache(key, local_only=True)
         return "unclaimed" if local is None else "claimed"
 
@@ -1822,16 +1831,21 @@ class _ProxyCredentialIssuer:
         replayed: str,
         family: str | None = None,
     ) -> Response:
-        ended: Final = await _family_refusal(self._guard, family)
+        guard = self._guard
+        if principal.audience == PROXY_INFERENCE_AUDIENCE:
+            if not cli_local_proxy_enabled():
+                return _oauth_error(400, "invalid_grant", "local proxy sign-in is disabled on this gateway")
+            guard = guard.requiring_shared()
+            if not guard.has_shared_backend():
+                return _oauth_error(503, "temporarily_unavailable", "local proxy sign-in requires shared Redis")
+        ended: Final = await _family_refusal(guard, family)
         if ended is not None:
             return ended
-        if principal.audience == PROXY_INFERENCE_AUDIENCE and not cli_local_proxy_enabled():
-            return _oauth_error(400, "invalid_grant", "local proxy sign-in is disabled on this gateway")
         minted: Final = await self._mint(principal)
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
         refusal: Final = _claim_refusal(
-            await self._guard.claim(claim_key, claim_ttl_seconds),
+            await guard.claim(claim_key, claim_ttl_seconds),
             replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
         )
         if refusal is not None:
@@ -2232,7 +2246,7 @@ async def revoke_session_refresh_token(
         token, signing.keys, signing.now, expected_client_id=client_id, for_revocation=True
     )
     if isinstance(opened, SessionRefreshOpened):
-        guard: Final = _SingleUseGuard(cache)
+        guard: Final = _SingleUseGuard(cache, require_shared=opened.principal.audience == PROXY_INFERENCE_AUDIENCE)
         ended: Final = await guard.claim(_refresh_family_key(opened.family), _REFRESH_CLAIM_TTL_SECONDS)
         burned: Final = await guard.claim(_refresh_claim_key(opened.jti), _REFRESH_CLAIM_TTL_SECONDS)
         if "unavailable" in (burned, ended):
@@ -2318,7 +2332,7 @@ async def introspect_gateway_token(
     if not isinstance(opened, OpenedSessionToken):
         return _inactive_introspection_response()
     if opened.kind == "session_refresh":
-        guard: Final = _SingleUseGuard(cache)
+        guard: Final = _SingleUseGuard(cache, require_shared=opened.principal.audience == PROXY_INFERENCE_AUDIENCE)
         used: Final = await guard.peek(_refresh_claim_key(opened.jti))
         ended: Final = await guard.peek(_refresh_family_key(opened.family))
         if "unavailable" in (used, ended):

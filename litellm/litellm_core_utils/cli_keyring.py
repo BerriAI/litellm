@@ -17,9 +17,13 @@ throwaway value, because a keychain can answer neither way and block forever.
 
 import os
 import threading
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Final, Protocol, TypeAlias
+
+from litellm.litellm_core_utils.private_json import write_private_bytes
 
 KEYRING_SERVICE: Final = "litellm-cli"
 KEYRING_ACCOUNT: Final = "credential"
@@ -159,7 +163,41 @@ class KeyringVault:
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
     account: str = KEYRING_ACCOUNT
     require_system_backend: bool = False
+    system_backend_path: Callable[[], Path] | None = None
     _preflight: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
+
+    def _api(self, *, for_write: bool = False) -> KeyringApi | KeyringUnusable:
+        if self._preflight.locked():
+            return KeyringUnreachable()
+        path_for: Final = self.system_backend_path
+        api: Final = _keyring_api(self.require_system_backend or path_for is not None)
+        if isinstance(api, (KeyringNotInstalled, KeyringDisabled, KeyringUnreachable)):
+            return api
+        if path_for is not None:
+            return self._bound_api(api, path_for(), for_write=for_write)
+        return KeyringUnreachable() if for_write and not self._answers_a_write(api) else api
+
+    def _bound_api(self, api: KeyringApi, path: Path, *, for_write: bool) -> KeyringApi | KeyringUnreachable:
+        backend: Final = type(api)
+        identity: Final = f"{backend.__module__}.{backend.__name__}".encode("ascii")
+        try:
+            saved = path.read_bytes()
+        except FileNotFoundError:
+            saved = None
+        except OSError:
+            return KeyringUnreachable()
+        if saved is not None and saved != identity:
+            return KeyringUnreachable()
+        if for_write and not self._answers_a_write(api):
+            return KeyringUnreachable()
+        if for_write and saved is None:
+            # Record the backend before sending secrets. Callers serialize writes and keep
+            # the record until they have cleared all slots using it.
+            try:
+                write_private_bytes(str(path), identity)
+            except OSError:
+                return KeyringUnreachable()
+        return api
 
     def _answers_a_write(self, api: KeyringApi) -> bool:
         # On macOS a write can block indefinitely without a usable login keychain. Probe with a
@@ -186,9 +224,7 @@ class KeyringVault:
         return not probe.is_alive()
 
     def read(self) -> SecretRead:
-        if self._preflight.locked():
-            return KeyringUnreachable()
-        api: Final = _keyring_api(self.require_system_backend)
+        api: Final = self._api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled, KeyringUnreachable)):
             return api
         return self._read(api)
@@ -211,13 +247,9 @@ class KeyringVault:
         The keychain is pre-flighted first, because one that blocks rather than answering would
         otherwise hang `lite login` outright.
         """
-        if self._preflight.locked():
-            return KeyringUnreachable()
-        api: Final = _keyring_api(self.require_system_backend)
+        api: Final = self._api(for_write=True)
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled, KeyringUnreachable)):
             return api
-        if not self._answers_a_write(api):
-            return KeyringUnreachable()
         try:
             api.set_password(KEYRING_SERVICE, self.account, blob)
         except Exception:  # noqa: BLE001  # a keychain that refuses the write falls back to the token file
@@ -234,18 +266,14 @@ class KeyringVault:
         Those cases are reported apart from a confirmed entry that would not delete, because only
         the caller knows whether this machine ever put a secret in a keychain.
         """
-        match self.read():
-            case KeyringNotInstalled() | KeyringDisabled() | KeyringUnreachable() as unusable:
-                return unusable
-            case SecretMissing():
-                return SecretErased()
-            case SecretFound():
-                return self._delete()
-
-    def _delete(self) -> SecretErase:
-        api: Final = _keyring_api(self.require_system_backend)
+        api: Final = self._api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled, KeyringUnreachable)):
             return api
+        result: Final = self._read(api)
+        if isinstance(result, KeyringUnreachable):
+            return result
+        if isinstance(result, SecretMissing):
+            return SecretErased()
         try:
             api.delete_password(KEYRING_SERVICE, self.account)
         except Exception:  # noqa: BLE001  # report the failure as a value so `lite logout` can warn

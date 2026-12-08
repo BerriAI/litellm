@@ -16,6 +16,7 @@ from typing import Final, TypedDict
 from urllib.parse import parse_qs
 
 import httpx
+import keyring
 import pytest
 import requests_mock
 from click.testing import CliRunner
@@ -28,6 +29,7 @@ from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
 from litellm.litellm_core_utils import private_json
 from litellm.litellm_core_utils.cli_keyring import (
     KEYRING_PREFLIGHT_ACCOUNT,
+    KEYRING_SERVICE,
     KeyringUnreachable,
     KeyringVault,
     SecretErased,
@@ -777,6 +779,62 @@ def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are
         ("/revoke", {"token": ["initial-refresh"], "token_type_hint": ["refresh_token"], "client_id": [_CLIENT_ID]}),
     )
     assert state.vault.read() == state.local_key_vault.read() == SecretMissing()
+
+
+@pytest.mark.parametrize("legacy_marker", [False, True])
+def test_local_logout_requires_the_keychain_used_for_sign_in(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch, legacy_marker: bool
+) -> None:
+    state: Final = relay.state
+
+    class Backend:
+        def __init__(self) -> None:
+            self.entries: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service: str, account: str) -> str | None:
+            return self.entries.get((service, account))
+
+        def set_password(self, service: str, account: str, value: str) -> None:
+            self.entries[service, account] = value
+
+        def delete_password(self, service: str, account: str) -> None:
+            del self.entries[service, account]
+
+    secret_service = type("Keyring", (Backend,), {"__module__": "keyring.backends.SecretService"})()
+    kwallet = type("DBusKeyring", (Backend,), {"__module__": "keyring.backends.kwallet"})()
+    monkeypatch.delenv("LITELLM_CLI_DISABLE_KEYRING", raising=False)
+    monkeypatch.setattr(keyring, "get_keyring", lambda: secret_service)
+    for name, account in (
+        ("_GATEWAY_LOGIN", "local-proxy-login"),
+        ("_LOCAL_KEY", "local-proxy-key"),
+        ("_PENDING_REVOCATIONS", "local-proxy-pending-revocations"),
+    ):
+        monkeypatch.setattr(local_proxy, name, local_proxy._system_vault(account))
+    assert local_proxy._GATEWAY_LOGIN.write(json.dumps(state.record)) == SecretStored()
+    assert local_proxy._LOCAL_KEY.write(relay.key) == SecretStored()
+    backend_state: Final = local_proxy._state_backend()
+    assert backend_state.read_text() == "keyring.backends.SecretService.Keyring"
+    if legacy_marker:
+        backend_state.unlink()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: kwallet)
+
+    result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 1, result.output
+    assert "restore the OS keychain used to sign in" in result.output
+    assert state.marker.read_text() == "signed-out"
+    assert state.oauth_requests == ()
+    assert (KEYRING_SERVICE, "local-proxy-login") in secret_service.entries
+
+    state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=200)
+    monkeypatch.setattr(keyring, "get_keyring", lambda: secret_service)
+    retried: Final = CliRunner().invoke(logout)
+    assert retried.exit_code == 0, retried.output
+    assert state.oauth_requests == (
+        ("/revoke", {"token": ["initial-refresh"], "token_type_hint": ["refresh_token"], "client_id": [_CLIENT_ID]}),
+    )
+    assert secret_service.entries == kwallet.entries == {}
+    assert not backend_state.exists()
 
 
 @pytest.mark.parametrize("marker_exists", [False, True])
