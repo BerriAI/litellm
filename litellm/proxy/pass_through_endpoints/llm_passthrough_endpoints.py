@@ -4639,18 +4639,21 @@ def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target:
         return False
 
 
-def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None, target: str, api_key: str) -> bool:
-    """Require matching upstream settings and reject router budgets this route cannot track."""
+def _soniox_has_enabled_deployment(llm_router: Router | None, auth: UserAPIKeyAuth, target: str, api_key: str) -> bool:
+    """Require a fixed upstream that honors the eligible deployments and the end user's region."""
     if llm_router is None:
         return False
     provider_budgets: Final = llm_router.settings().provider_budget_config
     if provider_budgets is not None and "soniox" in provider_budgets:
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
-    available: Final = filter_reserved_deployments(deployments, team_id, datetime.now(timezone.utc))
+    available: Final = filter_reserved_deployments(deployments, auth.team_id, datetime.now(timezone.utc))
     eligible: Final = tuple(filter(_is_proxy_wide_soniox_deployment, available.deployments))
+    allowed_region: Final = auth.allowed_model_region
     return bool(eligible) and all(
-        _soniox_deployment_matches_upstream(deployment, target, api_key) for deployment in eligible
+        (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
+        and _soniox_deployment_matches_upstream(deployment, target, api_key)
+        for deployment in eligible
     )
 
 
@@ -4734,7 +4737,7 @@ async def soniox_websocket_route(
         except ValueError:
             await websocket.close(code=1011, reason="Invalid Soniox upstream WebSocket URL")
             return
-        if not _soniox_has_enabled_deployment(llm_router, user_api_key_dict.team_id, target, api_key):
+        if not _soniox_has_enabled_deployment(llm_router, user_api_key_dict, target, api_key):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")
             return
 

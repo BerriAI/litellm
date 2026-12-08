@@ -386,7 +386,19 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 model=MODEL,
                 api_base=provider_env["SONIOX_REALTIME_API_BASE"],
                 api_key="oidc/env/SONIOX_API_KEY",
+                region_name="us",
             )
+            eu_customer: Final = uuid4().hex
+            us_customer: Final = uuid4().hex
+            for customer, region in ((eu_customer, "eu"), (us_customer, "us")):
+                proxy.post("/customer/new", {"user_id": customer, "allowed_model_region": region})
+                scenario.cleanups.callback(proxy.post, "/customer/delete", {"user_ids": [customer]})
+            with pytest.raises(InvalidStatus) as wrong_region:
+                async with connect(
+                    endpoint, additional_headers={**first_headers, "x-litellm-end-user-id": eu_customer}
+                ):
+                    pytest.fail("An EU-restricted end user upgraded a socket to a US deployment")
+            assert wrong_region.value.response.status_code == 403
             for overrides in (
                 {"api_base": f"ws://127.0.0.1:{port}/regional-transcription"},
                 {"api_key": "<deployment credential>"},
@@ -439,7 +451,9 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                         1008,
                         "Virtual key expired before Soniox setup",
                     )
-                async with connect(endpoint, additional_headers=second_headers) as recovered:
+                async with connect(
+                    endpoint, additional_headers={**second_headers, "x-litellm-end-user-id": us_customer}
+                ) as recovered:
                     await recovered.send('{"model":"stt-rt-v5"}')
                     assert await recovered.recv() == FINISHED
 
