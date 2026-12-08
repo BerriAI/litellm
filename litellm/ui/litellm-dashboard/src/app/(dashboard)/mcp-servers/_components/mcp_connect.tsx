@@ -21,8 +21,10 @@ import {
   ServerIcon,
   Zap,
 } from "lucide-react";
-import { getGatewayBaseUrl, getProxyBaseUrl } from "@/components/networking";
+import useProxySettings from "@/app/(dashboard)/hooks/proxySettings/useProxySettings";
+import { getGatewayBaseUrl } from "@/components/networking";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
+import { resolveUiApiDocBaseUrl } from "@/utils/proxyUtils";
 import { productNames } from "@/i18n/untranslated/productNames";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 import { useUrlTab } from "@/hooks/useUrlTab";
@@ -208,13 +210,16 @@ const StepCard: React.FC<{
 );
 
 interface MCPConnectProps {
+  accessToken?: string | null;
   currentServerAccessGroups?: string[];
 }
 
-const MCPConnect: React.FC<MCPConnectProps> = ({ currentServerAccessGroups = [] }) => {
+const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken = null, currentServerAccessGroups = [] }) => {
   const term = useTerminology();
   const { t } = useTranslation();
-  const proxyBaseUrl = getProxyBaseUrl();
+  const proxySettings = useProxySettings(accessToken);
+  // Prefer public docs base URL when set (LITELLM_UI_API_DOC_BASE_URL), not the runtime proxy URL.
+  const proxyBaseUrl = resolveUiApiDocBaseUrl(proxySettings);
   const gatewayBaseUrl = getGatewayBaseUrl();
   const [currentServer] = useState("Zapier_MCP"); // This should match the current server being viewed
   const [connectClient, setConnectClient] = useUrlTab(CONNECT_CLIENTS, "openai", "connect_client");
