@@ -201,7 +201,12 @@ class Chat:
                     reservation=reservation,
                     turn=StoredTurn(
                         status=status,
-                        assistant=Message(id=assistant_id, role="assistant", parts=tuple(parts), model=attribution),
+                        assistant=Message(
+                            id=assistant_id,
+                            role="assistant",
+                            parts=tuple(parts) if status == "complete" else (),
+                            model=attribution,
+                        ),
                     ),
                 )
         if status == "failed":

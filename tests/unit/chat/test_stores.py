@@ -1,4 +1,6 @@
 import asyncio
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -74,3 +76,15 @@ class TestSQLiteStore(ChatStoreConformance):
         await store.begin_turn("owner", chat.id, request=request)
         with pytest.raises(TurnConflict, match="active turn"):
             await SQLiteChatStore(path).begin_turn("owner", chat.id, request=request)
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX file permissions")
+    @pytest.mark.parametrize("existing_mode", [None, 0o640])
+    async def test_database_permissions(self, tmp_path: Path, existing_mode: int | None) -> None:
+        path = tmp_path / "private.db"
+        if existing_mode is not None:
+            path.touch()
+            path.chmod(existing_mode)
+
+        await SQLiteChatStore(path).create_chat("owner", ChatDraft(default_model="default"))
+
+        assert stat.S_IMODE(path.stat().st_mode) == (0o600 if existing_mode is None else existing_mode)

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock
 
@@ -55,6 +56,7 @@ def test_ai_sdk_transport_uses_server_history_and_explicit_model(monkeypatch, ve
     )
     assert streamed.headers["x-vercel-ai-ui-message-stream"] == "v1"
     assert streamed.headers["content-type"].startswith("text/event-stream")
+    assert streamed.headers["cache-control"] == "private, no-store"
     lines = [line.removeprefix("data: ") for line in streamed.text.splitlines() if line]
     assert lines[-1] == "[DONE]"
     chunks = [json.loads(line) for line in lines[:-1]]
@@ -75,7 +77,9 @@ def test_ai_sdk_transport_uses_server_history_and_explicit_model(monkeypatch, ve
         == 200
     )
     assert [call.kwargs["model"] for call in completion.call_args_list] == ["default", "other"]
-    detail = client.get(f"/conversations/{chat_id}").json()
+    detail_response = client.get(f"/conversations/{chat_id}")
+    assert detail_response.headers["cache-control"] == "private, no-store"
+    detail = detail_response.json()
     assert detail["messages"][1] == {
         "id": chunks[0]["messageId"],
         "role": "assistant",
@@ -84,6 +88,72 @@ def test_ai_sdk_transport_uses_server_history_and_explicit_model(monkeypatch, ve
     }
     assert client.get(f"/conversations/{chat_id}", headers={"owner": "different"}).status_code == 404
     assert client.patch(f"/conversations/{chat_id}", json={"title": "Renamed"}).json()["title"] == "Renamed"
-    assert client.get("/conversations").json()["items"][0]["title"] == "Renamed"
+    listing = client.get("/conversations")
+    assert listing.headers["cache-control"] == "private, no-store"
+    assert listing.json()["items"][0]["title"] == "Renamed"
     assert client.delete(f"/conversations/{chat_id}").status_code == 204
     assert client.get("/conversations").json()["items"] == []
+
+
+def _client(chat, authorize_model, *, max_message_chars=32_768) -> TestClient:
+    async def principal() -> str:
+        return "owner"
+
+    app = FastAPI()
+    app.include_router(
+        create_chat_router(
+            chat=chat, principal=principal, authorize_model=authorize_model, max_message_chars=max_message_chars
+        )
+    )
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("selector", ["example/https://example.invalid", "https:example.invalid", "//example.invalid"])
+def test_url_model_selectors_are_rejected_before_authorization(selector) -> None:
+    authorize = AsyncMock()
+    chat = Chat(default_model=selector, store=InMemoryChatStore())
+    client = _client(chat, authorize)
+    saved = asyncio.run(chat.create_conversation(owner="owner"))
+    user = {"id": "prompt", "role": "user", "parts": [{"type": "text", "text": "Hello"}]}
+    responses = [
+        client.post("/conversations", json={"default_model": selector}),
+        client.post("/conversations", json={}),
+        client.patch(f"/conversations/{saved.id}", json={"default_model": selector}),
+        client.post("/vercel-ai/chat", json={"id": saved.id, "message": user, "model": selector}),
+        client.post("/vercel-ai/chat", json={"id": saved.id, "message": user}),
+    ]
+    assert [response.status_code for response in responses] == [422] * 5
+    authorize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_message_limit_counts_all_text_parts_and_skips_discarded_history(monkeypatch, legacy) -> None:
+    authorize = AsyncMock()
+    completion = AsyncMock(
+        return_value=ProviderStream(
+            ModelResponseStream(model="resolved", choices=[{"delta": {"content": "Hi"}, "finish_reason": "stop"}])
+        )
+    )
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    chat = Chat(default_model="default", store=InMemoryChatStore())
+    saved = asyncio.run(chat.create_conversation(owner="owner"))
+    client = _client(chat, authorize, max_message_chars=5)
+
+    def send(second_part: str):
+        message = {
+            "id": "prompt",
+            "role": "user",
+            "parts": [{"type": "text", "text": "Hel"}, {"type": "text", "text": second_part}],
+        }
+        fields = {"messages": ["discarded history", message]} if legacy else {"message": message}
+        return client.post("/vercel-ai/chat", json={"id": saved.id, **fields})
+
+    too_long = send("lo!")
+    assert too_long.status_code == 422, too_long.text
+    assert too_long.json() == {"detail": "User message exceeds 5 characters"}
+    authorize.assert_not_awaited()
+    completion.assert_not_awaited()
+    accepted = send("lo")
+    assert accepted.status_code == 200, accepted.text
+    authorize.assert_awaited_once_with("owner", "default")
+    assert completion.call_args.kwargs["messages"] == [{"role": "user", "content": "Hello"}]

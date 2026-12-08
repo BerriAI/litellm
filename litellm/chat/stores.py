@@ -1,4 +1,5 @@
 import asyncio
+import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -174,6 +175,12 @@ class SQLiteChatStore(_Store):
         self._path = Path(path).absolute()
 
     def _connect(self) -> sqlite3.Connection:
+        try:
+            fd: Final = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
         return sqlite3.connect(self._path)
 
     @staticmethod

@@ -114,3 +114,28 @@ async def test_closed_turn_consumes_id_without_replaying_aborted_history(monkeyp
     with pytest.raises(TurnConflict, match="already been used"):
         await anext(chat.stream_turn(**args))
     completion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["aborted", "failed"])
+async def test_incomplete_turn_discards_buffered_assistant_parts(monkeypatch, status) -> None:
+    completion = AsyncMock(
+        return_value=ProviderStream(
+            ModelResponseStream(
+                model="resolved", choices=[{"delta": {"content": "Partial reply"}, "finish_reason": "tool_calls"}]
+            )
+        )
+    )
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    store = InMemoryChatStore()
+    chat = Chat(default_model="default", store=store)
+    record = await chat.create_conversation(owner="owner")
+    turn = chat.stream_turn(owner="owner", conversation_id=record.id, message_id="prompt", text="Hello")
+    async for event in turn:
+        if status == "aborted" and event.type == "text-end":
+            await turn.aclose()
+            break
+    persisted = await store.get_chat("owner", record.id)
+    assert persisted is not None
+    user, assistant = persisted.messages
+    assert (user.status, assistant.status, assistant.parts) == (status, status, ())

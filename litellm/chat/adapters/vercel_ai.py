@@ -1,9 +1,10 @@
 import json
+import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
-from pydantic import ValidationError
+from pydantic import ValidationError, field_validator
 
 from ..core import Chat
 from ..models import (
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
     from starlette.types import Send
 
 AISDKVersion: TypeAlias = Literal[5, 6]
+_PRIVATE_CACHE_CONTROL: Final = "private, no-store"
+_URL_SELECTOR: Final = re.compile(r"://|(?:^|/)\s*(?://|(?:https?|wss?|ftp|file|data):)", re.IGNORECASE)
 
 
 def _metadata(model: ModelAttribution) -> Mapping[str, str | None]:
@@ -131,9 +134,12 @@ class _IncomingMessage(Record):
     parts: tuple[Mapping[str, object], ...]
     metadata: object = None
 
-    def user_text(self) -> str:
+    def user_text(self, max_message_chars: int) -> str:
         texts: Final = tuple(part.get("text") for part in self.parts if part.get("type") == "text")
-        return "".join(text for text in texts if isinstance(text, str))
+        segments: Final = tuple(text for text in texts if isinstance(text, str))
+        if sum(map(len, segments)) > max_message_chars:
+            raise ValueError(f"User message exceeds {max_message_chars} characters")
+        return "".join(segments)
 
 
 class _Send(Record):
@@ -144,16 +150,23 @@ class _Send(Record):
     trigger: Literal["submit-message", "regenerate-message"] = "submit-message"
     messageId: str | None = None
 
+    @field_validator("messages", mode="before")
+    @classmethod
+    def _keep_latest_message(cls, value: object) -> object:
+        if isinstance(value, list):
+            return value[-1:]  # pyright: ignore[reportUnknownVariableType]  # Pydantic validates the retained item.
+        return value
+
     def user_message(self) -> _IncomingMessage:
         if self.message is not None:
             return self.message
         return _IncomingMessage.model_validate(self.messages[-1] if self.messages else None)
 
-    def prompt(self) -> tuple[str, str]:
+    def prompt(self, max_message_chars: int) -> tuple[str, str]:
         if self.trigger != "submit-message":
             raise ValueError("Only new user messages are supported")
         message: Final = self.user_message()
-        text: Final = message.user_text()
+        text: Final = message.user_text(max_message_chars)
         if not text.strip():
             raise ValueError("Expected a text message")
         return message.id, text
@@ -189,8 +202,20 @@ def _response(stream: AsyncGenerator[str, None]) -> "StreamingResponse":
     return ChatStreamResponse(
         stream,
         media_type="text/event-stream",
-        headers={"x-vercel-ai-ui-message-stream": "v1", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "x-vercel-ai-ui-message-stream": "v1",
+            "Cache-Control": _PRIVATE_CACHE_CONTROL,
+            "X-Accel-Buffering": "no",
+        },
     )
+
+
+async def _check_model(owner: str, model: str, authorize_model: Callable[[str, str], Awaitable[None]]) -> None:
+    from fastapi import HTTPException
+
+    if _URL_SELECTOR.search(model):
+        raise HTTPException(422, "Expected a model selector, not a URL")
+    await authorize_model(owner, model)
 
 
 def create_chat_router(
@@ -199,7 +224,12 @@ def create_chat_router(
     principal: "Callable[..., str | Awaitable[str]]",
     authorize_model: "Callable[[str, str], Awaitable[None]]",
     version: AISDKVersion = 5,
+    max_message_chars: int = 32_768,
 ) -> "APIRouter":
+    """Mount the chat endpoints with a character limit on the submitted user message.
+
+    Set a request byte limit at ASGI or ingress to reject oversized bodies before FastAPI buffers them.
+    """
     from fastapi import APIRouter, Depends, HTTPException, Query
     from fastapi.responses import Response, StreamingResponse
 
@@ -208,15 +238,17 @@ def create_chat_router(
 
     async def create(body: _NewChat, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
         model: Final = chat.default_model if body.default_model is None else body.default_model
-        await authorize_model(owner, model)
+        await _check_model(owner, model, authorize_model)
         record: Final = await chat.create_conversation(owner=owner, title=body.title, default_model=model)
         return record.model_dump(exclude={"messages"})
 
     async def list_chats(
         owner: Annotated[str, owner_dependency],
+        response: Response,
         cursor: str | None = None,
         limit: int = Query(50, ge=1, le=100),
     ) -> Mapping[str, object]:
+        response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL
         return (await chat.store.list_chats(owner, cursor=cursor, limit=limit)).model_dump()
 
     async def owned_chat(owner: str, chat_id: str) -> ChatRecord:
@@ -225,13 +257,14 @@ def create_chat_router(
             raise HTTPException(404, "Conversation not found")
         return record
 
-    async def get(chat_id: str, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
+    async def get(chat_id: str, owner: Annotated[str, owner_dependency], response: Response) -> Mapping[str, object]:
         record: Final = await owned_chat(owner, chat_id)
+        response.headers["Cache-Control"] = _PRIVATE_CACHE_CONTROL
         return {**record.model_dump(exclude={"messages"}), "messages": [_ui_message(msg) for msg in record.messages]}
 
     async def patch(chat_id: str, body: ChatPatch, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
         if body.default_model is not None:
-            await authorize_model(owner, body.default_model)
+            await _check_model(owner, body.default_model, authorize_model)
         try:
             record: Final = await chat.store.update_chat(owner, chat_id, body)
         except ChatNotFound as exc:
@@ -249,14 +282,14 @@ def create_chat_router(
 
     async def send(body: _Send, owner: Annotated[str, owner_dependency]) -> StreamingResponse:
         try:
-            message_id, text = body.prompt()
+            message_id, text = body.prompt(max_message_chars)
         except ValidationError as exc:
             raise HTTPException(422, "Expected a user message") from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         record: Final = await owned_chat(owner, body.id)
         model: Final = record.default_model if body.model is None else body.model
-        await authorize_model(owner, model)
+        await _check_model(owner, model, authorize_model)
 
         return _response(
             stream_ui_messages(_chat_events(chat, owner, body.id, message_id, text, model), version=version)
