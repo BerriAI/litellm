@@ -121,8 +121,10 @@ def _spend_attribution(auth: UserAPIKeyAuth) -> Mapping[str, object]:
 
 
 def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
+    from litellm.proxy.proxy_server import master_key
+
     encryption_secret: Final = get_salt_key()
-    if not isinstance(encryption_secret, str) or not encryption_secret:
+    if not isinstance(master_key, str) or not master_key or not isinstance(encryption_secret, str):
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
     job_id_key: Final = (
         derive_key_from_salt_key(_JOB_ID_KEY_LABEL, b"")
