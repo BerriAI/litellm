@@ -1,5 +1,7 @@
 import base64
 import json
+import os
+import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -309,3 +311,36 @@ def test_refresh_keeps_saved_workspace(tmp_path: Path, monkeypatch: pytest.Monke
         assert authenticator.get_access_token() == token
     assert authenticator.get_account_id(token) == "acct-selected-workspace"
     assert json.loads(auth_file.read_text())["refresh_token"] == "example-rotated-refresh"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(
+    ("setting", "before", "operation", "after"),
+    [
+        pytest.param("", 0o644, "write", 0o600, id="rewrite of an older file saves owner-only"),
+        pytest.param("", 0o644, "read", 0o600, id="read drops group and other bits"),
+        pytest.param("", 0o440, "read", 0o400, id="read keeps a read-only file read-only"),
+        pytest.param("true", 0o644, "write", 0o644, id="setting on keeps the mode on rewrite"),
+        pytest.param("true", 0o644, "read", 0o644, id="setting on keeps the mode on read"),
+    ],
+)
+def test_chatgpt_auth_file_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, before: int, operation: str, after: int
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("LITELLM_TOKEN_FILES_KEEP_MODE", setting)
+    auth_file: Final = tmp_path / "auth.json"
+    expires_at: Final = 4102444800
+    token: Final = _make_jwt({"exp": expires_at})
+    saved: Final = (
+        {"access_token": token} if operation == "write" else {"access_token": token, "expires_at": expires_at}
+    )
+    auth_file.write_text(json.dumps(saved))
+    auth_file.chmod(before)
+    inode_before: Final = auth_file.stat().st_ino
+
+    assert Authenticator().get_access_token() == token
+
+    assert stat.S_IMODE(auth_file.stat().st_mode) == after
+    assert (auth_file.stat().st_ino != inode_before) is (operation == "write" and setting != "true")
+    assert json.loads(auth_file.read_text()) == {"access_token": token, "expires_at": expires_at}

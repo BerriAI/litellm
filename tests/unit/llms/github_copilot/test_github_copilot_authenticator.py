@@ -1,5 +1,6 @@
 import asyncio
 import os
+import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -637,3 +638,43 @@ async def test_concurrent_async_calls_share_one_shared_login_lookup(
 
     assert resolved == [TENANT_API] * 5
     assert route.call_count == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(
+    ("setting", "before", "operation", "after"),
+    [
+        pytest.param("", None, "write", 0o600, id="login saves owner-only"),
+        pytest.param("", 0o644, "write", 0o600, id="rewrite over an older file saves owner-only"),
+        pytest.param("", 0o644, "read", 0o600, id="read drops group and other bits"),
+        pytest.param("", 0o440, "read", 0o400, id="read keeps a read-only file read-only"),
+        pytest.param("true", None, "write", 0o644, id="setting on keeps the umask mode"),
+        pytest.param("true", 0o644, "read", 0o644, id="setting on keeps the mode on read"),
+    ],
+)
+def test_copilot_token_file_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, before: int | None, operation: str, after: int
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setenv("LITELLM_TOKEN_FILES_KEEP_MODE", setting)
+    path: Final = tmp_path / "access-token"
+    inode_before: Final = (
+        (path.write_text("" if operation == "write" else "test-token-saved"), path.chmod(before), path.stat().st_ino)[2]
+        if before is not None
+        else None
+    )
+    previous_umask: Final = os.umask(0o022)
+    try:
+        authenticator: Final = Authenticator()
+        if operation == "read":
+            assert authenticator.get_access_token() == "test-token-saved"
+        else:
+            with patch.object(authenticator, "_login", return_value="test-token-new"):
+                assert authenticator.get_access_token() == "test-token-new"
+    finally:
+        os.umask(previous_umask)
+
+    assert stat.S_IMODE(path.stat().st_mode) == after
+    if inode_before is not None:
+        assert (path.stat().st_ino != inode_before) is (operation == "write" and setting != "true")
+    assert path.read_text() == ("test-token-saved" if operation == "read" else "test-token-new")

@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from litellm._logging import verbose_logger
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.litellm_core_utils.private_json import tighten_private_file, write_private_text
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
@@ -156,6 +157,7 @@ class Authenticator:
 
     def _read_auth_file(self) -> JsonObject | None:
         try:
+            tighten_private_file(self.auth_file)
             with open(self.auth_file, "r") as f:
                 return _JSON_OBJECT_ADAPTER.validate_python(json.load(f))
         except OSError:
@@ -167,8 +169,7 @@ class Authenticator:
     def _write_auth_file(self, data: JsonObject) -> None:
         try:
             self._ensure_token_dir()
-            with open(self.auth_file, "w") as f:
-                json.dump(data, f)
+            write_private_text(self.auth_file, json.dumps(data))
         except OSError as exc:
             verbose_logger.error("Failed to write ChatGPT auth file: %s", exc)
 
