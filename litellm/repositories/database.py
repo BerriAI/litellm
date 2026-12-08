@@ -3,11 +3,12 @@ import urllib.parse
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_span import proxy_service_logging
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.native_database import (
     ServiceLoggingEvents,
     TokenRotation,
@@ -17,13 +18,19 @@ from litellm.proxy.db.native_database import (
     writer_token_rotation,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
-RustPoolFailure: TypeAlias = RustDatabaseFailure | DBLookupDeadlineExceeded
+PoolName: TypeAlias = Literal["Prisma", "Rust"]
 BOOT_PING_DEADLINE_SECONDS: Final = 120.0
+
+
+@dataclass(frozen=True, slots=True)
+class UnreachablePool:
+    pool: PoolName
+    cause: Exception
 
 
 def _token_refresh(
@@ -83,6 +90,17 @@ class Database:
         rust_database.install(native)
         return cls(prisma=prisma, native=native, tasks=(*writer_refresh, *reader_refresh))
 
+    async def unreachable_pools(self, round_trip_seconds: float) -> tuple[UnreachablePool, ...]:
+        checks: Final = (
+            _unreachable("Prisma", _ping_prisma(self.prisma, round_trip_seconds), round_trip_seconds),
+            *(
+                ()
+                if self.native is None
+                else (_unreachable("Rust", _ping_rust(self.native, round_trip_seconds), round_trip_seconds),)
+            ),
+        )
+        return tuple(failure for failure in await asyncio.gather(*checks) if failure is not None)
+
     async def aclose(self) -> None:
         for task in self.tasks:
             task.cancel()
@@ -95,37 +113,53 @@ class Database:
                 await self.native.close()
 
 
-async def _ping_failure(rust_pool: RustDatabase | None, deadline_seconds: float) -> RustPoolFailure | None:
-    if rust_pool is None:
-        return None
+async def _ping_prisma(prisma: "PrismaClient", round_trip_seconds: float) -> None:
     try:
-        await asyncio.wait_for(rust_pool.health_check(), timeout=deadline_seconds)
-    except RustDatabaseFailure as failure:
-        return failure
+        await asyncio.wait_for(prisma.health_check(), timeout=round_trip_seconds)
+    except Exception as error:
+        if not PrismaDBExceptionHandler.is_database_transport_error(error):
+            raise
+        verbose_proxy_logger.warning("Prisma failed its database health check, attempting reconnect")
+        await prisma.attempt_db_reconnect(
+            reason="database_health_check",
+            timeout_seconds=round_trip_seconds,
+            lock_timeout_seconds=round_trip_seconds,
+        )
+        await asyncio.wait_for(prisma.health_check(), timeout=round_trip_seconds)
+        verbose_proxy_logger.info("Prisma reconnected after a failed database health check")
+
+
+async def _ping_rust(rust_pool: RustDatabase, round_trip_seconds: float) -> None:
+    await asyncio.wait_for(rust_pool.health_check(), timeout=round_trip_seconds)
+
+
+async def _unreachable(
+    pool: PoolName, ping: Coroutine[object, object, None], round_trip_seconds: float
+) -> UnreachablePool | None:
+    try:
+        await ping
     except asyncio.TimeoutError:
-        return DBLookupDeadlineExceeded("Rust pool ping", deadline_seconds)
+        return UnreachablePool(pool, DBLookupDeadlineExceeded(f"{pool} pool ping", round_trip_seconds))
+    except Exception as cause:
+        return UnreachablePool(pool, cause)
     return None
 
 
-async def rust_pool_failure(deadline_seconds: float) -> RustPoolFailure | None:
-    return await _ping_failure(rust_database.current(), deadline_seconds)
-
-
-async def refuse_unreachable_rust_pool(
+async def refuse_unreachable(
     database: Database | None,
     *,
-    raise_unless_tolerated: Callable[[RustPoolFailure], None],
-    deadline_seconds: float = BOOT_PING_DEADLINE_SECONDS,
+    raise_unless_tolerated: Callable[[Exception], None],
+    round_trip_seconds: float = BOOT_PING_DEADLINE_SECONDS,
 ) -> None:
-    failure: Final = None if database is None else await _ping_failure(database.native, deadline_seconds)
-    if failure is None:
-        return
-    verbose_proxy_logger.error(
-        "Rust database pool cannot reach the database, so key reads and other operations ported to it would fail"
-        " on first use. Cause: %s",
-        failure,
-    )
-    raise_unless_tolerated(failure)
+    unreachable: Final = () if database is None else await database.unreachable_pools(round_trip_seconds)
+    for failure in unreachable:
+        verbose_proxy_logger.error(
+            "The %s database pool cannot reach the database, so operations on it would fail on first use. Cause: %s",
+            failure.pool,
+            failure.cause,
+        )
+    for failure in unreachable:
+        raise_unless_tolerated(failure.cause)
 
 
 @asynccontextmanager
