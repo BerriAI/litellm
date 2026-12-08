@@ -505,16 +505,28 @@ def lago_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("refused", "cost", "expected"),
-    ((True, 0.002, True), (True, 0.0, False), (False, 0.002, False)),
-    ids=("billed-refusal", "unbilled-refusal", "other-failure"),
+    ("refused", "cost", "no_log", "disable_opt_out", "expected"),
+    (
+        pytest.param(True, 0.002, False, False, True, id="billed-refusal"),
+        pytest.param(True, 0.0, False, False, False, id="unbilled-refusal"),
+        pytest.param(False, 0.002, False, False, False, id="other-failure"),
+        pytest.param(True, 0.002, True, False, False, id="request-opt-out"),
+        pytest.param(True, 0.002, True, True, True, id="operator-override"),
+    ),
 )
 async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
-    lago_env: None, monkeypatch: pytest.MonkeyPatch, refused: bool, cost: float, expected: bool
+    lago_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    refused: bool,
+    cost: float,
+    no_log: bool,
+    disable_opt_out: bool,
+    expected: bool,
 ) -> None:
     monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
     monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
     monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
+    monkeypatch.setattr(litellm, "global_disable_no_log_param", disable_opt_out)
     sent: Final[list[httpx.Request]] = []
     release_sinks: Final = asyncio.Event()
 
@@ -525,8 +537,10 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
 
     lago: Final = LagoLogger()
     openmeter: Final = OpenMeterLogger()
+    duplicate_lago: Final = LagoLogger()
+    duplicate_openmeter: Final = OpenMeterLogger()
     monkeypatch.setattr(litellm, "success_callback", [lago])
-    monkeypatch.setattr(litellm, "_async_success_callback", [lago, openmeter])
+    monkeypatch.setattr(litellm, "_async_success_callback", [duplicate_lago, duplicate_openmeter])
     monkeypatch.setattr(litellm, "_async_failure_callback", [openmeter])
     request: Final = Logging(
         model="claude-haiku-5-5",
@@ -540,7 +554,11 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     request.model_call_details.update(
         {
             "model": "claude-haiku-5-5",
-            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": {"user": "end-user-1"}}},
+            "litellm_params": {
+                "metadata": {},
+                "no-log": no_log,
+                "proxy_server_request": {"body": {"user": "end-user-1"}},
+            },
             "user": "end-user-1",
             "litellm_call_id": "call-refused",
         }
@@ -553,8 +571,8 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     error: Final = GuardrailRaisedException("blocked") if refused else RuntimeError("stream ended")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
-        lago.async_http_handler = AsyncHTTPHandler(client=client)
-        openmeter.async_http_handler = AsyncHTTPHandler(client=client)
+        for meter in (lago, openmeter, duplicate_lago, duplicate_openmeter):
+            meter.async_http_handler = AsyncHTTPHandler(client=client)
         try:
             await asyncio.wait_for(request.async_failure_handler(error, "", CALL_TIME, CALL_TIME), timeout=2)
             assert sent == []

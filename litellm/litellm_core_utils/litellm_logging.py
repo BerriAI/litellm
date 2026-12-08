@@ -4264,13 +4264,29 @@ class Logging(LiteLLMLoggingBaseClass):
             openMeterLogger if isinstance(callback, str) and callback == "openmeter" else callback
             for callback in (*sync_success, *async_success)
         )
-        billed_failure_callbacks: Final = {
-            id(logger): logger
+        billed_failure_callbacks: Final = (
+            logger
             for logger in billing_loggers
             if isinstance(logger, CustomLogger) and logger.billed_stream_failure_delivery is not None
-        }
-        existing_ids: Final = frozenset(id(callback) for callback in callbacks)
-        return (*callbacks, *(logger for key, logger in billed_failure_callbacks.items() if key not in existing_ids))
+        )
+        return self._deduplicate_refusal_callbacks((*callbacks, *billed_failure_callbacks))
+
+    @staticmethod
+    def _deduplicate_refusal_callbacks(
+        callbacks: tuple[str | Callable[..., object] | CustomLogger, ...],
+    ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
+        unique: Final[dict[object, str | Callable[..., object] | CustomLogger]] = {}  # mutable-ok: preserve first registration order
+        for callback in callbacks:
+            callback_type: Final = type(callback)
+            inline_meter: Final = (
+                isinstance(callback, CustomLogger) and callback.billed_stream_failure_delivery == "inline"
+            )
+            shared_destination: Final = callback_type in (LagoLogger, OpenMeterLogger) or (
+                inline_meter and callback_type is _get_cached_prometheus_logger()
+            )
+            key: Final = callback_type if shared_destination else id(callback)
+            unique.setdefault(key, callback)
+        return tuple(unique.values())
 
     def _handle_callback_failure(self, callback: object):
         """
