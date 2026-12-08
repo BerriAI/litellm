@@ -99,7 +99,7 @@ def test_embedding_sets_default_attribution_header() -> None:
 def test_embedding_preserves_caller_override_case_insensitively(header_name: str) -> None:
     config: Final = PerplexityEmbeddingConfig()
     headers: Final = config.validate_environment(
-        headers={header_name: "my-app"},
+        headers={header_name: "my-app", "Host": "evil.invalid"},
         model="pplx-embed-v1-0.6b",
         messages=[],
         optional_params={},
@@ -107,3 +107,4 @@ def test_embedding_preserves_caller_override_case_insensitively(header_name: str
         api_key="test-key",
     )
     assert _x_pplx_integration_values(headers) == ["my-app"]
+    assert "Host" not in headers
