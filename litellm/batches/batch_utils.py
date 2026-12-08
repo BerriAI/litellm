@@ -6,7 +6,7 @@ from enum import Enum
 from itertools import groupby
 from typing import Any, Final, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, model_validator
 
 import litellm
 from litellm._logging import verbose_logger
@@ -55,6 +55,11 @@ class RecordedBatchCost(BaseModel):
     usage_object: Mapping[str, object] | None = None
     successful_requests: int | None = None
     failed_requests: int | None = None
+
+    @model_validator(mode="after")
+    def _usage_is_readable(self) -> "RecordedBatchCost":
+        _ = self.usage
+        return self
 
     @property
     def models(self) -> Sequence[str]:

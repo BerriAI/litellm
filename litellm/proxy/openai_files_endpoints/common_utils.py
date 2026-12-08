@@ -56,7 +56,7 @@ from litellm.types.utils import CallTypes, SpecialEnums
 if TYPE_CHECKING:
     from fastapi import Request
     from opentelemetry.trace import Span
-    from prisma.models import LiteLLM_ManagedObjectTable
+    from prisma.models import LiteLLM_ManagedObjectTable, LiteLLM_SpendLogs
 
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.utils import PrismaClient
@@ -2113,6 +2113,28 @@ class _CostRowMetadata(BaseModel):
     batch_failed_requests: int | None = None
 
 
+def _charge_held_by_cost_row(cost_row: "LiteLLM_SpendLogs") -> RecordedBatchCost | None:
+    row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
+    surcharges: Final = row_metadata.model_extra or {}
+    batch_cost: Final = (
+        cost_row.spend
+        - customer_margin_share_of_spend(surcharges, cost_row.spend)
+        - guardrail_share_of_spend(surcharges, cost_row.spend)
+    )
+    if batch_cost <= 0:
+        return None
+    return RecordedBatchCost(
+        cost=batch_cost,
+        model=cost_row.model,
+        prompt_tokens=cost_row.prompt_tokens,
+        completion_tokens=cost_row.completion_tokens,
+        total_tokens=cost_row.total_tokens,
+        usage_object=row_metadata.usage_object or None,
+        successful_requests=row_metadata.batch_successful_requests,
+        failed_requests=row_metadata.batch_failed_requests,
+    )
+
+
 async def recorded_unmanaged_batch_cost(
     batch_id: str, prisma_client: "PrismaClient | None", team_id: str | None
 ) -> RecordedBatchCost | None:
@@ -2134,7 +2156,7 @@ async def recorded_unmanaged_batch_cost(
     if (cost_row.team_id or None) != (team_id or None):
         return None
     try:
-        row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
+        return _charge_held_by_cost_row(cost_row)
     except ValidationError as e:
         verbose_proxy_logger.warning(
             "Could not read the cost row metadata of batch %s, so its retrieve prices it (%d validation errors)",
@@ -2142,24 +2164,6 @@ async def recorded_unmanaged_batch_cost(
             e.error_count(),
         )
         return None
-    surcharges: Final = row_metadata.model_extra or {}
-    batch_cost: Final = (
-        cost_row.spend
-        - customer_margin_share_of_spend(surcharges, cost_row.spend)
-        - guardrail_share_of_spend(surcharges, cost_row.spend)
-    )
-    if batch_cost <= 0:
-        return None
-    return RecordedBatchCost(
-        cost=batch_cost,
-        model=cost_row.model,
-        prompt_tokens=cost_row.prompt_tokens,
-        completion_tokens=cost_row.completion_tokens,
-        total_tokens=cost_row.total_tokens,
-        usage_object=row_metadata.usage_object or None,
-        successful_requests=row_metadata.batch_successful_requests,
-        failed_requests=row_metadata.batch_failed_requests,
-    )
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:

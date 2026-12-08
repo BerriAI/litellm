@@ -4714,12 +4714,21 @@ class Logging(LiteLLMLoggingBaseClass):
         recorded: Final = _METADATA_MAPPING.validate_python(litellm_params.get("litellm_metadata") or {}).get(
             UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
         )
-        return None if recorded is None else RecordedBatchCost.model_validate(recorded)
+        if recorded is None:
+            return None
+        try:
+            return RecordedBatchCost.model_validate(recorded)
+        except ValidationError:
+            return None
 
     def _batch_apart_from_the_response_sent_to_the_client(self, result: object) -> object:
-        if isinstance(result, LiteLLMBatch) and self._recorded_batch_cost() is not None:
-            return result.model_copy()
-        return result
+        if (
+            self.call_type != CallTypes.aretrieve_batch.value
+            or not isinstance(result, LiteLLMBatch)
+            or self._recorded_batch_cost() is None
+        ):
+            return result
+        return result.model_copy(deep=True)
 
     def _is_batch_poll_without_logging(self, result: object) -> bool:
         return isinstance(result, LiteLLMBatch) and self._litellm_metadata_flag_is_set("batch_ignore_default_logging")

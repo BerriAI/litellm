@@ -1645,7 +1645,11 @@ def _unpriced_bedrock_arn_warnings(caplog: pytest.LogCaptureFixture) -> tuple[st
     ("litellm_params", "model_info", "warns"),
     [
         ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {}, True),
-        ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "anthropic.claude-haiku-5-5-typo"}, True),
+        (
+            {"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"},
+            {"base_model": "anthropic.claude-haiku-5-5-typo"},
+            True,
+        ),
         ({"model": "bedrock/converse/my-claude", "model_id": UNPRICED_PROFILE_ARN}, {}, True),
         ({"model": f"bedrock/converse/{UNPRICED_PROFILE_ARN}"}, {"base_model": "us.anthropic.claude-haiku-5-5"}, False),
         (
@@ -5042,7 +5046,9 @@ async def _log_vllm_response_through_a_logging_only_guardrail(
 
     class LoggingOnlyGuardrail(CustomGuardrail):
         def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict, object]:
-            return ({**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}), result
+            return (
+                {**kwargs, "messages": list(_VLLM_MASKED_MESSAGES)} if masks else {**kwargs, "scanned": True}
+            ), result
 
         async def async_logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
@@ -16988,9 +16994,13 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("cost_already_recorded", "priced"), [(True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("recorded_prompt_tokens", "priced"),
+    [(20, False), (None, True), ("many", True)],
+    ids=["recorded_charge", "no_recorded_charge", "unreadable_recorded_charge"],
+)
 async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_without_pricing_it_again(
-    monkeypatch: pytest.MonkeyPatch, cost_already_recorded: bool, priced: bool
+    monkeypatch: pytest.MonkeyPatch, recorded_prompt_tokens: object, priced: bool
 ) -> None:
     from litellm.batches.batch_utils import BatchCostUsageResult
     from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
@@ -17010,7 +17020,10 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
         ) -> None:
             self.costs = (*self.costs, kwargs.get("response_cost"))
             self.models = (*self.models, kwargs.get("model"))
-            self.total_tokens = (*self.total_tokens, getattr(getattr(response_obj, "usage", None), "total_tokens", None))
+            self.total_tokens = (
+                *self.total_tokens,
+                getattr(getattr(response_obj, "usage", None), "total_tokens", None),
+            )
             hidden_params: Final = getattr(response_obj, "_hidden_params", {})
             self.request_counts = (
                 *self.request_counts,
@@ -17048,14 +17061,14 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
                     UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: {
                         "cost": 0.42,
                         "model": "gpt-4o-mini",
-                        "prompt_tokens": 20,
+                        "prompt_tokens": recorded_prompt_tokens,
                         "completion_tokens": 18,
                         "total_tokens": 38,
                         "successful_requests": 1,
                         "failed_requests": 0,
                     }
                 }
-                if cost_already_recorded
+                if recorded_prompt_tokens is not None
                 else {}
             ),
         },
@@ -17077,6 +17090,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
 
     assert handle_completed_batch.await_count == (1 if priced else 0)
     assert priced or batch_sent_to_the_client.usage is None
+    assert priced or "response_cost" not in batch_sent_to_the_client._hidden_params
     assert recorder.costs == (0.42,)
     assert recorder.models == ("gpt-4o-mini",)
     assert recorder.total_tokens == (38,)
