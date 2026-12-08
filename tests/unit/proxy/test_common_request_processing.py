@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
@@ -107,6 +108,10 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 )
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
+from litellm.responses.streaming_iterator import (
+    ResponsesAPIStreamingIterator,
+    settle_responses_stream_after_consumer_left,
+)
 from litellm.router import Router
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
@@ -8132,45 +8137,43 @@ class TestCancelOnDisconnect:
 
         assert cancelled.is_set()
 
-    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true"))
-    async def test_cancel_mode_closes_a_cut_responses_stream_instead_of_reading_it_on(
-        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
-    ) -> None:
-        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-        from litellm.responses.streaming_iterator import (
-            ResponsesAPIStreamingIterator,
-            settle_responses_stream_after_consumer_left,
-        )
+    async def _cut_a_responses_stream_mid_answer(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> tuple[ResponsesAPIStreamingIterator, asyncio.Event, asyncio.Event]:
+        provider_finishes: Final = asyncio.Event()
+        upstream_closed: Final = asyncio.Event()
+
+        def event(event_type: str, sequence_number: int, status: str) -> bytes:
+            body: Final = {
+                "type": event_type,
+                "sequence_number": sequence_number,
+                "response": {
+                    "id": "resp_cut_mid_answer",
+                    "object": "response",
+                    "created_at": 1700000000.0,
+                    "model": "gpt-5.4-nano",
+                    "status": status,
+                    "output": [],
+                    "parallel_tool_calls": True,
+                    "tool_choice": "auto",
+                    "tools": [],
+                },
+            }
+            return f"data: {json.dumps(body)}\n\n".encode()
 
         class UpstreamStillGenerating:
             headers: dict[str, str] = {}
-            closed = False
 
             async def aiter_bytes(self) -> AsyncGenerator[bytes, None]:
-                created: Final = {
-                    "type": "response.created",
-                    "sequence_number": 0,
-                    "response": {
-                        "id": "resp_cut_in_cancel_mode",
-                        "object": "response",
-                        "created_at": 1700000000.0,
-                        "model": "gpt-5.4-nano",
-                        "status": "in_progress",
-                        "output": [],
-                        "parallel_tool_calls": True,
-                        "tool_choice": "auto",
-                        "tools": [],
-                    },
-                }
-                yield f"data: {json.dumps(created)}\n\n".encode()
-                await asyncio.Event().wait()
+                yield event("response.created", 0, "in_progress")
+                await provider_finishes.wait()
+                yield event("response.completed", 1, "completed")
 
             async def aclose(self) -> None:
-                self.closed = True
+                upstream_closed.set()
 
-        upstream: Final = UpstreamStillGenerating()
         stream: Final = ResponsesAPIStreamingIterator(
-            response=upstream,
+            response=UpstreamStillGenerating(),
             model="gpt-5.4-nano",
             responses_api_provider_config=OpenAIResponsesAPIConfig(),
             logging_obj=MagicMock(),
@@ -8183,7 +8186,7 @@ class TestCancelOnDisconnect:
 
         await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={"cancel_on_disconnect": cancel_on_disconnect},
+            general_settings=general_settings,
             llm_call=llm_call,
             request=self._request([]),
         )
@@ -8194,11 +8197,38 @@ class TestCancelOnDisconnect:
         with pytest.raises(asyncio.CancelledError):
             await waiting_on_the_provider
         await stream.aclose()
+        return stream, provider_finishes, upstream_closed
+
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true"))
+    async def test_cancel_mode_closes_a_cut_responses_stream_instead_of_reading_it_on(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
+    ) -> None:
+        stream, provider_finishes, upstream_closed = await self._cut_a_responses_stream_mid_answer(
+            monkeypatch, {"cancel_on_disconnect": cancel_on_disconnect}
+        )
+        provider_finishes.set()
 
         drained: Final = await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
 
         assert drained is False
-        assert upstream.closed is True
+        assert stream.completed_response is None
+        assert upstream_closed.is_set()
+
+    @pytest.mark.parametrize("general_settings", ({}, {"cancel_on_disconnect": False}))
+    async def test_without_cancel_mode_a_cut_responses_stream_is_read_on_to_its_final_response(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> None:
+        stream, provider_finishes, upstream_closed = await self._cut_a_responses_stream_mid_answer(
+            monkeypatch, general_settings
+        )
+        assert not upstream_closed.is_set()
+        provider_finishes.set()
+
+        await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
+
+        assert stream.completed_response is not None
+        assert stream.completed_response.type == "response.completed"
+        assert upstream_closed.is_set()
 
     async def test_499_still_fires_post_call_failure_hook(self):
         """Regression guard: the 499 path must NOT bypass post_call_failure_hook,
