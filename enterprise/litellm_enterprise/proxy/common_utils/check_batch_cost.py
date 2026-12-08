@@ -525,7 +525,15 @@ class CheckBatchCost:
         polls_its_id: Final = self.tracks_unmanaged_batch_cost or job.unified_object_id.startswith(
             MANAGED_UNIFIED_ID_B64_PREFIX
         )
-        return polls_its_id and (job.batch_processed or job.status not in UNPOLLED_BATCH_STATUSES)
+        if not polls_its_id:
+            return False
+        if job.batch_processed:
+            return True
+        return job.status not in UNPOLLED_BATCH_STATUSES and self._routes_job_to_its_deployment(job)
+
+    def _routes_job_to_its_deployment(self, job: "ManagedObjectRow") -> bool:
+        routing: Final = self._resolve_job_routing(job, None)
+        return routing is not None and self._batch_deployment_exists(routing[0])
 
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:

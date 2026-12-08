@@ -143,7 +143,7 @@ class BedrockBatchesHandler:
         except ImportError as exc:
             raise ImportError("Missing boto3/botocore to call bedrock. Run 'pip install boto3'.") from exc
 
-        region: Final = _extract_region_from_bedrock_arn(batch_id) or aws_region_name or "us-east-1"
+        region: Final = aws_region_name or _extract_region_from_bedrock_arn(batch_id) or "us-east-1"
 
         from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
 

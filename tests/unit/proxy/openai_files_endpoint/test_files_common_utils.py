@@ -14,6 +14,7 @@ from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN
 from litellm.caching.caching import DualCache
 from litellm.proxy.openai_files_endpoints.common_utils import (
     apply_unified_file_ids,
+    batch_charged_under_any_id,
     batch_cost_already_charged,
     configured_drop_params,
     canonical_provider_file_id,
@@ -548,6 +549,27 @@ async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed
 
     assert await managed_batch_counterpart_id(_BEDROCK_BATCH_ARN, False, database()) is None
     assert await batch_cost_already_charged(_BEDROCK_BATCH_ARN, (model_encoded_id,), database()) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_batch_id", "looked_up_id_count"),
+    ((_BEDROCK_BATCH_ARN, 3), (_BEDROCK_BATCH_ARN + "x" * 4096, 1)),
+    ids=("provider_sized_id", "oversized_id"),
+)
+async def test_a_retrieve_searches_model_encoded_ids_only_for_a_provider_sized_batch_id(
+    raw_batch_id: str, looked_up_id_count: int
+):
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.count = AsyncMock(return_value=0)
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
+
+    charged: Final = await batch_charged_under_any_id(
+        raw_batch_id, None, ("nova-batch", "nova-batch-deployment"), prisma_client
+    )
+
+    assert charged is False
+    assert len(prisma_client.writer_db.query_raw.await_args.args[1]) == looked_up_id_count
 
 
 @pytest.mark.parametrize(
