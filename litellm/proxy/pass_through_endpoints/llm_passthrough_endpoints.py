@@ -76,6 +76,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_get,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
@@ -4604,11 +4605,15 @@ def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | Non
     if llm_router is None:
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all", team_id=team_id)
-    return any(
-        deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
-        and (as_str_mapping(deployment.get("model_info")) or {}).get("blocked") is not True
-        for deployment in deployments
-    )
+    for deployment in deployments:
+        model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+        if (
+            deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
+            and model_info.get("blocked") is not True
+            and team_may_use_deployment(model_info.get("team_id"), team_id)
+        ):
+            return True
+    return False
 
 
 def _soniox_has_unsupported_content_controls() -> bool:
