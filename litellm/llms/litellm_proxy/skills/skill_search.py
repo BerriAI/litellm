@@ -13,6 +13,7 @@ from litellm.llms.litellm_proxy.skills.handler import LiteLLMSkillsHandler
 from litellm.proxy.common_utils.semantic_text_index import (
     Embedder,
     EmbeddingFailed,
+    SearchSpendMetadata,
     SemanticTextIndex,
     router_embedder,
 )
@@ -130,6 +131,8 @@ async def search_skills(
     index: SkillSearchIndex,
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> SkillSearchOutcome:
     if embedding_model is None or not embedding_model.strip():
         return SkillSearchNotConfigured(
@@ -137,7 +140,9 @@ async def search_skills(
         )
     if router is None:
         return SkillSearchNotConfigured(reason="skill search needs a model_list so the embedding model can be called")
-    embed: Final = router_embedder(router, embedding_model, user_api_key_dict, proxy_logging_obj)
+    embed: Final = router_embedder(
+        router, embedding_model, user_api_key_dict, proxy_logging_obj, spend_metadata_for=spend_metadata_for
+    )
     return await index.search(query, skills, top_k, embed, embedding_model)
 
 

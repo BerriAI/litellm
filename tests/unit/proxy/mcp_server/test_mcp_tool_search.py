@@ -69,19 +69,31 @@ def _make_perm(**kwargs: Any) -> LiteLLM_ObjectPermissionTable:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("uses_embeddings,over_budget", [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize(
+    "tool_name,uses_embeddings,over_budget",
+    [
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, True),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, False),
+        (AGENT_SEARCH_TOOL_NAME, True, True),
+        (SKILL_SEARCH_TOOL_NAME, True, True),
+    ],
+)
 async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it_runs_a_model(
-    monkeypatch: pytest.MonkeyPatch, uses_embeddings: bool, over_budget: bool
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, uses_embeddings: bool, over_budget: bool
 ) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams
 
     from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.skills import LiteLLM_SkillsTable
     from litellm.models.tag import LiteLLM_TagTable
     from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints import agent_registry
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.mcp_server import mcp_server_manager, operations
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.redis.stores.auth_cache import AuthObject
+    from litellm.types.agents import AgentResponse
     from tests.unit.proxy._prisma import prisma_with_empty_config
 
     tag: Final = "litellm:budget:search"
@@ -107,12 +119,19 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     monkeypatch.setattr(proxy_server, "llm_router", router)
     prisma: Final = prisma_with_empty_config()
     prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    skill: Final = LiteLLM_SkillsTable(skill_id="qa-echo", display_title="Echo text")
+    prisma.db.litellm_skillstable.find_many = AsyncMock(return_value=[skill])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    registry: Final = agent_registry.AgentRegistry()
+    registry.register_agent(AgentResponse(agent_id="qa-echo", agent_name="Echo", agent_card_params={"name": "Echo"}))
+    monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
     manager: Final = mcp_server_manager.MCPServerManager()
     monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": model} if uses_embeddings else {})
+    monkeypatch.setattr(litellm, "agent_search_embedding_model", model)
+    monkeypatch.setattr(litellm, "skill_search_embedding_model", model)
     monkeypatch.setattr(
         proxy_server,
         "general_settings",
@@ -124,9 +143,14 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
         operations, "_list_mcp_tools", AsyncMock(return_value=catalog)
     )
 
+    auth: Final = UserAPIKeyAuth(
+        api_key="qa-key",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        object_permission=_make_perm(mcp_tool_search_enabled=True),
+    )
     result: Final = await operations.GatewayOperations().execute(
-        CallToolRequest(params=CallToolRequestParams(name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": "echo"})),
-        OperationContext(UserAPIKeyAuth(api_key="qa-key"), mcp_proxy_mode=True),
+        CallToolRequest(params=CallToolRequestParams(name=tool_name, arguments={"query": "echo"})),
+        OperationContext(auth, mcp_proxy_mode=tool_name == MCP_PROXY_SEARCH_TOOL_NAME),
     )
 
     assert isinstance(result, CallToolResult)

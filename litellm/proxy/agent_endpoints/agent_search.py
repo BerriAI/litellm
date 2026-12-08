@@ -11,6 +11,7 @@ from pydantic import ConfigDict, ValidationError
 from litellm.proxy.common_utils.semantic_text_index import (
     Embedder,
     EmbeddingFailed,
+    SearchSpendMetadata,
     SemanticTextIndex,
     router_embedder,
 )
@@ -139,6 +140,8 @@ async def search_agents(
     index: AgentSearchIndex,
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> AgentSearchOutcome:
     if embedding_model is None or not embedding_model.strip():
         return AgentSearchNotConfigured(
@@ -146,5 +149,7 @@ async def search_agents(
         )
     if router is None:
         return AgentSearchNotConfigured(reason="agent search needs a model_list so the embedding model can be called")
-    embed: Final = router_embedder(router, embedding_model, user_api_key_dict, proxy_logging_obj)
+    embed: Final = router_embedder(
+        router, embedding_model, user_api_key_dict, proxy_logging_obj, spend_metadata_for=spend_metadata_for
+    )
     return await index.search(query, agents, top_k, embed, embedding_model)

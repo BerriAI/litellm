@@ -706,12 +706,14 @@ async def _dispatch_virtual_mcp_tool(
             query=str(args.get("query", "")),
             top_k=coerce_top_k(args.get("top_k", DEFAULT_AGENT_SEARCH_TOP_K), default=DEFAULT_AGENT_SEARCH_TOP_K),
             user_api_key_dict=user_api_key_auth,
+            spend_metadata_for=search_spend_metadata_for,
         )
     if name == SKILL_SEARCH_TOOL_NAME:
         return await handle_skill_search(
             query=str(args.get("query", "")),
             top_k=coerce_top_k(args.get("top_k", DEFAULT_SKILL_SEARCH_TOP_K), default=DEFAULT_SKILL_SEARCH_TOP_K),
             user_api_key_dict=user_api_key_auth,
+            spend_metadata_for=search_spend_metadata_for,
         )
     tool_request: Final = TypeAdapter(CallToolRequestParams).validate_python(
         {"name": args.get("tool_name", ""), "arguments": args.get("arguments") or {}}
