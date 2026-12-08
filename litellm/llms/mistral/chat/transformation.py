@@ -61,7 +61,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolChoiceObjectParam,
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
-from litellm.utils import convert_to_model_response_object, supports_reasoning
+from litellm.utils import convert_to_model_response_object, supports_factory, supports_reasoning
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -149,10 +149,7 @@ def _public_reasoning_level(result: str | UnsupportedParamsError | None) -> str 
 
 
 def _returns_logprobs(model: str) -> bool:
-    catalog: Final = cast(Mapping[str, object], litellm.model_cost)  # cast-ok: validating the map per call is slow
-    bare_model: Final = model.removeprefix("mistral/")
-    row: Final = as_str_mapping(catalog.get(f"mistral/{bare_model}")) or as_str_mapping(catalog.get(bare_model))
-    return row is not None and row.get("litellm_provider") == "mistral" and row.get("supports_logprobs") is True
+    return supports_factory(model.removeprefix("mistral/"), "mistral", "supports_logprobs")
 
 
 def _unusable_logprobs_params(params: Mapping[str, object]) -> tuple[str, ...]:
@@ -304,10 +301,15 @@ class MistralConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
+        allowed_openai_params: Sequence[str] = (),
     ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
         params: Final = cast(Mapping[str, object], non_default_params)  # cast-ok: untyped request params
-        unusable_logprobs: Final = _unusable_logprobs_params(params) if self.custom_llm_provider == "mistral" else ()
+        unusable_logprobs: Final = (
+            tuple(param for param in _unusable_logprobs_params(params) if param not in allowed_openai_params)
+            if self.custom_llm_provider == "mistral"
+            else ()
+        )
         if unusable_logprobs and not drops_unsupported_params(drop_params):
             raise self._unusable_logprobs_error(model, unusable_logprobs)
         supported_params: Final = frozenset(

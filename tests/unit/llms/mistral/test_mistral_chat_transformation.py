@@ -2133,6 +2133,45 @@ def test_logprobs_values_mistral_cannot_take_are_rejected_or_dropped(
     assert {param: sent[param] for param in _LOGPROBS if param in sent} == kept
 
 
+@pytest.mark.parametrize("model", ["with-logprobs", "without-logprobs"])
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "requested",
+    [{"top_logprobs": 2}, {"logprobs": True, "top_logprobs": 25}, {"logprobs": 2}, {"logprobs": 2, "top_logprobs": 2}],
+)
+def test_logprobs_values_named_in_allowed_openai_params_are_sent_as_given(
+    logprobs_capabilities: None, model: str, drop_params: bool, requested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="mistral",
+        drop_params=drop_params,
+        allowed_openai_params=["logprobs", "top_logprobs"],
+        **requested,
+    )
+
+    assert {param: sent[param] for param in _LOGPROBS if param in sent} == requested
+
+
+def test_only_the_logprobs_value_named_in_allowed_openai_params_skips_the_mistral_check(
+    logprobs_capabilities: None,
+) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="with-logprobs",
+        custom_llm_provider="mistral",
+        drop_params=True,
+        allowed_openai_params=["top_logprobs"],
+        logprobs=2,
+        top_logprobs=25,
+    )
+
+    assert {param: sent[param] for param in _LOGPROBS if param in sent} == {"top_logprobs": 25}
+
+
 @pytest.mark.parametrize("top_logprobs", [0, 20])
 def test_top_logprobs_within_the_mistral_range_is_sent(logprobs_capabilities: None, top_logprobs: int) -> None:
     import litellm
