@@ -84,11 +84,15 @@ async def _next_relay_item(
     return _PUMP_EXITED
 
 
+def sse_event_name(line: bytes | bytearray) -> bytes | None:
+    return bytes(line[len(b"event:") :].removeprefix(b" ")) if line.startswith(b"event:") else None
+
+
 def is_message_stop_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "message_stop"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: message_stop" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"message_stop" for line in chunk.splitlines())
     return False
 
 
@@ -115,11 +119,12 @@ def is_anthropic_ping_chunk(chunk: object) -> bool:
         return chunk.get("type") == "ping"
     if not isinstance(chunk, (bytes, bytearray)):
         return False
-    event_lines: Final = tuple(line for line in chunk.splitlines() if line.startswith(b"event:"))
+    lines: Final = chunk.splitlines()
+    event_names: Final = tuple(name for name in map(sse_event_name, lines) if name is not None)
     return (
-        bool(event_lines)
-        and all(line == b"event: ping" for line in event_lines)
-        and chunk.startswith(b"event: ping")
+        bool(event_names)
+        and all(name == b"ping" for name in event_names)
+        and sse_event_name(lines[0]) == b"ping"
         and chunk.endswith((b"\n\n", b"\r\n\r\n"))
     )
 
@@ -139,7 +144,7 @@ def is_anthropic_content_delta_chunk(chunk: object) -> bool:
     if isinstance(chunk, dict):
         return chunk.get("type") == "content_block_delta"
     if isinstance(chunk, (bytes, bytearray)):
-        return any(line == b"event: content_block_delta" for line in chunk.splitlines())
+        return any(sse_event_name(line) == b"content_block_delta" for line in chunk.splitlines())
     return False
 
 

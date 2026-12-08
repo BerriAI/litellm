@@ -238,11 +238,20 @@ def _with_chat_text_joins(message: Mapping[str, object]) -> Mapping[str, object]
             return {**message, "content": list(blocks)}
 
 
+def _as_function_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
+    match item:
+        case {"type": "custom_tool_call", "call_id": call_id, "name": name, "input": tool_input}:
+            return {"type": "function_call", "call_id": call_id, "name": name, "arguments": tool_input}
+        case _:
+            return item
+
+
 def _chat_message_items(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     if _is_system_turn(message):
         return ({"role": "system", "content": _system_text(message.get("content"))},)
     joined_message: Final = _with_chat_text_joins(_without_think_chunks(message))
-    items, _ = OpenAICountTokensConfig.messages_to_responses_input((joined_message,))
+    responses_items, _ = OpenAICountTokensConfig.messages_to_responses_input((joined_message,))
+    items: Final = tuple(map(_as_function_call_item, responses_items))
     sent_items: Final = (
         tuple({**item, "content": _user_parts_in_order(joined_message.get("content"))} for item in items)
         if _sends_file_ids(message)
