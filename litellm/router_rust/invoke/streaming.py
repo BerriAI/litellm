@@ -1512,7 +1512,20 @@ def _opens_message_start(chunk: object) -> bool:
     event: Final = as_str_mapping(chunk)
     if event is not None:
         return event.get("type") == "message_start"
-    return isinstance(chunk, (bytes, bytearray)) and _sse_frame_opens_message_start(bytes(chunk))
+    return isinstance(chunk, (bytes, bytearray)) and chunk.startswith(
+        (
+            b"event: message_start\n",
+            b"event: message_start\r\n",
+            b"event:message_start\n",
+            b"event:message_start\r\n",
+        )
+    )
+
+
+def _opens_message_start_in_any_spelling(chunk: object) -> bool:
+    if isinstance(chunk, (bytes, bytearray)):
+        return _sse_frame_opens_message_start(bytes(chunk))
+    return _opens_message_start(chunk)
 
 
 def _message_start_id(chunk: object) -> str | None:
@@ -1954,7 +1967,7 @@ async def _anthropic_yield_recovered(
     try:
         async for frame in frames:
             wrapper.follow_source_attribution()
-            repeats_message_start = awaiting_repeat and _opens_message_start(frame)
+            repeats_message_start = awaiting_repeat and _opens_message_start_in_any_spelling(frame)
             awaiting_repeat = awaiting_repeat and _is_keepalive_frame(frame)
             if not repeats_message_start:
                 yield frame

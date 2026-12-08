@@ -717,26 +717,41 @@ async def test_a_retry_after_a_live_message_start_logs_the_message_id_the_client
 
 
 @pytest.mark.parametrize(
-    "first_event_lines", [b"event: message_start\n", b""], ids=["first-with-event-line", "first-data-only"]
-)
-@pytest.mark.parametrize(
     "retry_event_lines",
     [b"event:message_start\n", b"id: 7\nevent: message_start\n", b": note\r\nevent: message_start\r\n", b""],
     ids=["no-space-after-colon", "id-line-first", "comment-line-first-crlf", "data-only"],
 )
 async def test_a_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(
-    make_core: MakeCore, host: ScriptedHost, first_event_lines: bytes, retry_event_lines: bytes
+    make_core: MakeCore, host: ScriptedHost, retry_event_lines: bytes
 ) -> None:
-    message_start: Final = first_event_lines + MESSAGE_START.removeprefix(b"event: message_start\n")
     retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
     host.answer(
         "openai/a",
-        anthropic_stream(message_start, error_frame()),
+        anthropic_stream(MESSAGE_START, error_frame()),
         anthropic_stream(retry_message_start, text_delta("A"), MESSAGE_STOP),
     )
     core = make_core(model_list=[deployment("a", "a")], num_retries=1)
     frames = await collect_bytes(await open_stream(core))
-    assert frames == [message_start, text_delta("A"), MESSAGE_STOP]
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "a"]
+
+
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["retry-with-event-line", "retry-data-only"]
+)
+async def test_a_data_only_first_message_start_is_held_so_the_client_gets_the_retrys_own(
+    make_core: MakeCore, host: ScriptedHost, retry_event_lines: bytes
+) -> None:
+    data_only_message_start: Final = MESSAGE_START.removeprefix(b"event: message_start\n")
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(data_only_message_start, error_frame()),
+        anthropic_stream(retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [retry_message_start, text_delta("A"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "a"]
 
 
