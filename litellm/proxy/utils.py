@@ -315,7 +315,10 @@ from litellm.proxy.db.token_auth import (
     mint_database_token,
     resolve_database_token_auth,
 )
-from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
+from litellm.proxy.guardrails.exception_utils import (
+    enrich_http_exception_with_guardrail_context,
+    is_guardrail_provider_error,
+)
 from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
     A2A_CALL_TYPES,
     UnifiedLLMGuardrails,
@@ -4345,6 +4348,8 @@ class ProxyLogging:
 
     @staticmethod
     def _mark_stream_guardrail_refusal(error: Exception, *, known_guardrail: bool = True) -> None:
+        if is_guardrail_provider_error(error):
+            return
         policy_error: Final = isinstance(error, ProxyException) and error.openai_code == "content_policy_violation"
         typed_refusal: Final = isinstance(error, (BlockedPiiEntityError, GuardrailRaisedException))
         intervention: Final = known_guardrail and is_guardrail_intervention(error)

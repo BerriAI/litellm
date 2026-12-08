@@ -1,8 +1,25 @@
 from collections.abc import Collection
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from litellm.exceptions import GuardrailRaisedException
 from litellm.types.guardrails import Mode
+
+if TYPE_CHECKING:
+    from fastapi.exceptions import HTTPException
+
+_GUARDRAIL_PROVIDER_ERROR_ATTR: Final = "_litellm_guardrail_provider_error"
+
+
+def guardrail_provider_http_error(status_code: int, detail: str) -> "HTTPException":
+    from fastapi.exceptions import HTTPException
+
+    error: Final = HTTPException(status_code=status_code, detail=detail)
+    setattr(error, _GUARDRAIL_PROVIDER_ERROR_ATTR, True)
+    return error
+
+
+def is_guardrail_provider_error(error: Exception) -> bool:
+    return getattr(error, _GUARDRAIL_PROVIDER_ERROR_ATTR, None) is True
 
 
 def is_fastapi_http_exception(e: Exception, block_status_codes: Collection[int]) -> bool:
