@@ -30,5 +30,6 @@
     "status": "success",
     "mcp_namespaced_tool_name": null,
     "agent_id": null,
-    "billing_agent_id": null
+    "billing_agent_id": null,
+    "ai_tool": null
 }

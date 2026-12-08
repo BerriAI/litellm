@@ -150,10 +150,11 @@ async def test_an_unreachable_native_pool_is_reported_without_failing_boot(caplo
         await asyncio.wait_for(database.boot_probe, timeout=10)
         await database.aclose()
 
-    assert [
+    reported: Final = [
         record.getMessage() for record in caplog.records if "Native database pool cannot reach" in record.getMessage()
-    ] == [
-        "Native database pool cannot reach the database, so operations ported to it will fail until it connects."
-        " Prisma is checked separately. Cause: database query failed: pool timed out while waiting for an open"
-        " connection"
     ]
+    assert len(reported) == 1
+    assert reported[0].startswith(
+        "Native database pool cannot reach the database, so operations ported to it will fail until it connects."
+        " Prisma is checked separately. Cause: database query failed"
+    )

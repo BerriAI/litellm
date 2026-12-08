@@ -1,8 +1,11 @@
 import json
 import asyncio
+import base64
+import io
 import math
 import datetime
 import time
+import wave
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -12,7 +15,7 @@ import httpx
 import pytest
 import respx
 from openai.types.completion_usage import CompletionUsage
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import TranscriptionResponse, model_cost
@@ -12291,6 +12294,153 @@ def test_vertex_predictive_cost_uses_test_owned_token_rate() -> None:
     assert cost == pytest.approx(expected_cost)
 
 
+def _silent_wav_base64(seconds: int) -> str:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(16000)
+        clip.writeframes(bytes(seconds * 16000 * 2))
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_predictive_cost_prices_input_audio_at_the_audio_token_rate(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "openai/cc-spoken-question-chat"
+    audio_rate: Final = 1e-4
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": audio_rate,
+        },
+    )
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [question, clip]}]
+    text_only: Final = [{"role": "user", "content": [question]}]
+
+    audio_cost: Final = completion_cost(model=model, messages=spoken) - completion_cost(model=model, messages=text_only)
+
+    assert audio_cost == pytest.approx(
+        (litellm.token_counter(model=model, messages=spoken) - litellm.token_counter(model=model, messages=text_only))
+        * audio_rate
+    )
+
+
+def _spoken_alone(clip: Mapping[str, object]) -> Mapping[str, object]:
+    return clip
+
+
+def _spoken_in_tool_result(clip: Mapping[str, object]) -> Mapping[str, object]:
+    return {"type": "tool_result", "tool_use_id": "toolu_01", "content": [clip]}
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "place"),
+    [
+        ("openrouter/google/gemini-cc-spoken-question", "openrouter", _spoken_alone),
+        ("gemini/gemini-cc-spoken-question", "gemini", _spoken_in_tool_result),
+    ],
+)
+def test_predictive_cost_prices_all_gemini_input_audio_at_the_audio_token_rate(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    provider: str,
+    place: Callable[[Mapping[str, object]], Mapping[str, object]],
+) -> None:
+    audio_rate: Final = 1e-4
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": provider,
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": audio_rate,
+        },
+    )
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [question, place(clip)]}]
+    text_only: Final = [{"role": "user", "content": [question]}]
+
+    audio_cost: Final = completion_cost(model=model, messages=spoken) - completion_cost(model=model, messages=text_only)
+
+    assert audio_cost == pytest.approx(
+        (litellm.token_counter(model=model, messages=spoken) - litellm.token_counter(model=model, messages=text_only))
+        * audio_rate
+    )
+
+
+class _SpokenTurn(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    role: str
+    content: list[dict[str, object]]
+
+
+def _as_pydantic_turns(messages: Sequence[Mapping[str, object]]) -> list[BaseModel]:
+    return [_SpokenTurn.model_validate(message) for message in messages]
+
+
+@pytest.mark.parametrize("reshape", [tuple, _as_pydantic_turns], ids=["tuple", "pydantic"])
+def test_predictive_cost_prices_input_audio_the_same_for_tuple_or_pydantic_messages(
+    _local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    reshape: Callable[[Sequence[Mapping[str, object]]], Sequence[object]],
+) -> None:
+    model: Final = "gemini/gemini-cc-spoken-question"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": 1e-4,
+        },
+    )
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+    spoken: Final = [{"role": "user", "content": [{"type": "text", "text": "What does the audio say?"}, clip]}]
+
+    assert completion_cost(model=model, messages=reshape(spoken)) == pytest.approx(
+        completion_cost(model=model, messages=spoken)
+    )
+
+
+def test_predictive_cost_leaves_input_audio_uncounted_when_the_token_counter_is_disabled(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "openai/cc-spoken-question-chat"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_audio_token": 1e-4,
+        },
+    )
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    question: Final = {"type": "text", "text": "What does the audio say?"}
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _silent_wav_base64(2), "format": "wav"}}
+
+    spoken_cost: Final = completion_cost(model=model, messages=[{"role": "user", "content": [question, clip]}])
+
+    assert spoken_cost == completion_cost(model=model, messages=[{"role": "user", "content": [question]}])
+
+
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("isolated_pricing_registry")
@@ -15180,3 +15330,73 @@ def test_cache_hit_and_header_stated_cost_come_before_the_search_route(_local_mo
 
     assert cost(cache_hit=False) == 0.9
     assert cost(cache_hit=True) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("call_type", "model", "model_call_details"),
+    [
+        ("asend_message", "a2a_agent/helper", {"litellm_params": {"cost_per_query": 0.07}}),
+        (
+            "call_mcp_tool",
+            "MCP: search_web",
+            {"mcp_tool_call_metadata": {"name": "search_web", "mcp_server_cost_info": _MCP_COST_INFO}},
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "unreadable_usage",
+    [
+        {"prompt_tokens": 1, "prompt_tokens_details": "cached"},
+        {"input_tokens": "many", "output_tokens": "few"},
+        "1 token",
+        [1, 2],
+    ],
+)
+def test_agent_or_tool_call_with_unreadable_usage_is_not_priced(
+    call_type: str, model: str, model_call_details: dict[str, object], unreadable_usage: object
+) -> None:
+    with pytest.raises((TypeError, AttributeError, ValidationError)):
+        completion_cost(
+            completion_response={"usage": unreadable_usage},
+            model=model,
+            call_type=call_type,
+            litellm_logging_obj=_agent_or_tool_logging(call_type, **model_call_details),
+        )
+
+
+class _ProviderUsageWithUnreadableDetails(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    prompt_tokens: int = 1
+    completion_tokens: int = 2
+    total_tokens: int = 3
+    prompt_tokens_details: str = "cached"
+
+
+class _ResponseWithProviderUsage(BaseModel):
+    usage: object
+
+
+@pytest.mark.parametrize(
+    ("call_type", "model", "model_call_details", "expected"),
+    [
+        ("asend_message", "a2a_agent/helper", {"litellm_params": {"cost_per_query": 0.07}}, 0.07),
+        (
+            "call_mcp_tool",
+            "MCP: search_web",
+            {"mcp_tool_call_metadata": {"name": "search_web", "mcp_server_cost_info": _MCP_COST_INFO}},
+            0.05,
+        ),
+    ],
+)
+def test_agent_or_tool_call_is_priced_once_a_second_read_normalizes_the_provider_usage(
+    call_type: str, model: str, model_call_details: dict[str, object], expected: float
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_ResponseWithProviderUsage(usage=_ProviderUsageWithUnreadableDetails()),
+        model=model,
+        call_type=call_type,
+        litellm_logging_obj=_agent_or_tool_logging(call_type, **model_call_details),
+    )
+
+    assert cost == pytest.approx(expected)

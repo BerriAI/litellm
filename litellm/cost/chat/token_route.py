@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Final
 
 from litellm.cost.chat.providers.azure import azure_routing_fees
@@ -21,7 +22,9 @@ from litellm.cost.shared.reported_cost import adjusted_provider_billed_cost, has
 from litellm.cost.shared.response_costs import adjusted_stored_cost, response_time_ms_for_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
 from litellm.litellm_core_utils.core_helpers import billed_usage_cost
+from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.types.rerank import RerankBilledUnits
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 from litellm.utils import CallTypes
 
 
@@ -102,7 +105,13 @@ def token_cost(
         completion_characters=vertex_completion_characters(request.completion_response) if is_vertex else None,
         cache_creation_input_tokens=resolved.token_counts.cache_creation_input_tokens,
         cache_read_input_tokens=resolved.token_counts.cache_read_input_tokens,
-        usage_object=request.usage,
+        usage_object=(
+            request.usage
+            if request.completion_response is not None
+            else _estimated_prompt_usage(
+                resolved.candidate.model, request.messages, prompt_tokens, billed_completion_tokens
+            )
+        ),
         call_type=request.call_type,
         audio_transcription_file_duration=audio_transcription_file_duration,
         rerank_billed_units=rerank_billed_units,
@@ -153,4 +162,20 @@ def token_cost(
         bedrock_model_info=request.deployment_model_info or request.bedrock_model_info,
         api_base=api_base,
         api_key=api_key,
+    )
+
+
+def _estimated_prompt_usage(
+    model: str | None, messages: Sequence[object], prompt_tokens: int, completion_tokens: int
+) -> Usage | None:
+    audio_tokens: Final = input_audio_tokens(model, messages)
+    if audio_tokens == 0:
+        return None
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
+        ),
     )
