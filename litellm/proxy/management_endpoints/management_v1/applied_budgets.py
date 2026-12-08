@@ -1,12 +1,12 @@
-"""`GET /management/v1/budgets/applied` and `GET /management/v1/budgets/applied/counts`."""
+"""`GET /management/v1/applied-budgets` and `GET /management/v1/applied-budgets/counts`."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias, get_args
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
@@ -36,7 +36,7 @@ from litellm.proxy.list_api.list_framework import (
     where_sql,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
-from litellm.proxy.utils import PrismaClient, query_raw_rows
+from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.management_v1 import (
     ListResponse,
@@ -162,6 +162,11 @@ class PrismaAppliedBudgetExecutor:
 
     prisma_client: PrismaClient
 
+    def _read(self, sql: str, *params: object) -> Awaitable[Sequence[Mapping[str, object]]]:
+        return query_raw_within_statement_timeout(
+            self.prisma_client, sql, *params, what="Applied budgets", hint="Filter by one type or narrow the search"
+        )
+
     async def counts(self, where: tuple[Predicate, ...]) -> Mapping[AppliedBudgetEntityType, int]:
         types, rest = _split_types(where)
         clauses, params = where_sql(rest)
@@ -172,7 +177,7 @@ class PrismaAppliedBudgetExecutor:
             + (f" WHERE {clauses}" if clauses else "")
             for t in types
         )
-        counted: Final = _TYPE_COUNTS.validate_python(await query_raw_rows(self.prisma_client.db, sql, *params))
+        counted: Final = _TYPE_COUNTS.validate_python(await self._read(sql, *params))
         return {row.entity_type: row.count for row in counted}
 
     async def count(self, where: tuple[Predicate, ...]) -> int:
@@ -195,9 +200,7 @@ class PrismaAppliedBudgetExecutor:
             f"SELECT * FROM ({branches}) applied ORDER BY {order_by_sql(plan.order)}"
             f" LIMIT ${len(params) + 3} OFFSET {offset}"
         )
-        return _ROWS.validate_python(
-            await query_raw_rows(self.prisma_client.db, sql, *params, plan.skip + plan.take, plan.skip, plan.take)
-        )
+        return _ROWS.validate_python(await self._read(sql, *params, plan.skip + plan.take, plan.skip, plan.take))
 
 
 def _serialize(row: AppliedBudgetItem) -> AppliedBudgetItem:
@@ -254,13 +257,14 @@ def _internal_error(e: Exception) -> ManagementProblem:
 
 
 @router.get(
-    "/budgets/applied",
+    "/applied-budgets",
     tags=["budget management"],
     dependencies=(Depends(user_api_key_auth),),
     response_model=ListResponse[AppliedBudgetItem],
 )
 async def list_applied_budgets(
     request: Request,
+    response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> ListResponse[AppliedBudgetItem]:
     """
@@ -283,10 +287,11 @@ async def list_applied_budgets(
 
     Example curl:
     ```
-    curl --location --globoff 'http://0.0.0.0:4000/management/v1/budgets/applied?filter[entity_type][in]=key,team&page_size=25' \
+    curl --location --globoff 'http://0.0.0.0:4000/management/v1/applied-budgets?filter[entity_type][in]=key,team&page_size=25' \
         --header "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
     """
+    response.headers["Cache-Control"] = "no-store"
     try:
         return await handle_list(
             spec=APPLIED_BUDGETS_LIST_SPEC,
@@ -294,27 +299,29 @@ async def list_applied_budgets(
             request=request,
             caller=user_api_key_dict,
         )
-    except ManagementProblem:
+    except (ManagementProblem, HTTPException):
         raise
     except Exception as e:  # noqa: BLE001  # a driver error answers as a problem document, not the OpenAI error shape
         raise _internal_error(e)
 
 
 @router.get(
-    "/budgets/applied/counts",
+    "/applied-budgets/counts",
     tags=["budget management"],
     dependencies=(Depends(user_api_key_auth),),
     response_model=AppliedBudgetCounts,
 )
 async def count_applied_budgets(
     request: Request,
+    response: Response,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> AppliedBudgetCounts:
     """
     How many entities of each type have a budget, for the type filter on the Applied
     Budgets tab. Takes the same `q` and `filter[entity_type][in]` as
-    `/management/v1/budgets/applied`, and the same roles may read it.
+    `/management/v1/applied-budgets`, and the same roles may read it.
     """
+    response.headers["Cache-Control"] = "no-store"
     try:
         plan: Final = build_query_plan(
             spec=APPLIED_BUDGETS_LIST_SPEC, params=request.query_params, caller=user_api_key_dict
@@ -322,7 +329,7 @@ async def count_applied_budgets(
         if isinstance(plan, ProblemDetail):
             raise ManagementProblem(plan)
         return AppliedBudgetCounts(counts=await _executor().counts(plan.where))
-    except ManagementProblem:
+    except (ManagementProblem, HTTPException):
         raise
     except Exception as e:  # noqa: BLE001  # a driver error answers as a problem document, not the OpenAI error shape
         raise _internal_error(e)

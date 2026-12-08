@@ -136,7 +136,7 @@ describe("Budget Panel", () => {
 
     await user.click(await screen.findByRole("tab", { name: "Applied Budgets" }));
 
-    await waitFor(() => expect(paths()).toContain("/management/v1/budgets/applied"));
+    await waitFor(() => expect(paths()).toContain("/management/v1/applied-budgets"));
     expect(await screen.findByText("No budgets applied yet")).toBeInTheDocument();
   });
 

@@ -17,7 +17,7 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "test-token", userRole: "Admin", userId: "u1" }),
 }));
 
-const LIST_PATH = "/management/v1/budgets/applied";
+const LIST_PATH = "/management/v1/applied-budgets";
 
 const row = (overrides: Record<string, unknown>) => ({
   entity_name: null,

@@ -2670,8 +2670,8 @@ ADMIN_VIEWER_SETTINGS_ROUTES = [
     # Budgets page
     "/budget/list",
     "/management/v1/budgets",
-    "/management/v1/budgets/applied",
-    "/management/v1/budgets/applied/counts",
+    "/management/v1/applied-budgets",
+    "/management/v1/applied-budgets/counts",
     "/budget/settings",
     # Invitation viewing (admin viewer cannot create/delete; can read)
     "/invitation/info",

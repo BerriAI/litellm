@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from litellm.proxy._types import LitellmUserRoles
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.list_api.common import ManagementProblem, problem_response
 from litellm.proxy.management_endpoints.management_v1 import router
@@ -22,7 +23,7 @@ async def management_problem_exception_handler(request: Request, exc: Management
 app.include_router(router)
 client = TestClient(app)
 
-APPLIED_PATH = f"{MANAGEMENT_V1_PREFIX}/budgets/applied"
+APPLIED_PATH = f"{MANAGEMENT_V1_PREFIX}/applied-budgets"
 ALL_TYPES = ["key", "user", "customer", "organization", "team", "team_member", "project", "tag"]
 
 
@@ -47,7 +48,9 @@ def _row(entity_type: str, entity_id: str, **overrides: Any) -> dict[str, Any]:
 def query_raw(monkeypatch):
     mock = AsyncMock(return_value=[])
     prisma_client = MagicMock()
-    prisma_client.db.query_raw = mock
+    transaction = MagicMock(query_raw=mock, execute_raw=AsyncMock())
+    prisma_client.read_db.tx.return_value.__aenter__ = AsyncMock(return_value=transaction)
+    prisma_client.read_db.tx.return_value.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     return mock
 
@@ -160,3 +163,13 @@ def test_an_admin_viewer_may_read(query_raw, as_role, path):
     query_raw.return_value = []
 
     assert _get(path).status_code == 200
+
+
+@pytest.mark.parametrize("path", [APPLIED_PATH, f"{APPLIED_PATH}/counts"])
+def test_responses_are_not_stored_by_caches(query_raw, as_role, path):
+    assert _get(path).headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("path", [APPLIED_PATH, f"{APPLIED_PATH}/counts"])
+def test_a_grant_on_the_template_route_does_not_reach_applied_budgets(path):
+    assert not RouteChecks._route_matches_allowed_route(route=path, allowed_route=f"{MANAGEMENT_V1_PREFIX}/budgets")

@@ -16,7 +16,7 @@ export type AppliedBudgetEntityType = AppliedBudget["entity_type"];
 type AppliedBudgetListResponse = components["schemas"]["ListResponse_AppliedBudgetItem_"];
 type AppliedBudgetCounts = components["schemas"]["AppliedBudgetCounts"];
 
-const APPLIED_BUDGETS_PATH = "/management/v1/budgets/applied";
+const APPLIED_BUDGETS_PATH = "/management/v1/applied-budgets";
 export const ENTITY_TYPE_FILTER_ID = "entity_type";
 
 const appliedBudgetKeys = createQueryKeys("appliedBudgets");
