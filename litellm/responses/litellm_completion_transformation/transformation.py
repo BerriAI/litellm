@@ -1161,6 +1161,43 @@ def _signed_ids_by_call_id(tool_calls: Sequence[object]) -> Mapping[str, str]:
     return MappingProxyType({responses_call_id(tool_id): tool_id for tool_id in signed_tool_ids})
 
 
+def _latest_assistant_position(previous: int | None, current: int | None) -> int | None:
+    return previous if current is None else current
+
+
+def _answered_signed_call(
+    turn: int | None, message: object, signed_ids_by_assistant: Mapping[int, Mapping[str, str]]
+) -> tuple[int, str] | None:
+    tool_call_id: Final = _str_field(message, key="tool_call_id")
+    signed_ids: Final = signed_ids_by_assistant.get(turn) if turn is not None else None
+    if tool_call_id is None or signed_ids is None:
+        return None
+    signed_id: Final = tool_call_id if THOUGHT_SIGNATURE_SEPARATOR in tool_call_id else signed_ids.get(tool_call_id)
+    return None if turn is None or signed_id is None else (turn, signed_id)
+
+
+def _first_signed_output_positions(
+    messages: Sequence[object], signed_ids_by_assistant: Mapping[int, Mapping[str, str]]
+) -> Mapping[tuple[int, str], int]:
+    """Where each assistant turn's signed call gets its first tool output, found in one pass."""
+    assistant_positions: Final = (
+        position if _str_field(message, key="role") == "assistant" else None
+        for position, message in enumerate(messages)
+    )
+    turns: Final = tuple(accumulate(assistant_positions, _latest_assistant_position))
+    answered: Final = tuple(
+        (_answered_signed_call(turn, message, signed_ids_by_assistant), position)
+        for position, (turn, message) in enumerate(zip(turns, messages))
+    )
+    return MappingProxyType(
+        {
+            call: position
+            for call, position in reversed(answered)
+            if call is not None and _str_field(messages[position], key="role") == "tool"
+        }
+    )
+
+
 def _dropped_item_keys(item_cache_control: bool, tool_call_provider_fields: bool) -> frozenset[str]:
     return frozenset(
         key
@@ -2905,6 +2942,7 @@ class LiteLLMCompletionResponsesConfig:
                 if _str_field(message, key="role") == "assistant"
             }
         )
+        first_signed_outputs: Final = _first_signed_output_positions(fixed_messages, signed_ids_by_assistant)
 
         for i, message in enumerate(fixed_messages):
             # Only process tool messages - check role first to narrow the type
@@ -2941,8 +2979,9 @@ class LiteLLMCompletionResponsesConfig:
                 if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
                     signed_call_id = signed_ids_by_assistant.get(prev_assistant_idx, {}).get(tool_call_id)
                     if signed_call_id is not None:
-                        if isinstance(message, dict) and signed_call_id not in _call_ids_with_a_tool_output(
-                            fixed_messages[prev_assistant_idx + 1 : i]
+                        if (
+                            isinstance(message, dict)
+                            and first_signed_outputs.get((prev_assistant_idx, signed_call_id)) == i
                         ):
                             cast(  # cast-ok: a tool message dict, renamed to the call it answers
                                 dict[str, object], message
