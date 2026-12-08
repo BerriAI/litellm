@@ -328,6 +328,40 @@ async def test_settlement_keeps_submission_access_groups_and_deployment_price(
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_job_accepted_at_a_catalog_price_is_charged_after_the_catalog_loses_that_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rate: Final = 0.004
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "model_cost", {f"volcengine/{_MODEL}": {"output_cost_per_token": rate}})
+    router: Final = _deployment_router()
+    auth: Final = UserAPIKeyAuth(token="owner")
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "usage": {"completion_tokens": 10, "total_tokens": 10},
+        }
+    )
+    created: Final = await dispatch_3d("acreate_3d_generation", {"model": "seed3d", "image": _IMAGE}, router, auth)
+    assert isinstance(created, Generation3D)
+    monkeypatch.setattr(litellm, "model_cost", {})
+
+    poll: Final = {"model": "seed3d", "generation_id": created.id}
+    logging: Final = request_logging_obj(poll, "aget_3d_generation")
+    logging.defer_async_logging = True
+    result: Final = await dispatch_3d("aget_3d_generation", {**poll, "litellm_logging_obj": logging}, router, auth)
+    cost: Final = logging.prepare_response_cost(result, datetime.now(timezone.utc))
+    assert cost is not None
+    assert cost.amount == 10 * rate
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_create_holds_the_deployment_slot_until_the_upstream_request_finishes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

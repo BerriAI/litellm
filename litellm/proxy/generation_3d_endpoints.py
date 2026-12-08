@@ -25,9 +25,11 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_if_encrypted_with,
+    derive_key_from_salt_key,
     encrypt_value_helper,
     get_salt_key,
 )
+from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
@@ -54,6 +56,7 @@ ProxyKey: TypeAlias = Annotated[
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
 _AUDIENCE: Final = "litellm.3d.generation"
+_JOB_ID_KEY_LABEL: Final = b"litellm/3d-generation/job-id/v1"
 _SPEND_ATTRIBUTION_FIELDS: Final = frozenset(
     {
         "user_api_key_user_id",
@@ -122,7 +125,9 @@ def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
     if not isinstance(encryption_secret, str) or not encryption_secret:
         raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
     job_id_key: Final = (
-        HKDF(algorithm=SHA256(), length=32, salt=None, info=b"litellm/3d-generation/job-id/v1")
+        derive_key_from_salt_key(_JOB_ID_KEY_LABEL, b"")
+        if fips_mode_active()
+        else HKDF(algorithm=SHA256(), length=32, salt=None, info=_JOB_ID_KEY_LABEL)
         .derive(encryption_secret.encode())
         .hex()
     )
@@ -151,14 +156,15 @@ def _secret(value: str | None) -> str | None:
     return value
 
 
-def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> float | None:
+def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> float:
     settings: Final = deployment.litellm_params
     output_rate: Final = (
         deployment.model_info.output_cost_per_token
         if deployment.model_info.output_cost_per_token is not None
         else settings.output_cost_per_token
     )
-    if generation_3d_output_rate(settings.model, output_rate) is None:
+    resolved_rate: Final = generation_3d_output_rate(settings.model, output_rate)
+    if resolved_rate is None:
         raise HTTPException(
             status_code=400,
             detail="Set output_cost_per_token on this 3D generation deployment, LiteLLM has no price for its model",
@@ -183,7 +189,7 @@ def _validated_output_rate(params: Create3DRequest, deployment: Deployment) -> f
         detail=params.detail,
         **(params.extra_body or {}),
     )
-    return output_rate
+    return resolved_rate
 
 
 async def _run_3d(

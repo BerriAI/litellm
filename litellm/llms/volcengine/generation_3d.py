@@ -2,6 +2,7 @@ from asyncio import wrap_future
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from io import BytesIO
 from itertools import islice
 from tempfile import TemporaryFile
 from threading import BoundedSemaphore, Event
@@ -274,13 +275,14 @@ def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> byt
             raise ValueError("Expected one 3D model of the requested format")
         if assets[0].compress_type not in (ZIP_STORED, ZIP_DEFLATED):
             raise ValueError("The 3D archive uses an unsupported compression method")
-        with files.open(assets[0]) as model:
-            chunks: Final = tuple(
-                islice(iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""), _MAX_ASSET_BYTES // _ASSET_CHUNK_BYTES + 1)
-            )
-            if sum(map(len, chunks)) > _MAX_ASSET_BYTES or model.read(1):
+        with files.open(assets[0]) as model, BytesIO() as data:
+            for chunk in islice(
+                iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""), _MAX_ASSET_BYTES // _ASSET_CHUNK_BYTES + 1
+            ):
+                _ = data.write(chunk)
+            if data.tell() > _MAX_ASSET_BYTES or model.read(1):
                 raise ValueError("The 3D model is too large")
-        return b"".join(chunks)
+            return data.getvalue()
 
 
 VOLCENGINE_3D: Final = Ark3DConfig(
