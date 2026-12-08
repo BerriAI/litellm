@@ -23,6 +23,21 @@ def test_get_llm_provider_detects_hyperbolic_from_default_api_base():
     assert (model, provider, api_base) == ("deepseek-v3", "hyperbolic", default_api_base)
 
 
+def test_get_llm_provider_keeps_legacy_hyperbolic_api_base_on_hyperbolic(monkeypatch):
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
+    legacy_api_base = "https://api.hyperbolic.xyz/v1"
+    model, provider, api_key, api_base = get_llm_provider(model="gpt-4o", api_base=legacy_api_base)
+    assert (model, provider, api_key, api_base) == ("gpt-4o", "hyperbolic", "hyperbolic-env-key", legacy_api_base)
+
+
+def test_get_llm_provider_hyperbolic_api_base_prefers_explicit_api_key(monkeypatch):
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
+    _, provider, api_key, _ = get_llm_provider(
+        model="deepseek-v3", api_base="https://api.hyperbolic.ai/inference/v1", api_key="caller-key"
+    )
+    assert (provider, api_key) == ("hyperbolic", "caller-key")
+
+
 def test_hyperbolic_completion_call():
     """Test basic completion call structure for Hyperbolic"""
     # This is primarily a structure test since we don't have actual API keys
@@ -72,6 +87,7 @@ def test_hyperbolic_in_provider_lists():
     assert "hyperbolic" in openai_compatible_providers
     assert "hyperbolic" in openai_text_completion_compatible_providers
     assert "https://api.hyperbolic.ai/inference/v1" in openai_compatible_endpoints
+    assert "https://api.hyperbolic.xyz/v1" in openai_compatible_endpoints
 
 
 def test_hyperbolic_supported_params():

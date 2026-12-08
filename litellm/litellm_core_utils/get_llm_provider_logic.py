@@ -439,9 +439,9 @@ def _get_llm_provider(
                     elif endpoint == "https://api.inceptionlabs.ai/v1":
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
-                    elif endpoint == "https://api.hyperbolic.ai/inference/v1":
+                    elif endpoint in ("https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.xyz/v1"):
                         custom_llm_provider = "hyperbolic"
-                        dynamic_api_key = get_secret_str("HYPERBOLIC_API_KEY")
+                        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
                         custom_llm_provider = "vercel_ai_gateway"
                         dynamic_api_key = get_secret_str("VERCEL_AI_GATEWAY_API_KEY")
