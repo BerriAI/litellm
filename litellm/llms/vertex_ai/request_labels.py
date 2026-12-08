@@ -14,7 +14,7 @@ import base64
 import json
 import unicodedata
 from collections.abc import Iterable, Mapping
-from itertools import chain
+from itertools import chain, islice
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
@@ -35,6 +35,9 @@ VERTEX_PARTNER_REQUEST_LABEL_MAX_BYTES: Final = 128
 VERTEX_REQUEST_LABEL_IDENTITY_PREFIX: Final = "user_api_key_"
 VERTEX_REQUEST_LABEL_CLIENT_FIELD: Final = "spend_logs_metadata"
 VERTEX_LABELS_HEADER: Final = "X-Vertex-AI-Labels"
+
+_PARTNER_METADATA_CANDIDATES_MAX: Final = 256
+_PARTNER_METADATA_TEXT_MAX_CHARS: Final = 256
 
 _METADATA_PARAM_NAMES: Final = ("metadata", "litellm_metadata")
 _KEY_START_CATEGORIES: Final = frozenset(("Ll", "Lo"))
@@ -98,7 +101,7 @@ def _within_partner_bytes(text: str) -> str:
 
 
 def _partner_label(key: str, value: str) -> Label | None:
-    label: Final = _normalized_label(key, value)
+    label: Final = _normalized_label(key[:_PARTNER_METADATA_TEXT_MAX_CHARS], value[:_PARTNER_METADATA_TEXT_MAX_CHARS])
     if label is None or label[0] in _LITELLM_METADATA_KEYS or _is_reserved(label[0]):
         return None
     return _within_partner_bytes(label[0]), _within_partner_bytes(label[1])
@@ -109,9 +112,11 @@ def vertex_partner_metadata_labels(metadata_labels: Mapping[str, str]) -> Mappin
     ``requester_metadata`` labels for a partner model, minus the trace, agent and logging ids LiteLLM reads or writes
     there and the reserved ``user_api_key_`` keys, rewritten like identity text and cut to the 128 UTF-8 bytes
     rawPredict accepts. rawPredict rejects the whole request with a 400 for one label that breaks Google's rules, where
-    Gemini's generateContent accepts it.
+    Gemini's generateContent accepts it. Only the first 256 pairs and the first 256 characters of each key and value
+    are read, so a huge ``metadata`` costs no more than a normal one.
     """
-    rewritten: Final = (_partner_label(key, value) for key, value in metadata_labels.items())
+    candidates: Final = islice(metadata_labels.items(), _PARTNER_METADATA_CANDIDATES_MAX)
+    rewritten: Final = (_partner_label(key, value) for key, value in candidates)
     kept: Final = tuple(label for label in rewritten if label is not None)
     return MappingProxyType(dict(_first_occurrences(kept, VERTEX_PARTNER_REQUEST_LABELS_MAX)))
 

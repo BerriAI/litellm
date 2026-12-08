@@ -1,5 +1,6 @@
 import base64
 import json
+import tracemalloc
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
@@ -12,6 +13,7 @@ from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
 from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
 from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import VertexAIGeminiImageGenerationConfig
 from litellm.llms.vertex_ai.multimodal_embeddings.transformation import VertexAIMultimodalEmbeddingConfig
+from litellm.llms.vertex_ai.request_labels import vertex_partner_metadata_labels
 from litellm.llms.vertex_ai.rerank.transformation import VertexAIRerankConfig
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
 from litellm.llms.vertex_ai.vertex_embeddings.transformation import VertexAITextEmbeddingConfig
@@ -544,3 +546,19 @@ def test_claude_caller_labels_and_header_pass_through_verbatim_past_128_bytes(
 
     assert claude_labels(metadata(), {"labels": long_label}) == long_label
     assert decoded_labels(claude_headers(metadata(), {}, {"X-Vertex-AI-Labels": encoded(long_label)})) == long_label
+
+
+def test_claude_metadata_labels_cost_the_same_for_huge_metadata():
+    huge_metadata: Final = {
+        "team": "Ж" * 3_000_000,
+        **{f"user_api_key_{index}": "forged" for index in range(100_000)},
+        "env": "prod",
+    }
+
+    tracemalloc.start()
+    labels: Final = vertex_partner_metadata_labels(huge_metadata)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert labels == {"team": "ж" * 63}
+    assert peak_bytes < 1_000_000
