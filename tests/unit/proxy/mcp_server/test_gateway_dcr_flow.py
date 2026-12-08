@@ -2123,6 +2123,7 @@ async def test_a_user_returns_to_the_connected_moyai_without_an_approval_page(te
     assert returned.status_code == 303
     assert returned.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
     assert "state=client-state-123" in returned.headers["location"]
+    assert returned.headers["cache-control"] == "no-store"
     assert "set-cookie" not in returned.headers
     minter = _Minter()
     redeemed = await _redeem(
@@ -2203,9 +2204,16 @@ async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database(
         ("https://moyai.example/other/page", "https://moyai.example"),
         ("https://moyai.example/auth/litellm/callback?next=1", "https://moyai.example"),
         ("https://moyai.example/auth/litellm/callback", "https://moyai.example/workspace"),
+        ("https://moyai.example/ui?workspace=qa/auth/litellm/callback", "https://moyai.example/ui?workspace=qa"),
         (LOOPBACK_REDIRECT_URI, "https://moyai.example"),
     ],
-    ids=["another page on the origin", "callback with a query", "deployment mounted elsewhere", "loopback client"],
+    ids=[
+        "another page on the origin",
+        "callback with a query",
+        "deployment mounted elsewhere",
+        "connected address with a query",
+        "loopback client",
+    ],
 )
 async def test_only_the_connected_sign_in_callback_skips_approval(redirect_uri, connected):
     """The admin approved one callback. Any other address, even on the same origin, still needs the
