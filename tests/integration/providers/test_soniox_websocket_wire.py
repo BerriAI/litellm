@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import json
+import os
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import Final
@@ -9,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 from integration._support.client import eventually, gateway_from_environment
-from integration._support.process import graceful_stop_seconds, owned_proxy
+from integration._support.process import graceful_stop_seconds, owned_proxy, private_state
 from pydantic import JsonValue, TypeAdapter
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import ServerConnection, serve
@@ -353,7 +355,6 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     "model_info": {"id": team_model_id, "team_id": owner},
                 },
             )
-            scenario.cleanups.callback(scenario.delete_model, team_model_id)
             team_key: Final = scenario.key(models=[MODEL], team_id=owner)
             with pytest.raises(InvalidStatus) as team_only:
                 async with connect(
@@ -376,7 +377,6 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     },
                 },
             )
-            scenario.cleanups.callback(scenario.delete_model, window_model_id)
             with pytest.raises(InvalidStatus) as reserved:
                 async with connect(endpoint, additional_headers=first_headers):
                     pytest.fail("A key outside the reserving team opened a Soniox socket")
@@ -400,6 +400,13 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {other_backend_key}"}):
                     pytest.fail("A key granted only the other backend's access group opened a Soniox socket")
             assert wrong_group.value.response.status_code == 403
+            tag_routed_key: Final = scenario.key(
+                models=[MODEL], metadata={"tags": ["&region:eu"]}, router_settings={"enable_tag_filtering": True}
+            )
+            with pytest.raises(InvalidStatus) as tag_routed:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {tag_routed_key}"}):
+                    pytest.fail("A key with router tag filtering upgraded the fixed Soniox route")
+            assert tag_routed.value.response.status_code == 403
             eu_customer: Final = uuid4().hex
             us_customer: Final = uuid4().hex
             for customer, region in ((eu_customer, "eu"), (us_customer, "us")):
@@ -417,6 +424,8 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 {"api_key": "oidc/env/MISSING_SONIOX_CREDENTIAL"},
                 {"max_budget": 1.0, "budget_duration": "1d"},
                 {"max_parallel_requests": 1},
+                {"rpd": 1},
+                {"tpd": 1000},
             ):
                 conflicting_id = uuid4().hex
                 proxy.post(
@@ -532,8 +541,67 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             )
             assert (row["org"], row["team"], row["member"]) == (organization, team, member)
 
+            scenario.delete_model(team_model_id)
+            scenario.delete_model(window_model_id)
             async with connect(
                 endpoint, additional_headers={"Authorization": f"Bearer {team_key}", "x-litellm-trace-id": "wire"}
             ) as traced:
                 await traced.send('{"model":"stt-rt-v5"}')
                 assert await traced.recv() == FINISHED
+
+
+async def test_soniox_legacy_key_slot_counts_on_another_worker_after_minute_rollover(tmp_path: Path) -> None:
+    async def soniox(upstream: ServerConnection) -> None:
+        await upstream.recv()
+        await upstream.send(TRANSCRIPT)
+        await upstream.wait_closed()
+
+    config: Final = tmp_path / "soniox-shared.yaml"
+    config.write_text(
+        PROXY_CONFIG.read_text().replace(
+            "model_list:\n",
+            f"model_list:\n  - model_name: {MODEL}\n    litellm_params:\n      model: {MODEL}\n",
+            1,
+        )
+    )
+    async with serve(soniox, "127.0.0.1", 0) as peer:
+        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
+        with gateway_from_environment() as base, private_state(tmp_path, os.environ) as shared:
+            overrides: Final = {
+                **shared.environment,
+                "SONIOX_API_KEY": PROVIDER_KEY,
+                "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
+                "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
+                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            }
+            (tmp_path / "first").mkdir()
+            (tmp_path / "second").mkdir()
+            with (
+                owned_proxy(base, tmp_path / "first", overrides, config=config) as first,
+                owned_proxy(base, tmp_path / "second", overrides, config=config) as second,
+                first.scenario() as scenario,
+            ):
+                key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
+                headers: Final = {"Authorization": f"Bearer {key}"}
+                first_endpoint: Final = f"ws://{urlsplit(str(first.client.base_url)).netloc}/soniox"
+                second_endpoint: Final = f"ws://{urlsplit(str(second.client.base_url)).netloc}/soniox"
+                async with connect(first_endpoint, additional_headers=headers) as active:
+                    await active.send('{"model":"stt-rt-v5"}')
+                    assert await active.recv() == TRANSCRIPT
+                    admitted: Final = datetime.now()
+                    await asyncio.sleep(61 - admitted.second - admitted.microsecond / 1_000_000)
+                    with pytest.raises(InvalidStatus) as refused:
+                        async with connect(second_endpoint, additional_headers=headers):
+                            pytest.fail("A second proxy admitted the same key while its first socket was open")
+                    assert refused.value.response.status_code == 429
+                async with asyncio.timeout(10):
+                    while True:
+                        try:
+                            async with connect(second_endpoint, additional_headers=headers) as recovered:
+                                await recovered.send('{"model":"stt-rt-v5"}')
+                                assert await recovered.recv() == TRANSCRIPT
+                                break
+                        except InvalidStatus as draining:
+                            if draining.response.status_code != 429:
+                                raise
+                            await asyncio.sleep(0.05)

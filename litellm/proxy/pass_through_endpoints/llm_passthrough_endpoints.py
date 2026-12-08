@@ -4624,13 +4624,15 @@ def _soniox_deployment_matches_upstream(
     deployment: DeploymentTypedDict, target: str, api_key: str, default_parallel_limit: int | None
 ) -> bool:
     params: Final = deployment["litellm_params"]
+    raw_params: Final = as_str_mapping(params) or {}
     parallel_limit: Final = calculate_max_parallel_requests(
         max_parallel_requests=params.get("max_parallel_requests"),
         rpm=params.get("rpm"),
         tpm=params.get("tpm"),
         default_max_parallel_requests=default_parallel_limit,
     )
-    if params.get("litellm_credential_name") is not None or params.get("max_budget") is not None or parallel_limit:
+    unsupported_settings: Final = ("litellm_credential_name", "max_budget", "rpd", "tpd")
+    if parallel_limit or any(raw_params.get(setting) is not None for setting in unsupported_settings):
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:
@@ -4651,15 +4653,31 @@ def _soniox_deployment_matches_upstream(
         return False
 
 
-def _soniox_has_enabled_deployment(llm_router: Router | None, auth: UserAPIKeyAuth, target: str, api_key: str) -> bool:
+def _soniox_has_enabled_deployment(
+    llm_router: Router,
+    auth: UserAPIKeyAuth,
+    target: str,
+    api_key: str,
+    caller_router_settings: Mapping[str, object],
+) -> bool:
     """Require a fixed upstream that honors the eligible deployments and the end user's region."""
-    if llm_router is None:
-        return False
     settings: Final = llm_router.settings()
     provider_budgets: Final = settings.provider_budget_config
     if provider_budgets is not None and "soniox" in provider_budgets:
         return False
     registry: Final = llm_router.registry()
+    deployments: Final = registry.deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
+    # The fixed upstream cannot take part in the router's tag-based selection.
+    if (
+        settings.enable_tag_filtering
+        or caller_router_settings.get("enable_tag_filtering") is True
+        or any(
+            (as_str_mapping(row["model_info"]) or {}).get("enable_tag_filtering") is True
+            for row in deployments
+            if "model_info" in row
+        )
+    ):
+        return False
     routable: Final = registry.deployments(
         SONIOX_REALTIME_REGISTRY_KEY,
         source="routable",
@@ -4676,7 +4694,7 @@ def _soniox_has_enabled_deployment(llm_router: Router | None, auth: UserAPIKeyAu
     # Intersect with the exact configured name to exclude aliases, wildcard routes and defaults.
     eligible: Final = tuple(
         deployment
-        for deployment in registry.deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
+        for deployment in deployments
         if _is_proxy_wide_soniox_deployment(deployment)
         and (as_str_mapping(deployment.get("model_info")) or {}).get("id") in allowed_ids
     )
@@ -4743,7 +4761,7 @@ async def soniox_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
-    from litellm.proxy.proxy_server import llm_router, proxy_logging_obj
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
     from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
@@ -4768,7 +4786,12 @@ async def soniox_websocket_route(
         except ValueError:
             await websocket.close(code=1011, reason="Invalid Soniox upstream WebSocket URL")
             return
-        if not _soniox_has_enabled_deployment(llm_router, user_api_key_dict, target, api_key):
+        caller_router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+            user_api_key_dict, prisma_client, proxy_logging_obj
+        )
+        if llm_router is None or not _soniox_has_enabled_deployment(
+            llm_router, user_api_key_dict, target, api_key, caller_router_settings or {}
+        ):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")
             return
 
