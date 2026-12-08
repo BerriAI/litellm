@@ -225,9 +225,10 @@ def configure_antigravity(
     )
     supplied_key: Final = settings.get("api_key")
     if mode is AntigravityAuth.SUBSCRIPTION:
+        explicit_key: Final = None if settings.get("api_key_from_token_file") else supplied_key
         vault: Final = context_secret_vault(ctx)
-        stored_key: Final = get_stored_api_key(expected_base_url=url, vault=vault) if supplied_key is None else None
-        subscription_key: Final = supplied_key or stored_key or click.prompt("LiteLLM virtual key", hide_input=True)
+        stored_key: Final = get_stored_api_key(expected_base_url=url, vault=vault) if explicit_key is None else None
+        subscription_key: Final = explicit_key or stored_key or click.prompt("LiteLLM virtual key", hide_input=True)
         key_provider: Final = stored_pkce_key_provider(url, stored_key, vault) if stored_key is not None else None
         launch_antigravity_subscription(
             url, subscription_key, agy_args, save_setup=stored_key is not None, key_provider=key_provider

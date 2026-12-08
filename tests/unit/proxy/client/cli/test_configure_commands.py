@@ -18,6 +18,7 @@ from click.testing import CliRunner
 from InquirerPy.base.control import Choice
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, save_cli_token
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.commands import claude_settings as claude_settings_module
 from litellm.proxy.client.cli.commands import configure as configure_module
@@ -667,6 +668,62 @@ def test_configure_antigravity_subscription_saves_route_without_gateway_credenti
     forward.assert_called_once_with(endpoint, key, None, upstream_host=upstream_host, key_provider=None)
     assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == local_url
     assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
+
+
+@responses.activate
+def test_antigravity_subscription_launched_from_shell_keeps_renewing_pkce_key(
+    runner, monkeypatch, tmp_path, secret_vault_factory
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    monkeypatch.delenv("CLOUD_CODE_URL", raising=False)
+    gateway = "https://subscription.example.test"
+    endpoint = f"{gateway}/antigravity/code-assist"
+    responses.get(f"{endpoint}/status", status=204)
+    vault = secret_vault_factory()
+    record = CliTokenRecord(
+        base_url=gateway,
+        key=uuid4().hex,
+        user_id="cli-user",
+        expires_at=4_102_444_800.0,
+        refresh_token=uuid4().hex,
+        client_id="cli-client",
+        token_endpoint=f"{gateway}/token",
+        revocation_endpoint=f"{gateway}/revoke",
+        resource=gateway,
+    )
+    save_cli_token(record, vault=vault)
+    renewed_key = uuid4().hex
+    subscription_refresh = responses.post(
+        f"{gateway}/token",
+        json={
+            "access_token": renewed_key,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": uuid4().hex,
+            "user_id": record.user_id,
+        },
+    )
+
+    setup = "litellm.proxy.client.cli.commands.antigravity_setup"
+    with patch(f"{setup}.subprocess.run") as launch, patch(f"{setup}.subscription_forwarder") as forward:
+        launch.return_value.returncode = 0
+        forward.return_value.__enter__.return_value = "http://127.0.0.1:12345/local-route"
+        result = runner.invoke(
+            cli,
+            ["--base-url", gateway],
+            input="configure antigravity --auth subscription\nquit\n",
+            obj={"secret_vault": vault},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert forward.call_args.args[:2] == (endpoint, record.key)
+    current_key = forward.call_args.kwargs["key_provider"]
+    assert callable(current_key)
+    save_cli_token(record.model_copy(update={"expires_at": 1.0}), vault=vault)
+    assert current_key() == renewed_key
+    assert subscription_refresh.call_count == 1
 
 
 def test_unconfigure_antigravity_removes_saved_routing_without_removing_login(runner, monkeypatch, tmp_path):
