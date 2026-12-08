@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 const keyStatusDeleted = "deleted"
@@ -67,7 +69,10 @@ func refuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func comparableHost(u *url.URL) string {
-	host := strings.ToLower(u.Hostname())
+	host, err := idna.Lookup.ToASCII(u.Hostname())
+	if err != nil {
+		host = u.Hostname()
+	}
 	port := u.Port()
 	if port == "" || (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
 		return host
@@ -79,7 +84,9 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	resp, err := c.httpClient.Do(req)
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		urlErr.URL, _, _ = strings.Cut(urlErr.URL, "?")
+		requested := *req.URL
+		requested.RawQuery = ""
+		urlErr.URL = requested.Redacted()
 	}
 	return resp, err
 }

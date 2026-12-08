@@ -144,6 +144,7 @@ func TestRedirectsMayNotLeaveTheHostOrDropTLS(t *testing.T) {
 		"another host":            {"https://litellm.example.com/team/info", "https://login.example.net/"},
 		"https to http downgrade": {"https://litellm.example.com/team/info", "http://litellm.example.com/team/info"},
 		"another port":            {"https://litellm.example.com/team/info", "https://litellm.example.com:8443/team/info"},
+		"lookalike unicode host":  {"https://litellm.example.com/team/info", "https://lİtellm.example.com/team/info"},
 	}
 	for name, urls := range refused {
 		if err := redirect(urls[0], urls[1]); err == nil {
@@ -159,7 +160,7 @@ func TestProviderHeadersAreNotSentToARedirectsOtherHost(t *testing.T) {
 	}))
 	defer other.Close()
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, other.URL+"/login?state=oauth-state", http.StatusFound)
+		http.Redirect(w, r, other.URL+"/oauth/start?state=oauth-state", http.StatusFound)
 	}))
 	defer gateway.Close()
 
@@ -169,14 +170,14 @@ func TestProviderHeadersAreNotSentToARedirectsOtherHost(t *testing.T) {
 	_, err := client.sendRequest("GET", "/team/info", nil)
 	if err == nil {
 		t.Error("sendRequest followed the redirect, want an error")
-	} else if strings.Contains(err.Error(), "oauth-state") {
+	} else if strings.Contains(err.Error(), "oauth") {
 		t.Errorf("sendRequest error leaks the redirect's URL: %v", err)
 	}
 	resp, err := MakeRequest(client, "GET", "/team/info", nil)
 	if err == nil {
 		resp.Body.Close()
 		t.Error("MakeRequest followed the redirect, want an error")
-	} else if strings.Contains(err.Error(), "oauth-state") {
+	} else if strings.Contains(err.Error(), "oauth") {
 		t.Errorf("MakeRequest error leaks the redirect's URL: %v", err)
 	}
 	if reached {
