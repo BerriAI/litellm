@@ -570,8 +570,9 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
         pending.add(call_id=call_id, name=name, explicit_id=explicit_id, default_id=default_id)
         return ChatCompletionAssistantToolCall(id=call_id, type=call["type"], function=call["function"])
 
-    def reconcile_model_turn(turn: Iterable[_ContentEntry]) -> Iterator[AllMessageValues]:
-        pending.clear()
+    def reconcile_model_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
+        if any(message["role"] == "assistant" and message.get("tool_calls") for message, _ in turn):
+            pending.clear()
         for message, _ in turn:
             if message["role"] == "assistant" and (tool_calls := message.get("tool_calls")):
                 yield ChatCompletionAssistantMessage(
@@ -619,7 +620,7 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
 
     entries: Final = chain.from_iterable(_genai_content_entries(content) for content in contents)
     return chain.from_iterable(
-        reconcile_model_turn(turn) if is_model else reconcile_reply_turn(tuple(turn))
+        reconcile_model_turn(tuple(turn)) if is_model else reconcile_reply_turn(tuple(turn))
         for is_model, turn in groupby(entries, key=lambda entry: entry.message["role"] == "assistant")
     )
 

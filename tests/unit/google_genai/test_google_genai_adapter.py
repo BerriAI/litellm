@@ -2261,6 +2261,23 @@ def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_ha
     assert expected_id not in {call["id"] for call in _upstream_tool_calls(messages)}
 
 
+def test_native_result_matching_no_call_skips_ids_of_calls_in_earlier_turns() -> None:
+    contents: Final = [
+        {"role": "model", "parts": [_weather_call("toolu_1_2", "other", "Rome")]},
+        {"role": "user", "parts": [_weather_result("toolu_1_2", "other", 9)]},
+        {
+            "role": "model",
+            "parts": [
+                _weather_call("toolu_1", "search", "Paris"),
+                {"functionCall": {"name": "pkg.lookup", "args": {"city": "London"}}},
+            ],
+        },
+        {"role": "user", "parts": [_weather_result("toolu_1", "pkg:lookup", 18)]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert _tool_response_ids(messages)[-1] not in {call["id"] for call in _upstream_tool_calls(messages)}
+
+
 @pytest.mark.parametrize(
     ("calls", "responses"),
     [
@@ -2325,6 +2342,16 @@ def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_ha
                 {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
             ),
             id="long_ids_differing_only_by_thought_signature",
+        ),
+        pytest.param(
+            ({"name": "pkg.lookup", "args": {"city": "London"}},),
+            ({"name": "pkg.lookup"}, {"id": "call_pkg:lookup", "name": "pkg.lookup"}),
+            id="response_with_no_id_ahead_of_one_whose_id_cleans_to_the_call_id",
+        ),
+        pytest.param(
+            ({"id": f"{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup", "args": {"city": "London"}},),
+            ({"id": f"{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup"},),
+            id="id_that_is_only_a_thought_signature",
         ),
     ],
 )
@@ -2423,11 +2450,21 @@ def _forecast_response(response_id: str, name: str, city: str) -> Mapping[str, o
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "waiting_parts",
+    [
+        pytest.param(({"text": "Waiting for the forecast."},), id="after_a_text_turn"),
+        pytest.param(
+            ({"functionCall": {"name": "clock", "args": {"city": "Oslo"}}},), id="after_a_call_to_another_function"
+        ),
+    ],
+)
 def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
     earlier_parts: tuple[Mapping[str, object], ...],
     forecast_calls: tuple[tuple[str, str], ...],
     late_parts: tuple[Mapping[str, object], ...],
     late_results: tuple[tuple[str | None, object], ...],
+    waiting_parts: tuple[Mapping[str, object], ...],
 ) -> None:
     contents: Final = [
         {"role": "user", "parts": [*earlier_parts, {"text": "Weather and forecast?"}]},
@@ -2448,7 +2485,7 @@ def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
                 {"text": "The forecast is still loading"},
             ],
         },
-        {"role": "model", "parts": [{"text": "Waiting for the forecast."}]},
+        {"role": "model", "parts": list(waiting_parts)},
         {"role": "user", "parts": list(late_parts)},
     ]
     results: Final = _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents))
@@ -2496,6 +2533,58 @@ def test_native_extra_response_in_an_earlier_turn_leaves_later_turns_unchanged(
     with_extra: Final = adapter._transform_contents_to_messages(conversation((extra_response,)))
     without_extra: Final = adapter._transform_contents_to_messages(conversation(()))
     assert with_extra[-3:] == without_extra[-3:]
+
+
+@pytest.mark.parametrize(
+    ("earlier_calls", "late_calls", "late_replies"),
+    [
+        pytest.param(
+            (),
+            (("pkg.lookup", "London"), ("pkg.lookup", "Paris")),
+            (("pkg.lookup", "London"), ("pkg.lookup", "Paris")),
+            id="dotted_function_called_twice",
+        ),
+        pytest.param(
+            (),
+            (("pkg.lookup", "London"), ("pkg-lookup", "Paris")),
+            (("pkg-lookup", "Paris"), ("pkg.lookup", "London")),
+            id="functions_whose_names_clean_alike",
+        ),
+        pytest.param(
+            (("lookup", "Rome"),),
+            (("lookup", "London"), ("lookup", "Paris")),
+            (("lookup", "London"), ("lookup", "Paris")),
+            id="function_called_in_an_earlier_round",
+        ),
+    ],
+)
+def test_native_late_responses_with_no_id_pair_with_their_calls(
+    earlier_calls: tuple[tuple[str, str], ...],
+    late_calls: tuple[tuple[str, str], ...],
+    late_replies: tuple[tuple[str, str], ...],
+) -> None:
+    def calls(named_cities: tuple[tuple[str, str], ...]) -> Mapping[str, object]:
+        return {
+            "role": "model",
+            "parts": [{"functionCall": {"name": name, "args": {"city": city}}} for name, city in named_cities],
+        }
+
+    def replies(named_cities: tuple[tuple[str, str], ...]) -> Mapping[str, object]:
+        return {
+            "role": "user",
+            "parts": [{"functionResponse": {"name": name, "response": {"city": city}}} for name, city in named_cities],
+        }
+
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        *((calls(earlier_calls), replies(earlier_calls)) if earlier_calls else ()),
+        calls(late_calls),
+        {"role": "user", "parts": [{"text": "Still loading"}]},
+        {"role": "model", "parts": [{"text": "Waiting for the results."}]},
+        replies(late_replies),
+    ]
+    results: Final = _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents))
+    assert results[-len(late_replies) :] == tuple((city, json.dumps({"city": city})) for _, city in late_replies)
 
 
 def test_native_non_string_ids_still_translate_and_pair_by_name() -> None:
@@ -3092,6 +3181,22 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             ],
             [("call_get_weather", '{"temp_c": 18}'), ("call_get_weather", '{"temp_c": 18}')],
             id="repeat_with_no_id_keeps_the_answered_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [_weather_call("a", "get_weather", "Paris"), _weather_call("a", "get_weather", "Rome")],
+                },
+                {
+                    "role": "user",
+                    "parts": [_weather_result("a", "get_weather", 18), _weather_result("a", "get_weather", 21)],
+                },
+                {"role": "model", "parts": [_weather_call("t", "get_time", "Rome")]},
+                {"role": "user", "parts": [_weather_result("t", "get_time", 9), _weather_result("a", "get_weather", 18)]},
+            ],
+            [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("t", '{"temp_c": 9}'), ("a", '{"temp_c": 18}')],
+            id="repeat_after_a_later_turn_keeps_the_first_call_with_that_id",
         ),
     ],
 )
