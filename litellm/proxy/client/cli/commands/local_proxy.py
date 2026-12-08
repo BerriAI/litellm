@@ -80,11 +80,18 @@ _MODEL_LIST_OPTIONS: Final = frozenset(
 
 
 class _PendingRevocation(BaseModel, frozen=True):
-    base_url: str
+    base_url: str | None
     client_id: str
     refresh_token: str = Field(repr=False)
 
+    @property
+    def endpoint(self) -> str | None:
+        if self.base_url is None or not self.client_id or not _secure_url(self.base_url):
+            return None
+        return f"{self.base_url.rstrip('/')}/revoke"
 
+
+_SAVED_LOGIN: Final = TypeAdapter(Mapping[str, object])
 _REVOCATIONS: Final = TypeAdapter(tuple[_PendingRevocation, ...])
 
 
@@ -193,25 +200,44 @@ def _retry_pending_revocations() -> None:
         remaining: Final = tuple(
             record
             for record in pending
-            if not _secure_url(record.base_url)
-            or revoke_credential(f"{record.base_url.rstrip('/')}/revoke", record.client_id, record.refresh_token, http)
-            is not None
+            if (endpoint := record.endpoint) is None
+            or revoke_credential(endpoint, record.client_id, record.refresh_token, http) is not None
         )
     if remaining != pending:
         _save_pending_revocations(remaining)
     if remaining:
+        if any(record.endpoint is None for record in remaining):
+            raise click.ClickException(
+                "A previous gateway's revocation is unconfirmed. Its revocation details are invalid. "
+                "The OS keychain still holds the refresh token."
+            )
         raise click.ClickException("A previous gateway's revocation is unconfirmed. Run lite logout again to retry.")
 
 
 def _revocation_to_retry(login: SecretFound) -> _PendingRevocation | None:
     try:
-        record: Final = CliTokenRecord.model_validate_json(login.blob)
+        record: Final = _SAVED_LOGIN.validate_json(login.blob)
     except ValidationError:
         return None
-    client_id: Final = _login_client_id(record)
-    if client_id is None or record.refresh_token is None:
+    refresh_token: Final = record.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
         return None
-    return _PendingRevocation(base_url=record.base_url, client_id=client_id, refresh_token=record.refresh_token)
+    # Revocation can still work if access-only metadata such as expiry is damaged.
+    # A mismatched or unsafe endpoint must never receive the token.
+    base_url: Final = record.get("base_url")
+    client_id: Final = record.get("client_id")
+    trusted_base: Final = (
+        base_url
+        if isinstance(base_url, str)
+        and _secure_url(base_url)
+        and gateway_urls_match(record.get("revocation_endpoint"), f"{base_url.rstrip('/')}/revoke")
+        else None
+    )
+    return _PendingRevocation(
+        base_url=trusted_base,
+        client_id=client_id if isinstance(client_id, str) else "",
+        refresh_token=refresh_token,
+    )
 
 
 def _recover_login() -> None:
@@ -237,7 +263,10 @@ def _recover_login() -> None:
     marker.unlink()
     click.echo("Previous gateway revocation is unconfirmed.", err=True)
     if entry is not None:
-        click.echo("The previous refresh token is still saved for revocation. Run lite logout to retry.", err=True)
+        if entry.endpoint is None:
+            click.echo("The previous refresh token is still saved, but its revocation details are invalid.", err=True)
+        else:
+            click.echo("The previous refresh token is still saved for revocation. Run lite logout to retry.", err=True)
 
 
 def _route_allowed(method: str, target: str) -> bool:

@@ -548,6 +548,52 @@ def test_logout_retries_previous_revocation_even_when_current_gateway_fails(rela
     assert state.marker.read_text() == "signed-out"
 
 
+def test_recovery_keeps_revocation_retryable_without_an_access_expiry(relay: _Relay) -> None:
+    state: Final = relay.state
+    state.vault.write(json.dumps({**state.record, "expires_at": None}))
+    replacement: Final = "https://replacement.example"
+    discovery: Final = state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
+    revoke: Final = state.oauth.post(f"{_BASE}/revoke", status_code=200)
+    assert CliRunner().invoke(logout).exit_code == 1
+
+    result: Final = CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--recover-login"])
+
+    assert discovery.call_count == 1, result.output
+    assert state.vault.read() == SecretMissing()
+    assert CliRunner().invoke(logout).exit_code == 0
+    assert revoke.call_count == 1
+    assert state.pending.read() == SecretMissing()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("client_id", None), ("revocation_endpoint", "https://wrong-gateway.example/revoke")],
+)
+def test_recovery_retains_refresh_token_with_unusable_revocation_details(
+    relay: _Relay, field: str, value: str | None
+) -> None:
+    state: Final = relay.state
+    state.vault.write(json.dumps({**state.record, field: value}))
+    replacement: Final = "https://replacement.example"
+    discovery: Final = state.oauth.get(f"{replacement}{CLI_AUTH_DISCOVERY_PATH}", status_code=404)
+    revoke: Final = state.oauth.post(f"{_BASE}/revoke", status_code=200)
+    wrong_revoke: Final = state.oauth.post("https://wrong-gateway.example/revoke", status_code=200)
+    assert CliRunner().invoke(logout).exit_code == 1
+
+    result: Final = CliRunner().invoke(cli, ["--base-url", replacement, "local-proxy", "--recover-login"])
+
+    assert discovery.call_count == 1, result.output
+    assert state.vault.read() == SecretMissing()
+    assert state.pending.blob is not None
+    assert json.loads(state.pending.blob)[0]["refresh_token"] == "initial-refresh"
+    retried: Final = CliRunner().invoke(logout)
+    assert retried.exit_code == 1
+    assert "revocation details are invalid" in retried.output
+    assert revoke.call_count == wrong_revoke.call_count == 0
+    assert state.pending.blob is not None
+    assert json.loads(state.pending.blob)[0]["refresh_token"] == "initial-refresh"
+
+
 def test_recovery_leaves_saved_login_when_a_pending_revocation_cannot_be_saved(relay: _Relay) -> None:
     state: Final = relay.state
     state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=404)
