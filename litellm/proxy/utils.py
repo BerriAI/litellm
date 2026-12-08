@@ -20,6 +20,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -32,6 +33,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
 from functools import partial, reduce
+from itertools import accumulate, chain, takewhile
 from operator import attrgetter
 from types import MappingProxyType
 from typing import (
@@ -1305,6 +1307,7 @@ def _system_prompt_text(system_input: object) -> str:
 
 _MAX_FORMATTED_TOOL_SCHEMA_DEPTH: Final = 32
 _MAX_FORMATTED_TOOL_SCHEMA_CHARS: Final = 1_000_000
+_CHARS_PER_ESTIMATED_TOKEN: Final = 4
 
 
 def count_request_input_tokens(
@@ -1320,31 +1323,65 @@ def count_request_input_tokens(
     sent_text: Final = _text_only_input(request_input)
     if sent_text is not None and sent_tools is None:
         return system_tokens + litellm.token_counter(model=model, text=sent_text)
-    if sent_tools is not None:
-        tools_text: Final = json.dumps(sent_tools, default=str)
-        if len(tools_text) > _MAX_FORMATTED_TOOL_SCHEMA_CHARS or not _nested_within(
-            sent_tools, _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
-        ):
-            return count_request_input_tokens(model, request_input, system_input) + litellm.token_counter(
-                model=model, text=tools_text
-            )
+    tool_levels: Final = tuple((tool, _schema_levels(tool)) for tool in sent_tools or ())
+    list_fits: Final = sum(_schema_text_chars(levels) for _, levels in tool_levels) <= _MAX_FORMATTED_TOOL_SCHEMA_CHARS
+    formatted_tools: Final = [
+        tool for tool, levels in tool_levels if list_fits and len(levels) <= _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
+    ] or None
+    unformatted_tool_tokens: Final = (
+        sum(
+            _schema_text_chars(levels)
+            for _, levels in tool_levels
+            if not list_fits or len(levels) > _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
+        )
+        // _CHARS_PER_ESTIMATED_TOKEN
+    )
     sent_messages: Final = (
         [{"role": "user", "content": sent_text}] if sent_text is not None else list(object_items(request_input))
     )
-    if not sent_messages and sent_tools is None:
-        return system_tokens
-    return system_tokens + litellm.token_counter(
-        model=model,
-        messages=cast("list[AllMessageValues]", sent_messages),  # cast-ok: dicts or Message objects
-        tools=sent_tools,
-        tool_choice=tool_choice if isinstance(tool_choice, str) else object_mapping(tool_choice),
-        use_default_image_token_count=True,
+    if not sent_messages and formatted_tools is None:
+        return system_tokens + unformatted_tool_tokens
+    return (
+        system_tokens
+        + unformatted_tool_tokens
+        + litellm.token_counter(
+            model=model,
+            messages=cast("list[AllMessageValues]", sent_messages),  # cast-ok: dicts or Message objects
+            tools=formatted_tools,
+            tool_choice=None
+            if formatted_tools is None
+            else tool_choice
+            if isinstance(tool_choice, str)
+            else object_mapping(tool_choice),
+            use_default_image_token_count=True,
+        )
     )
 
 
-def _nested_within(value: object, levels: int) -> bool:
-    children: Final = value.values() if isinstance(value, Mapping) else object_items(value)
-    return levels >= 0 and all(_nested_within(child, levels - 1) for child in children)
+def _schema_levels(schema: object) -> tuple[tuple[object, ...], ...]:
+    """The values at each nesting level, stopping one level past the depth token_counter formats: it serializes a
+    tool schema and indents it once per level, so a deeper or huge one is estimated from its text length instead."""
+    return tuple(
+        takewhile(bool, accumulate(range(_MAX_FORMATTED_TOOL_SCHEMA_DEPTH), _next_schema_level, initial=(schema,)))
+    )
+
+
+def _next_schema_level(level: tuple[object, ...], _depth: int) -> tuple[object, ...]:
+    return tuple(chain.from_iterable(_schema_children(value) for value in level))
+
+
+def _schema_children(value: object) -> Iterable[object]:
+    return value.values() if isinstance(value, Mapping) else object_items(value)
+
+
+def _schema_text_chars(levels: tuple[tuple[object, ...], ...]) -> int:
+    return sum(_schema_value_chars(value) for value in chain.from_iterable(levels))
+
+
+def _schema_value_chars(value: object) -> int:
+    if isinstance(value, str):
+        return len(value)
+    return sum(len(str(key)) for key in value) if isinstance(value, Mapping) else 0
 
 
 def _text_only_input(request_input: object) -> str | None:
@@ -1507,22 +1544,26 @@ def _estimated_prompt_usage(
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
-        tools=_dispatched_tool_param("tools", dispatched_params, request_body, dispatched_call_type),
-        tool_choice=_dispatched_tool_param("tool_choice", dispatched_params, request_body, dispatched_call_type),
+        tools=_dispatched_tool_param("tools", model_call_details, dispatched_call_type),
+        tool_choice=_dispatched_tool_param("tool_choice", model_call_details, dispatched_call_type),
     )
 
 
 def _dispatched_tool_param(
-    name: str,
-    dispatched_params: Mapping[str, object],
-    request_body: Mapping[str, object],
-    dispatched_call_type: str | None,
+    name: str, model_call_details: Mapping[str, object], dispatched_call_type: str | None
 ) -> object:
-    """The Responses handler lays extra_body over the provider payload after optional_params is recorded,
-    so its tools and tool_choice are the ones the provider received."""
-    extra_body: Final = (
-        object_mapping(request_body.get("extra_body")) if dispatched_call_type in _RESPONSES_CALL_TYPES else None
-    ) or {}
+    """A Responses call can replace or drop its tools after optional_params is recorded (extra_body, a bridge to
+    another provider), so the request the provider received is read when the call got that far. Other calls
+    send extra_body over the top-level fields."""
+    provider_request: Final = (
+        object_mapping((object_mapping(model_call_details.get("additional_args")) or {}).get("complete_input_dict"))
+        if dispatched_call_type in _RESPONSES_CALL_TYPES
+        else None
+    )
+    if provider_request is not None:
+        return provider_request.get(name)
+    dispatched_params: Final = object_mapping(model_call_details.get("optional_params")) or {}
+    extra_body: Final = object_mapping(dispatched_params.get("extra_body")) or {}
     return extra_body[name] if name in extra_body else dispatched_params.get(name)
 
 
