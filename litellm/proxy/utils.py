@@ -2047,6 +2047,10 @@ GUARDRAIL_ENDPOINT_FAILURE: Final = object()
 """Stored under ``GUARDRAIL_ENDPOINT_FAILURE_KEY`` by ``/apply_guardrail`` when a request it had set up fails, so the
 spend logs keep that failure although the route is not an LLM API route. A sentinel for the same reason as above."""
 
+STREAM_REFUSAL_EXCEPTION_KEY: Final = "_litellm_stream_refusal_exception"
+"""Stored under ``STREAM_REFUSAL_EXCEPTION_KEY`` on ``request_data`` when a streaming guardrail yields an in-band
+refusal frame instead of raising, so ``ProxyLogging`` still discards success logging and runs failure callbacks."""
+
 _PROXY_ONLY_LLM_API_ERRORS: Final = (HTTPException, ProxyException, GuardrailRaisedException)
 _STREAM_REFUSAL_ERRORS: Final = (*_PROXY_ONLY_LLM_API_ERRORS, BlockedPiiEntityError)
 _PROXY_ONLY_ERROR_LOGGED_FIELDS: Final = frozenset(
@@ -5793,15 +5797,28 @@ class ProxyLogging:
             guarded_layers.append(current_response)
 
         served_chunks: Final[list[object]] = []  # mutable-ok: accumulates while yielding to the client
+        stream_refused = False
         try:
             async for chunk in current_response:
                 served_chunks.append(chunk)
                 if drops_token_ids:
                     _drop_stream_chunk_token_ids(served_chunks[-1])
+                refusal_exc = request_data.pop(STREAM_REFUSAL_EXCEPTION_KEY, None)
+                if isinstance(refusal_exc, HTTPException):
+                    stream_refused = True
+                    await self._handle_in_band_stream_refusal(
+                        request_data=request_data,
+                        served_chunks=served_chunks,
+                        refusal_exc=refusal_exc,
+                        read_tap=read_tap,
+                        upstream=upstream,
+                        user_api_key_dict=user_api_key_dict,
+                    )
                 yield chunk
         except (GeneratorExit, asyncio.CancelledError):
             await ProxyLogging._close_guarded_layers(guarded_layers)
-            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+            if not stream_refused:
+                await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
             unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, e, read_tap, upstream)
@@ -5823,6 +5840,9 @@ class ProxyLogging:
                 ),
             )
             raise
+
+        if stream_refused:
+            return
 
         # Fire deferred logging AFTER all guardrail end-of-stream blocks
         # completed.  unified_guardrail writes guardrail_information during
@@ -6148,6 +6168,46 @@ class ProxyLogging:
             spawn_logging_task(asyncio.get_running_loop(), deferred_logging, task_name="Deferred stream success log")
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
+
+    async def _handle_in_band_stream_refusal(
+        self,
+        *,
+        request_data: dict[str, object],
+        served_chunks: Sequence[object],
+        refusal_exc: HTTPException,
+        read_tap: "_ReadBytesTap[object] | None",
+        upstream: object,
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> None:
+        unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(
+            request_data, refusal_exc, read_tap, upstream
+        )
+        if unlogged_billing is not None or ProxyLogging._discard_deferred_stream_logging_for_failure(
+            request_data, refusal_exc
+        ):
+            await ProxyLogging._bill_refused_stream(
+                request_data,
+                served_chunks,
+                unlogged_billing,
+                partial(
+                    self.post_call_failure_hook,  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
+                    request_data=request_data,
+                    original_exception=refusal_exc,
+                    user_api_key_dict=user_api_key_dict,
+                ),
+            )
+        else:
+            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+        stream_logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(stream_logging_obj, Logging) or stream_logging_obj.claim_stream_failure_report():
+            await ProxyLogging.shield_refused_stream_failure_report(
+                self.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
+                    request_data=request_data,
+                    original_exception=refusal_exc,
+                    user_api_key_dict=user_api_key_dict,
+                ),
+                stream_logging_obj,
+            )
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

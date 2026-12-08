@@ -1287,6 +1287,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         return OpenAIResponsesHandler().build_stream_error_items(exc, responses_so_far=None)
 
+    @staticmethod
+    def _record_stream_refusal(request_data: object, exc: HTTPException) -> None:
+        if isinstance(request_data, dict):
+            from litellm.proxy.utils import STREAM_REFUSAL_EXCEPTION_KEY
+
+            request_data[STREAM_REFUSAL_EXCEPTION_KEY] = exc
+
     def _stream_error_items(self, exc: HTTPException, *, surface: _StreamSurface) -> Sequence[object]:
         """Frame a guardrail failure as terminal stream items in this endpoint's wire format."""
         payload: Final = self._error_payload(exc)
@@ -1346,13 +1353,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
             # Forwarding an unscannable stream would silently disable the guardrail, so fail closed
             add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
-            for error_item in self._stream_error_items(
-                HTTPException(
-                    status_code=500,
-                    detail=f"{self.guardrail_name}: streamed response could not be assembled for scanning, blocking it",
-                ),
-                surface=surface,
-            ):
+            unassembled_exc: Final = HTTPException(
+                status_code=500,
+                detail=f"{self.guardrail_name}: streamed response could not be assembled for scanning, blocking it",
+            )
+            self._record_stream_refusal(request_data, unassembled_exc)
+            for error_item in self._stream_error_items(unassembled_exc, surface=surface):
                 yield error_item
             return
 
@@ -1424,15 +1430,16 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         except ModelArmorAPIError as e:
             if self.optional_params.get("fail_on_error", True):
-                for error_item in self._stream_error_items(
-                    HTTPException(status_code=500, detail=e.detail), surface=surface
-                ):
+                api_exc: Final = HTTPException(status_code=500, detail=e.detail)
+                self._record_stream_refusal(request_data, api_exc)
+                for error_item in self._stream_error_items(api_exc, surface=surface):
                     yield error_item
                 return
         except HTTPException as e:
             # Yield the error as a terminal stream item so create_response() detects it and returns
             # a proper JSON error response with the correct status code. Raising from a generator
             # instead hits create_response's generic except and becomes a 500.
+            self._record_stream_refusal(request_data, e)
             for error_item in self._stream_error_items(e, surface=surface):
                 yield error_item
             return
