@@ -1995,12 +1995,22 @@ def _connected(moyai_url):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connected_moyai_url", [None, "https://moyai.example", "https://evil.example.attacker.test"])
-async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(connected_moyai_url):
+@pytest.mark.parametrize(
+    ("hosted", "connected_moyai_url"),
+    [
+        ("https://evil.example/cb", None),
+        ("https://evil.example/cb", "https://moyai.example"),
+        ("https://evil.example/cb", "https://evil.example.attacker.test"),
+        ("https://moyai.example/auth/litellm/callback", "https://moyai.example/next"),
+        ("https://moyai.example/cb", "https://moyai.example"),
+        ("https://moyai.example/ui?tab=1/auth/litellm/callback", "https://moyai.example/ui?tab=1"),
+    ],
+)
+async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(hosted, connected_moyai_url):
     """Registration accepts any https redirect because MCP clients can be hosted, but a
     proxy-API grant hands out the user's personal key, so it only goes back to loopback or to
-    the one Moyai deployment an admin connected."""
-    hosted = "https://evil.example/cb"
+    the sign-in callback of the one Moyai deployment an admin connected. Another deployment on the
+    same host is not that deployment, and neither is any other address on it."""
     client_id = (await _register([hosted]))["client_id"]
     lookup = _ConsentTeams()
     response = await _native_authorize(
@@ -2015,6 +2025,19 @@ async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(conn
     }
     assert "set-cookie" not in response.headers
     assert lookup.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_moyai_deployment_served_under_a_path_signs_in_at_its_own_callback():
+    """Moyai builds its callback from its public URL, so a deployment an admin connected under a path
+    signs in at the callback under that path."""
+    callback = "https://moyai.example/next/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    page = await _native_authorize(
+        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/next/")
+    )
+    assert page.status_code == 200
+    assert "https://moyai.example" in page.body.decode()
 
 
 MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -2146,10 +2169,11 @@ async def test_a_token_request_without_its_dpop_proof_never_looks_up_the_moyai_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example", "https://moyai.example/next"])
 async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(connected_now):
-    """A code an admin's disconnect overtakes buys no credential. The refusal spends nothing, so the
-    same code is redeemed once the deployment is connected again."""
+    """A code an admin's disconnect overtakes buys no credential, and neither does one overtaken by
+    a different deployment being connected, on another host or on the same one. The refusal spends
+    nothing, so the same code is redeemed once the deployment is connected again."""
     cache, minter = DualCache(), _Minter()
     client_id, code, grant = await _moyai_code(cache)
     grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
@@ -2169,11 +2193,12 @@ async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(conne
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example", "https://moyai.example/next"])
 async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
-    """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
-    holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
-    spends nothing: reconnecting the same deployment lets the same sign-in continue."""
+    """Once an admin disconnects Moyai, or connects a different deployment on another host or on the
+    same one, the sign-ins the old one holds stop renewing, so its access ends when the ten-minute
+    credential runs out. A refused renewal spends nothing: reconnecting the same deployment lets the
+    same sign-in continue."""
     cache, minter = DualCache(), _Minter()
     client_id, code, grant = await _moyai_code(cache)
     grant = {**grant, "cache": cache, "mint_proxy_credential": minter}

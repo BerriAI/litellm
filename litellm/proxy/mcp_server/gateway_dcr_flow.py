@@ -807,15 +807,19 @@ async def _no_hosted_redirect_origin() -> str | None:
 _MOYAI_NOT_CONNECTED: Final = "the Moyai deployment this sign-in was issued to is not connected"
 
 
+MOYAI_SIGN_IN_CALLBACK_PATH: Final = "/auth/litellm/callback"
+
+
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
-    """The connected hosted app's URL when every one of ``redirect_uris`` returns to its origin. A
-    sign-in does not record which callback it used, so a client that also lists any other address is
-    not that app's."""
+    """The connected hosted app's URL when every one of ``redirect_uris`` is exactly that app's sign-in
+    callback, so another deployment on the same host is not it. A sign-in does not record which
+    callback it used, so a client that also lists any other address is not that app's."""
     connected: Final = (await lookup_hosted_redirect_origin() or "").rstrip("/")
-    origin: Final = _origin_only(connected)
-    return connected if origin and {_origin_only(uri) for uri in redirect_uris} == {origin} else None
+    callback: Final = connected + MOYAI_SIGN_IN_CALLBACK_PATH
+    exact: Final = urlparse(callback).path == urlparse(connected).path + MOYAI_SIGN_IN_CALLBACK_PATH
+    return connected if _origin_only(connected) and exact and set(redirect_uris) == {callback} else None
 
 
 async def native_client_authorize(
