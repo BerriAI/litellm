@@ -10,9 +10,9 @@ Covers ``_wrap_streaming_iterator_with_enrichment``,
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
-from typing import Any, Dict, Final, List
+from typing import Any, Dict, Final, List, Never
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -22,6 +22,7 @@ import litellm
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
@@ -800,7 +801,7 @@ async def test_chat_stream_refused_by_presidio_logs_its_failure_masked_by_loggin
 @pytest.mark.asyncio
 async def test_refused_stream_still_logs_billed_usage_without_prompt_when_masking_fails(
     proxy_logging, make_user_api_key_auth, monkeypatch
-):
+) -> None:
     prompt: Final = "my phone is 555-0100"
     request_data: Final[dict[str, object]] = {
         "metadata": {},
@@ -808,17 +809,25 @@ async def test_refused_stream_still_logs_billed_usage_without_prompt_when_maskin
     }
     events: Final[list[str]] = []
     logging_obj, upstream = _armed_chat_stream("test_chat_stream_masking_fails", request_data, events)
-    failures: Final[list[tuple[bool, float, int]]] = []
+    failures: Final[list[tuple[list[str], bool, object, object]]] = []
 
     class _FailingMask(CustomGuardrail):
-        async def async_logging_hook(self, kwargs, result, call_type):
+        async def async_logging_hook(self, kwargs: Mapping[str, object], result: object, call_type: str) -> Never:
             raise RuntimeError("masking service unavailable")
 
     class _FailureRecorder(CustomLogger):
-        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-            payload = kwargs["standard_logging_object"]
-            leaking = [key for key, value in kwargs.items() if prompt in repr(value)]
-            failures.append((leaking, payload["response_cost"], payload["total_tokens"]))
+        async def async_log_failure_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = as_str_mapping(kwargs["standard_logging_object"])
+            assert payload is not None
+            cost: Final = payload["response_cost"]
+            error: Final = as_str_mapping(payload["error_information"])
+            assert error is not None
+            leaking: Final = [key for key, value in kwargs.items() if prompt in repr(value)]
+            failures.append(
+                (leaking, isinstance(cost, (float, int)) and cost > 0, payload["total_tokens"], error["error_class"])
+            )
 
     block: Final = BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output")
     monkeypatch.setattr(litellm, "callbacks", [_raising_at_end_of_stream(block)])
@@ -840,7 +849,7 @@ async def test_refused_stream_still_logs_billed_usage_without_prompt_when_maskin
         request_data=request_data, original_exception=raised.value, user_api_key_dict=auth, route="/chat/completions"
     )
 
-    assert [(leaking, cost > 0, tokens) for leaking, cost, tokens in failures] == [([], True, 8)]
+    assert failures == [([], True, 8, "BlockedPiiEntityError")]
 
 
 @pytest.mark.asyncio
