@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from httpx import Response
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import assert_never
 
 import litellm
 from litellm import verbose_logger
@@ -22,16 +23,15 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
+from litellm.cost.rerank.calculator import billed_search_units, response_billed_units
+from litellm.cost.routes import A2ARoute, McpRoute, RerankRoute, SearchRoute, SpeechRoute, UnroutedCall, cost_route
+from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.constants import (
-    A2A_CALL_TYPES,
     AREALTIME_CALL_TYPE,
     ATTRIBUTE_VALUE,
     CALL_TYPES_WITH_DEDICATED_PRICING,
-    MCP_CALL_TYPE,
     NO_HIDDEN_VALUE,
     RERANK_CALL_TYPES,
-    SEARCH_CALL_TYPES,
-    SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
     VIDEO_CALL_TYPES,
     SupportsGetWithDefault,
@@ -42,7 +42,6 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_pricing_info,
-    configured_search_cost_per_query,
     cost_map_entry_prices_anything,
     foreign_deployment_model_info,
     get_provider_for_cost_calc,
@@ -70,22 +69,20 @@ from litellm.cost.shared.response_costs import (
     without_provider_stated_cost,
 )
 from litellm.cost.shared.response_usage import (
-    decisions_usage,
-    extraction_usage,
     get_response_model,
     get_usage_object,
     infer_call_type,
-    is_known_usage_objects,
     normalize_service_tier,
     resolve_billable_service_tier,
+    response_token_counts,
     served_image_service_tier,
     served_service_tier,
-    usage_from_model,
 )
 from litellm.cost.shared.rust_pricing import rust_priced_cost
 from litellm.cost.shared.tool_call_cost_tracking import StandardBuiltInToolCostTracking
-from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.cost.speech.calculator import speech_billed_characters
+from litellm.cost.tools.a2a import A2ACostCalculator
+from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.calculator import transcription_duration_for_cost
 from litellm.cost.video.calculator import (
     ProviderVideoGenerationCostCalculator,
@@ -96,9 +93,8 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_us
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.responses.utils import ResponseAPILoggingUtils
-from litellm.types.decisions import DecisionsResponse, DecisionsUsage, OpenAIDecisionResponse, OpenAIDecisionUsage
-from litellm.types.extraction import ExtractionResponse, ExtractionUsage
+from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
+from litellm.types.extraction import ExtractionResponse
 from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIModerationResponse, ResponsesAPIResponse
 from litellm.types.rerank import RerankBilledUnits, RerankResponse
 from litellm.types.utils import (
@@ -107,8 +103,6 @@ from litellm.types.utils import (
     ModelInfo,
     PromptTokensDetailsWrapper,
     StandardBuiltInToolsParams,
-    TranscriptionUsageDurationObject,
-    TranscriptionUsageTokensObject,
     Usage,
 )
 from litellm.utils import (
@@ -268,6 +262,30 @@ def _header_stated_cost(
     return stated_cost
 
 
+def _response_carries_usage(completion_response: object) -> bool:
+    return completion_response is not None and (
+        isinstance(completion_response, (BaseModel, dict))
+        or isinstance(completion_response, HttpxBinaryResponseContent)
+        and completion_response.usage is not None
+    )
+
+
+def _cost_candidates(
+    potential_model_names: tuple[tuple[str | None, str | None], ...],
+    request_pricing_provider: str | None,
+    completion_response: object | None,
+) -> tuple[tuple[tuple[str | None, str | None], str | None], ...]:
+    return (
+        *((candidate, request_pricing_provider) for candidate in potential_model_names),
+        *(
+            (candidate, None)
+            for candidate in ai21_catalog_candidates(
+                potential_model_names, request_pricing_provider, completion_response
+            )
+        ),
+    )
+
+
 def completion_cost(
     completion_response: object | None = None,
     model: str | None = None,
@@ -423,9 +441,6 @@ def completion_cost(
             explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
         )
         custom_priced_request_model: Final = model if custom_pricing is True else None
-        configured_cost_per_query: Final = (
-            configured_search_cost_per_query(litellm_logging_obj) if custom_pricing else None
-        )
         base_model_provider: Final = (
             base_model_pricing_provider(
                 priced_base_model,
@@ -487,6 +502,56 @@ def completion_cost(
             raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
         )
 
+        response_carries_usage: Final = _response_carries_usage(completion_response)
+        route: Final = cost_route(call_type)
+        match route:
+            case A2ARoute():
+                _raise_unless_a_candidate_reaches_its_flat_fee(
+                    completion_response,
+                    potential_model_names,
+                    custom_llm_provider,
+                    messages,
+                    prompt,
+                    completion,
+                    litellm_logging_obj,
+                    requires_model=False,
+                )
+                return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
+            case McpRoute():
+                _raise_unless_a_candidate_reaches_its_flat_fee(
+                    completion_response,
+                    potential_model_names,
+                    custom_llm_provider,
+                    messages,
+                    prompt,
+                    completion,
+                    litellm_logging_obj,
+                    requires_model=True,
+                )
+                return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
+            case SearchRoute():
+                search_candidates: Final = _cost_candidates(
+                    potential_model_names, request_pricing_provider, completion_response
+                )
+                return search_cost(
+                    model_candidates=tuple(candidate_model for (candidate_model, _), _ in search_candidates),
+                    primary_candidate_count=len(potential_model_names),
+                    completion_response=completion_response,
+                    response_carries_usage=response_carries_usage,
+                    custom_llm_provider=custom_llm_provider,
+                    pricing_provider=pricing_provider,
+                    region_name=region_name,
+                    optional_params=optional_params,
+                    custom_pricing=custom_pricing,
+                    service_tier=service_tier,
+                    data_residency=data_residency,
+                    litellm_logging_obj=litellm_logging_obj,
+                )
+            case RerankRoute() | SpeechRoute() | UnroutedCall():
+                pass
+            case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
+                assert_never(unreachable)
+
         rust_priced: Final = (
             rust_priced_cost(
                 completion_response=completion_response,
@@ -516,15 +581,7 @@ def completion_cost(
             return rust_priced
 
         priced_response: Final[object] = completion_response
-        cost_candidates: Final = (
-            *((candidate, request_pricing_provider) for candidate in potential_model_names),
-            *(
-                (candidate, None)
-                for candidate in ai21_catalog_candidates(
-                    potential_model_names, request_pricing_provider, completion_response
-                )
-            ),
-        )
+        cost_candidates: Final = _cost_candidates(potential_model_names, request_pricing_provider, completion_response)
         for idx, ((candidate_model, candidate_pricing_provider), candidate_request_provider) in enumerate(
             cost_candidates
         ):
@@ -533,62 +590,12 @@ def completion_cost(
                 if verbose_logger.isEnabledFor(logging.DEBUG):
                     verbose_logger.debug("selected model name for cost calculation: %s", model)
 
-                if completion_response is not None and (
-                    isinstance(completion_response, (BaseModel, dict))
-                    or isinstance(completion_response, HttpxBinaryResponseContent)
-                    and completion_response.usage is not None
-                ):
-                    if isinstance(completion_response, dict):
-                        usage_obj: dict | Usage | None = completion_response.get("usage", {})
-                    else:
-                        usage_obj = getattr(completion_response, "usage", {})
-                    if isinstance(usage_obj, BaseModel) and not is_known_usage_objects(usage_obj=usage_obj):
-                        setattr(
-                            completion_response,
-                            "usage",
-                            usage_from_model(usage_obj),
-                        )
-                    if isinstance(usage_obj, (DecisionsUsage, OpenAIDecisionUsage)):
-                        _usage = decisions_usage(usage_obj).model_dump()
-                    elif isinstance(usage_obj, ExtractionUsage):
-                        _usage = extraction_usage(usage_obj).model_dump()
-                    elif usage_obj is None:
-                        _usage = {}
-                    elif isinstance(usage_obj, BaseModel):
-                        _usage = usage_obj.model_dump()
-                    else:
-                        _usage = usage_obj
-
-                    if litellm.AnthropicConfig.is_anthropic_usage_object(_usage):
-                        _usage = (
-                            litellm.AnthropicConfig()
-                            .calculate_usage(usage_object=_usage, reasoning_content=None)
-                            .model_dump()
-                        )
-                    elif ResponseAPILoggingUtils.is_response_api_usage(_usage):
-                        _usage = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(_usage).model_dump()
-                    elif isinstance(_usage, (TranscriptionUsageDurationObject, TranscriptionUsageTokensObject)):
-                        tr_usage = TranscriptionUsageObjectTransformation.transform_transcription_usage_object(_usage)
-                        _usage = tr_usage.model_dump() if tr_usage is not None else _usage.model_dump()
-                    elif InteractionsUsageObjectTransformation.is_interactions_usage_object(_usage):
-                        _usage = InteractionsUsageObjectTransformation.transform_interactions_usage_object(
-                            _usage
-                        ).model_dump()
-                    else:
-                        _usage = _usage
-
-                    # get input/output tokens from completion_response
-                    prompt_tokens = _usage.get("prompt_tokens", 0)
-                    completion_tokens = _usage.get("completion_tokens", 0)
-                    cache_creation_input_tokens = _usage.get("cache_creation_input_tokens", 0)
-                    cache_read_input_tokens = _usage.get("cache_read_input_tokens", 0)
-                    if (
-                        "prompt_tokens_details" in _usage
-                        and _usage["prompt_tokens_details"] != {}
-                        and _usage["prompt_tokens_details"]
-                    ):
-                        prompt_tokens_details = _usage.get("prompt_tokens_details") or {}
-                        cache_read_input_tokens = prompt_tokens_details.get("cached_tokens", 0)
+                if _response_carries_usage(completion_response):
+                    token_counts = response_token_counts(completion_response)
+                    prompt_tokens = token_counts.prompt_tokens
+                    completion_tokens = token_counts.completion_tokens
+                    cache_creation_input_tokens = token_counts.cache_creation_input_tokens
+                    cache_read_input_tokens = token_counts.cache_read_input_tokens
 
                     hidden_params = getattr(completion_response, "_hidden_params", None)
                     if hidden_params is not None:
@@ -610,12 +617,6 @@ def completion_cost(
                         prompt_tokens = token_counter(model=model, text=prompt)
                     completion_tokens = token_counter(model=model, text=completion)
 
-                # Handle A2A calls before model check - A2A doesn't require a model
-                if call_type in A2A_CALL_TYPES:
-                    from litellm.cost.tools.a2a import A2ACostCalculator
-
-                    return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
-
                 if model is None:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 if custom_llm_provider is None:
@@ -628,7 +629,12 @@ def completion_cost(
                             "litellm.cost.dispatch.py::completion_cost() - Error inferring custom_llm_provider - %s",
                             e,
                         )
-                if CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
+                if isinstance(route, RerankRoute):
+                    if isinstance(completion_response, RerankResponse):
+                        rerank_billed_units = response_billed_units(completion_response)
+                        if rerank_billed_units is not None:
+                            completion_tokens = billed_search_units(rerank_billed_units)
+                elif CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
                     completion_response, ImageResponse
                 ):
                     return image_response_cost(
@@ -655,7 +661,7 @@ def completion_cost(
                             requested_model=requested_model,
                         )
                     )
-                elif call_type in SPEECH_CALL_TYPES:
+                elif isinstance(route, SpeechRoute):
                     prompt_characters = speech_billed_characters(
                         completion_response if isinstance(completion_response, HttpxBinaryResponseContent) else None,
                         prompt,
@@ -663,80 +669,6 @@ def completion_cost(
                     )
                 elif call_type in TRANSCRIPTION_CALL_TYPES:
                     audio_transcription_file_duration = transcription_duration_for_cost(completion_response)
-                elif call_type in RERANK_CALL_TYPES:
-                    if completion_response is not None and isinstance(completion_response, RerankResponse):
-                        meta_obj = completion_response.meta
-                        if meta_obj is not None:
-                            billed_units: RerankBilledUnits = meta_obj.get("billed_units") or {}
-                        else:
-                            billed_units = {}
-
-                        rerank_billed_units = RerankBilledUnits(
-                            search_units=billed_units.get("search_units"),
-                            total_tokens=billed_units.get("total_tokens"),
-                        )
-
-                        search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
-                        completion_tokens = search_units
-                elif call_type in SEARCH_CALL_TYPES:
-                    from litellm.search import search_provider_cost_per_query
-
-                    # Extract number_of_queries from optional_params or default to 1
-                    number_of_queries = 1
-                    if optional_params is not None:
-                        # Check if query is a list (multiple queries)
-                        query = optional_params.get("query")
-                        if isinstance(query, list):
-                            number_of_queries = len(query)
-                        elif query is not None:
-                            number_of_queries = 1
-
-                    search_model = model or ""
-                    if custom_llm_provider and "/" not in search_model:
-                        # If model is like "tavily-search", construct "tavily/search" for cost lookup
-                        search_model = f"{custom_llm_provider}/search"
-
-                    (
-                        prompt_cost,
-                        completion_cost_result,
-                    ) = (
-                        (number_of_queries * configured_cost_per_query, 0.0)
-                        if configured_cost_per_query is not None
-                        else search_provider_cost_per_query(
-                            model=search_model,
-                            custom_llm_provider=custom_llm_provider,
-                            number_of_queries=number_of_queries,
-                            optional_params=optional_params,
-                            search_response=completion_response
-                            if isinstance(completion_response, SearchResponse)
-                            else None,
-                        )
-                    )
-
-                    # Return the total cost (prompt_cost + completion_cost, but for search it's just prompt_cost)
-                    _final_cost = prompt_cost + completion_cost_result
-
-                    return adjusted_stored_cost(
-                        original_cost=_final_cost,
-                        prompt_cost=prompt_cost,
-                        completion_cost=completion_cost_result,
-                        tool_cost=0.0,
-                        additional_costs=None,
-                        custom_llm_provider=custom_llm_provider,
-                        pricing_provider=custom_llm_provider,
-                        model=model,
-                        discount_model=model,
-                        region_name=region_name if isinstance(region_name, str) else None,
-                        litellm_logging_obj=litellm_logging_obj,
-                        usage=None,
-                        service_tier=service_tier,
-                        data_residency=data_residency,
-                        vertex_location=None,
-                        custom_cost_per_token=None,
-                        bedrock_model_info=None,
-                        api_base=None,
-                        api_key=None,
-                    )
                 elif call_type == AREALTIME_CALL_TYPE and isinstance(
                     completion_response, LiteLLMRealtimeStreamLoggingObject
                 ):
@@ -758,12 +690,6 @@ def completion_cost(
                         deployment_models=(priced_base_model, requested_model),
                         token_model_info=model_info_override,
                     )
-                elif call_type == MCP_CALL_TYPE:
-                    from litellm.cost.tools.mcp import (
-                        MCPCostCalculator,
-                    )
-
-                    return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
                 response_time_ms = response_time_ms_for_cost(
                     completion_response=completion_response,
                     litellm_logging_obj=litellm_logging_obj,
@@ -933,7 +859,7 @@ def completion_cost(
                     idx == len(potential_model_names) - 1 and custom_llm_provider != "ai21_chat"
                 ):
                     raise e
-        raise Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
+        raise _no_candidate_priced_error(potential_model_names)
     except Exception as e:
         raise e
 
@@ -952,6 +878,64 @@ def _estimated_prompt_usage(
             audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
         ),
     )
+
+
+def _no_candidate_priced_error(potential_model_names: Sequence[tuple[str | None, str | None]]) -> Exception:
+    return Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
+
+
+def _flat_fee_candidate_error(
+    completion_response: object,
+    model: str | None,
+    messages: Sequence[object],
+    prompt: str,
+    completion: str | list[str] | None,  # mutable-ok: the type completion_cost accepts and token_counter reads
+    litellm_logging_obj: LitellmLoggingObject | None,
+    *,
+    requires_model: bool,
+) -> Exception | None:
+    try:
+        if _response_carries_usage(completion_response):
+            response_token_counts(completion_response)
+        else:
+            if model is None:
+                raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+            if len(messages) > 0:
+                token_counter(model=model, messages=messages)
+            elif len(prompt) > 0:
+                token_counter(model=model, text=prompt)
+            token_counter(model=model, text=completion)
+        if requires_model and model is None:
+            raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
+    except Exception as e:  # noqa: BLE001  # a failing candidate gives way to the next one, whatever it raised
+        return e
+    return None
+
+
+def _raise_unless_a_candidate_reaches_its_flat_fee(
+    completion_response: object,
+    potential_model_names: tuple[tuple[str | None, str | None], ...],
+    custom_llm_provider: str | None,
+    messages: Sequence[object],
+    prompt: str,
+    completion: str | list[str] | None,  # mutable-ok: the type completion_cost accepts and token_counter reads
+    litellm_logging_obj: LitellmLoggingObject | None,
+    *,
+    requires_model: bool,
+) -> None:
+    candidates: Final = (
+        *potential_model_names,
+        *ai21_catalog_candidates(potential_model_names, custom_llm_provider, completion_response),
+    )
+    for idx, (model, _) in enumerate(candidates):
+        error = _flat_fee_candidate_error(
+            completion_response, model, messages, prompt, completion, litellm_logging_obj, requires_model=requires_model
+        )
+        if error is None:
+            return
+        if idx == len(candidates) - 1 or (idx == len(potential_model_names) - 1 and custom_llm_provider != "ai21_chat"):
+            raise error
+    raise _no_candidate_priced_error(potential_model_names)
 
 
 _ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[str, object])

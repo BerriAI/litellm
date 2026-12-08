@@ -71,6 +71,9 @@ async def test_lens_uses_stateless_http_and_delegates_the_admitted_caller(
     with manager.lens_server():
         server: Final = manager.get_mcp_server_by_name("lens")
         assert server is not None
+        entry: Final = manager.build_mcp_server_table(server)
+        assert entry.server_name == "lens"
+        assert entry.mcp_info and entry.mcp_info["display_name"] == "LiteLLM Lens"
         client: Final = await manager.create_mcp_client(
             server,
             mcp_auth_header="client override",
