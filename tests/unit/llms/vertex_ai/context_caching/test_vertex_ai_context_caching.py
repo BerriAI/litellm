@@ -22,6 +22,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.llms.vertex_ai.context_caching.known_cached_contents import KnownCachedContents
 from litellm.llms.vertex_ai.context_caching.transformation import transform_openai_messages_to_gemini_context_caching
 from litellm.llms.vertex_ai.context_caching.vertex_ai_context_caching import (
+    _VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES,
     ContextCachingEndpoints,
 )
 from litellm.types.llms.openai import (
@@ -3347,6 +3348,39 @@ async def test_a_web_video_the_proxy_cannot_fetch_leaves_the_link_to_vertex_and_
     assert [(cache["system_instruction"], cache["tools"]) for cache in created] == [
         ({"parts": [{"text": "house rules " * 3000}]}, tools)
     ]
+
+
+def _inline_image_turn(decoded_bytes: int) -> tuple[AllMessageValues, ...]:
+    data_url: Final = f"data:image/png;base64,{base64.b64encode(bytes(decoded_bytes)).decode()}"
+    return (
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_url}}]},
+        {"role": "assistant", "content": "A blank image."},
+    )
+
+
+@pytest.mark.parametrize(
+    ("headroom", "video_cached"),
+    [(len(_SERVED_IMAGE), True), (len(_SERVED_IMAGE) - 1, False)],
+    ids=["video-fits", "video-one-byte-over"],
+)
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_the_inline_media_the_caller_sent(
+    local_model_cost_map: None, served_images: list[str], headroom: int, video_cached: bool, use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/night-mode-{headroom}-{use_async}.mp4"
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(
+        *_inline_image_turn(_VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES - headroom), *_video_link_opening(video_url)
+    )
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = [call.content for call in calls if call.method == "POST"]
+    assert served_images == [video_url]
+    assert cache_name == "cachedContents/created"
+    assert uncached == (turns[-2:] if video_cached else turns)
+    assert len(created) == 1
+    assert (base64.b64encode(_SERVED_IMAGE) in created[0]) == video_cached
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])

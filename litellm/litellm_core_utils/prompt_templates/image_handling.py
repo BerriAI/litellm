@@ -108,12 +108,21 @@ def _rejected_image_fetch(url: str, verdict: SSRFError) -> "litellm.ImageFetchEr
     )
 
 
+def _base64_bytes(encoded: str) -> int:
+    return len(encoded.rstrip("=")) * 3 // 4
+
+
+def _data_url_bytes(candidate: object) -> int:
+    if not isinstance(candidate, str) or not candidate.startswith("data:"):
+        return 0
+    return _base64_bytes(candidate.partition(",")[2])
+
+
 def _cached_image(url: str, max_bytes: int | None) -> str | None:
     cached: Final[object] = in_memory_cache.get_cache(url)
     if not isinstance(cached, str):
         return None
-    size: Final = len(cached.partition(",")[2].rstrip("=")) * 3 // 4
-    if max_bytes is not None and size > max_bytes:
+    if max_bytes is not None and _data_url_bytes(cached) > max_bytes:
         raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {max_bytes} bytes")
     return cached
 
@@ -660,15 +669,57 @@ def has_remote_media(messages: Iterable[AllMessageValues], matches: Callable[[Re
     return any(matches(_remote_media(remote)) for remote in remotes)
 
 
+def _inline_part_bytes(part: object) -> int:
+    fields: Final = _as_mapping(part) or _NO_FIELDS
+    image_url: Final = fields.get("image_url")
+    image_url_fields: Final = _as_mapping(image_url)
+    file: Final = _as_mapping(fields.get("file")) or _NO_FIELDS
+    source: Final = _as_mapping(fields.get("source")) or _NO_FIELDS
+    source_data: Final = source.get("data") if source.get("type") == "base64" else None
+    return (
+        _data_url_bytes(image_url_fields.get("url") if image_url_fields is not None else image_url)
+        + _data_url_bytes(file.get("file_data"))
+        + (_base64_bytes(source_data) if isinstance(source_data, str) else 0)
+    )
+
+
+def inline_media_bytes(messages: Iterable[AllMessageValues]) -> int:
+    return sum(_inline_part_bytes(part) for part in _message_parts(messages))
+
+
+def _data_urls_within(remote_urls: tuple[str, ...], budget: int) -> tuple[str, ...]:
+    state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
+    for url in remote_urls:
+        available, data_urls = state
+        data_url = convert_url_to_base64(url, max_bytes=available)
+        state = (available - _data_url_bytes(data_url), (*data_urls, data_url))
+    return state[1]
+
+
+async def _async_data_urls_within(remote_urls: tuple[str, ...], budget: int) -> tuple[str, ...]:
+    state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
+    for url in remote_urls:
+        available, data_urls = state
+        data_url = await async_convert_url_to_base64(url, max_bytes=available)
+        state = (available - _data_url_bytes(data_url), (*data_urls, data_url))
+    return state[1]
+
+
 def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+    max_total_bytes: int | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
     remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
     if not remote_urls:
         return messages
-    data_urls: Final = MappingProxyType({url: convert_url_to_base64(url) for url in remote_urls})
-    return [_inline_message(message, data_urls, should_inline) for message in messages]
+    data_urls: Final = (
+        tuple(convert_url_to_base64(url) for url in remote_urls)
+        if max_total_bytes is None
+        else _data_urls_within(remote_urls, max_total_bytes)
+    )
+    inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
+    return [_inline_message(message, inlined, should_inline) for message in messages]
 
 
 def _with_file_data_placeholder(part: object) -> object:
@@ -690,11 +741,16 @@ def with_remote_media_placeholders(messages: Sequence[AllMessageValues]) -> tupl
 async def async_inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
+    max_total_bytes: int | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
     remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
     if not remote_urls:
         return messages
-    data_urls: Final = await async_convert_urls_to_base64(remote_urls)
+    data_urls: Final = (
+        await async_convert_urls_to_base64(remote_urls)
+        if max_total_bytes is None
+        else await _async_data_urls_within(remote_urls, max_total_bytes)
+    )
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]
 

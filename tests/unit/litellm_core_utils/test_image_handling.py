@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_serves_pdf,
     convert_url_to_base64,
     format_pdf_links,
+    inline_media_bytes,
     inline_remote_media,
     is_unformatted_pdf_link_image,
     serves_pdf,
@@ -710,6 +711,30 @@ async def test_async_inline_remote_media_raises_image_fetch_error_when_the_fetch
         await async_inline_remote_media([{"role": "user", "content": [{"type": "image_url", "image_url": url}]}])
 
 
+def test_inline_media_bytes_counts_the_decoded_bytes_of_every_inline_part_and_none_of_the_links():
+    def data_url(decoded: bytes) -> str:
+        return f"data:image/png;base64,{base64.b64encode(decoded).decode()}"
+
+    messages = [
+        {"role": "system", "content": "house rules"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "data:image/png;base64,AAAA"},
+                {"type": "image_url", "image_url": data_url(b"a")},
+                {"type": "image_url", "image_url": {"url": data_url(b"bb")}},
+                {"type": "file", "file": {"file_data": data_url(b"ccc"), "format": "application/pdf"}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "ZGRkZA=="}},
+                {"type": "image_url", "image_url": {"url": "https://img.example/w_64,h_64/remote.png"}},
+                {"type": "file", "file": {"file_id": "https://files.example/remote.pdf"}},
+                {"type": "image", "source": {"type": "url", "url": "https://img.example/remote.png"}},
+            ],
+        },
+    ]
+
+    assert inline_media_bytes(messages) == 1 + 2 + 3 + 4
+
+
 PDF_BODY: Final = b"%PDF-1.7\n" + b"0" * 4096
 PNG_BODY: Final = b"\x89PNG\r\n\x1a\n" + b"0" * 64
 
@@ -782,6 +807,33 @@ def probe_server(monkeypatch):
     yield _ProbeServer(f"http://127.0.0.1:{server.server_port}", routes, seen)
     server.shutdown()
     server.server_close()
+
+
+async def _inline_remote_media(mode, messages, **kwargs):
+    if mode == "sync":
+        return inline_remote_media(messages, **kwargs)
+    return await async_inline_remote_media(messages, **kwargs)
+
+
+def _two_png_links(probe_server):
+    served: Final = _Served(content_type="image/png", body=PNG_BODY)
+    urls: Final = tuple(probe_server.serve(f"/{uuid.uuid4()}.png", served) for _ in range(2))
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}} for url in urls]}]
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_downloads_every_link_when_their_total_fits_the_budget(probe_server, mode):
+    inlined: Final = await _inline_remote_media(mode, _two_png_links(probe_server), max_total_bytes=2 * len(PNG_BODY))
+
+    assert [part["image_url"]["url"] for part in inlined[0]["content"]] == [
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    ] * 2
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_fails_when_the_links_together_pass_the_budget(probe_server, mode):
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _inline_remote_media(mode, _two_png_links(probe_server), max_total_bytes=2 * len(PNG_BODY) - 1)
 
 
 async def _serves_pdf(mode: str, url: str, **kwargs) -> bool:
