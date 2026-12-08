@@ -5,6 +5,7 @@ IGNORE_FUNCTIONS = [
     "with_sanitized_schema_at",  # depth is len(path), a literal tuple of at most two keys at every call site.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "_format_type",
+    "check_and_create_cache",  # retries once with downloads_web_media_gemini_fetches=False, which downloads nothing new.
     "remove_additional_properties",
     "remove_strict_from_schema",
     "filter_schema_fields",

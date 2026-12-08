@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final, Literal
 
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.prompt_templates.factory import convert_to_gemini_tool_call_invoke
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_system_message,
@@ -72,27 +73,23 @@ def extract_ttl_from_cached_messages(messages: Sequence[AllMessageValues]) -> st
         if not is_cached_message(message):
             continue
 
-        content = message.get("content")
-        if not content or isinstance(content, str):
-            continue
-
-        for content_item in content:
-            # Type check to ensure content_item is a dictionary before calling .get()
-            if not isinstance(content_item, dict):
-                continue
-
-            cache_control = content_item.get("cache_control")
-            if not cache_control or not isinstance(cache_control, dict):
-                continue
-
-            if cache_control.get("type") != "ephemeral":
-                continue
-
-            normalized_ttl = _normalize_ttl_to_seconds(cache_control.get("ttl"))
-            if normalized_ttl is not None:
+        for content_item in _content_items(message):
+            if (normalized_ttl := _ephemeral_ttl(content_item)) is not None:
                 return normalized_ttl
 
     return None
+
+
+def _content_items(message: Mapping[str, object]) -> Sequence[object]:
+    return as_object_list(message.get("content")) or ()
+
+
+def _ephemeral_ttl(content_item: object) -> str | None:
+    match content_item:
+        case {"cache_control": {"type": "ephemeral", "ttl": str() as ttl}}:
+            return _normalize_ttl_to_seconds(ttl)
+        case _:
+            return None
 
 
 _TTL_PATTERN: Final = re.compile(r"^([0-9]*\.?[0-9]+)([smh])$")
