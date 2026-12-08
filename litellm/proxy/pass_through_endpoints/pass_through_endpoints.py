@@ -3534,6 +3534,15 @@ def _lanes_in_flight(
     return tuple(dict.fromkeys(map(_frame_lane, started)))
 
 
+async def _reject_oversized_client_frame(
+    websocket: WebSocket, session: ConfiguredWebSocketSession | None, frame: str | bytes | None
+) -> bool:
+    if session is None or frame is None or not websocket_message_exceeds_limit(frame, session.max_client_message_bytes):
+        return False
+    await websocket.close(code=1009, reason="Message exceeds the configured request size limit")
+    return True
+
+
 async def _relay_client_frame(
     websocket: WebSocket,
     upstream_ws: ClientConnection,
@@ -3947,19 +3956,11 @@ async def websocket_passthrough_request(
                 try:
                     while True:
                         message = await websocket.receive()
-                        message_type = message.get("type")
-                        if message_type == "websocket.disconnect":
-                            break
-
                         text_data: str | None = message.get("text")
                         bytes_data: bytes | None = message.get("bytes")
-                        frame: Final = text_data if text_data is not None else bytes_data
-                        if (
-                            configured_session is not None
-                            and frame is not None
-                            and websocket_message_exceeds_limit(frame, configured_session.max_client_message_bytes)
+                        if message.get("type") == "websocket.disconnect" or await _reject_oversized_client_frame(
+                            websocket, configured_session, text_data if text_data is not None else bytes_data
                         ):
-                            await websocket.close(code=1009, reason="Message exceeds the configured request size limit")
                             break
 
                         if text_data is not None:
