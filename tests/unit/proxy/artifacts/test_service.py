@@ -22,6 +22,7 @@ from litellm.proxy.artifacts.service import (
     load_artifact_settings,
 )
 from litellm.proxy.common_utils.state_cache import StateCache
+from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, UI_SETTINGS_CACHE_TTL
 from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
 from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma, settings
 
@@ -220,7 +221,6 @@ async def test_org_scoped_user_search_refuses_an_invite_outside_the_inviters_org
     users = {"owner": {"orgs": ["org-1"]}, "peer": {"orgs": ["org-1"]}, "stranger": {"orgs": ["org-2"]}, "root": {}}
     prisma = fake_prisma(users)
     prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
-    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     with fake_s3(monkeypatch):
         outside = _refusal(await _try_publish(prisma, share_with=["stranger"]))
         unknown = _refusal(await _try_publish(prisma, share_with=["nobody"]))
@@ -871,7 +871,6 @@ async def test_a_delete_its_caller_cancels_once_the_row_is_gone_still_discards_t
 @pytest.mark.asyncio
 async def test_a_publish_whose_task_is_cancelled_while_its_row_is_saved_discards_the_stored_page():
     prisma = fake_prisma()
-    transaction = prisma.tx
 
     class _CancelledOnEntry:
         async def __aenter__(self):
@@ -882,10 +881,9 @@ async def test_a_publish_whose_task_is_cancelled_while_its_row_is_saved_discards
             return False
 
     prisma.tx = _CancelledOnEntry
+    publishing = asyncio.ensure_future(_try_publish(prisma, config=db_settings()))
     with pytest.raises(asyncio.CancelledError):
-        await _try_publish(prisma, config=db_settings())
-    asyncio.current_task().uncancel()
-    prisma.tx = transaction
+        await publishing
 
     assert (prisma.db.litellm_artifacttable.rows, prisma.db.litellm_managedfilecontenttable.rows) == ({}, {})
 
@@ -1042,7 +1040,6 @@ async def test_sharing_with_everyone_is_refused_for_anyone_but_a_proxy_admin_whe
 ):
     prisma = fake_prisma()
     prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
-    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     with fake_s3(monkeypatch) as objects:
         refused = _refusal(await _try_publish(prisma, visibility="org"))
         by_admin = await _publish(prisma, ADMIN, visibility="org")
@@ -1053,21 +1050,36 @@ async def test_sharing_with_everyone_is_refused_for_anyone_but_a_proxy_admin_whe
         assert await _listed_titles(prisma, OUTSIDER) == ["Report"]
 
 
-def _keep_organizations_apart(prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+def _keep_organizations_apart(prisma: SimpleNamespace) -> None:
     prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
-    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    monkeypatch.setattr(proxy_server, "ui_settings_cache", StateCache())
 
 
 @pytest.mark.asyncio
-async def test_a_page_an_admin_shared_with_everyone_stays_open_when_its_owner_saves_it_with_the_visibility_unchanged(
-    monkeypatch,
-):
+async def test_keeping_organizations_apart_takes_effect_on_a_worker_that_still_caches_the_old_setting(monkeypatch):
+    """Another worker saved the setting, so this one keeps the old value in its cache for up to ten minutes."""
+    prisma = fake_prisma()
+    cached_before_the_change = StateCache()
+    await cached_before_the_change.async_set_cache(
+        key=UI_SETTINGS_CACHE_KEY, value={"scope_user_search_to_org": False}, ttl=UI_SETTINGS_CACHE_TTL
+    )
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", cached_before_the_change)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    page = (await _publish(prisma, config=db_settings(), visibility="org")).artifact_id
+    opened_before = await _read(prisma, db_settings(), OUTSIDER, page)
+
+    _keep_organizations_apart(prisma)
+
+    assert (opened_before, await _read(prisma, db_settings(), OUTSIDER, page)) == (b"<p>v1</p>", None)
+    assert await _listed_titles(prisma, OUTSIDER) == []
+
+
+@pytest.mark.asyncio
+async def test_a_page_an_admin_shared_with_everyone_stays_open_when_its_owner_saves_it_with_the_visibility_unchanged():
     """The Share dialog sends the current visibility back with every save, so a save that only edits the invite
     list must neither be refused nor withdraw what the admin shared. Taking the page back is the owner's to do,
     sharing it again is not."""
     prisma = fake_prisma()
-    _keep_organizations_apart(prisma, monkeypatch)
+    _keep_organizations_apart(prisma)
     page = (await _publish(prisma, config=db_settings())).artifact_id
 
     async def set_sharing(viewer: Viewer, **sharing: object) -> ArtifactSummary | Refused:
@@ -1092,13 +1104,11 @@ async def test_a_page_an_admin_shared_with_everyone_stays_open_when_its_owner_sa
 
 
 @pytest.mark.asyncio
-async def test_a_page_its_owner_shared_with_everyone_closes_when_organizations_are_kept_apart_until_an_admin_saves_it(
-    monkeypatch,
-):
+async def test_a_page_its_owner_shared_with_everyone_closes_when_organizations_are_kept_apart_until_an_admin_saves_it():
     prisma = fake_prisma()
     page = (await _publish(prisma, config=db_settings(), visibility="org")).artifact_id
     opened_before = await _read(prisma, db_settings(), OUTSIDER, page)
-    _keep_organizations_apart(prisma, monkeypatch)
+    _keep_organizations_apart(prisma)
 
     closed = await _read(prisma, db_settings(), OUTSIDER, page)
     republished = await _try_publish(prisma, config=db_settings(), artifact_id=page, visibility="org", html="<p>v2</p>")

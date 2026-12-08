@@ -245,7 +245,7 @@ async def list_artifacts(
     page: Final = await service.list_artifacts(
         prisma_client, settings, viewer, search=search, tag=tag, visibility=visibility, offset=offset
     )
-    audience: Final = await service.audience_for(settings)
+    audience: Final = await service.audience_for(prisma_client, settings)
     return ArtifactListResponse(
         artifacts=page.artifacts,
         has_more=page.has_more,

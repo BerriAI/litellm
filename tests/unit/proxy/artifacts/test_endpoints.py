@@ -12,7 +12,6 @@ from litellm.proxy.artifacts.access import Viewer
 from litellm.proxy.artifacts.endpoints import ARTIFACT_PAGE_HEADERS, router
 from litellm.proxy.artifacts.service import ArtifactSettings, ArtifactSummary, PublishRequest, Refused
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.state_cache import StateCache
 from litellm.proxy.mcp_server import byok_oauth_endpoints
 from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma
 
@@ -45,10 +44,9 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     return client
 
 
-def _keep_organizations_apart(gateway: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """What an admin saving ``scope_user_search_to_org`` does: the stored setting changes and its cache with it."""
+def _keep_organizations_apart(gateway: TestClient) -> None:
+    """What an admin saving ``scope_user_search_to_org`` stores."""
     gateway.prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
-    monkeypatch.setattr(proxy_server, "ui_settings_cache", StateCache())
 
 
 async def _publish(
@@ -300,13 +298,11 @@ async def test_admin_lists_every_artifact_with_no_filter(gateway):
 
 
 @pytest.mark.asyncio
-async def test_organizations_kept_apart_turn_sharing_with_everyone_off_for_everyone_but_a_proxy_admin(
-    gateway, monkeypatch
-):
+async def test_organizations_kept_apart_turn_sharing_with_everyone_off_for_everyone_but_a_proxy_admin(gateway):
     """On such a gateway a page shared with every signed-in user would cross the organizations."""
     shared = await _publish(gateway.prisma, title="Shared before", visibility="org")
     path = f"/artifact/{shared.artifact_id}"
-    _keep_organizations_apart(gateway, monkeypatch)
+    _keep_organizations_apart(gateway)
 
     gateway.sign_in("out")
     for_other = gateway.get("/artifact/list").json()
@@ -332,11 +328,11 @@ async def test_organizations_kept_apart_turn_sharing_with_everyone_off_for_every
 
 @pytest.mark.asyncio
 async def test_a_page_a_proxy_admin_shares_with_everyone_opens_and_is_listed_on_a_gateway_that_keeps_organizations_apart(
-    gateway, monkeypatch
+    gateway,
 ):
     admin = Viewer(user_id="root", is_admin=True)
     request = PublishRequest.model_validate({"html": PAGE, "title": "Notice"})
-    _keep_organizations_apart(gateway, monkeypatch)
+    _keep_organizations_apart(gateway)
     notice = await service.publish_artifact(gateway.prisma, db_settings(), admin, request)
 
     gateway.sign_in("root")

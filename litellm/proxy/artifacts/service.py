@@ -245,11 +245,13 @@ async def discard_pages(
         verbose_proxy_logger.warning("Gave up deleting %s artifact objects, storage is too slow", len(reachable))
 
 
-async def audience_for(settings: ArtifactSettings) -> Audience:
-    """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart."""
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import get_ui_settings_cached
+async def audience_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> Audience:
+    """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart. It decides
+    who can open a page, so it is read from the primary on every call: the cached copy lives ten minutes in each
+    worker and would keep sharing across organizations after an admin turned that off."""
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
 
-    organizations_kept_apart: Final = bool((await get_ui_settings_cached()).get("scope_user_search_to_org", False))
+    organizations_kept_apart: Final = await ui_setting_from_primary(prisma_client, "scope_user_search_to_org") is True
     return Audience(public_links=settings.allow_public_links, everyone=not organizations_kept_apart)
 
 
@@ -687,7 +689,7 @@ async def publish_artifact(
     content: Final = request.html.encode()
     if len(content) > MAX_ARTIFACT_BYTES:
         return Refused(f"Artifact HTML is larger than {MAX_ARTIFACT_BYTES} bytes")
-    audience: Final = await audience_for(settings)
+    audience: Final = await audience_for(prisma_client, settings)
     saved: Final = await _past_cancellation(
         _republished(prisma_client, settings, viewer, audience, request, content)
         if request.artifact_id
@@ -720,7 +722,7 @@ async def list_artifacts(
 ) -> ArtifactPage:
     """One page of the artifacts the viewer can open, newest first: the ones they own, the ones other people
     shared with them, or both."""
-    audience: Final = await audience_for(settings)
+    audience: Final = await audience_for(prisma_client, settings)
     reach: Final = _scope_filter(viewer, audience, scope)
     text: Final = search.strip() if search else ""
     wanted_tag: Final = tag.strip().lower() if tag else ""
@@ -764,7 +766,7 @@ async def update_artifact(
     existing: Final = await table.find_unique(where={"artifact_id": artifact_id})
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
-    audience: Final = await audience_for(settings)
+    audience: Final = await audience_for(prisma_client, settings)
     change: Final = _visibility_change(request.visibility, existing, viewer)
     refused: Final = None if change is None else _sharing_refused(change, existing.team_id, viewer, audience)
     if refused is not None:
@@ -837,7 +839,7 @@ async def viewable_artifact(
 ) -> "prisma_models.LiteLLM_ArtifactTable | None":
     """The artifact, or None when it does not exist or the viewer may not open it."""
     row: Final = await _table(prisma_client).find_unique(where={"artifact_id": artifact_id})
-    return row if row is not None and can_view(row, viewer, await audience_for(settings)) else None
+    return row if row is not None and can_view(row, viewer, await audience_for(prisma_client, settings)) else None
 
 
 async def stored_page(
