@@ -1,7 +1,7 @@
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from itertools import chain
-from typing import Final, cast
+from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -2924,3 +2924,96 @@ async def test_a_model_without_system_messages_takes_a_video_in_a_later_system_m
     await complete({"model": "gemini/gemma-3-27b-it", "messages": uncached, "api_key": "test-key"}, uncached_calls)
 
     assert _last_generated_contents(cached_calls)[-1] == _last_generated_contents(uncached_calls)[-1]
+
+
+def _conversation_with_a_cached_prefix() -> list[AllMessageValues]:
+    return [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Background notes. " * 3000, "cache_control": {"type": "ephemeral"}}],
+        },
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Reply with OK only."},
+    ]
+
+
+async def _vertex_cache_check(
+    messages: list[AllMessageValues], model: str, use_async: bool
+) -> tuple[tuple[list[AllMessageValues], dict, str | None], list[httpx.Request]]:
+    calls: Final[list[httpx.Request]] = []
+    transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
+    request: Final = {
+        "messages": messages,
+        "optional_params": {},
+        "api_key": "",
+        "api_base": None,
+        "model": model,
+        "timeout": 30.0,
+        "logging_obj": MagicMock(),
+        "custom_llm_provider": "vertex_ai",
+        "vertex_project": "test-project",
+        "vertex_location": "us-central1",
+        "vertex_auth_header": "test-token",
+    }
+    result: Final = (
+        await ContextCachingEndpoints().async_check_and_create_cache(
+            client=AsyncHTTPHandler(transport=transport), **request
+        )
+        if use_async
+        else ContextCachingEndpoints().check_and_create_cache(
+            client=HTTPHandler(client=httpx.Client(transport=transport)), **request
+        )
+    )
+    return result, calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "catalog_flag", "creates_cache"),
+    [
+        ("gemini-4-carbon", None, False),
+        ("gemini-4-not-in-the-catalog-yet", None, False),
+        ("gemini-4-carbon", True, True),
+        ("gemini-2.5-flash", False, False),
+        ("gemini-2.5-flash", None, True),
+    ],
+    ids=[
+        "gemini-4-in-the-catalog",
+        "gemini-4-missing-from-the-catalog",
+        "catalog-row-opts-a-gemini-4-model-back-in",
+        "catalog-row-opts-an-older-model-out",
+        "older-model-left-alone",
+    ],
+)
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("complete", [_complete_sync, _complete_async], ids=["sync", "async"])
+async def test_a_model_the_catalog_marks_as_implicit_caching_only_never_asks_google_to_create_a_cache(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    catalog_flag: bool | None,
+    creates_cache: bool,
+    provider: Literal["gemini", "vertex_ai"],
+    complete: Callable[[Mapping[str, object], list[httpx.Request]], Awaitable[None]],
+) -> None:
+    if catalog_flag is not None:
+        row: Final = f"{provider}/{model}"
+        monkeypatch.setitem(
+            litellm.model_cost,
+            row,
+            {**litellm.model_cost.get(row, {}), "supports_explicit_context_caching": catalog_flag},
+        )
+    messages: Final = _conversation_with_a_cached_prefix()
+
+    if provider == "vertex_ai":
+        (sent_messages, _, cache_name), calls = await _vertex_cache_check(
+            messages, model, use_async=complete is _complete_async
+        )
+        assert (sent_messages == messages) is not creates_cache
+        assert (cache_name is None) is not creates_cache
+    else:
+        calls = []
+        await complete({"model": f"gemini/{model}", "messages": messages, "api_key": "test-key"}, calls)
+        assert ("Background notes. " * 3000 in json.dumps(_last_generated_contents(calls))) is not creates_cache
+
+    assert any(call.url.path.endswith("/cachedContents") for call in calls) is creates_cache

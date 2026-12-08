@@ -5071,6 +5071,54 @@ class TestStreamCloseOnDisconnect:
 
         assert released == [reservation]
 
+    @pytest.mark.parametrize(
+        ("first_frame", "refunds"),
+        [
+            (b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n', True),
+            (
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+                b'"delta":{"type":"text_delta","text":"A"}}\n\n',
+                False,
+            ),
+        ],
+        ids=["only-message-start-reached-the-client", "content-reached-the-client"],
+    )
+    async def test_async_streaming_data_generator_refunds_a_disconnect_that_only_saw_message_start(
+        self, first_frame: bytes, refunds: bool
+    ):
+        from litellm.router import FallbackAwareAnthropicMessagesStream
+
+        async def frames():
+            yield first_frame
+            yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+        ProxyLogging._callback_capabilities_cache.clear()
+        reservation = object()
+        user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+        user_api_key_dict.budget_reservation = reservation
+        gen = ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
+            response=FallbackAwareAnthropicMessagesStream(frames(), object()),
+            user_api_key_dict=user_api_key_dict,
+            request_data={"model": "mock-model"},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
+            serialize_chunk=lambda c: "data: x\n\n",
+            serialize_error=lambda e: "data: error\n\n",
+        )
+
+        released: list[object] = []
+
+        async def record_release(budget_reservation: object) -> None:
+            released.append(budget_reservation)
+
+        with patch(
+            "litellm.proxy.spend_tracking.budget_reservation.release_budget_reservation_on_cancel",
+            new=record_release,
+        ):
+            await gen.__anext__()
+            await gen.aclose()
+
+        assert released == ([reservation] if refunds else [])
+
     async def test_async_streaming_data_generator_redacts_internal_details_on_error(
         self,
     ):
@@ -5302,6 +5350,54 @@ class TestStreamCloseOnDisconnect:
                 timeout=5,
             )
         assert closed.is_set()
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expected_cost_header"),
+    (
+        ({"call_type": "aimage_generation"}, "0"),
+        (
+            {
+                "call_type": "aimage_generation",
+                "response_cost": 0.25,
+                "combined_usage_object": litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            },
+            "0.25",
+        ),
+        (
+            {
+                "call_type": "aimage_edit",
+                "response_cost": 0.25,
+                "combined_usage_object": litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            },
+            "0.25",
+        ),
+        (
+            {
+                "call_type": "acompletion",
+                "response_cost": 0.25,
+                "combined_usage_object": litellm.Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+            },
+            "0",
+        ),
+    ),
+    ids=("unbilled_image", "billed_image", "billed_edit", "billed_chat_timeout"),
+)
+async def test_failed_request_reports_its_billed_cost_in_the_cost_header(request_fields, expected_cost_header):
+    from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+
+    proxy_logging_obj = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(ProxyException) as raised:
+        await ProxyBaseLLMRequestProcessing(data=dict(request_fields))._handle_llm_api_exception(
+            e=ValueError("upstream failure"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    assert raised.value.headers["x-litellm-response-cost"] == expected_cost_header
 
 
 class TestHandleLLMApiExceptionRetryAfter:
@@ -9619,6 +9715,7 @@ class TestStreamingClientDisconnectBilling:
 
         logging_obj: Final = MagicMock(spec=LiteLLMLoggingObj)
         logging_obj.model_call_details = {}
+        logging_obj.stream_success_refused = False
         stream: Final = _SlowPartialStream()
         other_request: Final = asyncio.create_task(_serve_other_request())
 
@@ -9666,6 +9763,234 @@ class TestStreamingClientDisconnectBilling:
 
         assert billed is True
         assert recorder.success_events[0]["kwargs"]["standard_logging_object"]["prompt_tokens"] == 50
+
+    @pytest.mark.asyncio
+    async def test_disconnect_before_any_output_bills_the_usage_the_provider_reports_and_releases_the_slot_once(self):
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        response_fields: Final = {
+            "id": "resp_cut_while_reasoning",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-4o-mini",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        provider_usage: Final = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 1024},
+            "output_tokens": 900,
+            "output_tokens_details": {"reasoning_tokens": 832},
+            "total_tokens": 2100,
+        }
+        client_left: Final = asyncio.Event()
+
+        class UpstreamStillReasoningWhenTheClientLeaves:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {**response_fields, "status": "in_progress"},
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await client_left.wait()
+                completed: Final = {
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": {**response_fields, "status": "completed", "usage": provider_usage},
+                }
+                yield f"data: {json.dumps(completed)}\n\n".encode()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class CountsExplicitSlotReleases:
+            releases = 0
+
+            async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: object) -> None:
+                self.releases += 1
+
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 11, 26, 12, 0, 0),
+            litellm_call_id="cut-while-reasoning",
+            function_id="cut-while-reasoning",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-4o-mini",
+            optional_params={"stream": True},
+            litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        )
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+        upstream: Final = UpstreamStillReasoningWhenTheClientLeaves()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-4o-mini", "input": "think hard"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        client_left.set()
+        slot_releases: Final = CountsExplicitSlotReleases()
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=stream,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-cut"),
+            proxy_logging_obj=slot_releases,
+        )
+        for _ in range(200):
+            if recorder.success_events:
+                break
+            await asyncio.sleep(0.01)
+
+        (success_event,) = recorder.success_events
+        logged: Final = success_event["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1200, 900, 2100)
+        assert logged["response"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 832
+        assert logged["response"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 1024
+        assert slot_releases.releases == 0, (
+            "the success event releases the slot, a second release would free another request's"
+        )
+        assert upstream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_a_response_the_provider_fails_after_the_client_left_is_billed_once_with_the_usage_it_reports(self):
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        response_fields: Final = {
+            "id": "resp_cut_while_reasoning",
+            "object": "response",
+            "created_at": 1700000000.0,
+            "model": "gpt-4o-mini",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+        provider_usage: Final = {
+            "input_tokens": 1200,
+            "input_tokens_details": {"cached_tokens": 1024},
+            "output_tokens": 900,
+            "output_tokens_details": {"reasoning_tokens": 832},
+            "total_tokens": 2100,
+        }
+        client_left: Final = asyncio.Event()
+
+        class UpstreamStillReasoningWhenTheClientLeaves:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self):
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {**response_fields, "status": "in_progress"},
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await client_left.wait()
+                failed: Final = {
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {**response_fields, "status": "failed", "error": {"code": "server_error", "message": "The model had an internal error"}, "usage": provider_usage},
+                }
+                yield f"data: {json.dumps(failed)}\n\n".encode()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class CountsExplicitSlotReleases:
+            releases = 0
+
+            async def arelease_max_parallel_requests_on_disconnect(self, user_api_key_dict: object) -> None:
+                self.releases += 1
+
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 11, 26, 12, 0, 0),
+            litellm_call_id="cut-while-reasoning",
+            function_id="cut-while-reasoning",
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-4o-mini",
+            optional_params={"stream": True},
+            litellm_params={"custom_llm_provider": "openai", "aresponses": True},
+        )
+        logging_obj.dynamic_async_success_callbacks = [recorder]
+        upstream: Final = UpstreamStillReasoningWhenTheClientLeaves()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-4o-mini",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-4o-mini", "input": "think hard"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        client_left.set()
+        slot_releases: Final = CountsExplicitSlotReleases()
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": logging_obj},
+            response=stream,
+            stream_completed=False,
+            client_disconnected=True,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-cut"),
+            proxy_logging_obj=slot_releases,
+        )
+        for _ in range(200):
+            if recorder.success_events:
+                break
+            await asyncio.sleep(0.01)
+
+        (success_event,) = recorder.success_events
+        logged: Final = success_event["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1200, 900, 2100)
+        assert logged["response"]["usage"]["completion_tokens_details"]["reasoning_tokens"] == 832
+        assert logged["response"]["usage"]["prompt_tokens_details"]["cached_tokens"] == 1024
+        assert slot_releases.releases == 0, (
+            "the success event releases the slot, a second release would free another request's"
+        )
+        assert upstream.closed is True
 
 
 def _apply_stream_usage_tracking(

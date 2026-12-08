@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import quote
 
@@ -36,7 +37,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     response_schema_prompt,
     skip_unfetched_video,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, async_inline_remote_media
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    RemoteMedia,
+    async_inline_remote_media,
+    has_remote_media,
+)
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_system_message,
     message_field,
@@ -325,7 +330,7 @@ def _video_may_need_download(video_url: object) -> bool:
 
 
 def _openai_messages_may_need_sync_gcs_metadata_fetch(
-    messages: list[AllMessageValues],
+    messages: Sequence[AllMessageValues],
 ) -> bool:
     """
     Heuristic: True if any message part can trigger a blocking GCS JSON
@@ -1078,6 +1083,12 @@ def _assistant_text_and_image_parts(
     return parts
 
 
+def _thought_signature_model(model: str | None, base_model: object) -> str | None:
+    if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
+        return model
+    return base_model if base_model.split("/")[-1].lower().startswith("gemini-") else model
+
+
 def gemini_convert_messages_with_history(
     messages: list[AllMessageValues],
     model: str | None = None,
@@ -1118,6 +1129,7 @@ def gemini_convert_messages_with_history(
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    signature_model: Final = _thought_signature_model(model, request_settings.get("base_model"))
 
     try:
         while msg_i < len(messages):
@@ -1323,7 +1335,7 @@ def gemini_convert_messages_with_history(
                 ):  # support assistant tool invoke conversion
                     gemini_tool_call_parts = convert_to_gemini_tool_call_invoke(
                         assistant_msg,
-                        model=model,
+                        model=signature_model,
                         forward_function_call_id=forward_function_call_id,
                         custom_llm_provider=custom_llm_provider,
                         drop_params=drop_params,
@@ -1438,10 +1450,55 @@ _gemini_convert_messages_with_history = gemini_convert_messages_with_history
 _LITELLM_INTERNAL_EXTRA_BODY_KEYS: Final[frozenset] = frozenset({"cache", "tags"})
 
 
-def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
+_CALLER_PICKS_FUNCTIONS: Final = frozenset(("mode", "allowedFunctionNames", "allowed_function_names"))
+
+
+def tool_config_keeping_tool_choice(built: object, caller: object) -> Mapping[str, object] | None:
+    built_fields: Final = as_str_mapping(built)
+    caller_fields: Final = as_str_mapping(caller)
+    if built_fields is None or caller_fields is None:
+        return None
+    built_calling: Final = as_str_mapping(built_fields.get("functionCallingConfig"))
+    caller_calling: Final = as_str_mapping(caller_fields.get("functionCallingConfig"))
+    if built_calling is None or caller_calling is None or not _CALLER_PICKS_FUNCTIONS.isdisjoint(caller_calling):
+        return None
+    return {**built_fields, **caller_fields, "functionCallingConfig": {**built_calling, **caller_calling}}
+
+
+_STREAMED_ARGS_FLAG_PATH: Final = (
+    frozenset(("toolConfig", "tool_config")),
+    frozenset(("functionCallingConfig", "function_calling_config")),
+    frozenset(("streamFunctionCallArguments", "stream_function_call_arguments")),
+)
+
+
+def _without_path(fields: Mapping[str, object], path: tuple[frozenset[str], ...]) -> dict[str, object]:
+    keys, rest = path[0], path[1:]
+    if not rest:
+        return {key: value for key, value in fields.items() if key not in keys}
+    narrowed: Final = {
+        key: _nested_without_path(value, rest) if key in keys else value for key, value in fields.items()
+    }
+    return {key: value for key, value in narrowed.items() if key not in keys or value != {}}
+
+
+def _nested_without_path(value: object, path: tuple[frozenset[str], ...]) -> object:
+    fields: Final = as_str_mapping(value)
+    return value if fields is None else _without_path(fields, path)
+
+
+def without_streamed_args_flag(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return _without_path(fields, _STREAMED_ARGS_FLAG_PATH)
+
+
+def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict, drops_streamed_args_flag: bool) -> None:
     """Pop extra_body from optional_params and shallow-merge into data, deep-merging dict values."""
-    extra_body: Final[dict | None] = optional_params.pop("extra_body", None)
+    popped: Final = cast(Mapping[str, object] | None, optional_params.pop("extra_body", None))  # cast-ok: untyped dict
+    extra_body: Final = (
+        without_streamed_args_flag(popped) if popped is not None and drops_streamed_args_flag else popped
+    )
     if extra_body is not None:
+        tool_config: Final = tool_config_keeping_tool_choice(data.get("toolConfig"), extra_body.get("toolConfig"))
         data_dict: Final[dict] = data
         for k, v in extra_body.items():
             if k in _LITELLM_INTERNAL_EXTRA_BODY_KEYS:
@@ -1450,6 +1507,8 @@ def _pop_and_merge_extra_body(data: RequestBody, optional_params: dict) -> None:
                 data_dict[k].update(v)
             else:
                 data_dict[k] = v
+        if tool_config is not None:
+            data_dict["toolConfig"] = tool_config
 
 
 class _CallerToolConfig(TypedDict, total=False):
@@ -1586,6 +1645,7 @@ def transform_request_body(
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
     litellm_params: dict,
     cached_content: str | None,
+    stream: bool | None = None,
 ) -> RequestBody:
     """
     Common transformation logic across sync + async Gemini /generateContent calls.
@@ -1684,7 +1744,9 @@ def transform_request_body(
         # Only add labels for Vertex AI endpoints (not Google GenAI/AI Studio) and only if non-empty
         if labels and custom_llm_provider != LlmProviders.GEMINI:
             data["labels"] = labels
-        _pop_and_merge_extra_body(data, optional_params)
+        _pop_and_merge_extra_body(
+            data, optional_params, stream is False and drops_unsupported_params(request_params.get("drop_params"))
+        )
         if custom_llm_provider != LlmProviders.GEMINI and vertex_request_label_fields():
             merged_labels: Final = pop_vertex_request_labels({"labels": data.pop("labels", None)}, litellm_params)
             if merged_labels:
@@ -1714,6 +1776,7 @@ def sync_transform_request_body(
     vertex_project: str | None,
     vertex_location: str | None,
     vertex_auth_header: str | None,
+    stream: bool | None = None,
 ) -> RequestBody:
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
@@ -1751,12 +1814,31 @@ def sync_transform_request_body(
         litellm_params=litellm_params,
         cached_content=cached_content,
         optional_params=optional_params,
+        stream=stream,
     )
 
 
 def _explicit_mime_type(fields: Mapping[str, object]) -> str | None:
     hint: Final = fields.get("format") or fields.get("mime_type") or fields.get("content_type")
     return hint if isinstance(hint, str) else None
+
+
+def _remote_assistant_image(image_item: object) -> bool:
+    fields: Final = as_str_mapping(image_item)
+    source: Final = _assistant_image_source(fields, drop_params=True) if fields is not None else None
+    return isinstance(source, _AssistantImageSource) and source.url.startswith(("http://", "https://"))
+
+
+def _assistant_images(message: AllMessageValues) -> Sequence[object]:
+    return as_object_list((_message_fields(message) or {}).get("images")) or ()
+
+
+def openai_messages_may_need_sync_media_fetch(messages: Sequence[AllMessageValues]) -> bool:
+    return (
+        has_remote_media(messages)
+        or any(map(_remote_assistant_image, chain.from_iterable(map(_assistant_images, messages))))
+        or _openai_messages_may_need_sync_gcs_metadata_fetch(messages)
+    )
 
 
 def _ai_studio_inlines(media: RemoteMedia) -> bool:
@@ -1790,6 +1872,7 @@ async def async_transform_request_body(
     vertex_project: str | None,
     vertex_location: str | None,
     vertex_auth_header: str | None,
+    stream: bool | None = None,
 ) -> RequestBody:
     from ..context_caching.vertex_ai_context_caching import ContextCachingEndpoints
 
@@ -1845,6 +1928,7 @@ async def async_transform_request_body(
         litellm_params=litellm_params,
         cached_content=cached_content,
         optional_params=optional_params,
+        stream=stream,
     )
 
 
