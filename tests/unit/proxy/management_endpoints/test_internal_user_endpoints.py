@@ -6539,3 +6539,231 @@ async def test_user_duration_edits_use_the_writers_current_schedule(
     persisted: Final = {**stored, **transaction.litellm_usertable.upsert.call_args.kwargs["data"]["update"]}
     assert persisted["budget_duration"] == "45m"
     assert persisted["budget_reset_at"] == datetime.fromisoformat(expected)
+
+
+_OWN: Final = {"user_id": "user-a"}
+
+
+def _user_database_recording_writes(monkeypatch: pytest.MonkeyPatch) -> Sequence[Mapping[str, object]]:
+    table: Final = UserTable(
+        LiteLLM_UserTable(user_id="user-a", user_email="user-a@example.test", organization_memberships=[]),
+        LiteLLM_UserTable(user_id="admin-a", user_email="admin-a@example.test", organization_memberships=[]),
+    )
+    prisma_client: Final = prisma_over(table)
+    written: Final[list[Mapping[str, object]]] = []  # mutable-ok: records what the fake database receives
+
+    async def update_data(user_id: str, data: Mapping[str, object], table_name: str) -> Mapping[str, object]:
+        written.append(data)
+        return {"user_id": user_id, "data": await table.update({"user_id": user_id}, data)}
+
+    async def upsert(where: Mapping[str, object], data: Mapping[str, Mapping[str, object]]) -> LiteLLM_UserTable:
+        written.append(data["update"])
+        return table.row(str(where["user_id"]))
+
+    transaction: Final = MagicMock()
+    transaction.query_raw = AsyncMock(return_value=[{"budget_duration": None, "budget_reset_at": None}])
+    transaction.litellm_usertable.upsert = upsert
+    prisma_client.update_data = update_data
+    prisma_client.tx = MagicMock(
+        return_value=MagicMock(__aenter__=AsyncMock(return_value=transaction), __aexit__=AsyncMock(return_value=False))
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    return written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_user_id, caller_role, request_fields, refused_field",
+    (
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "budget_duration": "30d"}, "budget_duration"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "budget_duration": None}, "budget_duration"),
+        (
+            "user-a",
+            LitellmUserRoles.INTERNAL_USER,
+            {"user_email": "user-a@example.test", "budget_duration": "30d"},
+            "budget_duration",
+        ),
+        ("user-a", LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, {**_OWN, "budget_duration": "30d"}, "budget_duration"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "models": ["model-a"]}, "models"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "tpm_limit": 1000}, "tpm_limit"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "rpm_limit": 10}, "rpm_limit"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "models": []}, "models"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "tpm_limit": None}, "tpm_limit"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "rpm_limit": None}, "rpm_limit"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "max_budget": 10.0}, "max_budget"),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "user_alias": "alias-a"}, None),
+        ("user-a", LitellmUserRoles.INTERNAL_USER, {**_OWN, "metadata": {"region": "us"}}, None),
+        (
+            "admin-a",
+            LitellmUserRoles.PROXY_ADMIN,
+            {"user_id": "admin-a", "budget_duration": "30d", "tpm_limit": 1000, "models": ["model-a"]},
+            None,
+        ),
+        ("admin-a", LitellmUserRoles.PROXY_ADMIN, {**_OWN, "budget_duration": "30d", "rpm_limit": 10}, None),
+    ),
+    ids=(
+        "own_budget_duration_by_id",
+        "own_budget_duration_null",
+        "own_budget_duration_by_email",
+        "own_budget_duration_viewer_role",
+        "own_models",
+        "own_tpm_limit",
+        "own_rpm_limit",
+        "own_empty_models",
+        "own_null_tpm_limit",
+        "own_null_rpm_limit",
+        "own_max_budget_unchanged_answer",
+        "own_alias_allowed",
+        "own_metadata_allowed",
+        "admin_updates_own_limits_allowed",
+        "admin_updates_another_users_limits_allowed",
+    ),
+)
+async def test_own_record_update_leaves_admin_set_limits_to_admins(
+    monkeypatch: pytest.MonkeyPatch,
+    caller_user_id: str,
+    caller_role: LitellmUserRoles,
+    request_fields: Mapping[str, object],
+    refused_field: str | None,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    written: Final = _user_database_recording_writes(monkeypatch)
+    request: Final = UpdateUserRequest.model_validate(request_fields)
+    caller: Final = UserAPIKeyAuth(user_id=caller_user_id, user_role=caller_role)
+
+    if refused_field is None:
+        await _update_single_user_helper(user_request=request, user_api_key_dict=caller)
+        assert len(written) == 1
+        assert {field: written[0][field] for field in request_fields if field in written[0]} == request_fields
+        return
+    with pytest.raises(HTTPException) as refused:
+        await _update_single_user_helper(user_request=request, user_api_key_dict=caller)
+    assert refused.value.status_code == 403
+    assert refused.value.detail == {
+        "error": f"Non-admin users cannot modify '{refused_field}' on their own record. Contact your proxy admin."
+    }
+    assert written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fields, refused_field",
+    (
+        ({**_OWN, "budget_duration": "30d"}, None),
+        ({**_OWN, "models": ["model-a"]}, None),
+        ({**_OWN, "tpm_limit": 1000}, None),
+        ({**_OWN, "rpm_limit": 10}, None),
+        ({**_OWN, "models": []}, None),
+        ({**_OWN, "tpm_limit": None}, None),
+        ({**_OWN, "rpm_limit": None}, None),
+        ({**_OWN, "max_budget": 10.0}, "max_budget"),
+    ),
+    ids=(
+        "own_budget_duration",
+        "own_models",
+        "own_tpm_limit",
+        "own_rpm_limit",
+        "own_empty_models",
+        "own_null_tpm_limit",
+        "own_null_rpm_limit",
+        "own_max_budget_still_refused",
+    ),
+)
+async def test_allow_self_edit_of_user_limits_restores_the_previous_own_record_update(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], refused_field: str | None
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    monkeypatch.setattr("litellm.allow_self_edit_of_user_limits", True)
+    written: Final = _user_database_recording_writes(monkeypatch)
+    request: Final = UpdateUserRequest.model_validate(request_fields)
+    caller: Final = UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    if refused_field is None:
+        await _update_single_user_helper(user_request=request, user_api_key_dict=caller)
+        assert len(written) == 1
+        assert all(
+            written[0][field] == value for field, value in request_fields.items() if value is not None and value != []
+        )
+        assert all(
+            field in written[0] and written[0][field] is None
+            for field, value in request_fields.items()
+            if value is None
+        )
+        return
+    with pytest.raises(HTTPException) as refused:
+        await _update_single_user_helper(user_request=request, user_api_key_dict=caller)
+    assert refused.value.status_code == 403
+    assert written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag_value", ("false", "true", 1), ids=("quoted_false", "quoted_true", "integer_one"))
+async def test_allow_self_edit_of_user_limits_takes_effect_only_when_exactly_true(
+    monkeypatch: pytest.MonkeyPatch, flag_value: object
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    monkeypatch.setattr("litellm.allow_self_edit_of_user_limits", flag_value)
+    written: Final = _user_database_recording_writes(monkeypatch)
+    request: Final = UpdateUserRequest.model_validate({**_OWN, "rpm_limit": 10})
+    caller: Final = UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    with pytest.raises(HTTPException) as refused:
+        await _update_single_user_helper(user_request=request, user_api_key_dict=caller)
+    assert refused.value.status_code == 403
+    assert refused.value.detail == {
+        "error": "Non-admin users cannot modify 'rpm_limit' on their own record. Contact your proxy admin."
+    }
+    assert written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("self_edit_allowed", (False, True), ids=("default", "self_edit_allowed"))
+async def test_own_budget_duration_stays_refused_on_a_rollover_budget(
+    monkeypatch: pytest.MonkeyPatch, self_edit_allowed: bool
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    monkeypatch.setattr("litellm.allow_self_edit_of_user_limits", self_edit_allowed)
+    table: Final = UserTable(
+        LiteLLM_UserTable(user_id="user-a", rollover_max_budget=5.0, budget_duration="30d", organization_memberships=[])
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_over(table))
+
+    with pytest.raises(HTTPException) as refused:
+        await _update_single_user_helper(
+            user_request=UpdateUserRequest(user_id="user-a", budget_duration="7d"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER),
+        )
+
+    assert refused.value.status_code == 403
+    assert refused.value.detail == {
+        "error": "Non-admin users cannot modify 'budget_duration' on their own record. Contact your proxy admin."
+    }
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_reports_own_budget_duration_as_a_failed_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_update_processed_users
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        prisma_over(UserTable(LiteLLM_UserTable(user_id="user-a", organization_memberships=[]))),
+    )
+
+    response: Final = await bulk_update_processed_users(
+        users_to_update=[UpdateUserRequest(user_id="user-a", budget_duration="30d")],
+        user_api_key_dict=UserAPIKeyAuth(user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER),
+    )
+
+    assert (response.successful_updates, response.failed_updates) == (0, 1)
+    assert response.results[0].error == str(
+        HTTPException(
+            status_code=403,
+            detail={
+                "error": "Non-admin users cannot modify 'budget_duration' on their own record. Contact your proxy admin."
+            },
+        )
+    )
