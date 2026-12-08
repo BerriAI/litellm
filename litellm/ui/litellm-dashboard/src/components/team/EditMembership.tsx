@@ -99,7 +99,11 @@ const MemberModal = <T extends BaseMember>({
   const handleSubmit = async (values: MemberFormValues) => {
     try {
       setIsSubmitting(true);
-      await Promise.resolve(onSubmit(buildMemberFormData(values) as unknown as T));
+      const data = buildMemberFormData(values);
+      if (mode === "edit" && !form.getFieldState("allowed_ai_tools").isDirty) {
+        delete data.allowed_ai_tools;
+      }
+      await Promise.resolve(onSubmit(data as unknown as T));
       form.reset(emptyMemberFormValues(config));
     } catch (error) {
       console.error("Form submission error:", error);

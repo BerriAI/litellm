@@ -127,13 +127,20 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 }));
 
 vi.mock("@/components/team/TeamMemberTab", () => ({
-  default: vi.fn(({ setIsAddMemberModalVisible, setSelectedEditMember, setIsEditMemberModalVisible }) => (
+  default: vi.fn(({ teamData, setIsAddMemberModalVisible, setSelectedEditMember, setIsEditMemberModalVisible }) => (
     <div>
       <button onClick={() => setIsAddMemberModalVisible(true)}>Add Member</button>
       <button
         type="button"
         onClick={() => {
-          setSelectedEditMember({ user_id: "dev-example", user_email: "dev@example.com", role: "user" });
+          setSelectedEditMember({
+            user_id: "dev-example",
+            user_email: "dev@example.com",
+            role: "user",
+            allowed_ai_tools: teamData.team_memberships.find(
+              (member: TeamData["team_memberships"][number]) => member.user_id === "dev-example",
+            )?.allowed_ai_tools,
+          });
           setIsEditMemberModalVisible(true);
         }}
       >
@@ -505,6 +512,30 @@ describe("TeamInfoView - member budget reset prompt", () => {
       expect.objectContaining({ teamID: "123", ownerUserID: "dev-example" }),
     );
     expect(networking.teamMemberUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("sends a member allowlist only when cleared (%s)", async (clearAllowlist) => {
+    const user = userEvent.setup({ delay: null });
+    const data = {
+      ...createMockTeamData(),
+      team_memberships: [{ ...customBudgetMembership("dev-example"), allowed_ai_tools: ["claude-code"] }],
+    };
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(data);
+    renderWithProviders(<TeamInfoView {...props} />, { searchParams: { detail_tab: "members" } });
+
+    await user.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+    const dialog = screen.getByRole("dialog");
+    const clear = within(dialog).getByRole("button", { name: "Clear all" });
+    if (clearAllowlist) await user.click(clear);
+    await user.click(within(dialog).getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(networking.teamMemberUpdateCall).toHaveBeenCalledOnce());
+    const payload = vi.mocked(networking.teamMemberUpdateCall).mock.calls[0][2];
+    if (clearAllowlist) {
+      expect(payload).toHaveProperty("allowed_ai_tools", []);
+    } else {
+      expect(payload).not.toHaveProperty("allowed_ai_tools");
+    }
   });
 
   it("holds the save behind the prompt when the default changes while a member has a custom budget", async () => {
