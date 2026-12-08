@@ -502,6 +502,7 @@ def completion_cost(
             raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
         )
 
+        response_carries_usage: Final = _response_carries_usage(completion_response)
         match cost_route(call_type):
             case A2ARoute():
                 _raise_unless_a_candidate_reaches_its_flat_fee(
