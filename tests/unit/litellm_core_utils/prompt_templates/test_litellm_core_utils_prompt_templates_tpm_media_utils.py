@@ -192,3 +192,18 @@ def test_padding_around_a_file_data_uri_does_not_change_its_estimate(data_uri: s
 
     assert media
     assert padded_media == media
+
+
+@pytest.mark.parametrize(
+    "file_data, is_media",
+    [
+        ("data:image/png;base64,iVBORw0KGgo=", True),
+        ("data:application/pdf;base64,JVBERi0=", True),
+        ("   data:image/png;base64,iVBORw0KGgo=", False),
+        ("   data:application/pdf;base64,JVBERi0=", False),
+    ],
+)
+def test_embedding_file_block_counts_media_only_when_the_adapters_send_media(file_data: str, is_media: bool) -> None:
+    _, media = split_embedding_media_for_tpm([{"type": "file", "file": {"file_data": file_data}}])
+
+    assert bool(media) is is_media

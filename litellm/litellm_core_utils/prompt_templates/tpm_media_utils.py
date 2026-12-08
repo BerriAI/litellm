@@ -196,9 +196,13 @@ def _is_base64_data_uri(value: str) -> bool:
 
 
 def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection:
-    projection: Final = _tpm_file_media(part)
+    from litellm.litellm_core_utils.prompt_templates.image_handling import has_data_scheme
+
     fields: Final = as_str_mapping(part.get("file"))
     data: Final = fields.get("file_data") if fields is not None else None
+    if isinstance(data, str) and has_data_scheme(data) and not data.startswith("data:"):
+        return _TPMMediaProjection(part)
+    projection: Final = _tpm_file_media(part)
     if projection.media or fields is None or not isinstance(data, str) or not _is_base64_data_uri(data):
         return projection
     media: Final = _tpm_embedding_file(data)
