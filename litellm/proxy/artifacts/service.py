@@ -2,8 +2,9 @@
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 from pydantic import (
     BaseModel,
@@ -366,6 +367,13 @@ def _check_visibility(visibility: ArtifactVisibility, team_id: str | None, setti
         raise ArtifactError("Team visibility needs an artifact published with a key that belongs to a team")
 
 
+@dataclass(frozen=True, slots=True)
+class _WithinTransaction:
+    """Stands where a Prisma client does so a repository runs its statements inside an open transaction."""
+
+    writer_db: object
+
+
 async def _create(prisma_client: "PrismaClient", data: Mapping[str, object]) -> "prisma_models.LiteLLM_ArtifactTable":
     """Insert the row. A team artifact goes in under the team's advisory lock, the one ``/team/delete`` holds while
     it detaches the team's artifacts, and only while the team row is still there. Without that an insert landing
@@ -377,10 +385,7 @@ async def _create(prisma_client: "PrismaClient", data: Mapping[str, object]) -> 
         _ = await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, team_id)
         if await tx.litellm_teamtable.find_unique(where={"team_id": team_id}) is None:
             raise ArtifactError("The team this key belongs to no longer exists")
-        artifacts: Final = cast(  # cast-ok: transaction exposes the same table actions
-            'TableActions["prisma_models.LiteLLM_ArtifactTable"]', tx.litellm_artifacttable
-        )
-        return await artifacts.create(data=data)
+        return await ArtifactRepository(_WithinTransaction(tx), use_writer=True).table.create(data=data)
 
 
 async def publish_artifact(
