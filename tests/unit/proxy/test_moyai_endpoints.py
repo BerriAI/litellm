@@ -92,10 +92,10 @@ async def _exchange_env(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(proxy_server, "master_key", "sk-master")
     monkeypatch.setattr(proxy_server, "llm_router", None)
-    user_api_key_cache = SimpleNamespace(
+    ui_settings_cache = SimpleNamespace(
         async_get_cache=AsyncMock(side_effect=_get), async_set_cache=AsyncMock(side_effect=_set)
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", ui_settings_cache)
 
     prisma = MagicMock()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=SimpleNamespace(ui_settings={}))
@@ -227,6 +227,24 @@ async def test_exchange_rejects_expired_code(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
+async def test_connect_code_is_signed_and_checked_with_openssls_one_shot_hmac(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hmac as hmac_mod
+    from litellm.proxy import proxy_server
+    from litellm.proxy.moyai_endpoints import _sign_connect_code
+
+    env: Final = await _exchange_env(monkeypatch)
+    digest_spy: Final = MagicMock(wraps=hmac_mod.digest)
+    monkeypatch.setattr(hmac_mod, "digest", digest_spy)
+    code: Final = _sign_connect_code(proxy_server.master_key, "https://moyai.example.com", "admin-user")
+
+    await _exchange_call(code, "https://moyai.example.com")
+
+    mint_calls: Final = env[1]
+    assert len(mint_calls) == 1
+    assert [call.args[2] for call in digest_spy.call_args_list] == ["sha256", "sha256"]
+
+
+@pytest.mark.asyncio
 async def test_exchange_rejects_origin_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import HTTPException
     from litellm.proxy.moyai_endpoints import _sign_connect_code
@@ -295,7 +313,7 @@ async def test_persist_moyai_url_writes_ui_settings_cache_under_config_params_ta
     from litellm.proxy.utils import CONFIG_PARAMS_TARGET
 
     cache: Final = DualCache()
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", _target_recording_cache(cache))
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", _target_recording_cache(cache))
 
     prisma: Final = MagicMock()
     prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
@@ -319,7 +337,7 @@ async def test_exchange_replay_survives_fresh_worker_cache(monkeypatch: pytest.M
     code = _sign_connect_code("sk-master", "https://moyai.example.com", "admin-user")
 
     await _exchange_call(code, "https://moyai.example.com")
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", DualCache())
     with pytest.raises(HTTPException) as exc:
         await _exchange_call(code, "https://moyai.example.com")
     assert exc.value.status_code == 400

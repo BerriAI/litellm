@@ -8,7 +8,11 @@ can adopt the type without violating the SDK-must-not-import-from-proxy
 layering rule.
 """
 
+from collections.abc import Sequence
+
 from typing_extensions import ReadOnly, TypedDict
+
+from litellm.types.mcp import MCPToolSearchRanking
 
 
 class ObjectPermissionDict(TypedDict, total=False):
@@ -23,4 +27,7 @@ class ObjectPermissionDict(TypedDict, total=False):
     models: list[str] | None
     search_tools: list[str] | None
     mcp_tool_search_enabled: bool | None
+    mcp_tool_search_ranking: ReadOnly[MCPToolSearchRanking | None]
+    mcp_tool_search_embedding_model: ReadOnly[str | None]
     skills: ReadOnly[list[str] | None]
+    apps: ReadOnly[Sequence[str] | None]

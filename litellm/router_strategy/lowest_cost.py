@@ -5,13 +5,16 @@ from datetime import datetime
 from typing import Final
 
 import litellm
-from litellm import ModelResponse, token_counter, verbose_logger
+from litellm import ModelResponse, verbose_logger
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.router_utils.batch_utils import is_batch_retrieve_call_type
-from litellm.router_utils.deployment_pricing import deployment_pricing_models, str_keyed
+from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.litellm_core_utils.core_helpers import require_get, subscript
+from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
+from litellm.litellm_core_utils.token_counter import deployment_input_tokens_async
+from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 
 
 def _deployment_cost_map_rates(deployment: object) -> tuple[float | None, float | None]:
@@ -42,23 +45,26 @@ class LowestCostLoggingHandler(CustomLogger):
     logged_success: int = 0
     logged_failure: int = 0
 
-    def __init__(self, router_cache: DualCache, routing_args: dict = {}):
+    def __init__(self, router_cache: DualCache, routing_args: Mapping[str, object] = {}):
         self.router_cache = router_cache
 
-    @with_service_target("router_usage")
-    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+    @with_service_target(ROUTER_USAGE_TARGET)
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ):
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
         try:
             """
             Update usage on success
             """
-            if kwargs["litellm_params"].get("metadata") is None:
+            litellm_params: Final = kwargs["litellm_params"]
+            if require_get(litellm_params).get("metadata") is None:
                 pass
             else:
-                model_group: Final = kwargs["litellm_params"]["metadata"].get("model_group", None)
+                model_group: Final = require_get(subscript(litellm_params, "metadata")).get("model_group", None)
 
-                id = kwargs["litellm_params"].get("model_info", {}).get("id", None)
+                id = require_get(require_get(litellm_params).get("model_info", {})).get("id", None)
                 if model_group is None or id is None:
                     return
                 elif isinstance(id, int):
@@ -121,20 +127,23 @@ class LowestCostLoggingHandler(CustomLogger):
                 "litellm.router_strategy.lowest_cost.py::log_success_event(): Exception occured - %s", e
             )
 
-    @with_service_target("router_usage")
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ):
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
         try:
             """
             Update cost usage on success
             """
-            if kwargs["litellm_params"].get("metadata") is None:
+            litellm_params: Final = kwargs["litellm_params"]
+            if require_get(litellm_params).get("metadata") is None:
                 pass
             else:
-                model_group: Final = kwargs["litellm_params"]["metadata"].get("model_group", None)
+                model_group: Final = require_get(subscript(litellm_params, "metadata")).get("model_group", None)
 
-                id = kwargs["litellm_params"].get("model_info", {}).get("id", None)
+                id = require_get(require_get(litellm_params).get("model_info", {})).get("id", None)
                 if model_group is None or id is None:
                     return
                 elif isinstance(id, int):
@@ -197,14 +206,14 @@ class LowestCostLoggingHandler(CustomLogger):
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
 
-    @with_service_target("router_usage")
+    @with_service_target(ROUTER_USAGE_TARGET)
     async def async_get_available_deployments(
         self,
         model_group: str,
         healthy_deployments: list,
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
-        request_kwargs: dict | None = None,
+        input: str | list[str] | None = None,
+        request_kwargs: Mapping[str, object] | None = None,
     ):
         """
         Returns a deployment with the lowest cost
@@ -234,10 +243,7 @@ class LowestCostLoggingHandler(CustomLogger):
                     precise_minute: {"tpm": 0, "rpm": 0},
                 }
 
-        try:
-            input_tokens = token_counter(messages=messages, text=input)
-        except Exception:
-            input_tokens = 0
+        input_tokens: Final = await deployment_input_tokens_async(messages, input, healthy_deployments)
 
         # randomly sample from all_deployments, incase all deployments have latency=0.0
         _items: Final = all_deployments.items()
@@ -314,7 +320,7 @@ class LowestCostLoggingHandler(CustomLogger):
             # -------------- #
 
             if (
-                item_tpm + input_tokens > _deployment_tpm or item_rpm + 1 > _deployment_rpm
+                item_tpm + input_tokens(_deployment) > _deployment_tpm or item_rpm + 1 > _deployment_rpm
             ):  # if user passed in tpm / rpm in the model_list
                 continue
             else:
