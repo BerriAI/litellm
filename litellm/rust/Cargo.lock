@@ -3677,6 +3677,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-budget-scopes"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "percent-encoding",
+ "regex",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "litellm-cache"
 version = "0.1.0"
 dependencies = [
@@ -4116,6 +4129,7 @@ dependencies = [
  "litellm-error",
  "litellm-llms-types",
  "litellm-redaction",
+ "parking_lot",
  "rstest",
  "serde",
  "serde_json",
@@ -4918,6 +4932,7 @@ dependencies = [
  "litellm-auth-aws",
  "litellm-auth-azure",
  "litellm-auth-store",
+ "litellm-budget-scopes",
  "litellm-cache",
  "litellm-cache-response",
  "litellm-call-scope",
@@ -5030,6 +5045,7 @@ dependencies = [
 name = "litellm-redis-client"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-util",
  "litellm-circuit-breaker",
  "litellm-python-compat",
@@ -5160,6 +5176,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jiff",
+ "litellm-budget-scopes",
  "litellm-call-scope",
  "litellm-core-utils",
  "litellm-db",

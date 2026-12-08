@@ -11,7 +11,9 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
+from litellm.cost.chat.providers.anthropic import ANTHROPIC_API_HOST
 from litellm.litellm_core_utils.core_helpers import (
+    claude_subscription_covers_cost,
     claude_subscription_usage,
     json_contains,
     loads_json_object,
@@ -28,7 +30,6 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.llms.anthropic import get_anthropic_config
 from litellm.llms.anthropic.common_utils import process_anthropic_headers
-from litellm.llms.anthropic.cost_calculation import ANTHROPIC_API_HOST
 from litellm.llms.anthropic.messages.stream_assembly import (
     anthropic_sse_events_before_upstream_error,
     build_complete_streaming_response,
@@ -447,7 +448,7 @@ class AnthropicPassthroughLoggingHandler:
             },
             litellm_model_response,
         )
-        if subscription_usage is not None and not subscription_usage["is_overage"]:
+        if claude_subscription_covers_cost(subscription_usage):
             return 0.0
         route_cost: Final = logging_obj.route_priced_cost
         if isinstance(route_cost, float):

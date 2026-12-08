@@ -65,8 +65,10 @@ pub(crate) async fn authorize_jwt<H: AuthHost>(
     settings: &JwtSettings,
     policy: &RoutePolicy<'_>,
     provisioning: Option<Provisioning>,
+    audience_override: Option<&[String]>,
 ) -> Result<JwtIdentity<H::Rows>, Error> {
-    let claims = jwt::decode(host, token, settings, request.now).await?;
+    let claims =
+        jwt::decode_with_audience(host, token, settings, request.now, audience_override).await?;
     jwt::custom_validate(host, &claims, settings).await?;
     let Authorized { identity, grants } =
         authorize(host, &claims, request, settings, policy, provisioning).await?;
@@ -114,11 +116,10 @@ fn claimed_ids<R: Rows>(
     settings: &JwtSettings,
 ) -> (Option<String>, Option<String>) {
     let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
-    match (caller.rbac_role, object_id) {
-        (Some(RbacRole::Team), Some(object_id)) => (Some(object_id), info.user_id.clone()),
-        (Some(RbacRole::InternalUser), Some(object_id)) => (None, Some(object_id)),
-        _ => (None, info.user_id.clone()),
-    }
+    let user_id =
+        claims::effective_user_id(caller.rbac_role, object_id.as_deref(), info.user_id.clone());
+    let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
+    (team_id, user_id)
 }
 
 /// `JWTAuthManager.authorize_jwt` after `authenticate_jwt`: the caller and what it may call, then
@@ -700,6 +701,7 @@ mod tests {
             settings,
             &policy(settings),
             provisioning,
+            None,
         )
         .await
     }
@@ -1920,6 +1922,7 @@ mod tests {
             &settings,
             &policy(&settings),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -2333,5 +2336,102 @@ mod tests {
                 "end_user e1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn opaque_token_with_audience_override_skips_userinfo_and_fails_closed() {
+        let host = host(json!({"sub": "u1", "scope": "litellm_proxy_admin"}));
+        let settings = settings(config());
+        let override_aud = vec!["api://att-billing-mcp".to_owned()];
+        let denial = super::authorize_jwt(
+            &host,
+            &Token::new("opaque-token"),
+            &request(CHAT),
+            &settings,
+            &policy(&settings),
+            None,
+            Some(&override_aud),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            denial,
+            Error::Jwt(JwtDenial::Verify(VerifyDenial::Malformed(_)))
+        ));
+        assert_eq!(host.calls(), [] as [&str; 0]);
+    }
+
+    #[rstest]
+    #[case::matching_override_authorizes(
+        vec!["api://att-billing-mcp".to_owned()],
+        true
+    )]
+    #[case::empty_override_rejects_audience(vec![], false)]
+    #[case::wrong_override_rejects_audience(
+        vec!["api://other-mcp".to_owned()],
+        false
+    )]
+    #[tokio::test]
+    async fn audience_override_enforces_signed_jwt_audience_in_pipeline(
+        #[case] audience_override: Vec<String>,
+        #[case] expect_ok: bool,
+    ) {
+        use crate::error::TokenError;
+
+        const JWKS_URL: &str = "https://idp/jwks";
+
+        let (signed_jwt, jwks) = crate::authn::jwt::test_rs256_token_and_jwks(
+            "k1",
+            json!({
+                "sub": "u1",
+                "iss": "https://idp",
+                "aud": "api://att-billing-mcp",
+                "scope": "litellm_proxy_admin",
+                "exp": 4_102_444_800_i64,
+            }),
+        );
+
+        let host = ScriptedHost {
+            fetched: std::collections::HashMap::from([(JWKS_URL.to_owned(), Some(jwks))]),
+            ..ScriptedHost::default()
+        };
+        let settings = JwtSettings {
+            public_key_urls: vec![JWKS_URL.to_owned()],
+            ..settings(JwtAuthSettings {
+                user_id_jwt_field: Some("sub".into()),
+                ..JwtAuthSettings::default()
+            })
+        };
+
+        let result = super::authorize_jwt(
+            &host,
+            &Token::new(signed_jwt),
+            &request("/key/info"),
+            &settings,
+            &policy(&settings),
+            None,
+            Some(&audience_override),
+        )
+        .await;
+
+        if expect_ok {
+            assert!(result.is_ok(), "expected Ok, got {result:?}");
+        } else {
+            let denial = result.unwrap_err();
+            assert!(
+                matches!(
+                    denial,
+                    Error::Jwt(JwtDenial::Verify(VerifyDenial::Invalid(
+                        TokenError::WrongAudience
+                    )))
+                ),
+                "expected WrongAudience, got {denial:?}"
+            );
+            assert!(
+                !host.calls().iter().any(|c| c.starts_with("resolve_user")),
+                "identity lookups must not run on audience denial: {:?}",
+                host.calls()
+            );
+        }
     }
 }

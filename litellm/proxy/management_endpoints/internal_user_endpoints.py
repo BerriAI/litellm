@@ -45,6 +45,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
+    enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.password_policy import (
@@ -682,6 +683,7 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
@@ -2341,11 +2343,10 @@ async def bulk_user_update(
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data=(
-                            {**shared_values, "model_max_budget": json.dumps(shared_values["model_max_budget"])}
-                            if "model_max_budget" in shared_values
-                            else dict(shared_values)
-                        ),
+                        data={
+                            key: json.dumps(value) if key in ("metadata", "model_max_budget") else value
+                            for key, value in shared_values.items()
+                        },
                     )
                 if role_defaults:
                     _ = await update_many_in(

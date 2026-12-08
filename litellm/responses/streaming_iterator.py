@@ -40,7 +40,12 @@ from litellm.constants import (
     RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY,
     STREAM_SSE_DONE_STRING,
 )
-from litellm.exceptions import MidStreamFallbackError, RateLimitError, ServiceUnavailableError
+from litellm.exceptions import (
+    MidStreamFallbackError,
+    MissingResponsesMessageRoleError,
+    RateLimitError,
+    ServiceUnavailableError,
+)
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
@@ -72,6 +77,7 @@ from litellm.litellm_core_utils.socket_logging import track_socket_logging
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
@@ -1084,9 +1090,8 @@ class BaseResponsesAPIStreamingIterator:
             pass
 
     def _record_partial_usage_for_failure(self) -> None:
-        generated_text: Final = self._generated_content + self._generated_tool_arguments
         if (
-            not generated_text
+            not (self._generated_content or self._generated_tool_arguments)
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1098,7 +1103,7 @@ class BaseResponsesAPIStreamingIterator:
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated_text,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1208,15 +1213,14 @@ class BaseResponsesAPIStreamingIterator:
         created: Final = self._created_response
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
-        generated: Final = self._generated_content + self._generated_tool_arguments
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not generated:
+        if reported is None and not (self._generated_content or self._generated_tool_arguments):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            generated,
+            self._generated_content + self._generated_tool_arguments,
             use_default_image_token_count=False,
         )
         if usage is None:
@@ -2121,6 +2125,8 @@ def _estimate_usage_safely(
     *,
     use_default_image_token_count: bool,
 ) -> ResponseAPIUsage | None:
+    if litellm.disable_token_counter is True:
+        return ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
     try:
         return _estimate_usage_from_text(
             model=model,
@@ -2548,6 +2554,12 @@ def _openai_error_fields(failure: Exception) -> Mapping[str, str]:
     )
 
 
+def _as_the_client_sent(failure: Exception, client_input: object) -> Exception:
+    if not isinstance(failure, MissingResponsesMessageRoleError) or failure.model is None:
+        return failure
+    return missing_message_role(client_input, failure.model, failure.llm_provider) or failure
+
+
 def _turn_failure_frame(failure: Exception) -> str:
     status: Final = error_status_code(failure, 500)
     return responses_ws_error_frame(
@@ -2757,7 +2769,7 @@ def _logged_input_items(client_frame: object) -> tuple[object, ...]:
 
 
 def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Sequence[Mapping[str, object]]) -> None:
-    from litellm.cost_calculator import ResponsesWebSocketTokenUsageProcessor
+    from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 
     logging_result: Final = ResponsesWebSocketTokenUsageProcessor.create_logging_object(events)
     response_cost: Final = turn_logging_obj.response_cost_calculator(result=logging_result) or 0.0
@@ -2996,7 +3008,7 @@ class ResponsesWebSocketStreaming:
         self._log_turn(turn)
 
     async def _record_turn_usage(self, turn: _ResponsesWsTurn) -> None:
-        from litellm.cost_calculator import ResponsesWebSocketTokenUsageProcessor
+        from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
 
         turn_litellm_params: Final = _json_object_or_none(
             turn.logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.litellm_params is untyped
@@ -4029,6 +4041,7 @@ class ManagedResponsesWebSocketHandler:
             self._get_history_messages(previous_response_id, current_messages) if previous_response_id else []
         )
 
+        client_input: Final = call_kwargs.get("input")
         self._apply_history(call_kwargs, previous_response_id, current_messages, prior_history)
         self._inject_credentials(call_kwargs, model=model)
         if guarded.guardrail_information:
@@ -4048,7 +4061,7 @@ class ManagedResponsesWebSocketHandler:
             terminal_event: Final = await self._stream_and_forward(model, call_kwargs)
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: error processing response.create: %s", exc)
-            await self._send_frame(_turn_failure_frame(exc))
+            await self._send_frame(_turn_failure_frame(_as_the_client_sent(exc, client_input)))
             return
 
         self._save_turn_history(terminal_event, prior_history, current_messages)

@@ -33,8 +33,8 @@ pub use error::{
     TokenError, VerifyDenial,
 };
 pub use host::{
-    AffiliationRead, AgentRow, AuthHost, EndUserRow, KeyRow, MembershipRow, ObjectPermissionRow,
-    OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
+    AffiliationRead, AgentRow, AuthHost, EndUserRow, JsonFetch, KeyRow, MembershipRow,
+    ObjectPermissionRow, OperatorHooks, OrgRow, ProjectRow, Refreshed, Row, Rows, TeamRow, UserRow,
 };
 pub use outcome::{Identity, KeyOutcome, Outcome, Refused};
 pub use public::{ErrorType, PublicDenial};
@@ -170,6 +170,7 @@ pub async fn authorize_jwt<H: AuthHost>(
     request: &Request<'_>,
     settings: &Settings,
     provisioning: Option<Provisioning>,
+    audience_override: Option<&[String]>,
 ) -> Result<JwtIdentity<H::Rows>, Error> {
     let token = request.token_or_empty();
     let policy = settings.policy();
@@ -180,6 +181,7 @@ pub async fn authorize_jwt<H: AuthHost>(
         &settings.jwt,
         &policy,
         provisioning,
+        audience_override,
     )
     .await
 }

@@ -40,14 +40,6 @@ jobs:
         timeout-minutes: 2
         uses: ./.github/actions/detect-changes
 
-      - name: Detect a cost-map-only change
-        id: cost-map-only
-        if: steps.changes.outputs.decision != 'skip' && github.event_name == 'pull_request'
-        timeout-minutes: 2
-        uses: ./.github/actions/detect-changes
-        with:
-          category: cost-map-only
-
       - name: Build or restore the Rust bridge
         id: bridge
         if: steps.changes.outputs.decision != 'skip'
@@ -56,7 +48,6 @@ jobs:
         with:
           gateway: "true"
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-          stale-cost-map: ${{ steps.cost-map-only.outputs.decision == 'run' }}
   plan:
     name: plan
     permissions:
@@ -164,6 +155,7 @@ jobs:
 
           - shard: core-utils-2
             test-path: |-
+              tests/unit/cost
               tests/unit/litellm_core_utils
               --ignore=tests/unit/litellm_core_utils/test_batch_utils.py
               --ignore=tests/unit/litellm_core_utils/test_exception_mapping_utils.py
@@ -409,6 +401,7 @@ jobs:
               tests/unit/llms/searchapi
               tests/unit/llms/searxng
               tests/unit/llms/serper
+              tests/unit/llms/seltz
               tests/unit/llms/snowflake
               tests/unit/llms/soniox
               tests/unit/llms/stability
@@ -1277,6 +1270,7 @@ jobs:
               tests/unit/proxy/db/test_prisma_engine.py
               tests/unit/proxy/db/test_prisma_planned_engine_restart.py
               tests/unit/integrations/custom_logger_v2/test_dispatcher.py
+              tests/unit/proxy/common_utils/test_rerank_shortlist.py
             python-version: "3.10"
             prisma-version: "0.15.0"
             workers: 0
