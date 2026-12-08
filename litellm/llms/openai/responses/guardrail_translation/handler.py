@@ -1088,7 +1088,9 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    if stream_item_field(item, "type") == "computer_call_output":
+    if stream_item_field(item, "type") == "computer_call_output" and not isinstance(
+        stream_item_field(item, "output"), (str, list, tuple)
+    ):
         return ()
     parts: Final = stream_item_items(item, "output")
     part_texts: Final = tuple(

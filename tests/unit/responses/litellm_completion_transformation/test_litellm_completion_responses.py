@@ -1,5 +1,6 @@
 import asyncio
 import json
+import tracemalloc
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from types import MappingProxyType
@@ -35,6 +36,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
     _tool_call_status,
+    with_unpaired_tool_outputs_after_answered_ones,
 )
 from litellm.types.llms.base import HiddenParams
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
@@ -9362,6 +9364,32 @@ def test_a_tool_output_with_no_call_id_on_a_stored_follow_up_reaches_the_model_a
     ]
 
 
+def _traced_peak_bytes(messages: Sequence[Mapping[str, object]]) -> int:
+    tracemalloc.start()
+    try:
+        _ = with_unpaired_tool_outputs_after_answered_ones(messages)
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_memory_for_pairing_tool_outputs_grows_linearly_with_back_to_back_assistant_calls() -> None:
+    def conversation(calls: int) -> tuple[Mapping[str, object], ...]:
+        return (
+            *(
+                {"role": "assistant", "content": None, "tool_calls": [{"id": f"call_{index}", "type": "function"}]}
+                for index in range(calls)
+            ),
+            *({"role": "tool", "tool_call_id": f"call_{index}", "content": "ok"} for index in range(calls)),
+        )
+
+    small: Final = conversation(500)
+    large: Final = conversation(4000)
+
+    assert _roles_and_texts(with_unpaired_tool_outputs_after_answered_ones(small)).count(("tool", "ok")) == 500
+    assert _traced_peak_bytes(large) < 16 * _traced_peak_bytes(small)
+
+
 def test_an_unpaired_tool_output_with_a_tool_reference_passes_the_user_message_check_with_the_tool_name_kept() -> None:
     from litellm.utils import validate_chat_completion_user_messages
 
@@ -9498,3 +9526,42 @@ def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
         if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
     ]
     assert outputs == expected
+
+
+def test_tool_outputs_missing_a_call_id_take_the_unanswered_calls_of_their_own_turn_in_order() -> None:
+    def assistant(*call_ids: str) -> dict[str, object]:
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": call_id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                for call_id in call_ids
+            ],
+        }
+
+    messages: Final = [
+        {"role": "user", "content": "go"},
+        assistant("call_a", "call_b", "call_c"),
+        {"role": "tool", "tool_call_id": "", "content": "first"},
+        {"role": "tool", "tool_call_id": "call_b", "content": "second"},
+        {"role": "tool", "tool_call_id": "", "content": "third"},
+        assistant("call_d", "call_e"),
+        {"role": "tool", "tool_call_id": "call_d", "content": "fourth"},
+        {"role": "tool", "tool_call_id": "", "content": "fifth"},
+        {"role": "tool", "tool_call_id": "", "content": "sixth"},
+    ]
+
+    fixed: Final = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
+        messages=messages
+    )
+
+    assert [
+        (message.get("tool_call_id"), message.get("content")) for message in fixed if message.get("role") == "tool"
+    ] == [
+        ("call_a", "first"),
+        ("call_b", "second"),
+        ("call_c", "third"),
+        ("call_d", "fourth"),
+        ("call_e", "fifth"),
+        ("", "sixth"),
+    ]

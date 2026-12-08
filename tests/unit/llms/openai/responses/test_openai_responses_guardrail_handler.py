@@ -982,6 +982,37 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][2] == screenshot_output
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text_output", "rewritten_output"),
+        [
+            ("card 4111", "card 4111 [GUARDRAILED]"),
+            (
+                [{"type": "input_text", "text": "card 4111"}],
+                [{"type": "input_text", "text": "card 4111 [GUARDRAILED]"}],
+            ),
+        ],
+        ids=["string", "text_parts"],
+    )
+    @pytest.mark.parametrize("call_items", [(), ({"type": "computer_call", "call_id": "cu_1", "id": "cu_1"},)])
+    async def test_text_in_a_computer_call_output_is_scanned_with_or_without_its_call(
+        self, call_items: tuple[dict[str, str], ...], text_output: object, rewritten_output: object
+    ) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        request: Final = {
+            "model": "gpt-5.4-mini",
+            "input": [
+                {"role": "user", "content": "Open the page"},
+                *call_items,
+                {"type": "computer_call_output", "call_id": "cu_1", "output": copy.deepcopy(text_output)},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        assert guardrail.seen_texts == [["Open the page", "card 4111"]]
+        assert result["input"][-1]["output"] == rewritten_output
+
+    @pytest.mark.asyncio
     async def test_text_parts_between_file_images_are_rewritten_in_place(self) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         call_item, output_type = _TOOL_TURNS[0]
