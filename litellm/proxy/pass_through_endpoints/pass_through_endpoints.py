@@ -3750,6 +3750,7 @@ async def websocket_passthrough_request(
         def __init__(self, url: str, method: str = "WEBSOCKET", headers: dict[str, str] | None = None):
             self.url = httpx.URL(url)
             self.scope = websocket.scope
+            self.state = websocket.state if prepare_session is not None else None
             self.query_params = websocket.query_params
             self.method = method
             self.headers = headers or {}

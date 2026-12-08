@@ -8070,12 +8070,14 @@ async def test_soniox_refuses_v2_moderation_but_allows_observers(monkeypatch: py
 
 async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
     from litellm.types.guardrails import GuardrailEventHooks
 
-    guardrail = CustomGuardrail(guardrail_name="team-only", event_hook=GuardrailEventHooks.during_call)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    guardrail: Final = CustomGuardrail(guardrail_name="team-only", event_hook=GuardrailEventHooks.during_call)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    request = Request({"type": "http", "headers": []})
+    request: Final = Request({"type": "http", "headers": []})
 
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
     assert await _soniox_has_unsupported_content_controls(

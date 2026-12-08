@@ -258,15 +258,24 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             proxy.scenario() as scenario,
         ):
             alias: Final = scenario.model(name="soniox-rt", model=MODEL, api_key=None, api_base=None)
+            v6_id: Final = uuid4().hex
+            speech_group: Final = f"speech-{uuid4().hex}"
+            chat_group: Final = f"chat-{uuid4().hex}"
             v6: Final = scenario.model(
+                name="soniox-primary-v6",
                 model="soniox/stt-rt-v6",
                 api_key=None,
                 api_base=None,
                 input_cost_per_second=0.04,
-                model_info={"input_cost_per_second": 0.08},
+                model_info={"id": v6_id, "input_cost_per_second": 0.08, "access_groups": [speech_group]},
             )
+            scenario.model(name=v6, model_info={"access_groups": [chat_group]})
+            scenario.model(name="soniox-secondary-v6", model="soniox/stt-rt-v6", api_key=None, api_base=None)
+            for budget_path in (f"/access_group/{speech_group}/budget", f"/access_group/{chat_group}/budget"):
+                proxy.request("PUT", budget_path, {"max_budget": 1, "budget_duration": "30d"}).raise_for_status()
+                scenario.cleanups.callback(proxy.request, "DELETE", budget_path)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
-            key: Final = scenario.key(models=[alias, v6])
+            key: Final = scenario.key(models=[alias, v6, speech_group, chat_group])
             alias_key: Final = scenario.key(models=[alias])
             with pytest.raises(InvalidStatus) as denied_v6:
                 async with connect(
@@ -276,11 +285,11 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             assert denied_v6.value.response.status_code == 403
             assert setup_models.empty()
 
-            with pytest.raises(InvalidStatus) as denied_default:
-                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {alias_key}"}):
-                    pytest.fail("A v5-only key upgraded after v6 became the default")
-            assert denied_default.value.response.status_code == 403
-            assert setup_models.empty()
+            async with connect(endpoint, additional_headers={"Authorization": f"Bearer {alias_key}"}) as native:
+                await native.send('{"model":"stt-rt-v5"}')
+                await native.send("")
+                assert await native.recv() == FINISHED
+                assert await setup_models.get() == "stt-rt-v5"
 
             async with connect(
                 f"{endpoint}?model={alias}", additional_headers={"Authorization": f"Bearer {alias_key}"}
@@ -293,26 +302,40 @@ async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budge
             tag: Final = f"soniox-budget-{uuid4().hex}"
             proxy.post("/tag/new", {"name": tag, "max_budget": 0.002})
             headers: Final = {"Authorization": f"Bearer {key}", "tags": tag, "x-litellm-tags": "soniox-v6"}
-            async with connect(endpoint, additional_headers=headers) as native:
+            async with asyncio.timeout(15), connect(endpoint, additional_headers=headers) as native:
                 await native.send('{"model":"stt-rt-v6"}')
-                assert await setup_models.get() == "stt-rt-v6"
                 await asyncio.sleep(IDLE_SECONDS)
                 await native.send("")
                 assert await native.recv() == FINISHED
+                assert setup_models.get_nowait() == "stt-rt-v6"
 
             rows: Final = eventually(
                 lambda: proxy.rows(
-                    'SELECT model, spend, request_tags FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
+                    'SELECT model, model_id, spend, request_tags FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
                     (hashlib.sha256(key.encode()).hexdigest(),),
                 ),
                 lambda values: len(values) == 1,
                 seconds=70,
             )
             assert rows[0]["model"] == "soniox/stt-rt-v6", rows
+            assert rows[0]["model_id"] == v6_id, rows
             spend: Final = rows[0]["spend"]
             assert isinstance(spend, (int, float)) and abs(spend - IDLE_SECONDS * 0.04) < 0.008, rows
             tags: Final = rows[0]["request_tags"]
             assert isinstance(tags, list) and {tag, "soniox-v6"} <= set(tags), rows
+            group_spend: Final = eventually(
+                lambda: proxy.rows(
+                    'SELECT access_group_name, spend FROM "LiteLLM_ModelAccessGroupBudgetTable" '
+                    "WHERE access_group_name IN (%s, %s)",
+                    (speech_group, chat_group),
+                ),
+                lambda values: any(row["access_group_name"] == speech_group and row["spend"] != 0.0 for row in values),
+                seconds=70,
+            )
+            assert {row["access_group_name"]: row["spend"] for row in group_spend} == {
+                speech_group: pytest.approx(spend),
+                chat_group: 0.0,
+            }
             with pytest.raises(InvalidStatus) as exhausted:
                 async with connect(f"{endpoint}?model={v6}", additional_headers=headers):
                     pytest.fail("A request carrying an exhausted tag budget upgraded")

@@ -7,11 +7,10 @@ from urllib.parse import urlsplit
 
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
-from litellm.litellm_core_utils import model_cost_table
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.soniox.realtime.transformation import build_soniox_realtime_url
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
+from litellm.utils import catalog_with_runtime_registrations
 
 SONIOX_REALTIME_MODEL: Final = "stt-rt-v5"
 SONIOX_REALTIME_REGISTRY_KEY: Final = f"soniox/{SONIOX_REALTIME_MODEL}"
@@ -30,9 +29,8 @@ def soniox_realtime_second_rate(model: str, deployment_rate: object = None) -> f
     if not model.startswith("soniox/") or model.endswith("/*"):
         return None
     original: Final = GetModelCostMap.loaded_model_cost_map().get(model, {})
-    registered: Final = as_str_mapping(model_cost_table.published().get(model)) or original
-    # A deployment can register its own endpoint restrictions on a known model.
-    # Those restrictions are checked at admission, separately from provider capability.
+    # Only catalog and operator registrations are shared across deployments.
+    registered: Final = catalog_with_runtime_registrations().get(model, original)
     endpoints: Final = original.get("supported_endpoints", registered.get("supported_endpoints"))
     if not isinstance(endpoints, (list, tuple)) or "/v1/realtime" not in endpoints:
         return None

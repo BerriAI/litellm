@@ -138,9 +138,13 @@ from litellm.passthrough.main import AsyncPassthroughStreamingResponse, is_provi
 from litellm.passthrough.utils import BasePassthroughUtils
 from litellm.proxy._types import *
 from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
 from litellm.proxy.auth.auth_checks import (
     can_agent_call_model,
     can_key_call_resolved_model,
+    get_project_object,
+    get_team_membership,
+    get_team_object,
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
@@ -151,11 +155,13 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy modul
     api_key_header,
     custom_litellm_key_header,
     get_bearer_token,
+    is_key_context_model_authorized,
     is_no_auth_dev_mode,
     user_api_key_auth,
     user_api_key_auth_accepted_websocket_for_model,
     user_api_key_auth_websocket,
     user_api_key_auth_websocket_for_model,
+    user_api_key_auth_websocket_with_model,
 )
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -4631,45 +4637,83 @@ class _SonioxAdmission:
     model_group: str
 
 
-def _soniox_default_group(llm_router: Router | None) -> str | None:
-    if llm_router is None:
-        return None
-    registry: Final = llm_router.registry()
-    exact_names: Final = frozenset(
-        row["model_name"]
-        for row in registry.deployments() or ()
-        if "*" not in row["model_name"] and _is_proxy_wide_soniox_deployment(row)
+def _soniox_default_candidates(deployments: Sequence[DeploymentTypedDict]) -> Iterator[tuple[str, tuple[bool, str]]]:
+    for row in deployments:
+        name = row["model_name"]
+        if "*" in name or not _is_proxy_wide_soniox_deployment(row):
+            continue
+        backend, rate = _soniox_backend_and_rate(row)
+        if rate is not None:
+            yield name, (not (retired_on := soniox_realtime_deprecation_date(backend)), retired_on)
+
+
+async def _soniox_default_group(
+    candidates: Sequence[tuple[str, tuple[bool, str]]], llm_router: Router | None, identity: UserAPIKeyAuth
+) -> str:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    auth: Final = identity.model_copy()
+    auth.apply_access_group_rule_grants(await access_group_ids_for_identity(identity))
+    team: Final = (
+        await get_team_object(
+            team_id=auth.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=auth.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            for_auth=True,
+            auth_user_id=auth.user_id,
+        )
+        if auth.team_id is not None and auth.team_id != UI_TEAM_ID
+        else None
     )
-    candidates: Final[list[tuple[str, str]]] = []
-    for name in exact_names:
-        for row in registry.deployments(name, source="named") or ():
-            if not _is_proxy_wide_soniox_deployment(row):
-                continue
-            params = row["litellm_params"]
-            backend = params.get("model", "")
-            if _soniox_deployment_rate(backend, params, _soniox_deployment_model_info(row)) is not None:
-                # A model without a retirement date takes precedence.
-                candidates.append((name, soniox_realtime_deprecation_date(backend) or "9999-12-31"))
-    if not candidates:
-        _soniox_refuse("no exact Soniox model group")
-        return None
-    current: Final = max(date for _, date in candidates)
-    groups: Final = frozenset(name for name, date in candidates if date == current)
-    if len(groups) != 1:
-        _soniox_refuse("multiple current model groups, specify the model query parameter")
-        return None
-    return next(iter(groups))
+    membership: Final = (
+        await get_team_membership(auth.user_id, team.team_id, prisma_client, user_api_key_cache)
+        if team is not None and auth.user_id is not None
+        else None
+    )
+    project: Final = (
+        await get_project_object(auth.project_id, prisma_client, user_api_key_cache)
+        if auth.project_id is not None
+        else None
+    )
+
+    # Try current groups first and use the public group name to break equal dates.
+    for name, _ in sorted(frozenset(candidates), key=lambda row: (row[1], row[0]), reverse=True):
+        if await is_key_context_model_authorized(
+            model=name,
+            valid_token=auth,
+            llm_model_list=None,
+            llm_router=llm_router,
+            prisma_client=prisma_client,
+            team_object=team,
+            team_membership=membership,
+            project_object=project,
+        ):
+            return name
+    _soniox_refuse("no allowed exact Soniox model group")
+    raise HTTPException(403, "Specify an eligible Soniox model group with the model query parameter")
 
 
 async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
     from litellm.proxy.proxy_server import llm_router
 
-    model_group: Final = websocket.query_params.get("model") or _soniox_default_group(llm_router)
-    if model_group is None:
+    requested: Final = websocket.query_params.get("model") or ""
+    deployments: Final = () if requested or llm_router is None else llm_router.registry().deployments() or ()
+    candidates: Final = tuple(_soniox_default_candidates(deployments))
+    if not requested and not candidates:
+        _soniox_refuse("no exact Soniox model group")
         raise WebSocketException(
             code=1008, reason="Specify an eligible Soniox model group with the model query parameter"
         )
-    auth: Final = await user_api_key_auth_websocket_for_model(websocket, model=model_group, fixed_model=True)
+    names: Final = frozenset(name for name, _ in candidates)
+    only_group: Final = next(iter(names)) if len(names) == 1 else ""
+    auth, model_group = await user_api_key_auth_websocket_with_model(
+        websocket,
+        requested or only_group,
+        fixed_model=True,
+        select_default=partial(_soniox_default_group, candidates, llm_router),
+    )
     return _SonioxAdmission(auth, model_group)
 
 
@@ -4744,14 +4788,14 @@ def _soniox_deployment_matches_upstream(
     return False
 
 
-def _soniox_deployment_rate(
-    backend: str, params: Mapping[str, object], model_info: Mapping[str, object]
-) -> float | None:
-    explicit_rate: Final = params.get("input_cost_per_second")
-    return soniox_realtime_second_rate(
-        backend,
-        explicit_rate if explicit_rate is not None else model_info.get("input_cost_per_second"),
-    )
+def _soniox_backend_and_rate(deployment: DeploymentTypedDict) -> tuple[str, float | None]:
+    params: Final = deployment["litellm_params"]
+    backend: Final = params.get("model", "")
+    raw_params: Final = as_str_mapping(params) or {}
+    explicit_rate: Final = raw_params.get("input_cost_per_second")
+    model_info: Final = _soniox_deployment_model_info(deployment)
+    rate: Final = explicit_rate if explicit_rate is not None else model_info.get("input_cost_per_second")
+    return backend, soniox_realtime_second_rate(backend, rate)
 
 
 async def _soniox_deployment_price(
@@ -4760,7 +4804,7 @@ async def _soniox_deployment_price(
     target: str,
     api_key: str,
     caller_router_settings: Mapping[str, object],
-) -> tuple[str, float] | None:
+) -> tuple[str, float, str] | None:
     """Require a fixed upstream that honors the eligible deployments and the end user's region."""
     settings: Final = llm_router.settings()
     provider_budgets: Final = settings.provider_budget_config
@@ -4806,26 +4850,34 @@ async def _soniox_deployment_price(
     regions: Final = frozenset(row["litellm_params"].get("region_name") for row in eligible)
     if len(regions) > 1 or (auth.allowed_model_region is not None and auth.allowed_model_region not in regions):
         return _soniox_refuse("deployment region mismatch or multiple regions")
-    priced_models: Final[set[tuple[str, float]]] = set()
-    for deployment in eligible:
-        if not _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests):
-            return None
-        params = deployment["litellm_params"]
-        backend = params.get("model", "")
-        rate = _soniox_deployment_rate(backend, params, _soniox_deployment_model_info(deployment))
-        if rate is None:
-            return _soniox_refuse("deployment has no supported Soniox realtime per-second price")
-        priced_models.add((backend, rate))
+    if not all(
+        _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
+        for deployment in eligible
+    ):
+        return None
+    priced_models: Final = frozenset(_soniox_backend_and_rate(deployment) for deployment in eligible)
     if len(priced_models) != 1:
         return _soniox_refuse("deployments disagree on model or price")
+    backend, rate = next(iter(priced_models))
+    if rate is None:
+        return _soniox_refuse("deployment has no supported Soniox realtime per-second price")
     try:
         permitted: Final = await registry.filter_deployment_candidates(model_group, eligible, request)
     except ValueError:
         # The router budget filter raises when every candidate is over budget.
         return _soniox_refuse("router deployment filter or budget")
-    if not permitted:
+    served_deployment_id: Final = next(
+        (
+            candidate_id
+            for row in eligible
+            if isinstance(candidate_id := _soniox_deployment_model_info(row).get("id"), str)
+            and candidate_id in permitted
+        ),
+        None,
+    )
+    if served_deployment_id is None:
         return _soniox_refuse("router deployment filter")
-    return next(iter(priced_models))
+    return backend, rate, served_deployment_id
 
 
 async def _soniox_has_unsupported_content_controls(
@@ -4990,7 +5042,8 @@ async def soniox_websocket_route(
         if priced_model is None:
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")
             return
-        backend, rate = priced_model
+        backend, rate, deployment_id = priced_model
+        setattr(websocket.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, {"id": deployment_id})
 
         # The v3 limiter prunes slots after one hour. Allow a minute for upstream close and cleanup.
         limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")

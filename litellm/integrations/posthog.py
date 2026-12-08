@@ -277,7 +277,6 @@ class PostHogLogger(CustomBatchLogger):
             "user_api_key_end_user_id",
             "user_api_key_user_email",
             "user_api_key",
-            "user_api_key_scope_counters",
             "user_api_end_user_max_budget",
             "litellm_api_version",
             "global_max_parallel_requests",

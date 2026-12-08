@@ -989,7 +989,7 @@ async def _is_within_every_model_budget(
     return True
 
 
-async def _is_fallback_model_authorized(
+async def is_key_context_model_authorized(
     model: str,
     valid_token: UserAPIKeyAuth,
     llm_model_list: Sequence[object] | None,
@@ -1314,7 +1314,7 @@ async def _try_team_member_model_budget_fallback(
                 ),
             ):
                 continue
-            if not await _is_fallback_model_authorized(
+            if not await is_key_context_model_authorized(
                 model=fallback_model,
                 valid_token=valid_token,
                 llm_model_list=llm_model_list,
@@ -1406,7 +1406,7 @@ async def check_key_model_budget_with_fallback(
         )
         if fallback_model is None:
             raise e
-        if not await _is_fallback_model_authorized(
+        if not await is_key_context_model_authorized(
             model=fallback_model,
             valid_token=valid_token,
             llm_model_list=llm_model_list,
@@ -1631,6 +1631,20 @@ def _websocket_model_was_remapped(request: Request, authorized: UserAPIKeyAuth, 
 async def user_api_key_auth_websocket_for_model(
     websocket: WebSocket, model: str, *, close_on_auth_error: bool = True, fixed_model: bool = False
 ) -> UserAPIKeyAuth:
+    auth, _ = await user_api_key_auth_websocket_with_model(
+        websocket, model, close_on_auth_error=close_on_auth_error, fixed_model=fixed_model
+    )
+    return auth
+
+
+async def user_api_key_auth_websocket_with_model(
+    websocket: WebSocket,
+    model: str,
+    *,
+    close_on_auth_error: bool = True,
+    fixed_model: bool = False,
+    select_default: Callable[[UserAPIKeyAuth], Awaitable[str]] | None = None,
+) -> tuple[UserAPIKeyAuth, str]:
     ws_scope: Final = websocket.scope or {}
     scope_headers: Final = list(ws_scope.get("headers") or [])
     # ``get_request_route`` falls back to ``request.url.path`` when
@@ -1653,13 +1667,6 @@ async def user_api_key_auth_websocket_for_model(
     request: Final = Request(scope=synthetic_scope)
 
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
-
-    async def return_body():
-        return realtime_request_body(model)
-
-    request.body = return_body
-    if fixed_model:
-        safe_set_request_parsed_body(request=request, parsed_body={"model": model})
 
     authorization: Final = websocket.headers.get("authorization")
     # If no Authorization header, try the api-key header
@@ -1684,8 +1691,21 @@ async def user_api_key_auth_websocket_for_model(
     # Call user_api_key_auth with the extracted API key
     # Note: You'll need to modify this to work with WebSocket context if needed
     try:
-        authorized: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
-        await _validate_websocket_admission(request, authorized, model, fixed_model=fixed_model)
+        credential: Final = f"Bearer {api_key}"
+        selected: Final = (
+            await select_default(await _websocket_identity(request, credential))
+            if not model and select_default is not None
+            else model
+        )
+
+        async def return_body() -> bytes:
+            return realtime_request_body(selected)
+
+        request.body = return_body
+        if fixed_model:
+            safe_set_request_parsed_body(request=request, parsed_body={"model": selected})
+        authorized: Final = await user_api_key_auth(request=request, api_key=credential)
+        await _validate_websocket_admission(request, authorized, selected, fixed_model=fixed_model)
     except Exception as e:
         if not close_on_auth_error:
             raise
@@ -1695,7 +1715,29 @@ async def user_api_key_auth_websocket_for_model(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         raise HTTPException(status_code=403, detail=str(e))
     else:
-        return authorized
+        return authorized, selected
+
+
+async def _websocket_identity(request: Request, credential: str) -> UserAPIKeyAuth:
+    # Select using the verified identity. Normal auth still runs with the selected model so
+    # the builder's per-model budgets and the later reservation see the same model.
+    identity_request: Final = Request(scope={**request.scope, "state": {}})
+    identity_request._url = request.url  # pyright: ignore[reportPrivateUsage]  # match the synthetic request
+    request_data: Final[dict[str, object]] = {"model": ""}
+    rewrite_request_model(request_data, identity_request, "")
+    identity: Final = await user_api_key_auth_builder(
+        request=identity_request,
+        api_key=credential,
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data=request_data,
+        defer_team_checks=True,
+    )
+    if not identity.api_key:
+        raise HTTPException(403, "This WebSocket requires an authenticated key")
+    return identity
 
 
 async def user_api_key_auth_accepted_websocket_for_model(websocket: WebSocket, model: str) -> UserAPIKeyAuth:
