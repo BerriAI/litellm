@@ -203,10 +203,14 @@ def _object_read_by_host(
     return {key: fields[key] for key in keys if key in fields and f"{name}.{key}" in host_switches}
 
 
+def _wire_body(sent: Mapping[str, object]) -> Mapping[str, object]:
+    return {**sent, **(as_str_mapping(sent.get("extra_body")) or {})}
+
+
 def _read_by_host(
     sent: Mapping[str, object], host_switches: frozenset[TokenCountThinkingSwitch]
 ) -> Mapping[str, object]:
-    body: Final = {**sent, **(as_str_mapping(sent.get("extra_body")) or {})}
+    body: Final = _wire_body(sent)
     fields: Final = {name: body[name] for name in _FIELD_SWITCHES if name in body and name in host_switches}
     objects: Final = {
         name: _object_read_by_host(body.get(name), name, keys, host_switches) for name, keys in _OBJECT_SWITCHES
@@ -367,7 +371,9 @@ def _sent_effort(
     switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
 ) -> str | None:
     return reasoning_effort_level(
-        _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses).get("reasoning_effort")
+        _wire_body(_sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses)).get(
+            "reasoning_effort"
+        )
     )
 
 
