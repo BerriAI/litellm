@@ -512,7 +512,7 @@ impl StreamWatch {
             usage
                 .into_iter()
                 .flatten()
-                .filter(|(_, count)| !count.is_null()),
+                .filter(|(_, count)| !count.is_null() && count.as_u64() != Some(0)),
         );
     }
 
@@ -1452,6 +1452,7 @@ mod tests {
     const WORLD: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n";
     const FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n";
     const NULLED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":null,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
+    const ZEROED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
     const STOPPED: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
@@ -1517,6 +1518,11 @@ mod tests {
     #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, Some(50))))]
     #[case::final_usage_nulling_the_counts_message_start_reported(
         frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, NULLED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((1_100e-6, Some(50)))
+    )]
+    #[case::final_usage_zeroing_the_counts_message_start_reported(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, ZEROED_FINAL_USAGE, STOPPED]),
         usize::MAX,
         Some((1_100e-6, Some(50)))
     )]
