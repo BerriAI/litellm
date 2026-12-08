@@ -21,6 +21,7 @@ _SONNET: Final = "us.anthropic.claude-sonnet-4-6"
 _NEITHER_KEY: Final = "us.anthropic.claude-opus-4-7"
 _OPT_IN: Final = _NEITHER_KEY
 _BEDROCK_KEY_ONLY: Final = "us.anthropic.claude-sonnet-5-5"
+_GLOBAL_BEDROCK_KEY_ONLY: Final = "global.anthropic.claude-sonnet-5-5"
 _UNFORCEABLE_TOOL: Final = "anthropic.claude-opus-5-5"
 _OPUS_4_8: Final = "us.anthropic.claude-opus-4-8"
 _DEEPSEEK: Final = "deepseek.v3.2"
@@ -686,6 +687,7 @@ def test_a_model_that_cannot_force_the_json_tool_retries_a_rejected_native_outpu
     [
         (_NEITHER_KEY, None, False),
         (_OPT_IN, {"supports_bedrock_native_structured_output": True}, True),
+        (_GLOBAL_BEDROCK_KEY_ONLY, None, True),
         (_OPUS_4_8, {"supports_bedrock_native_structured_output": False}, False),
         (
             _OPUS_4_8,
@@ -693,7 +695,13 @@ def test_a_model_that_cannot_force_the_json_tool_retries_a_rejected_native_outpu
             True,
         ),
     ],
-    ids=["neither_key", "deployment_opt_in", "deployment_opt_out", "explicit_native_with_bedrock_key_off"],
+    ids=[
+        "neither_key",
+        "deployment_opt_in",
+        "model_map_key_on_a_global_profile",
+        "deployment_opt_out",
+        "explicit_native_with_bedrock_key_off",
+    ],
 )
 def test_thinking_request_follows_the_bedrock_native_key_the_model_resolves_to(
     gateway: Gateway, backend: str, model_info: Mapping[str, JsonValue] | None, native: bool
