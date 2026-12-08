@@ -17,6 +17,7 @@ from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
     ManagedObjectCreatorAttribution,
     ManagedObjectRow,
     creator_billing_started_at,
+    creator_used_oauth2_introspection,
     row_metadata,
 )
 
@@ -1160,7 +1161,9 @@ class CheckBatchCost:
 
         api_key: Final = job.api_key if hasattr(job, "api_key") else None
         team_id: Final = job.team_id if hasattr(job, "team_id") else None
-        has_key_row: Final = api_key is not None and is_valid_sha256_hash(api_key)
+        has_key_row: Final = (
+            api_key is not None and is_valid_sha256_hash(api_key) and not creator_used_oauth2_introspection(job)
+        )
         try:
             key_row: Final = (
                 await _token_table(self.prisma_client).find_unique(where={"token": api_key}) if has_key_row else None
