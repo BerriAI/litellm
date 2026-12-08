@@ -210,12 +210,21 @@ def test_vertex_media_uses_its_own_cost_map_flags(monkeypatch: pytest.MonkeyPatc
     ]
 
 
+_VIEW_IMAGE_CALL: Final = {"type": "function", "function": {"name": "view_image", "arguments": "{}"}}
+
+
+def _tool_image_message(call_id: str, detail: str | None) -> AllMessageValues:
+    image_url: Final = {"url": "data:image/png;base64,iVBORw0KGgo="} | ({"detail": detail} if detail else {})
+    return {"role": "tool", "tool_call_id": call_id, "content": [{"type": "image_url", "image_url": image_url}]}
+
+
 @pytest.mark.parametrize(
     ("nests_resolution", "detail", "nested"),
     [(False, "original", False), (True, "original", True), (False, None, True)],
 )
-def test_vertex_tool_result_image_moves_out_only_when_its_resolution_would_be_ignored(
-    monkeypatch: pytest.MonkeyPatch, nests_resolution: bool, detail: str | None, nested: bool
+@pytest.mark.parametrize("follow_up", [False, True], ids=["tool-last", "user-follows"])
+def test_vertex_tool_result_images_get_their_own_user_turn_only_when_their_resolution_would_be_ignored(
+    monkeypatch: pytest.MonkeyPatch, nests_resolution: bool, detail: str | None, nested: bool, follow_up: bool
 ) -> None:
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
@@ -229,15 +238,20 @@ def test_vertex_tool_result_image_moves_out_only_when_its_resolution_would_be_ig
             "supports_media_resolution_in_tool_response": nests_resolution,
         },
     )
-    image_url: Final = {"url": "data:image/png;base64,iVBORw0KGgo="} | ({"detail": detail} if detail else {})
+    follow_up_messages: Final[list[AllMessageValues]] = (
+        [{"role": "assistant", "content": "Two screenshots."}, {"role": "user", "content": "Which is darker?"}]
+        if follow_up
+        else []
+    )
     messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open both screenshots"},
         {
             "role": "assistant",
-            "tool_calls": [
-                {"id": "call_shot", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}
-            ],
+            "tool_calls": [{"id": "call_a", **_VIEW_IMAGE_CALL}, {"id": "call_b", **_VIEW_IMAGE_CALL}],
         },
-        {"role": "tool", "tool_call_id": "call_shot", "content": [{"type": "image_url", "image_url": image_url}]},
+        _tool_image_message("call_a", detail),
+        _tool_image_message("call_b", detail),
+        *follow_up_messages,
     ]
 
     result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
@@ -245,12 +259,31 @@ def test_vertex_tool_result_image_moves_out_only_when_its_resolution_would_be_ig
     image_part: Final = {"inline_data": {"data": "iVBORw0KGgo=", "mime_type": "image/png"}} | (
         {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}} if detail else {}
     )
-    response: Final = {"id": "call_shot", "name": "view_image", "response": {"content": ""}}
-    assert result[-1]["parts"] == (
-        [{"function_response": response | {"parts": [image_part]}}]
+    responses: Final = [
+        {"id": call_id, "name": "view_image", "response": {"content": ""}} for call_id in ("call_a", "call_b")
+    ]
+    tool_turns: Final = (
+        [
+            {
+                "role": "user",
+                "parts": [{"function_response": response | {"parts": [image_part]}} for response in responses],
+            }
+        ]
         if nested
-        else [{"function_response": response}, image_part]
+        else [
+            {"role": "user", "parts": [{"function_response": response} for response in responses]},
+            {"role": "user", "parts": [image_part, image_part]},
+        ]
     )
+    follow_up_turns: Final = (
+        [
+            {"role": "model", "parts": [{"text": "Two screenshots."}]},
+            {"role": "user", "parts": [{"text": "Which is darker?"}]},
+        ]
+        if follow_up
+        else []
+    )
+    assert result[2:] == [*tool_turns, *follow_up_turns]
 
 
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])

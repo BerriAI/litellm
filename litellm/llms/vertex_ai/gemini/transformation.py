@@ -1284,6 +1284,14 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _tool_result_turns(parts: list[PartType], *, splits_media: bool) -> tuple[ContentType, ...]:
+    if not splits_media:
+        return (ContentType(role="user", parts=parts),)
+    responses: Final = [part for part in parts if "function_response" in part]
+    media: Final = [part for part in parts if "function_response" not in part]
+    return tuple(ContentType(role="user", parts=turn) for turn in (responses, media) if turn)
+
+
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
     if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
         return model
@@ -1329,6 +1337,7 @@ def gemini_convert_messages_with_history(
     nests_media_resolution: Final = model is None or gemini_media_capability(
         model, "supports_media_resolution_in_tool_response", custom_llm_provider=custom_llm_provider
     )
+    gives_tool_media_own_turn: Final = supports_multimodal_function_responses and not nests_media_resolution
 
     try:
         while msg_i < len(messages):
@@ -1529,7 +1538,7 @@ def gemini_convert_messages_with_history(
                     tool_call_responses.append(_part)
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
+                    contents.extend(_tool_result_turns(tool_call_responses, splits_media=gives_tool_media_own_turn))
                     tool_call_responses = []
 
             if msg_i == init_msg_i:  # prevent infinite loops
@@ -1537,7 +1546,7 @@ def gemini_convert_messages_with_history(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.extend(_tool_result_turns(tool_call_responses, splits_media=gives_tool_media_own_turn))
 
         if len(contents) == 0:
             verbose_logger.warning("""
