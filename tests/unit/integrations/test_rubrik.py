@@ -6,7 +6,7 @@ blocking), batch logging, and Anthropic format handling.
 """
 
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -1366,6 +1366,21 @@ class TestFlattenMessagesForModeration:
         assert len(result) == 2
         assert result[0]["role"] == "system"
         assert result[1]["role"] == "user"
+
+    def test_tool_reference_names_sent_to_moderation(self):
+        messages: Final = [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "Found one tool."},
+                    {"type": "tool_reference", "tool_name": "blocked_phrase_tool"},
+                ],
+            }
+        ]
+        result: Final = RubrikLogger._flatten_messages_for_moderation(messages)
+        assert "Found one tool." in result[0]["content"]
+        assert "blocked_phrase_tool" in result[0]["content"]
 
 
 # -- _build_prompt_moderation_payload -----------------------------------------

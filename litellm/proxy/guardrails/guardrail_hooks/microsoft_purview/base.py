@@ -10,7 +10,7 @@ from typing_extensions import NotRequired, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    convert_text_parts_to_str,
+    convert_content_list_to_str,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.custom_httpx.http_handler import (
@@ -479,7 +479,7 @@ class PurviewGuardrailBase:
         parts: Final[list[str]] = []
         for msg in messages:
             segments: list[str] = []
-            content = convert_text_parts_to_str(message=msg).strip()
+            content = convert_content_list_to_str(message=msg).strip()
             if content:
                 segments.append(content)
             segments.extend(self._extract_tool_call_args_from_message(msg))

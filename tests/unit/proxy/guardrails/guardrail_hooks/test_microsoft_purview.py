@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -1861,6 +1862,19 @@ class TestGetPromptTextToolCalls:
         assert text is not None
         assert "You are helpful." in text
         assert "Tell me a joke." in text
+
+    def test_tool_reference_names_included_in_prompt_scan(self):
+        guardrail: Final = _make_guardrail()
+        messages: Final = [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "tool_reference", "tool_name": "ssn_123_45_6789"}],
+            }
+        ]
+        text: Final = guardrail.get_prompt_text_for_dlp(messages)
+        assert text is not None
+        assert "ssn_123_45_6789" in text
 
     @pytest.mark.asyncio
     async def test_pre_call_hook_scans_tool_call_args(self):
