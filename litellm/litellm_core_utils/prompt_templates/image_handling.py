@@ -337,27 +337,32 @@ _LENIENT_BASE64_SEPARATOR: Final = re.compile(r";\s*base64\s*,", re.IGNORECASE)
 _BASE64_SEPARATOR: Final = ";base64,"
 
 
-def _base64_separator_span(body: str) -> tuple[int, int] | None:
-    literal: Final = body.find(_BASE64_SEPARATOR)
+def _base64_separator_span(uri: str, start: int) -> tuple[int, int] | None:
+    literal: Final = uri.find(_BASE64_SEPARATOR, start)
     if literal >= 0:
         return literal, literal + len(_BASE64_SEPARATOR)
-    lenient: Final = _LENIENT_BASE64_SEPARATOR.search(body)
+    lenient: Final = _LENIENT_BASE64_SEPARATOR.search(uri, start)
     return lenient.span() if lenient else None
+
+
+def _comma_span(uri: str, start: int) -> tuple[int, int] | None:
+    comma: Final = uri.find(",", start)
+    return (comma, comma + 1) if comma >= 0 else None
 
 
 def parse_data_uri_leniently(url: str) -> DataUri | None:
     """Media type and payload of a data URI in any spelling, so guardrails scan whatever an upstream API accepts."""
     trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
-    if not has_data_scheme(trimmed):
+    if trimmed[:5].lower() != "data:":
         return None
-    body: Final = trimmed[5:]
-    separator: Final = _base64_separator_span(body)
-    header, comma, data = (body[: separator[0]], ",", body[separator[1] :]) if separator else body.partition(",")
-    if not comma:
+    separator: Final = _base64_separator_span(trimmed, 5)
+    split: Final = separator or _comma_span(trimmed, 5)
+    if split is None:
         return None
+    header: Final = trimmed[5 : split[0]]
     return DataUri(
         header.partition(";")[0].replace("\\/", "/").strip().lower(),
-        data,
+        trimmed[split[1] :],
         separator is not None or _LENIENT_BASE64_MARKER.search(header) is not None,
     )
 

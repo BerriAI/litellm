@@ -1150,3 +1150,17 @@ def test_a_fetched_document_source_keeps_the_downloaded_payload_whatever_the_con
     inlined: Final = inline_remote_media(messages, should_inline=image_handling.inline_every_remote_url)
 
     assert inlined[0]["content"][0]["source"] == {"type": "base64", "media_type": media_type, "data": "iVBORw0KGgo="}
+
+
+@pytest.mark.parametrize("separator", [";base64,", "; BASE64 ,", ","])
+def test_the_lenient_reader_copies_a_large_payload_only_once(separator: str) -> None:
+    url: Final = "data:application/pdf" + separator + "!" * 8_000_000
+    tracemalloc.start()
+    try:
+        parsed: Final = parse_data_uri_leniently(url)
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert parsed is not None
+    assert peak < 1.2 * len(url)
