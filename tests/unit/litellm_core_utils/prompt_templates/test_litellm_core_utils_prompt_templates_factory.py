@@ -6453,41 +6453,46 @@ def test_sanitize_messages_cost_grows_linearly_with_the_number_of_answered_tool_
     assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the tool answers"
 
 
-class _ReadCountingToolCall(dict[str, object]):
-    reads: int = 0
+class _ComparisonCountingId(str):
+    comparisons: int = 0
 
-    def get(self, key: str, default: object = None) -> object:
-        self.reads += 1
-        return super().get(key, default)
+    def __eq__(self, other: object) -> bool:
+        self.comparisons += 1
+        return str.__eq__(self, other)
 
-    def __getitem__(self, key: str) -> object:
-        self.reads += 1
-        return super().__getitem__(key)
+    def __hash__(self) -> int:
+        self.comparisons += 1
+        return str.__hash__(self)
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "_ComparisonCountingId":
+        return self
 
 
-def _most_reads_of_one_tool_call(unanswered: int) -> int:
-    tool_calls: Final = [
-        _ReadCountingToolCall(
-            id=f"call_{index}", type="function", function={"name": f"tool_{index}", "arguments": "{}"}
-        )
-        for index in range(unanswered)
-    ]
+def _most_comparisons_of_one_tool_call_id(unanswered: int) -> int:
+    tool_call_ids: Final = tuple(_ComparisonCountingId(f"call_{index}") for index in range(unanswered))
     sanitize_messages_for_tool_calling(
         [
             {"role": "user", "content": "Weather everywhere?"},
-            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": tool_call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                    for tool_call_id in tool_call_ids
+                ],
+            },
             {"role": "user", "content": "And now?"},
         ]
     )
-    return max(tool_call.reads for tool_call in tool_calls)
+    return max(tool_call_id.comparisons for tool_call_id in tool_call_ids)
 
 
-def test_sanitize_messages_reads_each_tool_call_a_fixed_number_of_times_however_many_go_unanswered(
+def test_sanitize_messages_compares_each_tool_call_id_a_fixed_number_of_times_however_many_go_unanswered(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    assert _most_reads_of_one_tool_call(400) == _most_reads_of_one_tool_call(4)
+    assert _most_comparisons_of_one_tool_call_id(400) == _most_comparisons_of_one_tool_call_id(4)
 
 
 def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_call_name(
@@ -6501,6 +6506,7 @@ def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_cal
             ChatCompletionMessageToolCall(id="call_7", function=Function(name="get_time", arguments="{}")),
             {"id": "call_6", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
             {"id": "", "type": "function", "function": {"name": "get_moon", "arguments": "{}"}},
+            {"type": "function", "function": {"name": "get_sun", "arguments": "{}"}},
             {"id": "call_5", "type": "function", "function": {"name": "get_news", "arguments": "{}"}},
             ChatCompletionMessageToolCall(id="call_4", function=Function(name="get_stock", arguments="{}")),
             {"id": "call_3", "type": "function", "function": {"name": "get_traffic", "arguments": "{}"}},
