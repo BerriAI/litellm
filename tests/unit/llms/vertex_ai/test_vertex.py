@@ -23,6 +23,7 @@ import pytest
 import litellm
 from litellm import Router, get_optional_params
 from litellm.llms.vertex_ai.gemini.transformation import _process_gemini_media
+from litellm.zero_data_retention.receipt import capture_outbound_request
 
 
 def encode_image_to_base64(image_path):
@@ -2357,6 +2358,35 @@ async def test_partner_models_httpx_ai21(
         response.usage.completion_tokens,
         response.usage.total_tokens,
     ) == (3, 4, 7)
+
+
+@pytest.mark.asyncio
+async def test_zdr_gemini_sends_marked_prompt_without_creating_context_cache(
+    respx_mock: respx.MockRouter, fake_provider_credentials: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    cache_route: Final = respx_mock.route(url__regex=r".*cachedContents.*").mock(
+        return_value=httpx.Response(500)
+    )
+    generation_route: Final = respx_mock.post(url__regex=r".*generateContent.*").mock(
+        return_value=httpx.Response(200, json=_vertex_gemini_response())
+    )
+    with capture_outbound_request("gemini:no-explicit-cache-or-grounding"):
+        await litellm.acompletion(
+            model="gemini/gemini-2.5-flash-lite-001",
+            messages=[
+                {"role": "system", "content": [
+                    {"type": "text", "text": "Legal agreement " * 4000, "cache_control": {"type": "ephemeral"}}
+                ]},
+                {"role": "user", "content": "What is its duration?"},
+            ],
+            max_tokens=10,
+        )
+    assert cache_route.call_count == 0
+    assert generation_route.call_count == 1
+    body: Final = json.loads(generation_route.calls[0].request.content)
+    assert "cachedContent" not in body
+    assert body["system_instruction"] == {"parts": [{"text": "Legal agreement " * 4000}]}
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])

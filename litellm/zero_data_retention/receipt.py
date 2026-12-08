@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat,
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import BadRequestError
 
 _RECORD: Final = TypeAdapter(dict[str, object])
 _DIGEST_KEY: Final = "litellm.zdr.outbound_digest"
@@ -141,7 +142,11 @@ class _HashingStream(httpx.AsyncByteStream):
 
 async def hash_retention_request(request: httpx.Request) -> None:
     state: Final = _CAPTURE.get()
-    if state is None or request.method != "POST" or not isinstance(request.stream, httpx.AsyncByteStream):
+    if state is None:
+        return
+    if state.controls.endswith(":no-explicit-cache-or-grounding"):
+        _reject_vertex_outbound_cache(request, state.controls.partition(":")[0])
+    if request.method != "POST" or not isinstance(request.stream, httpx.AsyncByteStream):
         return
     if state.controls == "elevenlabs:enable_logging=false" and request.url.params.get_list("enable_logging") != [
         "false"
@@ -169,9 +174,27 @@ async def hash_retention_request(request: httpx.Request) -> None:
     request.extensions[_DIGEST_KEY] = digest.hexdigest()  # rebind-ok: associate evidence with this outbound request
 
 
+def _reject_vertex_outbound_cache(request: httpx.Request, provider: str) -> None:
+    try:
+        if "cachedContents" not in request.url.path.split("/"):
+            if request.method != "POST" or "cachedContent" not in _RECORD.validate_json(request.content):
+                return
+    except (httpx.RequestNotRead, ValidationError):
+        raise BadRequestError(
+            message="Zero Data Retention: could not verify the outbound request body", model="", llm_provider=provider
+        ) from None
+    raise BadRequestError(
+        message="Zero Data Retention: explicit context caching is not supported", model="", llm_provider=provider
+    )
+
+
 async def accept_retention_response(response: httpx.Response) -> None:
     state: Final = _CAPTURE.get()
-    if state is not None and response.is_success:
+    if state is None:
+        return
+    if response.has_redirect_location:
+        response.raise_for_status()
+    if response.is_success:
         evidence: Final = response.request.extensions.get(_DIGEST_KEY)
         state.digest = (
             evidence.digest if isinstance(evidence, _HashingStream) else evidence if isinstance(evidence, str) else None

@@ -97,6 +97,8 @@ class ZeroDataRetentionPolicy:
         if provider == "elevenlabs" and route in {"aspeech", "atranscription"}:
             return {"enable_logging": False}, "elevenlabs:enable_logging=false"
         if provider in {"openai", "azure"} and route in {"acompletion", "aresponses"}:
+            if any(body.get("prompt_cache_retention") not in (None, "in_memory") for body in (request, extra)):
+                raise refuse("non-default prompt_cache_retention is not supported")
             if any(
                 body.get("background") is True
                 or any(body.get(key) is not None for key in ("conversation", "previous_response_id"))

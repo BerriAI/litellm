@@ -84,6 +84,7 @@ from litellm.types.llms.vertex_ai import (
     Tools,
 )
 from litellm.types.utils import LlmProviders
+from litellm.zero_data_retention.receipt import capturing_outbound_request
 
 from ..common_utils import (
     SpeechMetadataRejected,
@@ -1896,7 +1897,7 @@ def sync_transform_request_body(
         timeout=timeout,
         extra_headers=extra_headers,
         cached_content=caller_cache_name,
-        context_caching=context_caching,
+        context_caching=context_caching and not capturing_outbound_request(),
         logging_obj=logging_obj,
         custom_llm_provider=custom_llm_provider,
         vertex_project=vertex_project,
@@ -2039,7 +2040,7 @@ async def async_transform_request_body(
         timeout=timeout,
         extra_headers=extra_headers,
         cached_content=caller_cache_name,
-        context_caching=context_caching,
+        context_caching=context_caching and not capturing_outbound_request(),
         logging_obj=logging_obj,
         custom_llm_provider=custom_llm_provider,
         vertex_project=vertex_project,

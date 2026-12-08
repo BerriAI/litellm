@@ -52,6 +52,48 @@ async def test_receipt_hashes_the_transmitted_bytes_and_rejects_tampering() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [302, 307])
+async def test_zdr_stops_redirects_before_the_next_request(status: int) -> None:
+    paths: Final[list[str]] = []
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return (
+            httpx.Response(status, headers={"location": "/other"})
+            if request.url.path == "/start"
+            else httpx.Response(200)
+        )
+
+    async with httpx.AsyncClient(
+        follow_redirects=True,
+        transport=httpx.MockTransport(upstream),
+        event_hooks={"request": [hash_retention_request], "response": [accept_retention_response]},
+    ) as client:
+        with capture_outbound_request("openai:store=false"):
+            with pytest.raises(httpx.HTTPStatusError, match="Redirect response"):
+                await client.post("https://example.com/start", json={"store": False})
+        assert paths == ["/start"]
+
+
+@pytest.mark.asyncio
+async def test_zdr_rejects_vertex_cached_content_before_sending_the_final_body() -> None:
+    requests: Final[list[httpx.Request]] = []
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(upstream),
+        event_hooks={"request": [hash_retention_request]},
+    ) as client:
+        with capture_outbound_request("vertex_ai:no-explicit-cache-or-grounding"):
+            with pytest.raises(BadRequestError, match="explicit context caching"):
+                await client.post("https://example.com/generateContent", json={"cachedContent": "cache"})
+        assert requests == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["acompletion", "aresponses"])
 async def test_global_zdr_overrides_model_opt_out_and_request_storage(
     monkeypatch: pytest.MonkeyPatch, operation: str
@@ -97,6 +139,29 @@ async def test_global_zdr_does_not_return_a_success_without_wire_evidence(monkey
 
     with pytest.raises(BadGatewayError, match="could not verify the outbound provider request"):
         await complete(core)
+
+
+@pytest.mark.parametrize("route", ["acompletion", "aresponses"])
+@pytest.mark.parametrize("extra_body", [False, True])
+def test_zdr_only_allows_default_openai_prompt_cache_retention(route: str, extra_body: bool) -> None:
+    request: Final = {"prompt_cache_retention": "24h"}
+    with pytest.raises(BadRequestError, match="non-default prompt_cache_retention"):
+        ZeroDataRetentionPolicy.apply(
+            request={"extra_body": request} if extra_body else request,
+            deployment={},
+            provider="openai",
+            model="example",
+            route=route,
+        )
+    default: Final = {"prompt_cache_retention": "in_memory"}
+    _, control = ZeroDataRetentionPolicy.apply(
+        request={"extra_body": default} if extra_body else default,
+        deployment={},
+        provider="openai",
+        model="example",
+        route=route,
+    )
+    assert control == "openai:store=false"
 
 
 @pytest.mark.parametrize("feature", [{"cachedContent": "cached"}, {"tools": [{"googleMaps": {}}]}])
