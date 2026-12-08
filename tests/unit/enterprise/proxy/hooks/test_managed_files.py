@@ -2878,33 +2878,6 @@ async def test_a_missing_file_is_not_looked_up_on_a_primary_that_is_down():
     assert (found, writer.find_first_calls) == (None, [])
 
 
-class _OneFileStorageBackend:
-    async def download_file(self, storage_url: str) -> bytes:
-        return b"stored bytes"
-
-
-@pytest.mark.asyncio
-async def test_a_just_uploaded_stored_file_the_read_replica_lacks_is_inlined_for_gemini(monkeypatch: pytest.MonkeyPatch):
-    row: Final = _just_uploaded_batch_input_row().model_copy(
-        update={"storage_backend": "s3", "storage_url": "s3://bucket/just-uploaded"}
-    )
-    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(
-        _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row))
-    )
-    monkeypatch.setattr(
-        "litellm_enterprise.proxy.hooks.managed_files.get_storage_backend",
-        lambda name, prisma_client: _OneFileStorageBackend(),
-    )
-    file_part: Final = {"file_id": row.unified_file_id}
-    messages: Final = [{"role": "user", "content": [{"type": "file", "file": file_part}]}]
-
-    await proxy_managed_files._convert_storage_files_to_base64(messages, [row.unified_file_id], None)
-
-    content_type: Final = file_part.get("format")
-    stored_bytes: Final = base64.b64encode(b"stored bytes").decode()
-    assert file_part == {"file_data": f"data:{content_type};base64,{stored_bytes}", "format": content_type}
-
-
 class _UnreachableManagedFileTable(_InMemoryManagedFileTable):
     async def find_first(self, where: Mapping[str, object]) -> LiteLLM_ManagedFileTable | None:
         raise ConnectionError("primary went away after startup")

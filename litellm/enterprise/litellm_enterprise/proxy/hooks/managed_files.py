@@ -3365,7 +3365,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             # Check database for storage backend info
             # IMPORTANT: The database stores the base64 encoded unified_file_id (not the decoded version)
             # So we query with the original file_id (which is base64 encoded)
-            db_file = await self._file_row_just_created(file_id)
+            db_file = await _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
 
             if not db_file or not db_file.storage_backend or not db_file.storage_url:
                 continue
