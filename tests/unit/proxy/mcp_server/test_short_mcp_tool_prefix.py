@@ -331,6 +331,20 @@ class TestManagerShortPrefix:
         short = compute_short_server_prefix(server.server_id)
         assert {t.name for t in out} == {f"{short}-get_repo", f"{short}-list_issues"}
 
+    def test_prefix_lookup_does_not_search_the_tool_suffix(self) -> None:
+        class NameWithLongSuffix(str):
+            def rfind(self, sub: str, start: int = 0, end: int | None = None) -> int:
+                assert end is not None and end <= len("team-prod-")
+                return super().rfind(sub, start, end)
+
+        manager: Final = MCPServerManager()
+        server: Final = _make_server(server_id="short", server_name="team-prod", alias="team-prod")
+        manager.registry[server.server_id] = server
+        tail: Final = "-suffix" * 1_000
+
+        assert manager.server_owning_tool_name_prefix(NameWithLongSuffix("team-prod" + tail)) is server
+        assert manager.server_owning_tool_name_prefix(NameWithLongSuffix("unknown" + tail)) is None
+
     def test_call_tool_lookup_resolves_short_prefix(self, monkeypatch):
         monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
         manager = MCPServerManager()

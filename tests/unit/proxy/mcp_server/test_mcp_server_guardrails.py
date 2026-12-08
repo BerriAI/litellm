@@ -41,7 +41,7 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp import litellm_proxy_mcp_handler
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import DynamicGuardrailParams, GuardrailEventHooks
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -451,6 +451,25 @@ async def test_selected_guardrail_hides_a_tool_whose_description_it_rejects(
     assert tuple(tool.name for tool in scan.served) == tuple(
         tool.name for tool in _catalog() if tool.name not in hidden
     )
+
+
+@pytest.mark.asyncio
+async def test_custom_guardrail_can_select_a_tool_after_the_first_catalog_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ToolSelectingGuardrail(_TextRejectingGuardrail):
+        def get_guardrail_from_metadata(self, data: dict[str, object]) -> list[str | dict[str, DynamicGuardrailParams]]:
+            return [SCOPED] if data.get("mcp_tool_name") == "get_ticket" else []
+
+    scan: Final = await _scan(
+        _server(None),
+        [ToolSelectingGuardrail(default_on=False)],
+        monkeypatch,
+        tools=tuple(reversed(_catalog())),
+    )
+
+    assert tuple(tool.name for tool in scan.served) == ("get_note",)
+    assert tuple(tool.name for tool in scan.blocked) == ("get_ticket",)
 
 
 @pytest.mark.asyncio

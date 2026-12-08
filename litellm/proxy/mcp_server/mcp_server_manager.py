@@ -3354,14 +3354,19 @@ class MCPServerManager:
         }
 
     def server_owning_tool_name_prefix(self, tool_name: str) -> MCPServer | None:
-        return self._prefix_owner(tool_name, self._known_prefix_to_server())
+        prefix_to_server: Final = self._known_prefix_to_server()
+        return self._prefix_owner(tool_name, prefix_to_server, max(map(len, prefix_to_server), default=0))
 
     @staticmethod
-    def _prefix_owner(tool_name: str, prefix_to_server: Mapping[str, MCPServer]) -> MCPServer | None:
+    def _prefix_owner(
+        tool_name: str, prefix_to_server: Mapping[str, MCPServer], longest_prefix: int
+    ) -> MCPServer | None:
         if not MCP_TOOL_PREFIX_SEPARATOR:
             matched: Final = match_known_server_prefix(tool_name, prefix_to_server.keys())
             return None if matched is None else prefix_to_server.get(matched[0])
-        boundary = tool_name.rfind(MCP_TOOL_PREFIX_SEPARATOR)  # rebind-ok: scan prefix boundaries from right to left
+        boundary = tool_name.rfind(  # rebind-ok: scan prefix boundaries from right to left
+            MCP_TOOL_PREFIX_SEPARATOR, 0, longest_prefix + len(MCP_TOOL_PREFIX_SEPARATOR)
+        )
         while boundary > 0:
             if (owner := prefix_to_server.get(tool_name[:boundary])) is not None:
                 return owner
@@ -6297,6 +6302,7 @@ class MCPServerManager:
         prefix_to_server: Final[Mapping[str, MCPServer]] = (
             self._known_prefix_to_server() if tools else MappingProxyType({})
         )
+        longest_prefix: Final = max(map(len, prefix_to_server), default=0)
 
         for tool in tools:
             # Register every known prefix form (alias, server_name, server_id,
@@ -6305,7 +6311,7 @@ class MCPServerManager:
             for spelling in (tool.name, *(add_server_prefix_to_name(tool.name, value) for value in known_prefixes)):
                 if not register_bare_names and spelling == tool.name:
                     continue
-                if (namespace_owner := self._prefix_owner(spelling, prefix_to_server)) is not None and (
+                if (namespace_owner := self._prefix_owner(spelling, prefix_to_server, longest_prefix)) is not None and (
                     namespace_owner.server_id != server.server_id
                 ):
                     continue

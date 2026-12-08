@@ -24,6 +24,7 @@ from litellm.proxy.guardrails.guardrail_helpers import (
     reject_unregistered_guardrails_enabled,
     reject_unregistered_request_guardrails,
 )
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.mcp_server.utils import logging_safe_mcp_headers, strip_known_server_prefix
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.mcp import MCPPreCallRequestObject
@@ -280,8 +281,7 @@ def _needs_catalog_scan(
         ):
             return False
         if any(
-            isinstance(callback, CustomGuardrail)
-            and type(callback).should_run_guardrail is not CustomGuardrail.should_run_guardrail  # pyright: ignore[reportUnknownMemberType]  # compare hook identity without calling it
+            isinstance(callback, CustomGuardrail) and type(callback) not in (CustomGuardrail, ContentFilterGuardrail)
             for callback in capabilities.resolved_callbacks
         ):
             return True

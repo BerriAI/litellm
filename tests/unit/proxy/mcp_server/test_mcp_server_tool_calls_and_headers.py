@@ -5895,7 +5895,10 @@ async def test_call_mcp_tool_logs_failure_via_post_call_failure_hook():
 
 
 @pytest.mark.asyncio
-async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled():
+@pytest.mark.parametrize("at_logging_capacity", [False, True])
+async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, at_logging_capacity: bool
+) -> None:
     """
     Regression test for 872e5b98...:
     Ensure list-tools logging path calls `async_success_handler` when enabled.
@@ -5931,6 +5934,8 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
     callback_finished: Final = asyncio.Event()
     dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
     function_setup_kwargs = {}
+    if at_logging_capacity:
+        monkeypatch.setattr("litellm.proxy.mcp_server.operations._MAX_BACKGROUND_LIST_LOGS", 0)
 
     def _capture_function_setup(*_args, **kwargs):
         function_setup_kwargs.update(kwargs)
@@ -5974,7 +5979,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
         )
 
     assert listing.tools == [tool_1]
-    assert not callback_finished.is_set()
+    assert callback_finished.is_set() == at_logging_capacity
     await callback_finished.wait()
     dummy_logging_obj.async_success_handler.assert_awaited_once()
     assert dummy_logging_obj.async_success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]

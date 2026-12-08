@@ -24,6 +24,7 @@ from mcp.types import (
     Tool,
 )
 from starlette.requests import Request
+from starlette.types import Message, Receive, Scope, Send
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -50,32 +51,67 @@ OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTe
 
 
 @pytest.mark.asyncio
-async def test_tool_list_checks_the_revision_once_and_the_next_list_checks_again(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server import db, server
 
     monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _: True)
-    read_revision: Final = AsyncMock(return_value="revision")
+    body_received: Final = asyncio.Event()
+    read_revision: Final = AsyncMock(side_effect=lambda _: 2 if body_received.is_set() else 1)
     monkeypatch.setattr(db, "get_mcp_catalog_revision", read_revision)
-    manager: Final = catalog.global_manager()
-    snapshots: Final = catalog.CatalogSnapshots(manager)
+    manager: Final = MCPServerManager()
+    snapshots: Final = manager.catalog
     initial: Final = catalog._snapshot(manager, "database")
-    snapshots._applied_revision = "revision"
+    snapshots._applied_revision = 1
     snapshots._shared_snapshot = initial
 
-    for revision in (catalog.CatalogRequestRevision() for _ in range(2)):
-        with revision.bind():
-            async with snapshots.operation() as ingress:
-                assert ingress.identity == initial.identity
-        revision.is_tool_list = True
-        with revision.bind():
-            for _ in range(3):
-                async with snapshots.operation() as listing:
-                    assert listing.identity == ingress.identity
-        revision.close()
+    monkeypatch.setattr(db, "get_runtime_mcp_server_rows", AsyncMock(return_value=()))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(server, "_SESSION_MANAGERS_INITIALIZED", True)
+    monkeypatch.setattr(server, "_preflight_streamable_http_upstream_auth", AsyncMock())
+    scope: Final[Scope] = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
 
-    assert read_revision.await_count == 2
+    async def authenticate(_: Scope, __: str) -> tuple[UserAPIKeyAuth, None, None, None, None, None]:
+        async with snapshots.operation() as ingress:
+            assert ingress.identity == initial.identity
+        return UserAPIKeyAuth(), None, None, None, None, None
+
+    async def receive() -> Message:
+        body_received.set()
+        return {"type": "http.request", "body": b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'}
+
+    async def dispatch(request_scope: Scope, _: Receive, __: Send) -> None:
+        ctx: Final = ServerRequestContext(
+            request_id=1,
+            meta=None,
+            session=SimpleNamespace(client_params=None),
+            lifespan_context={},
+            request=Request(request_scope),
+            method="tools/list",
+            params=None,
+            protocol_version="2025-06-18",
+        )
+        result: Final = await server.handle_list_tools(ctx, PaginatedRequestParams())
+        assert result.tools == []
+
+    async def list_tools(*_: object, **__: object) -> AggregateToolListing:
+        assert (current := snapshots.current()) is not None and current.identity != initial.identity
+        reads_at_dispatch: Final = read_revision.await_count
+        async with snapshots.operation() as nested:
+            assert nested is current
+        assert read_revision.await_count == reads_at_dispatch
+        return AggregateToolListing(tools=[], outcomes={})
+
+    monkeypatch.setattr(server, "extract_mcp_auth_context", authenticate)
+    monkeypatch.setattr(server, "session_manager_stateless", SimpleNamespace(handle_request=dispatch))
+    listing: Final = AsyncMock(side_effect=list_tools)
+    monkeypatch.setattr(mcp_operations, "_list_mcp_tools", listing)
+    await server.handle_streamable_http_mcp(scope, receive, AsyncMock())
+
+    listing.assert_awaited_once()
 
 
 @pytest.mark.asyncio

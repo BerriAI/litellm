@@ -1351,6 +1351,10 @@ async def find_mcp_proxy_tool(
             lookup.cancel()
 
 
+_MAX_BACKGROUND_LIST_LOGS: Final = 64
+_background_list_logs: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: track outstanding list logging jobs
+
+
 async def _log_tool_listing_success(
     logging_obj: LiteLLMLoggingObj, tools: Sequence[object], start_time: datetime, end_time: datetime
 ) -> None:
@@ -1573,11 +1577,20 @@ async def _get_tools_from_mcp_servers(
                 }
 
             end_time: Final = datetime.now()
-            _ = spawn_logging_task(
-                asyncio.get_running_loop(),
-                _log_tool_listing_success(litellm_logging_obj, tuple(all_tools), list_tools_start_time, end_time),
-                task_name="mcp.list_tools.success",
+            log_success: Final = _log_tool_listing_success(
+                litellm_logging_obj, tuple(all_tools), list_tools_start_time, end_time
             )
+            if len(_background_list_logs) >= _MAX_BACKGROUND_LIST_LOGS:
+                try:
+                    await log_success
+                except Exception as log_exc:  # noqa: BLE001  # logging failure must not discard the listing
+                    verbose_logger.warning("MCP list_tools success logging failed (continuing): %s", log_exc)
+            else:
+                task: Final = spawn_logging_task(
+                    asyncio.get_running_loop(), log_success, task_name="mcp.list_tools.success"
+                )
+                _background_list_logs.add(task)
+                task.add_done_callback(_background_list_logs.discard)
 
         verbose_logger.info("Successfully fetched %s tools total from all MCP servers", len(all_tools))
 
