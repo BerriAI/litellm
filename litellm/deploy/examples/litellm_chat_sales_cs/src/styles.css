@@ -1,5 +1,5 @@
 /* Hallmark | shape: app screen | theme: glass (by request) | signature: a single floating chat workspace | v2.0.0 */
-/* Hallmark | pre-emit critique: P4 H5 E4 S4 R4 V4 | concentrate the tint outside the working surface */
+/* Hallmark | pre-emit critique: P4 H5 E4 S4 R4 V4 | separate clear panes with light, not tint */
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
 @font-face {
@@ -10,62 +10,58 @@
 }
 :root {
   color-scheme: light;
-  --paper: oklch(.99 .002 70);
-  --pearl: oklch(.962 .007 75);
-  --lavender: oklch(.89 .03 306);
-  --peach: oklch(.91 .035 52);
-  --mint: oklch(.91 .027 166);
-  --atmosphere: radial-gradient(ellipse at 10% 10%, var(--lavender), transparent 44%), radial-gradient(ellipse at 88% 18%, var(--peach), transparent 42%), radial-gradient(ellipse at 76% 92%, var(--mint), transparent 50%);
-  --shell: linear-gradient(145deg, oklch(1 0 0 / .46), oklch(1 0 0 / .27));
-  --pane: oklch(1 0 0 / .52);
-  --sidebar-glass: linear-gradient(160deg, oklch(1 0 0 / .58), oklch(1 0 0 / .42));
-  --header-glass: oklch(1 0 0 / .54);
-  --composer-glass: linear-gradient(oklch(1 0 0 / .72), oklch(1 0 0 / .48));
-  --pane-border: oklch(1 0 0 / .82);
-  --ink: oklch(.23 .005 70);
-  --rail: oklch(.93 .003 72);
-  --wash: oklch(.89 .004 70);
-  --muted: oklch(.46 .005 70);
-  --edge: oklch(.55 .005 70);
-  --line: oklch(.86 .003 70);
-  --focus: oklch(.36 .005 70);
+  --paper: #fcfcfc;
+  --pearl: #e4e4e4;
+  --atmosphere: radial-gradient(ellipse at 50% 4%, #fcfcfc, transparent 64%), radial-gradient(ellipse at 82% 100%, #c4c4c4, transparent 55%);
+  --shell: linear-gradient(145deg, oklch(1 0 0 / .35), oklch(1 0 0 / .14));
+  --pane: oklch(1 0 0 / .32);
+  --sidebar-glass: linear-gradient(160deg, oklch(1 0 0 / .47), oklch(1 0 0 / .23));
+  --header-glass: linear-gradient(oklch(1 0 0 / .48), oklch(1 0 0 / .18));
+  --composer-glass: linear-gradient(oklch(1 0 0 / .65), oklch(1 0 0 / .30));
+  --glass-filter: blur(42px) saturate(140%);
+  --pane-border: oklch(1 0 0 / .90);
+  --ink: #202020;
+  --rail: #e9e9e9;
+  --wash: #dcdcdc;
+  --muted: #505050;
+  --edge: #6b6b6b;
+  --line: #cecece;
+  --focus: #414141;
   --color-focus: var(--focus);
   --color-muted: var(--edge);
   --accent: var(--ink);
-  --accent-ink: oklch(.985 .005 70);
-  --logo-paper: oklch(.966 .003 70);
+  --accent-ink: var(--paper);
+  --logo-paper: #f1f1f1;
   --measure: 768px;
   --shadow: 0 12px 32px color-mix(in srgb, var(--ink) 10%, transparent);
   --shell-shadow: 0 28px 68px color-mix(in srgb, var(--ink) 15%, transparent);
-  --avatar-account: oklch(.91 .052 241);
-  --avatar-renewal: oklch(.91 .057 175);
-  --avatar-follow-up: oklch(.92 .044 310);
-  --avatar-ink: oklch(.30 .047 267);
+  --avatar-account: #dedede;
+  --avatar-renewal: #e9e9e9;
+  --avatar-follow-up: #cecece;
+  --avatar-ink: #333;
   --danger: oklch(.47 .16 24);
   --tool-ready: oklch(.52 .12 150);
   font: 16px/1.6 "Geist Chat", system-ui, sans-serif;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: oklch(.225 .005 70);
-  --pearl: oklch(.17 .005 70);
-  --lavender: oklch(.35 .012 306);
-  --peach: oklch(.32 .014 52);
-  --mint: oklch(.26 .012 166);
-  --shell: linear-gradient(145deg, oklch(.34 .005 70 / .46), oklch(.24 .005 70 / .27));
-  --pane: oklch(.18 0 0 / .53);
-  --sidebar-glass: linear-gradient(160deg, oklch(.32 .005 70 / .58), oklch(.235 .005 70 / .42));
-  --header-glass: oklch(.285 0 0 / .45);
-  --composer-glass: linear-gradient(oklch(.33 0 0 / .73), oklch(.22 0 0 / .63));
-  --pane-border: oklch(.83 0 0 / .19);
-  --ink: oklch(.94 .005 70);
-  --rail: oklch(.24 .005 70);
-  --wash: oklch(.34 .005 70);
-  --muted: oklch(.75 .005 70);
-  --edge: oklch(.59 .005 70);
-  --line: oklch(.35 .005 70);
-  --focus: oklch(.84 .005 70);
-  --accent: oklch(.86 .005 70);
+  --paper: #1c1c1c;
+  --pearl: #111;
+  --atmosphere: radial-gradient(ellipse at 46% 0%, #424242, transparent 60%), radial-gradient(ellipse at 90% 100%, #2b2b2b, transparent 55%);
+  --shell: linear-gradient(145deg, oklch(.34 0 0 / .36), oklch(.24 0 0 / .18));
+  --pane: oklch(.18 0 0 / .29);
+  --sidebar-glass: linear-gradient(160deg, oklch(.36 0 0 / .49), oklch(.235 0 0 / .27));
+  --header-glass: linear-gradient(oklch(.37 0 0 / .45), oklch(.25 0 0 / .20));
+  --composer-glass: linear-gradient(oklch(.37 0 0 / .62), oklch(.22 0 0 / .41));
+  --pane-border: oklch(1 0 0 / .23);
+  --ink: #eee;
+  --rail: #292929;
+  --wash: #414141;
+  --muted: #b2b2b2;
+  --edge: #848484;
+  --line: #454545;
+  --focus: #ccc;
+  --accent: #d0d0d0;
   --accent-ink: var(--paper);
   --danger: oklch(.79 .12 24);
   --tool-ready: oklch(.76 .14 150);
@@ -85,8 +81,8 @@ button, summary { border-radius: 9px; }
 summary { cursor: pointer; }
 small { color: var(--muted); font-size: 12px; }
 [hidden] { display: none !important; }
-.chat-theme { display: flex; gap: 8px; height: calc(100dvh - 48px); max-width: 1664px; min-height: 0; margin: 24px auto; width: calc(100% - 48px); overflow: hidden; padding: 8px; border-radius: 32px; background: var(--shell); backdrop-filter: blur(32px) saturate(125%); box-shadow: inset 0 0 0 1px var(--pane-border), var(--shell-shadow); }
-.sidebar { flex: 0 0 236px; width: 236px; display: flex; flex-direction: column; min-height: 0; border-radius: 24px; background: var(--sidebar-glass); backdrop-filter: blur(28px) saturate(125%); box-shadow: inset 0 0 0 1px var(--pane-border); }
+.chat-theme { display: flex; gap: 8px; height: calc(100dvh - 48px); max-width: 1664px; min-height: 0; margin: 24px auto; width: calc(100% - 48px); overflow: hidden; padding: 8px; border-radius: 32px; background: var(--shell); backdrop-filter: var(--glass-filter); box-shadow: inset 0 0 0 1px var(--pane-border), var(--shell-shadow); }
+.sidebar { flex: 0 0 236px; width: 236px; display: flex; flex-direction: column; min-height: 0; border-radius: 24px; background: var(--sidebar-glass); backdrop-filter: var(--glass-filter); box-shadow: inset 0 0 0 1px var(--pane-border); }
 .sidebar-head { min-height: 52px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; font-size: 14px; font-weight: 650; }
 .sidebar-head button { margin-left: auto; }
 .workspace-card { display: flex; align-items: center; gap: 8px; margin: 4px 8px 12px; padding: 8px; background: var(--pane); border: 1px solid var(--pane-border); border-radius: 14px; font-size: 13px; line-height: 1.4; }
@@ -115,7 +111,7 @@ small { color: var(--muted); font-size: 12px; }
 .icon { display: inline-grid; flex: none; place-items: center; width: 38px; height: 38px; padding: 0; }
 .history-actions .icon { width: 33px; }
 .chat-main { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--pane); border: 1px solid var(--pane-border); border-radius: 24px; }
-.topbar { position: relative; z-index: 2; min-height: 60px; display: flex; align-items: center; gap: 8px; padding: 0 16px; font-size: 14px; font-weight: 550; border-bottom: 1px solid var(--pane-border); border-radius: 24px 24px 0 0; background: var(--header-glass); backdrop-filter: blur(28px) saturate(125%); }
+.topbar { position: relative; z-index: 2; min-height: 60px; display: flex; align-items: center; gap: 8px; padding: 0 16px; font-size: 14px; font-weight: 550; border-bottom: 1px solid var(--pane-border); border-radius: 24px 24px 0 0; background: var(--header-glass); backdrop-filter: var(--glass-filter); }
 .breadcrumb { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .topbar-actions { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
 .topbar .chat-picker { flex: none; }
@@ -133,18 +129,19 @@ small { color: var(--muted); font-size: 12px; }
 .moyai-chat-home-header p { color: var(--muted); margin: 0; }
 .moyai-chat-home-header .greeting { margin-top: 12px; font-size: 24px; line-height: 1.25; }
 .home-logo { background: var(--logo-paper); width: 44px; height: 44px; padding: 8px; border-radius: 14px; box-shadow: var(--shadow); }
+.home-logo, .sidebar-head img, .assistant-avatar, .provider-logo { filter: grayscale(1); }
 .moyai-chat-home-starters { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .moyai-chat-home-starters button { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 8px 12px; color: var(--muted); text-align: left; font-size: 13px; }
 .moyai-chat-home-starters button { border: 1px solid var(--line); border-radius: 999px; }
 .composer-wrap { width: min(100% - 36px, var(--measure)); margin: 12px auto 24px; position: relative; flex: none; }
 .moyai-chat-home .composer-wrap { width: 100%; margin: 0; }
 .moyai-chat-home-composer, .moyai-chat-conversation-composer {
-  border: 1px solid var(--edge); background: var(--composer-glass); border-radius: 26px; box-shadow: 0 4px 12px color-mix(in srgb, var(--ink) 10%, transparent);
+  border: 1px solid var(--edge); background: var(--composer-glass); border-radius: 26px; box-shadow: inset 0 0 0 1px var(--pane-border), 0 4px 12px color-mix(in srgb, var(--ink) 10%, transparent);
 }
 .composer-status { position: absolute; inset: 8px 16px auto; display: flex; justify-content: space-between; gap: 4px; color: var(--muted); font-size: 12px; pointer-events: none; }
 .composer-status span:last-child { display: inline-flex; gap: 4px; align-items: center; }
 .composer-status i { width: 6px; height: 6px; border-radius: 50%; background: var(--tool-ready); }
-.composer-wrap form:has(textarea:focus-visible) { box-shadow: var(--shell-shadow); }
+.composer-wrap form:has(textarea:focus-visible) { box-shadow: inset 0 0 0 1px var(--pane-border), var(--shell-shadow); }
 .moyai-chat-editor { display: block; resize: none; width: 100%; border: 0; outline: 0; padding: 32px 16px 4px; background: transparent; }
 .moyai-chat-editor::placeholder { color: var(--muted); }
 .moyai-chat-composer-actions, .composer-tools { display: flex; align-items: center; gap: 4px; }
