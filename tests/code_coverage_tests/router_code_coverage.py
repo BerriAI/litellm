@@ -83,6 +83,8 @@ ignored_function_names = [
     "messages",  # Property on FallbackAwareAnthropicMessagesStream, so its reads in tests are never an ast.Call
     "model",  # Property on FallbackAwareAnthropicMessagesStream, so its reads in tests are never an ast.Call
     "streamed_from_cache",  # Property on FallbackAwareStreamWrapper, read through the fallback tests in test_streaming_helpers.py
+    "_serving_recorder",  # Property on FallbackAwareStreamWrapper, read through the fallback block tests in test_streaming_hooks.py
+    "has_streamed_usage_to_record",  # Property on FallbackAwareStreamWrapper, read through the fallback block tests in test_streaming_hooks.py
     "_routing_groups",  # Property getter and setter reads are never ast.Call nodes
     "_request_header",  # Tested through Claude Code session routing in test_router.py
     "_claude_code_session_router_cache_key",  # Tested through Claude Code session routing in test_router.py
@@ -154,6 +156,7 @@ ignored_function_names = [
     "source_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
     "_anthropic_replayed_stream",  # Tested through the retry answering without streaming test in test_router.py
     "_anthropic_messages_other_fallback_available",  # Tested through the fallback-held and fallbacks-off tests in test_router.py
+    "_drop_clear_thinking_edits_the_deployment_cannot_keep",  # Tested through the tier effort none clear_thinking tests in test_complexity_router.py
     "adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
     "_adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
 ]
