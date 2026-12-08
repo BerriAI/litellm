@@ -1528,7 +1528,7 @@ class FileCreationParams:
     target_model_names: list[str] = field(default_factory=list)
     model: str | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Normalize and validate parameters after initialization."""
         if self.target_model_names is None:
             self.target_model_names = []
@@ -1537,8 +1537,14 @@ class FileCreationParams:
         if not self.target_storage:
             self.target_storage = "default"
 
-        # Strip whitespace from model names
-        self.target_model_names = [name.strip() for name in self.target_model_names if name.strip()]
+        if isinstance(self.model, str):
+            self.model = self.model.strip() or None
+        else:
+            self.model = None
+
+        # Strip whitespace and deduplicate model names while preserving order
+        stripped_targets: Final = tuple(name.strip() for name in self.target_model_names)
+        self.target_model_names = list(dict.fromkeys(name for name in stripped_targets if name))
 
 
 async def extract_file_creation_params(
@@ -1755,7 +1761,14 @@ async def authorize_managed_resource_id(
     )
 
 
-def _extract_model_param(request: "Request", request_body: dict) -> str | None:
+def _non_empty_trimmed_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped: Final = value.strip()
+    return stripped or None
+
+
+def _extract_model_param(request: "Request", request_body: Mapping[str, object]) -> str | None:
     """
     Extract model parameter from request.
 
@@ -1764,7 +1777,11 @@ def _extract_model_param(request: "Request", request_body: dict) -> str | None:
     2. Query parameter (?model=)
     3. Header (x-litellm-model)
     """
-    return request_body.get("model") or request.query_params.get("model") or request.headers.get("x-litellm-model")
+    return (
+        _non_empty_trimmed_str(request_body.get("model"))
+        or _non_empty_trimmed_str(request.query_params.get("model"))
+        or _non_empty_trimmed_str(request.headers.get("x-litellm-model"))
+    )
 
 
 # ============================================================================

@@ -6708,6 +6708,260 @@ def test_create_file_rejects_unauthorized_or_policy_violating_hook_model_rewrite
     assert provider_route.call_count == 0
 
 
+@pytest.mark.parametrize("reroute_field", ["model", "target_model_names"])
+@respx.mock
+def test_create_file_rejects_caller_s3_bucket_override_when_hook_reroutes_to_locked_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    reroute_field: str,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+    bucket_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "deployment-open-bucket",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://open-bucket.example/v1",
+                    "configurable_clientside_auth_params": ["s3_bucket_name"],
+                },
+                "model_info": {"id": "open-bucket-id"},
+            },
+            {
+                "model_name": "deployment-locked-bucket",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://locked-bucket.example/v1",
+                },
+                "model_info": {"id": "locked-bucket-id"},
+            },
+        ]
+    )
+
+    class BucketRerouteHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            if reroute_field == "model":
+                data["model"] = "deployment-locked-bucket"
+            else:
+                data.pop("model", None)
+                data["target_model_names"] = ["deployment-locked-bucket"]
+            return data
+
+    prisma_stub: Final = MagicMock()
+    prisma_stub.db.litellm_managedfiletable.upsert = AsyncMock(return_value=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_stub)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", bucket_router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, bucket_router)
+    proxy_logging.proxy_hook_mapping["managed_files"] = PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=proxy_logging.internal_usage_cache,
+        prisma_client=prisma_stub,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [BucketRerouteHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(
+            api_key="<PROXY_KEY>",
+            user_role=LitellmUserRoles.CUSTOMER,
+            user_id="bucket-user",
+            models=["deployment-open-bucket", "deployment-locked-bucket"],
+        ),
+    )
+    locked_route: Final = respx.post("https://locked-bucket.example/v1/files").mock(
+        return_value=respx.MockResponse(
+            status_code=200,
+            json={
+                "id": "file-locked",
+                "object": "file",
+                "bytes": 23,
+                "created_at": 1234567890,
+                "filename": "batch.jsonl",
+                "purpose": "batch",
+                "status": "uploaded",
+            },
+        )
+    )
+
+    try:
+        rejected: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", VALID_BATCH_LINE, "application/jsonl")},
+            data={
+                "purpose": "batch",
+                "model": "deployment-open-bucket",
+                "s3_bucket_name": "caller-chosen-bucket",
+            },
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert rejected.status_code == 401, rejected.text
+        assert "s3_bucket_name" in rejected.text
+        assert locked_route.call_count == 0
+
+        allowed: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", VALID_BATCH_LINE, "application/jsonl")},
+            data={"purpose": "batch", "model": "deployment-open-bucket"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert locked_route.call_count == 1
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+
+@pytest.mark.parametrize(
+    ("url", "form_data", "extra_headers"),
+    [
+        ("/v1/files", {"purpose": "batch", "model": "  gemini-2.0-flash  "}, {}),
+        ("/v1/files?model=%20gemini-2.0-flash%20", {"purpose": "batch"}, {}),
+        ("/v1/files", {"purpose": "batch"}, {"x-litellm-model": "  gemini-2.0-flash  "}),
+    ],
+    ids=["padded_form_model", "padded_query_model", "padded_header_model"],
+)
+@respx.mock
+def test_create_file_trims_model_selector_before_pre_call_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+    url: str,
+    form_data: dict[str, str],
+    extra_headers: dict[str, str],
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+
+    observed_models: list[object] = []
+
+    class ExactModelPolicyHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            observed_models.append(data.get("model"))
+            if data.get("purpose") == "batch" and data.get("model") == "gemini-2.0-flash":
+                return "batch uploads are not allowed for gemini-2.0-flash"
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(litellm, "callbacks", [ExactModelPolicyHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="<PROXY_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+    provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=respx.MockResponse(status_code=200, json={"id": "file-never"})
+    )
+
+    try:
+        response: Final = client.post(
+            url,
+            files={"file": ("batch.jsonl", VALID_BATCH_LINE, "application/jsonl")},
+            data=form_data,
+            headers={"Authorization": "Bearer <PROXY_KEY>", **extra_headers},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert observed_models == ["gemini-2.0-flash"]
+    assert "batch uploads are not allowed for gemini-2.0-flash" in response.text
+    assert provider_route.call_count == 0
+
+
+@respx.mock
+def test_create_file_deduplicates_targets_without_reauthorizing_and_enforces_target_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+) -> None:
+    import litellm.proxy.openai_files_endpoints.files_endpoints as fe
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+    seen_targets: list[list[str]] = []
+    reauthorized_models: list[str] = []
+    real_authorize: Final = fe.authorize_model_for_key
+
+    async def tracking_authorize(model_id: str, llm_router: Router | None, user_api_key_dict: UserAPIKeyAuth) -> None:
+        reauthorized_models.append(model_id)
+        await real_authorize(model_id=model_id, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
+
+    class InspectingHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen_targets.append(list(data.get("target_model_names") or ()))
+
+    prisma_stub: Final = MagicMock()
+    prisma_stub.db.litellm_managedfiletable.upsert = AsyncMock(return_value=None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_stub)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(fe, "authorize_model_for_key", tracking_authorize)
+    proxy_logging: Final = setup_proxy_logging_object(monkeypatch, llm_router)
+    proxy_logging.proxy_hook_mapping["managed_files"] = PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=proxy_logging.internal_usage_cache,
+        prisma_client=prisma_stub,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [InspectingHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(
+            api_key="<PROXY_KEY>",
+            user_role=LitellmUserRoles.CUSTOMER,
+            user_id="dedup-user",
+            models=["gpt-3.5-turbo"],
+        ),
+    )
+    provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=respx.MockResponse(
+            status_code=200,
+            json={
+                "id": "file-dedup",
+                "object": "file",
+                "bytes": 23,
+                "created_at": 1234567890,
+                "filename": "labels.jsonl",
+                "purpose": "user_data",
+                "status": "uploaded",
+            },
+        )
+    )
+
+    try:
+        dedup_resp: Final = client.post(
+            "/v1/files",
+            files={"file": ("labels.jsonl", b'{"label": "ok"}', "application/json")},
+            data={"purpose": "user_data", "target_model_names": "gpt-3.5-turbo, gpt-3.5-turbo"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert dedup_resp.status_code == 200, dedup_resp.text
+        assert seen_targets == [["gpt-3.5-turbo"]]
+        assert reauthorized_models == []
+        assert provider_route.call_count == 1
+
+        too_many_targets: Final = ",".join(f"model-{idx}" for idx in range(fe.MAX_FILE_UPLOAD_TARGET_MODELS + 1))
+        capped_resp: Final = client.post(
+            "/v1/files",
+            files={"file": ("labels.jsonl", b'{"label": "capped"}', "application/json")},
+            data={"purpose": "user_data", "target_model_names": too_many_targets},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert capped_resp.status_code == 400, capped_resp.text
+        assert capped_resp.json()["error"]["param"] == "target_model_names"
+        assert str(fe.MAX_FILE_UPLOAD_TARGET_MODELS) in capped_resp.json()["error"]["message"]
+        assert provider_route.call_count == 1
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+
 def test_create_file_non_batch_over_max_file_size_mb_rejected_before_forwarding(monkeypatch, llm_router: Router):
     """max_file_size_mb applies to every purpose, unlike the batch-only max_batch_file_size_mb."""
     import litellm.proxy.proxy_server as ps

@@ -378,14 +378,27 @@ async def _scan_batch_upload(
 
 
 _HOOK_TARGETS_ADAPTER: Final = TypeAdapter(Sequence[str])
+MAX_FILE_UPLOAD_TARGET_MODELS: Final = 32
 
 
 @dataclass(frozen=True, slots=True)
 class _PostHookUploadState:
     model: str | None
     target_model_names: tuple[str, ...]
-    passthrough: bool
     request_metadata: Mapping[str, object]
+
+
+def _enforce_target_model_limit(targets: Sequence[str]) -> None:
+    if len(targets) > MAX_FILE_UPLOAD_TARGET_MODELS:
+        raise ProxyException(
+            message=(
+                f"target_model_names supports at most {MAX_FILE_UPLOAD_TARGET_MODELS} models per file upload; "
+                f"got {len(targets)}."
+            ),
+            type="invalid_request_error",
+            param="target_model_names",
+            code=400,
+        )
 
 
 def _normalize_hook_target_models(raw_targets: object) -> tuple[str, ...]:
@@ -393,7 +406,9 @@ def _normalize_hook_target_models(raw_targets: object) -> tuple[str, ...]:
         return ()
     if isinstance(raw_targets, str):
         split_names: Final = tuple(part.strip() for part in raw_targets.split(","))
-        return tuple(dict.fromkeys(part for part in split_names if part))
+        deduped_split: Final = tuple(dict.fromkeys(part for part in split_names if part))
+        _enforce_target_model_limit(deduped_split)
+        return deduped_split
     if isinstance(raw_targets, (bytes, bytearray)):
         raise ProxyException(
             message=(
@@ -417,16 +432,17 @@ def _normalize_hook_target_models(raw_targets: object) -> tuple[str, ...]:
             code=400,
         ) from exc
     stripped: Final = tuple(item.strip() for item in validated)
-    return tuple(dict.fromkeys(name for name in stripped if name))
+    deduped: Final = tuple(dict.fromkeys(name for name in stripped if name))
+    _enforce_target_model_limit(deduped)
+    return deduped
 
 
-def _extract_post_hook_state(raw_data: object, *, default_passthrough: bool) -> _PostHookUploadState:
+def _extract_post_hook_state(raw_data: object) -> _PostHookUploadState:
     request_view: Final = as_str_mapping(raw_data)
     if request_view is None:
         return _PostHookUploadState(
             model=None,
             target_model_names=(),
-            passthrough=default_passthrough,
             request_metadata=EMPTY_MAPPING,
         )
     raw_model: Final = request_view.get("model")
@@ -447,7 +463,6 @@ def _extract_post_hook_state(raw_data: object, *, default_passthrough: bool) -> 
     return _PostHookUploadState(
         model=effective_model,
         target_model_names=effective_targets,
-        passthrough=default_passthrough or request_view.get("passthrough") is True,
         request_metadata=merged_metadata,
     )
 
@@ -461,11 +476,17 @@ async def _revalidate_hook_routing_changes(
     purpose: OpenAIFilesPurpose,
     passthrough: bool,
     target_storage: str,
+    request_body: Mapping[str, object],
+    general_settings: Mapping[str, object],
     llm_router: Router | None,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
-    if effective_model == initial_model and tuple(effective_targets) == tuple(initial_targets):
+    normalized_initial_model: Final = (initial_model.strip() or None) if initial_model else None
+    stripped_initial_targets: Final = tuple(name.strip() for name in initial_targets)
+    normalized_initial_targets: Final = tuple(dict.fromkeys(name for name in stripped_initial_targets if name))
+    if effective_model == normalized_initial_model and tuple(effective_targets) == normalized_initial_targets:
         return
+    _enforce_target_model_limit(effective_targets)
     validate_managed_files_requirement(target_model_names=list(effective_targets), model=effective_model)
     if passthrough:
         _validate_passthrough_upload(
@@ -476,13 +497,23 @@ async def _revalidate_hook_routing_changes(
             llm_router=llm_router,
             team_id=user_api_key_dict.team_id,
         )
-    candidates: Final = tuple(dict.fromkeys((*((effective_model,) if effective_model else ()), *effective_targets)))
-    await asyncio.gather(
-        *(
-            authorize_model_for_key(model_id=candidate, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
-            for candidate in candidates
-        )
+    destination_models: Final[tuple[str, ...]] = (
+        (effective_model,) if effective_model is not None else (tuple(effective_targets) or ("",))
     )
+    body_without_model: Final = {key: value for key, value in request_body.items() if key != "model"}
+    for destination_model in destination_models:
+        enforce_team_s3_bucket_allowlist(
+            request_body={**body_without_model, "model": destination_model}
+            if destination_model
+            else body_without_model,
+            general_settings=general_settings,
+            llm_router=llm_router,
+            team_metadata=user_api_key_dict.team_metadata,
+            team_id=user_api_key_dict.team_id,
+        )
+    candidates: Final = tuple(dict.fromkeys((*((effective_model,) if effective_model else ()), *effective_targets)))
+    for candidate in candidates:
+        await authorize_model_for_key(model_id=candidate, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
 
 
 def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
@@ -865,8 +896,9 @@ async def create_file(
 
         # Extract file creation parameters using utility function
         request_body: Final = await read_request_body(request=request) or {}
+        validated_request_body: Final = _REQUEST_BODY_ADAPTER.validate_python(request_body)
         enforce_team_s3_bucket_allowlist(
-            request_body=_REQUEST_BODY_ADAPTER.validate_python(request_body),
+            request_body=validated_request_body,
             general_settings=general_settings_view(),
             llm_router=llm_router,
             team_metadata=user_api_key_dict.team_metadata,
@@ -883,6 +915,7 @@ async def create_file(
         target_model_names_list: Final = file_params.target_model_names
         model_param: Final = file_params.model
 
+        _enforce_target_model_limit(target_model_names_list)
         validate_managed_files_requirement(target_model_names=target_model_names_list, model=model_param)
 
         # Prepare the data for forwarding
@@ -1034,13 +1067,19 @@ async def create_file(
             data["target_model_names"] = list(target_model_names_list)
         if model_param:
             data["model"] = model_param
+        caller_s3_bucket: Final = form_data_dict.get("s3_bucket_name")
+        caller_body_for_recheck: Final[Mapping[str, object]] = (
+            {**validated_request_body, "s3_bucket_name": caller_s3_bucket}
+            if isinstance(caller_s3_bucket, str) and caller_s3_bucket and "s3_bucket_name" not in validated_request_body
+            else validated_request_body
+        )
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
-        post_hook_state: Final = _extract_post_hook_state(data, default_passthrough=passthrough)
+        post_hook_state: Final = _extract_post_hook_state(data)
         for hook_key in ("purpose", "file", "target_model_names", "model"):
             data.pop(hook_key, None)
         await _revalidate_hook_routing_changes(
@@ -1049,8 +1088,10 @@ async def create_file(
             effective_model=post_hook_state.model,
             effective_targets=post_hook_state.target_model_names,
             purpose=purpose,
-            passthrough=post_hook_state.passthrough,
+            passthrough=passthrough,
             target_storage=target_storage,
+            request_body=caller_body_for_recheck,
+            general_settings=general_settings_view(),
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
         )
@@ -1059,7 +1100,7 @@ async def create_file(
         scan_result: Final = await _scan_batch_upload(
             file_source=file_source,
             purpose=purpose,
-            passthrough=post_hook_state.passthrough,
+            passthrough=passthrough,
             request_metadata=post_hook_state.request_metadata,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
