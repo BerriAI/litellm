@@ -142,6 +142,11 @@ ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
 ANTHROPIC_ADVISOR_ITERATION_TYPE: Final = "advisor_message"
 
 
+def is_advisor_iteration(iteration: Mapping[str, object]) -> bool:
+    """Whether a ``usage.iterations`` entry is an advisor sub-inference that names the model that ran it."""
+    return iteration.get("type") == ANTHROPIC_ADVISOR_ITERATION_TYPE and isinstance(iteration.get("model"), str)
+
+
 class AnthropicAdvisorTool(TypedDict, total=False):
     """Advisor tool — pairs a fast executor model with a high-intelligence advisor model."""
 

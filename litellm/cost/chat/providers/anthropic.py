@@ -17,7 +17,8 @@ from litellm.cost.shared.utils import (
     get_provider_specific_speed_multiplier,
     get_web_search_requests_from_usage,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_ITERATION_TYPE
+from litellm.exceptions import ModelNotMappedError
+from litellm.types.llms.anthropic import is_advisor_iteration
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -68,19 +69,33 @@ def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]
         iterations: Final = _USAGE_ITERATIONS.validate_python(getattr(usage, "iterations", None) or ())
     except ValidationError:
         return ()
+    inference_geo: Final = getattr(usage, "inference_geo", None)
     return tuple(
-        (model, litellm.AnthropicConfig().calculate_usage(usage_object=iteration, reasoning_content=None))
+        (
+            model,
+            litellm.AnthropicConfig().calculate_usage(
+                usage_object={**iteration, "inference_geo": inference_geo}, reasoning_content=None
+            ),
+        )
         for iteration in iterations
-        if iteration.get("type") == ANTHROPIC_ADVISOR_ITERATION_TYPE
-        and isinstance(model := iteration.get("model"), str)
+        if is_advisor_iteration(iteration) and isinstance(model := iteration.get("model"), str)
     )
 
 
-def advisor_cost(usage: "Usage | None", custom_llm_provider: str | None) -> float:
-    """What the advisor sub-inferences of ``usage`` cost, each at the rates of the model that ran it."""
+def _advisor_iteration_cost(advisor: str, executor: str, usage: "Usage", custom_llm_provider: str | None) -> float:
+    try:
+        return sum(litellm.cost_per_token(model=advisor, custom_llm_provider=custom_llm_provider, usage_object=usage))
+    except ModelNotMappedError:
+        return sum(litellm.cost_per_token(model=executor, custom_llm_provider=custom_llm_provider, usage_object=usage))
+
+
+def advisor_cost(usage: "Usage | None", model: str, custom_llm_provider: str | None) -> float:
+    """What the advisor sub-inferences of ``usage`` cost, each at the rates of the model that ran it.
+
+    An advisor model the cost map does not price bills at the rates of ``model``, the executor."""
     return sum(
-        sum(litellm.cost_per_token(model=model, custom_llm_provider=custom_llm_provider, usage_object=advisor_usage))
-        for model, advisor_usage in advisor_iterations(usage)
+        _advisor_iteration_cost(advisor, model, advisor_usage, custom_llm_provider)
+        for advisor, advisor_usage in advisor_iterations(usage)
     )
 
 

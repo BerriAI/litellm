@@ -10186,6 +10186,51 @@ def test_advisor_iterations_are_billed_at_the_advisor_model_rates_not_the_execut
     ) == pytest.approx(expected_cost)
 
 
+def _advisor_call_cost(advisor_iteration: dict[str, object], inference_geo: str | None = None) -> float:
+    executor: Final = "claude-sonnet-5-5"
+    usage: Final = AnthropicConfig().calculate_usage(
+        usage_object={
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "inference_geo": inference_geo,
+            "iterations": [
+                {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                {"input_tokens": 1000, "output_tokens": 500, **advisor_iteration},
+            ],
+        },
+        reasoning_content=None,
+    )
+    return litellm.completion_cost(
+        ModelResponse(model=executor, usage=usage), model=executor, custom_llm_provider="anthropic"
+    )
+
+
+@pytest.mark.parametrize(
+    "unpriced_advisor_iteration",
+    [
+        pytest.param({"type": "advisor_message"}, id="names no model"),
+        pytest.param({"type": "advisor_message", "model": "claude-model-the-cost-map-lacks"}, id="unpriced model"),
+    ],
+)
+def test_advisor_iteration_without_a_priced_model_is_billed_at_the_executor_rates(
+    unpriced_advisor_iteration: dict[str, object],
+):
+    assert _advisor_call_cost(unpriced_advisor_iteration) == pytest.approx(_advisor_call_cost({"type": "message"}))
+
+
+def test_advisor_iteration_carries_the_regional_uplift_of_the_request():
+    advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
+    rows: Final = [
+        litellm.get_model_info(model, custom_llm_provider="anthropic")["provider_specific_entry"]
+        for model in ("claude-sonnet-5-5", "claude-opus-5-5")
+    ]
+    assert rows[0]["us"] == rows[1]["us"] != 1
+
+    assert _advisor_call_cost(advisor_iteration, inference_geo="us") == pytest.approx(
+        _advisor_call_cost(advisor_iteration) * rows[0]["us"]
+    )
+
+
 def test_calculate_usage_sums_cache_tokens_across_compaction_iterations():
     usage: Final = AnthropicConfig().calculate_usage(
         usage_object={

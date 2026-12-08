@@ -92,7 +92,6 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.types.llms.anthropic import (
-    ANTHROPIC_ADVISOR_ITERATION_TYPE,
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
@@ -112,6 +111,7 @@ from litellm.types.llms.anthropic import (
     AnthropicThinkingParam,
     AnthropicWebSearchTool,
     AnthropicWebSearchUserLocation,
+    is_advisor_iteration,
 )
 from litellm.types.llms.openai import (
     REASONING_EFFORT,
@@ -3397,7 +3397,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         cache_read_input_tokens: int = 0
         reported_iterations: Final[Sequence[_AnthropicUsageIteration] | None] = _usage.get("iterations")
         iterations: Final = (
-            tuple(it for it in reported_iterations if it.get("type") != ANTHROPIC_ADVISOR_ITERATION_TYPE)
+            tuple(it for it in reported_iterations if not is_advisor_iteration(it))
             if reported_iterations
             else reported_iterations
         )

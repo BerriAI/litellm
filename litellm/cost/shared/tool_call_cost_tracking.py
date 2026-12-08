@@ -139,7 +139,9 @@ class StandardBuiltInToolCostTracking:
             response_object=response_object
         )
         base_cost: Final = (
-            google_maps_grounding_cost + image_generation_cost + anthropic_advisor_cost(usage, custom_llm_provider)
+            google_maps_grounding_cost
+            + image_generation_cost
+            + anthropic_advisor_cost(usage, model, custom_llm_provider)
         )
         if not has_web_search and not has_file_search:
             return base_cost + StandardBuiltInToolCostTracking._handle_azure_assistant_costs(
