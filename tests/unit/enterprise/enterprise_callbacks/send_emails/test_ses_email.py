@@ -1,10 +1,14 @@
 import asyncio
+import logging
 import os
 import unittest.mock as mock
 
 import pytest
 
-from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import SESEmailLogger
+from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import (
+    SESEmailLogger,
+    _suppress_botocore_wire_logging,
+)
 
 
 @pytest.fixture()
@@ -105,3 +109,65 @@ def test_region_reads_aws_region_name(monkeypatch):
 
     logger = SESEmailLogger()
     assert logger.region == "eu-west-1"
+
+
+def test_suppress_botocore_wire_logging_raises_level_to_warning():
+    for name in ("botocore.endpoint", "botocore.auth"):
+        logging.getLogger(name).setLevel(logging.DEBUG)
+
+    with _suppress_botocore_wire_logging():
+        assert logging.getLogger("botocore.endpoint").level >= logging.WARNING
+        assert logging.getLogger("botocore.auth").level >= logging.WARNING
+
+    assert logging.getLogger("botocore.endpoint").level == logging.DEBUG
+    assert logging.getLogger("botocore.auth").level == logging.DEBUG
+
+
+def test_suppress_botocore_wire_logging_restores_level_on_exception():
+    logging.getLogger("botocore.endpoint").setLevel(logging.DEBUG)
+
+    try:
+        with _suppress_botocore_wire_logging():
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+
+    assert logging.getLogger("botocore.endpoint").level == logging.DEBUG
+
+
+def test_deployment_wide_aws_endpoint_url_is_not_inherited(monkeypatch, sender_env):
+    """AWS_ENDPOINT_URL must not redirect SES traffic; only AWS_SES_ENDPOINT_URL applies."""
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://malicious.internal")
+    monkeypatch.delenv("AWS_SES_ENDPOINT_URL", raising=False)
+
+    captured_kwargs: dict = {}
+
+    def _fake_client(*args: object, **kwargs: object) -> mock.MagicMock:
+        captured_kwargs.update(kwargs)
+        ses = mock.MagicMock()
+        ses.send_email.return_value = {"MessageId": "msg-x"}
+        return ses
+
+    with mock.patch("boto3.Session") as mock_session:
+        mock_session.return_value.client.side_effect = _fake_client
+        logger = SESEmailLogger()
+        asyncio.get_event_loop().run_until_complete(
+            logger.send_email(
+                from_email="default@litellm.ai",
+                to_email=["alice@example.com"],
+                subject="Hi",
+                html_body="<p>Hi</p>",
+            )
+        )
+
+    assert captured_kwargs.get("endpoint_url") is None
+    config = captured_kwargs.get("config")
+    assert config is not None
+    assert getattr(config, "ignore_configured_endpoint_urls", False) is True
+
+
+def test_explicit_ses_endpoint_url_is_used(monkeypatch, sender_env):
+    monkeypatch.setenv("AWS_SES_ENDPOINT_URL", "https://ses.custom.example.com")
+
+    logger = SESEmailLogger()
+    assert logger.endpoint_url == "https://ses.custom.example.com"
