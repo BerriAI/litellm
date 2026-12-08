@@ -6112,6 +6112,49 @@ async def key_access_group_grants_model(
 _key_access_group_grants_model: Final = key_access_group_grants_model
 
 
+@with_service_target(AUTH_OBJECTS_TARGET)
+async def _get_project_inherited_group_models(
+    access_group_ids: Sequence[str],
+    prisma_client: DatabaseClient | None,
+    user_api_key_cache: UserApiKeyCache,
+) -> frozenset[str]:
+    if prisma_client is None:
+        return frozenset()
+
+    cached: Final = {
+        group_id: await user_api_key_cache.async_get_cache(
+            key=AuthObject.access_group(group_id), model_type=LiteLLM_AccessGroupTable
+        )
+        for group_id in dict.fromkeys(access_group_ids)
+    }
+    missing: Final = tuple(group_id for group_id, group in cached.items() if group is None)
+    cached_models: Final = frozenset(
+        chain.from_iterable(group.access_model_names for group in cached.values() if group is not None)
+    )
+    if not missing:
+        return cached_models
+    try:
+        rows: Final = await bounded_db_lookup(
+            AccessGroupRepository(prisma_client).find_by_access_group_ids(missing),
+            name="access_group",
+        )
+    except Exception:  # noqa: BLE001  # unreadable grants add no permissions
+        verbose_proxy_logger.debug("Could not fetch project parent access groups", exc_info=True)
+        return cached_models
+
+    async def load_models(row: object) -> tuple[str, ...]:
+        try:
+            group: Final = LiteLLM_AccessGroupTable.model_validate(row, from_attributes=True)
+        except ValidationError:
+            verbose_proxy_logger.debug("Could not validate a project parent access group")
+            return ()
+        await cache_access_object(group.access_group_id, group, user_api_key_cache)
+        return tuple(group.access_model_names)
+
+    loaded: Final = [await load_models(row) for row in rows.values()]
+    return cached_models.union(chain.from_iterable(loaded))
+
+
 async def can_project_access_model(
     model: str | list[str],
     project_object: LiteLLM_ProjectTable,
@@ -6138,20 +6181,30 @@ async def can_project_access_model(
             )
         )
         if parent.models and SpecialModelNames.all_proxy_models.value not in parent.models:
-            group_models: Final = await get_models_from_access_groups(
-                parent.access_group_ids or (), prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
-            )
-            resolved_models: Final = [
-                grant for grant in (*parent.models, *group_models) if grant != SpecialModelNames.all_team_models.value
+            direct_models: Final = [
+                grant for grant in parent.models if grant != SpecialModelNames.all_team_models.value
             ]
-            return can_object_call_model(
-                model=model,
-                llm_router=llm_router,
-                models=resolved_models or [SpecialModelNames.no_default_models.value],
-                team_id=project_object.team_id,
-                key_model_aliases=key_model_aliases,
-                object_type="project",
+
+            def check(models: list[str]) -> Literal[True]:  # mutable-ok: shared matcher takes a list
+                return can_object_call_model(
+                    model=model,
+                    llm_router=llm_router,
+                    models=models or [SpecialModelNames.no_default_models.value],
+                    team_id=project_object.team_id,
+                    key_model_aliases=key_model_aliases,
+                    object_type="project",
+                )
+
+            try:
+                if direct_models or not parent.access_group_ids:
+                    return check(direct_models)
+            except ModelAccessDeniedProxyException:
+                if not parent.access_group_ids:
+                    raise
+            group_models: Final = await _get_project_inherited_group_models(
+                parent.access_group_ids or (), prisma_client, user_api_key_cache
             )
+            return check([*direct_models, *(group_models - {SpecialModelNames.all_team_models.value})])
     return can_object_call_model(
         model=model,
         llm_router=llm_router,

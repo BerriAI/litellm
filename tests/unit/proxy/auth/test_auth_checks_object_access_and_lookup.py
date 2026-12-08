@@ -12472,6 +12472,54 @@ async def test_can_project_access_model_expands_all_team_models_sentinel():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "expected_batches"),
+    [
+        ("direct/chat", 0),
+        (["direct/chat", "direct/other"], 0),
+        (["direct/chat", "group-model", "other-model", "cached-model"], 1),
+    ],
+)
+async def test_inherited_project_model_grant_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    model: str | list[str],  # mutable-ok: matcher takes a list
+    expected_batches: int,
+) -> None:
+    from litellm.proxy._types import LiteLLM_AccessGroupTable, LiteLLM_ProjectTableCachedObj, LiteLLM_TeamTable
+
+    group: Final = LiteLLM_AccessGroupTable(
+        access_group_id="group", access_group_name="Group", access_model_names=["group-model"]
+    )
+    other: Final = LiteLLM_AccessGroupTable(
+        access_group_id="other", access_group_name="Other", access_model_names=["other-model"]
+    )
+    cached: Final = LiteLLM_AccessGroupTable(
+        access_group_id="cached", access_group_name="Cached", access_model_names=["cached-model"]
+    )
+    rust_auth_stores.access_group.seed("group", group)
+    rust_auth_stores.access_group.seed("other", other)
+    cache: Final = UserApiKeyCache()
+    await auth_checks.cache_access_object("cached", cached, cache)
+    db: Final = MagicMock()
+    find_groups: Final = AsyncMock(return_value=[group, other])
+    db.db.litellm_accessgrouptable.find_many = find_groups
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", db)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+
+    assert await auth_checks.can_project_access_model(
+        model=model,
+        project_object=LiteLLM_ProjectTableCachedObj(project_id="p", team_id="t", models=["all-team-models"]),
+        llm_router=None,
+        team_object=LiteLLM_TeamTable(team_id="t", models=["direct/*"], access_group_ids=["cached", "group", "other"]),
+    )
+    assert len(rust_auth_stores.access_group.lookups) + find_groups.await_count == expected_batches
+    if expected_batches:
+        find_groups.assert_awaited_once_with(where={"access_group_id": {"in": ["group", "other"]}})
+        assert await cache.async_get_cache(AuthObject.access_group("group"), model_type=LiteLLM_AccessGroupTable) == group
+
+
+@pytest.mark.asyncio
 async def test_can_project_access_model_denies_model_outside_router_names():
     from litellm.proxy._types import LiteLLM_ProjectTableCachedObj, LiteLLM_TeamTable
     from litellm.proxy.auth.auth_checks import can_project_access_model
