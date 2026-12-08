@@ -55,7 +55,11 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     billable_input_since_newest_compaction,
     holds_compaction_summary,
 )
-from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
+from litellm.responses.litellm_completion_transformation.transformation import (
+    TOOL_CALL_OUTPUT_ITEM_TYPES,
+    decode_responses_media,
+    tool_output_to_chat_content,
+)
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -513,16 +517,18 @@ def _count_responses_input_tokens(model: str, value: object, counting: _Counting
         model=model, text=_without_media(value), custom_tokenizer=counting.custom_tokenizer
     )
     parts: Final = tuple(_responses_parts(value))
-    image_tokens: Final = sum(_input_image_tokens(part, model, counting) for part in parts if _is_input_image(part))
+    image_tokens: Final = sum(
+        _input_image_tokens(part, model, counting) for part in parts if _is_input_image(part) and not _inline_pdf(part)
+    )
     pdf_tokens: Final = sum(
         count_file_tokens(
             model=model,
-            file_value=part,
+            file_value=pdf,
             custom_tokenizer=counting.custom_tokenizer,
             use_default_image_token_count=counting.use_default_image_token_count,
         )
-        for part in parts
-        if _is_inline_pdf_input_file(part)
+        for pdf in map(_inline_pdf, parts)
+        if pdf
     )
     return text_tokens + image_tokens + pdf_tokens
 
@@ -549,7 +555,7 @@ def _responses_parts(items: object) -> Iterator[Mapping[str, object]]:
 
 
 def _part_fields(item: object) -> tuple[object, ...]:
-    fields: Final = str_keyed(item)
+    fields: Final = str_keyed(_as_forwarded(item))
     return tuple(fields.get(field) for field in _RESPONSES_PART_FIELDS)
 
 
@@ -563,11 +569,26 @@ def _without_media(value: object) -> object:
 
 
 def _item_without_media(item: object) -> object:
-    fields: Final = str_keyed(item)
+    forwarded: Final = _as_forwarded(item)
+    fields: Final = str_keyed(forwarded)
     stripped: Final = {
         field: _without_media_parts(fields[field]) for field in _RESPONSES_PART_FIELDS if field in fields
     }
-    return {**fields, **stripped} if stripped else item
+    return {**fields, **stripped} if stripped else forwarded
+
+
+def _as_forwarded(item: object) -> object:
+    fields: Final = str_keyed(item)
+    item_type: Final = fields.get("type")
+    output: Final = fields.get("output")
+    is_tool_output: Final = isinstance(item_type, str) and item_type in TOOL_CALL_OUTPUT_ITEM_TYPES
+    if not is_tool_output or output is None or isinstance(output, str):
+        return item
+    try:
+        sent: Final = tool_output_to_chat_content(output)
+    except litellm.BadRequestError:
+        return item
+    return {**fields, "output": sent} if isinstance(sent, str) else item
 
 
 def _without_media_parts(value: object) -> object:
@@ -578,14 +599,30 @@ def _without_media_parts(value: object) -> object:
 
 
 def _is_media(part: Mapping[str, object]) -> bool:
-    return (_is_input_image(part) or _is_inline_pdf_input_file(part)) and _adapter_reads_as_media(part)
+    if _is_inline_pdf_input_file(part):
+        return _forwarded_media(part) is not None
+    url: Final = _forwarded_image_url(part) if _is_input_image(part) else None
+    return url is not None and (not url.startswith("data:") or url.startswith(("data:image/", PDF_DATA_URL_PREFIX)))
 
 
-def _adapter_reads_as_media(part: Mapping[str, object]) -> bool:
+def _inline_pdf(part: Mapping[str, object]) -> Mapping[str, object] | None:
+    if _is_inline_pdf_input_file(part):
+        return part
+    url: Final = _forwarded_image_url(part) if _is_input_image(part) else None
+    return {"file_data": url} if url is not None and url.startswith(PDF_DATA_URL_PREFIX) else None
+
+
+def _forwarded_image_url(part: Mapping[str, object]) -> str | None:
+    source: Final = str_keyed(_forwarded_media(part)).get("image_url")
+    url: Final = source if isinstance(source, str) else str_keyed(source).get("url")
+    return url if isinstance(url, str) else None
+
+
+def _forwarded_media(part: Mapping[str, object]) -> object:
     try:
-        return decode_responses_media(part) is not None
+        return decode_responses_media(part)
     except litellm.BadRequestError:
-        return False
+        return None
 
 
 def _is_input_image(part: Mapping[str, object]) -> bool:

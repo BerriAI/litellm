@@ -44,15 +44,19 @@ async def test_large_input_is_still_counted() -> None:
     assert isinstance(counts, MappingProxyType)
 
 
-def _one_page_pdf_base64() -> str:
+def _pdf_base64(page_count: int) -> str:
     stream: Final = b"BT /F1 12 Tf 72 720 Td (Revenue grew eleven percent while churn fell.) Tj ET"
+    page_ids: Final = range(5, 5 + page_count)
+    page: Final = (
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+        b"/Contents 4 0 R >>"
+    )
     bodies: Final = (
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Count 1 /Kids [ 4 0 R ] >>",
+        f"<< /Type /Pages /Count {page_count} /Kids [ {' '.join(f'{n} 0 R' for n in page_ids)} ] >>".encode(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-        b"/Contents 5 0 R >>",
         f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
+        *(page for _ in page_ids),
     )
     objects: Final = tuple(f"{n} 0 obj\n".encode() + body + b"\nendobj\n" for n, body in enumerate(bodies, start=1))
     header: Final = b"%PDF-1.4\n"
@@ -67,7 +71,7 @@ def _one_page_pdf_base64() -> str:
 
 
 def _one_page_pdf_message() -> list[dict[str, object]]:
-    pdf: Final = _one_page_pdf_base64()
+    pdf: Final = _pdf_base64(page_count=1)
     return [
         {
             "role": "user",
@@ -391,7 +395,7 @@ async def test_a_responses_part_whose_type_is_not_a_string_still_gets_a_count_an
 
 
 def _pdf_upload_bodies(with_pdf: bool) -> tuple[dict[str, object], dict[str, object]]:
-    pdf: Final = f"data:application/pdf;base64,{_one_page_pdf_base64()}"
+    pdf: Final = f"data:application/pdf;base64,{_pdf_base64(page_count=1)}"
     responses_file: Final = ({"type": "input_file", "filename": "report.pdf", "file_data": pdf},) if with_pdf else ()
     chat_file: Final = ({"type": "file", "file": {"filename": "report.pdf", "file_data": pdf}},) if with_pdf else ()
     responses: Final = {
@@ -433,8 +437,29 @@ async def test_a_small_request_with_an_inline_pdf_is_counted_off_the_event_loop(
 
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
 @pytest.mark.asyncio
-async def test_a_tool_output_image_part_without_an_image_is_held_at_the_text_it_is_sent_as(model: str) -> None:
-    output: Final = [{"type": "input_image", "detail": "auto", "caption": "Quarterly revenue by region. " * 20_000}]
+async def test_a_pdf_sent_as_a_responses_image_is_held_like_the_same_pdf_sent_as_a_file(model: str) -> None:
+    pdf: Final = f"data:application/pdf;base64,{_pdf_base64(page_count=40)}"
+
+    async def held(part: dict[str, str]) -> tuple[int, int]:
+        body: Final = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Sum."}, part]}]}
+        counted: Final = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+        bound: Final = await count_input_token_bounds(body, (model,))
+        return counted[model], bound[model]
+
+    assert await held({"type": "input_image", "image_url": pdf}) == await held({"type": "input_file", "file_data": pdf})
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        [{"type": "input_image", "detail": "auto", "caption": "Quarterly revenue by region. " * 20_000}],
+        {"summary": "季度收入按地区增长" * 20_000},
+    ],
+    ids=["image_part_without_an_image", "object_with_non_ascii_text"],
+)
+@pytest.mark.asyncio
+async def test_a_tool_output_is_held_at_least_at_the_text_it_is_sent_as(model: str, output: object) -> None:
     body: Final = {
         "input": [
             {"type": "function_call", "call_id": "call_1", "name": "chart", "arguments": "{}"},

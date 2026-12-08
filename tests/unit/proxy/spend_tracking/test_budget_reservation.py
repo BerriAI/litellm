@@ -743,9 +743,9 @@ async def test_an_openai_chat_request_reserves_what_openai_chat_bills_on_top_of_
 async def test_a_gemini_pdf_body_for_an_openai_deployment_reserves_what_the_chat_request_it_becomes_reserves(
     served: str,
 ) -> None:
-    from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_base64
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _pdf_base64
 
-    pdf: Final = _one_page_pdf_base64()
+    pdf: Final = _pdf_base64(page_count=1)
     question: Final = "Summarize the report."
     router: Final = _router_with_groups(("pdf-reports", served))
     chat_file: Final = {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{pdf}"}}
