@@ -15,6 +15,7 @@ import type { Organization } from "@/components/networking";
 import type { ModelActivityData } from "@/components/UsagePage/types";
 import * as networking from "@/components/networking";
 import { STACKED_USAGE_PALETTE } from "@/components/shared/charts";
+import { EMPTY_DAILY_ACTIVITY_METADATA, fetchDailyActivityPages } from "@/components/UsagePage/dailyActivityApi";
 import { OTHER_COLOR } from "./overview/overviewData";
 import UsagePage from "./UsagePageView";
 import type ClientUsagePanel from "./ClientUsagePanel";
@@ -695,6 +696,27 @@ describe("UsagePage", () => {
     expect(totalRequestsCell()).toHaveTextContent("909 failed");
     expect(overview().queryByText("1,500")).not.toBeInTheDocument();
     expect(overview().queryByText("1,450")).not.toBeInTheDocument();
+  });
+
+  it("shows spend from the unpaged fallback when the range exceeds the automatic page limit", async () => {
+    const unpaged = {
+      results: [],
+      metadata: { ...EMPTY_DAILY_ACTIVITY_METADATA, total_spend: 125.75, total_api_requests: 1500 },
+    };
+    mockUserDailyActivityAggregatedCall.mockImplementation(() =>
+      fetchDailyActivityPages(async (page) =>
+        page === undefined
+          ? unpaged
+          : {
+              results: [],
+              metadata: { ...EMPTY_DAILY_ACTIVITY_METADATA, page, total_pages: 106, has_more: true },
+            },
+      ),
+    );
+
+    renderWithProviders(<UsagePage {...defaultProps} />);
+
+    expect(await overview().findByText("$0.0838")).toBeInTheDocument();
   });
 
   it("should stop showing the previous range's totals while a new range is in flight", async () => {
