@@ -8,6 +8,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_embedding_media_for_tpm
 from litellm.llms.bedrock.embed.amazon_nova_transformation import AmazonNovaEmbeddingConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
@@ -717,3 +718,23 @@ def test_nova_embeds_a_data_url_with_leading_space_as_text_like_the_input_token_
     params = request["singleEmbeddingParams"]
     assert "image" not in params
     assert params["text"]["value"] == " data:image/png;base64,iVBORw0KGgo="
+
+
+@pytest.mark.parametrize(
+    "data_url",
+    [
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image\\/png;base64,iVBORw0KGgo=",
+        "data:Image/PNG;base64,iVBORw0KGgo=",
+        "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
+        " data:image/png;base64,iVBORw0KGgo=",
+    ],
+)
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_nova_sends_an_image_exactly_when_the_tpm_estimate_counts_one(data_url: str) -> None:
+    request = AmazonNovaEmbeddingConfig().transform_request(
+        input=data_url, inference_params={}, async_invoke_route=False
+    )
+    _, estimated_media = split_embedding_media_for_tpm(data_url)
+
+    assert ("image" in request["singleEmbeddingParams"]) is bool(estimated_media)

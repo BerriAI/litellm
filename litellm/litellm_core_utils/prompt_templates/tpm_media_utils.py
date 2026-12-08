@@ -39,7 +39,7 @@ def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
         ),
         "",
     )
-    mime: Final = (declared or parse_mime_type(data[:256]) or "").split(";", 1)[0].strip().lower()
+    mime: Final = (declared or parse_mime_type(data[:256]) or "").replace("\\/", "/").split(";", 1)[0].strip().lower()
     if not mime.startswith(("image/", "audio/")):
         return _TPMMediaProjection(part)
     raw_url: Final = fields.get("file_url") or fields.get("file_id")
@@ -168,7 +168,7 @@ _TPM_EMBEDDING_FILE_MIME_PREFIXES: Final = ("application/pdf", "video/")
 def _tpm_embedding_file(data_uri: str) -> tuple[Mapping[str, object], ...]:
     from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
 
-    mime: Final = (parse_mime_type(data_uri[:256]) or "").strip().lower()
+    mime: Final = (parse_mime_type(data_uri[:256]) or "").replace("\\/", "/").strip().lower()
     if not mime.startswith(_TPM_EMBEDDING_FILE_MIME_PREFIXES):
         return ()
     return ({"type": "file", "file": {"file_data": data_uri, "format": mime}},)
