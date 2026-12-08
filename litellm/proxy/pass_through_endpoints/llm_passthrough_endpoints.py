@@ -112,9 +112,9 @@ from litellm.llms.soniox.common_utils import get_soniox_api_key
 from litellm.llms.soniox.realtime.passthrough import (
     SONIOX_REALTIME_REGISTRY_KEY,
     SonioxPassthroughSession,
+    soniox_passthrough_url,
     soniox_realtime_second_rate,
 )
-from litellm.llms.soniox.realtime.transformation import build_soniox_realtime_url
 from litellm.llms.vertex_ai.request_labels import (
     VERTEX_LABELS_HEADER,
     VERTEX_REQUEST_LABELS_MAX,
@@ -4632,7 +4632,9 @@ def _soniox_has_unsupported_content_controls() -> bool:
     )
 
 
-async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: float) -> SonioxPassthroughSession | None:
+async def _prepare_soniox_session(
+    websocket: WebSocket, api_key: str, rate: float, expires: str | datetime | None
+) -> SonioxPassthroughSession | None:
     from litellm.proxy.proxy_server import configured_max_request_size_mb, premium_user
 
     max_bytes: Final = max_request_size_bytes(
@@ -4642,6 +4644,12 @@ async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: floa
         message: Final[Mapping[str, object]] = await asyncio.wait_for(websocket.receive(), timeout=10)
         if message["type"] == "websocket.disconnect":
             return None
+        if expires is not None:
+            expiry: Final = datetime.fromisoformat(expires) if isinstance(expires, str) else expires
+            deadline: Final = expiry if expiry.tzinfo is not None else expiry.replace(tzinfo=timezone.utc)
+            if deadline <= datetime.now(timezone.utc):
+                await websocket.close(code=1008, reason="Virtual key expired before Soniox setup")
+                return None
         config: Final = message.get("text")
         if isinstance(config, str):
             if max_bytes is not None and (len(config) > max_bytes or len(config.encode("utf-8")) > max_bytes):
@@ -4688,12 +4696,18 @@ async def soniox_websocket_route(
         if not api_key or rate is None:
             await websocket.close(code=1011, reason="Soniox realtime credentials or pricing unavailable")
             return
-        target: Final = build_soniox_realtime_url(get_secret_str("SONIOX_REALTIME_API_BASE"))
+        try:
+            target: Final = soniox_passthrough_url(get_secret_str("SONIOX_REALTIME_API_BASE"))
+        except ValueError:
+            await websocket.close(code=1011, reason="Invalid Soniox upstream WebSocket URL")
+            return
 
         async def prepare_session() -> SonioxPassthroughSession | None:
             nonlocal session
             await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
-            session = await _prepare_soniox_session(websocket, api_key, rate)  # rebind-ok: setup completed
+            session = await _prepare_soniox_session(  # rebind-ok: setup completed
+                websocket, api_key, rate, user_api_key_dict.expires
+            )
             return session
 
         await relay(

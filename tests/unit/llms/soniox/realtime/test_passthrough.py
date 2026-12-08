@@ -6,8 +6,29 @@ import litellm
 from litellm.llms.soniox.realtime.passthrough import (
     SONIOX_REALTIME_REGISTRY_KEY,
     SonioxPassthroughSession,
+    soniox_passthrough_url,
     soniox_realtime_second_rate,
 )
+
+
+@pytest.mark.parametrize(
+    "api_base", ["ws://speech.example.test/stream", "http://speech.example.test/stream", "wss:///"]
+)
+def test_soniox_passthrough_rejects_invalid_upstreams(api_base: str) -> None:
+    with pytest.raises(ValueError, match="TLS or loopback"):
+        soniox_passthrough_url(api_base)
+
+
+@pytest.mark.parametrize(
+    ("api_base", "expected"),
+    [
+        ("https://speech.example.test/stream", "wss://speech.example.test/stream"),
+        ("http://127.0.0.1:5555/stream", "ws://127.0.0.1:5555/stream"),
+        ("ws://[::1]:5555/stream", "ws://[::1]:5555/stream"),
+    ],
+)
+def test_soniox_passthrough_accepts_tls_and_local_test_upstreams(api_base: str, expected: str) -> None:
+    assert soniox_passthrough_url(api_base) == expected
 
 
 def test_soniox_stream_rate_ignores_runtime_registrations(monkeypatch: pytest.MonkeyPatch) -> None:

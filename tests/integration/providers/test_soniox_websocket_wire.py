@@ -371,6 +371,17 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                             assert await waiting.recv() == FINISHED
                         await waiting.wait_closed()
                         assert waiting.close_code == close_code
+                expiring_key: Final = scenario.key(models=[MODEL], duration="3s")
+                async with connect(
+                    endpoint, additional_headers={"Authorization": f"Bearer {expiring_key}"}
+                ) as expiring:
+                    await asyncio.sleep(3)
+                    await expiring.send('{"model":"stt-rt-v5"}')
+                    await expiring.wait_closed()
+                    assert (expiring.close_code, expiring.close_reason) == (
+                        1008,
+                        "Virtual key expired before Soniox setup",
+                    )
                 async with connect(endpoint, additional_headers=second_headers) as recovered:
                     await recovered.send('{"model":"stt-rt-v5"}')
                     assert await recovered.recv() == FINISHED

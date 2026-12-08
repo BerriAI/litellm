@@ -3,15 +3,25 @@ from collections.abc import Callable
 from math import isfinite
 from time import monotonic
 from typing import Final
+from urllib.parse import urlsplit
 
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.llms.soniox.realtime.transformation import build_soniox_realtime_url
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
 
 SONIOX_REALTIME_MODEL: Final = "stt-rt-v5"
 SONIOX_REALTIME_REGISTRY_KEY: Final = f"soniox/{SONIOX_REALTIME_MODEL}"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+
+
+def soniox_passthrough_url(api_base: str | None) -> str:
+    target: Final = build_soniox_realtime_url(api_base)
+    parsed: Final = urlsplit(target)
+    if parsed.hostname is None or (parsed.scheme != "wss" and parsed.hostname not in {"127.0.0.1", "::1"}):
+        raise ValueError("Soniox passthrough requires a TLS or loopback WebSocket URL")
+    return target
 
 
 def soniox_realtime_second_rate() -> float | None:
