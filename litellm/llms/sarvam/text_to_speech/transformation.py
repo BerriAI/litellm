@@ -85,11 +85,10 @@ class SarvamTextToSpeechConfig(BaseTextToSpeechConfig):
             )
         requested: Final = fields.get("output_audio_codec", optional_params.get("response_format", "mp3"))
         codec: Final = "linear16" if requested == "pcm" else requested
-        if not isinstance(codec, str) or codec not in _MEDIA:
-            if not drops:
-                raise UnsupportedParamsError(
-                    message="Unsupported Bulbul output audio codec", model=model, llm_provider="sarvam"
-                )
+        if (not isinstance(codec, str) or codec not in _MEDIA) and not drops:
+            raise UnsupportedParamsError(
+                message="Unsupported Bulbul output audio codec", model=model, llm_provider="sarvam"
+            )
         selected: Final = codec if isinstance(codec, str) and codec in _MEDIA else "mp3"
         proxy_request: Final = as_str_mapping(params.get("proxy_server_request")) or {}
         client_body: Final = _fields(as_str_mapping(proxy_request.get("body")) or {})

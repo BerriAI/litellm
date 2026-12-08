@@ -77,3 +77,14 @@ def test_bulbul_requires_a_language_and_rejects_corrupt_audio(respx_mock: MockRo
 def test_streaming_requires_an_incremental_transport() -> None:
     with pytest.raises(litellm.UnsupportedParamsError, match="streaming"):
         litellm.speech(model="sarvam/bulbul:v3", input=_INPUT, language_code="hi-IN", api_key="test", stream=True)
+
+
+def test_bulbul_drops_an_unsupported_codec_only_when_requested(respx_mock: MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.sarvam.ai/text-to-speech").respond(json={"audios": ["SUQz"]})
+    params: Final = {"model": "sarvam/bulbul:v3", "input": "hello", "language_code": "en-IN", "api_key": "test"}
+    with pytest.raises(litellm.UnsupportedParamsError, match="codec"):
+        litellm.speech(**params, response_format="unknown")
+    response: Final = litellm.speech(**params, response_format="unknown", drop_params=True)
+    assert response.content == b"ID3"
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["output_audio_codec"] == "mp3"
