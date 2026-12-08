@@ -485,6 +485,8 @@ def test_claude_leaves_logging_ids_out_of_requester_metadata_labels_in_any_case(
             "thread_id",
             "span_id",
             "root_span_id",
+            "ID",
+            "External_Reference_Id",
         ),
         "6f1c2a90-per-call",
     )
