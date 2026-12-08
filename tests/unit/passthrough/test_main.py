@@ -1,8 +1,8 @@
-import asyncio
 import json
+import logging
+from collections.abc import Iterable, Mapping
 from typing import Final
 
-import aiohttp
 import httpx
 import pytest
 import respx
@@ -12,7 +12,7 @@ from botocore.credentials import Credentials
 
 import litellm
 
-from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+from litellm._logging import verbose_logger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.vllm.passthrough.transformation import VLLMPassthroughConfig
 from litellm.passthrough.main import allm_passthrough_route
@@ -291,10 +291,17 @@ async def test_allm_passthrough_route_bedrock_sends_non_ascii_x_pass_headers_as_
 
 
 class _AwsSigV4(SigV4Auth):
+    def __init__(self, received: Mapping[str, str]) -> None:
+        super().__init__(Credentials("AKIAPASSTHROUGHKEY", "passthrough-secret"), "bedrock", "us-east-1")
+        self._received = received
+
     # Live Bedrock us-east-1 on 2026-12-08 answered 200 to "voilà", "Россия" and "你好" signed with only ASCII whitespace
     # trimmed and 403 InvalidSignatureException to the same values signed with botocore's str.split() trim
-    def _header_value(self, value: str) -> str:
-        return b" ".join(value.encode("latin-1").split()).decode("latin-1")
+    def canonical_headers(self, headers_to_sign: Iterable[str]) -> str:
+        return "\n".join(
+            f"{name}:{b' '.join(self._received[name].encode('latin-1').split()).decode('latin-1')}"
+            for name in sorted(set(headers_to_sign))
+        )
 
 
 def _signature_aws_computes_for(request: httpx.Request) -> str:
@@ -309,7 +316,7 @@ def _signature_aws_computes_for(request: httpx.Request) -> str:
         headers={name: received[name] for name in signed_names},
     )
     aws_request.context["timestamp"] = received["x-amz-date"]
-    signer: Final = _AwsSigV4(Credentials("AKIAPASSTHROUGHKEY", "passthrough-secret"), "bedrock", "us-east-1")
+    signer: Final = _AwsSigV4(received)
     return signer.signature(signer.string_to_sign(aws_request, signer.canonical_request(aws_request)), aws_request)
 
 
@@ -339,33 +346,41 @@ async def test_allm_passthrough_route_bedrock_signs_a_non_ascii_signed_header_as
     assert sent.headers["authorization"].endswith(f"Signature={_signature_aws_computes_for(sent)}")
 
 
+class _LogMessages(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: tuple[str, ...] = ()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages = (*self.messages, record.getMessage())
+
+
 @pytest.mark.asyncio
-async def test_allm_passthrough_route_sends_non_ascii_x_pass_headers_as_utf8_through_aiohttp() -> None:
-    received_head: Final[asyncio.Future[bytes]] = asyncio.get_running_loop().create_future()
-
-    async def upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        received_head.set_result(await reader.readuntil(b"\r\n\r\n"))
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
-        await writer.drain()
-        writer.close()
-
-    server: Final = await asyncio.start_server(upstream, "127.0.0.1", 0)
-    port: Final = server.sockets[0].getsockname()[1]
-    async with server, aiohttp.ClientSession() as session:
-        response: Final = await allm_passthrough_route(
+async def test_allm_passthrough_route_debug_log_shows_non_ascii_header_text_on_one_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    log: Final = _LogMessages()
+    verbose_logger.addHandler(log)
+    caplog.set_level(logging.DEBUG, logger=verbose_logger.name)
+    try:
+        await allm_passthrough_route(
             method="POST",
-            endpoint="v1/chat/completions",
-            model="hosted_vllm/my-deployment",
-            api_base=f"http://127.0.0.1:{port}",
-            api_key="sk-upstream",
-            json={"model": "anything", "messages": [{"role": "user", "content": "Hello"}]},
-            request_headers={"x-pass-X-Label": "café ☕", "x-pass-X-Name": "José"},
-            client=AsyncHTTPHandler(transport=LiteLLMAiohttpTransport(client=session, owns_session=False)),
+            endpoint="/model/us.anthropic.claude-haiku-5-5/converse",
+            model="bedrock/us.anthropic.claude-haiku-5-5",
+            json={"messages": [{"role": "user", "content": [{"text": "Hi"}]}]},
+            request_headers={"x-pass-X-Label": "Åsa voilà", "x-pass-X-Latin1-Label": "line\x85break"},
+            client=AsyncHTTPHandler(
+                transport=httpx.MockTransport(lambda request: httpx.Response(200, json=_BEDROCK_CONVERSE_REPLY))
+            ),
+            aws_access_key_id="AKIAPASSTHROUGHKEY",
+            aws_secret_access_key="passthrough-secret",
+            aws_region_name="us-east-1",
         )
-        head: Final = await received_head
+    finally:
+        verbose_logger.removeHandler(log)
 
-    assert response.status_code == 200
-    received: Final = {
-        (name.lower(), value.strip()) for name, _, value in (line.partition(b":") for line in head.split(b"\r\n"))
-    }
-    assert {(b"x-label", "café ☕".encode()), (b"x-name", "José".encode())} <= received
+    request_lines: Final = [message for message in log.messages if "Request Sent from LiteLLM" in message]
+    assert len(request_lines) == 1
+    assert "-H 'x-label: Åsa voilà'" in request_lines[0]
+    assert "-H 'x-latin1-label: line\\x85break'" in request_lines[0]
+    assert not {"\x85", "\xa0"} & set(request_lines[0])

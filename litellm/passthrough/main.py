@@ -35,6 +35,11 @@ def _utf8_bytes_as_text(value: str) -> str:
     return value.encode("utf-8").decode(_ONE_CHAR_PER_BYTE)
 
 
+def _loggable_header_text(sent_value: str) -> str:
+    text: Final = sent_value.encode(_ONE_CHAR_PER_BYTE).decode("utf-8")
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text)
+
+
 def raise_for_provider_status(response: httpx.Response) -> None:
     """``response.raise_for_status()`` for the provider's response to a passthrough request, recording the raised
     error as the provider's own."""
@@ -617,7 +622,7 @@ def llm_passthrough_route(
         additional_args={
             "complete_input_dict": request_data,
             "api_base": str(updated_url),
-            "headers": headers,
+            "headers": {name: _loggable_header_text(value) for name, value in headers.items()},
         },
     )
 
