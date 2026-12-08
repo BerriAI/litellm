@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timezone
 from typing import Final
+from uuid import UUID
 
 import httpx
 import pytest
@@ -121,6 +122,6 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     assert lago_event["external_subscription_id"] == "end-user-1"
     assert lago_event["properties"] == {**usage, "response_cost": cost}
     openmeter_event: Final = bodies["openmeter.example"]
-    assert openmeter_event["id"] == "call-refused"
+    assert UUID(openmeter_event["id"]).version == 4
     assert openmeter_event["subject"] == "end-user-1"
     assert openmeter_event["data"] == {**usage, "cost": cost}

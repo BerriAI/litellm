@@ -9,10 +9,11 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final
+from typing import Final, Protocol
 
+from litellm.litellm_core_utils.core_helpers import has_attributes, require_get
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
-from litellm.types.utils import Usage
+from litellm.types.utils import EmbeddingResponse, ModelResponse, Usage
 
 
 def billed_stream_failure_usage(kwargs: Mapping[str, object]) -> Usage | None:
@@ -20,9 +21,36 @@ def billed_stream_failure_usage(kwargs: Mapping[str, object]) -> Usage | None:
         return None
     cost: Final = kwargs.get("response_cost")
     usage: Final = kwargs.get("combined_usage_object")
-    if isinstance(usage, Usage) and isinstance(cost, (int, float)) and math.isfinite(cost) and cost > 0:
-        return usage
-    return None
+    if not isinstance(usage, Usage):
+        return None
+    if not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
+        return None
+    return usage
+
+
+class _HasUsage(Protocol):
+    @property
+    def usage(self) -> object: ...
+
+
+def billing_event_usage(kwargs: Mapping[str, object], response_obj: object) -> Mapping[str, object]:
+    billed_usage: Final = billed_stream_failure_usage(kwargs)
+    if billed_usage is not None:
+        return {
+            "prompt_tokens": billed_usage.prompt_tokens,
+            "completion_tokens": billed_usage.completion_tokens,
+            "total_tokens": billed_usage.total_tokens,
+        }
+    if isinstance(response_obj, (ModelResponse, EmbeddingResponse)) and has_attributes(
+        response_obj, _HasUsage, "usage"
+    ):
+        response_usage: Final = require_get(response_obj.usage)
+        return {
+            "prompt_tokens": response_usage.get("prompt_tokens", 0),
+            "completion_tokens": response_usage.get("completion_tokens", 0),
+            "total_tokens": response_usage.get("total_tokens"),
+        }
+    return {}
 
 
 class AdditionalLoggingUtils(ABC):

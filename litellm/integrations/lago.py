@@ -4,30 +4,20 @@
 import json
 import os
 from collections.abc import Mapping
-from typing import Final, Literal, Protocol
+from typing import Final, Literal
 
 import httpx
 
-import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage, billing_event_usage
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import require_get, subscript
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-
-
-class _SupportsGet(Protocol):
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-
-class _HasUsage(Protocol):
-    @property
-    def usage(self) -> object: ...
 
 
 def get_utc_datetime():
@@ -79,24 +69,7 @@ class LagoLogger(CustomLogger):
         get_utc_datetime().isoformat()
         cost: Final = kwargs.get("response_cost", None)
         model: Final = kwargs.get("model")
-        usage: Mapping[str, object] = {}
-
-        billed_usage: Final = billed_stream_failure_usage(kwargs)
-        if billed_usage is not None:
-            usage = {
-                "prompt_tokens": billed_usage.prompt_tokens,
-                "completion_tokens": billed_usage.completion_tokens,
-                "total_tokens": billed_usage.total_tokens,
-            }
-        elif (
-            isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
-        ) and has_attributes(response_obj, _HasUsage, "usage"):
-            response_usage: Final = require_attributes(response_obj.usage, _SupportsGet, "get")
-            usage = {
-                "prompt_tokens": response_usage.get("prompt_tokens", 0),
-                "completion_tokens": response_usage.get("completion_tokens", 0),
-                "total_tokens": response_usage.get("total_tokens"),
-            }
+        usage: Final = billing_event_usage(kwargs, response_obj)
 
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}) or {})
         proxy_server_request: Final = require_get(litellm_params.get("proxy_server_request") or {})

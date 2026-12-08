@@ -4,29 +4,20 @@
 import json
 import os
 from collections.abc import Mapping
-from typing import Final, Protocol
+from typing import Final
 
 import httpx
 
-import litellm
-from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
+from litellm._uuid import uuid
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage, billing_event_usage
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
-
-
-class _SupportsGet(Protocol):
-    def get(self, key: str, default: object = None, /) -> object: ...
-
-
-class _HasUsage(Protocol):
-    @property
-    def usage(self) -> object: ...
 
 
 def get_utc_datetime():
@@ -64,27 +55,11 @@ class OpenMeterLogger(CustomLogger):
             raise Exception(f"Missing keys={missing_keys} in environment.")
 
     def _common_logic(self, kwargs: Mapping[str, object], response_obj: object):
-        call_id: Final = require_attributes(response_obj, _SupportsGet, "get").get("id", kwargs.get("litellm_call_id"))
+        call_id: Final = require_get(response_obj).get("id", kwargs.get("litellm_call_id"))
         dt: Final = get_utc_datetime().isoformat()
         cost: Final = kwargs.get("response_cost", None)
         model: Final = kwargs.get("model")
-        usage = {}
-        billed_usage: Final = billed_stream_failure_usage(kwargs)
-        if billed_usage is not None:
-            usage = {
-                "prompt_tokens": billed_usage.prompt_tokens,
-                "completion_tokens": billed_usage.completion_tokens,
-                "total_tokens": billed_usage.total_tokens,
-            }
-        elif (
-            isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
-        ) and has_attributes(response_obj, _HasUsage, "usage"):
-            response_usage: Final = require_attributes(response_obj.usage, _SupportsGet, "get")
-            usage = {
-                "prompt_tokens": response_usage.get("prompt_tokens", 0),
-                "completion_tokens": response_usage.get("completion_tokens", 0),
-                "total_tokens": response_usage.get("total_tokens"),
-            }
+        usage: Final = billing_event_usage(kwargs, response_obj)
 
         # OPENMETER_TRUST_REQUEST_USER (default "true"): when set to "false",
         # the request-supplied `user` field is ignored and the subject is
@@ -156,7 +131,8 @@ class OpenMeterLogger(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         if billed_stream_failure_usage(kwargs) is not None:
-            await self._send_event(kwargs, {})
+            event_kwargs: Final = {**kwargs, "user": None} if kwargs.get("user") == "" else kwargs
+            await self._send_event(event_kwargs, {"id": str(uuid.uuid4())})
 
     async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
         _url = os.getenv("OPENMETER_API_ENDPOINT", "https://openmeter.cloud")

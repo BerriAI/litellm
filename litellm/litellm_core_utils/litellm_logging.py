@@ -5472,10 +5472,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 # print standard logging payload
                 self._emit_stored_standard_logging_payload()
         delivers_final_stream_log: Final[bool] = complete_streaming_response is not None or is_pass_through_call
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
+        callbacks: Final = self._async_success_callbacks()
         delivery_callbacks: Final = (
             self._get_completed_success_callbacks(asynchronous=True) if not self.stream else callbacks
         )
@@ -6395,10 +6392,7 @@ class Logging(LiteLLMLoggingBaseClass):
         sync_callbacks: Final = self.get_combined_callback_list(
             self.dynamic_success_callbacks, litellm.success_callback
         )
-        async_callbacks: Final = self.get_combined_callback_list(
-            self.dynamic_async_success_callbacks,
-            litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
-        )
+        async_callbacks: Final = self._async_success_callbacks()
         legacy_sync_callbacks: Final = self._remove_internal_litellm_callbacks(
             self._remove_internal_custom_logger_callbacks(sync_callbacks)
         )
@@ -6480,6 +6474,12 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         )
 
+    def _async_success_callbacks(self) -> Sequence[str | Callable[..., object] | CustomLogger]:
+        return self.get_combined_callback_list(
+            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
+            global_callbacks=litellm._async_success_callback,
+        )
+
     def _async_failure_callbacks(
         self, *, include_billing_callbacks: bool = False
     ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
@@ -6493,10 +6493,7 @@ class Logging(LiteLLMLoggingBaseClass):
             dynamic_success_callbacks=self.dynamic_success_callbacks,
             global_callbacks=litellm.success_callback,
         )
-        async_success: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_success_callbacks,
-            global_callbacks=litellm._async_success_callback,
-        )
+        async_success: Final = self._async_success_callbacks()
         billing_loggers: Final = (
             openMeterLogger if callback == "openmeter" else callback for callback in (*sync_success, *async_success)
         )
@@ -6511,8 +6508,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def get_combined_callback_list(
         self,
-        dynamic_success_callbacks: list[str | Callable[..., object] | CustomLogger] | None,
-        global_callbacks: list[str | Callable[..., object] | CustomLogger],
+        dynamic_success_callbacks: Sequence[str | Callable[..., object] | CustomLogger] | None,
+        global_callbacks: Sequence[str | Callable[..., object] | CustomLogger],
     ) -> list[str | Callable[..., object] | CustomLogger]:
         kept_global_callbacks: Final = self._without_replaced_global_callbacks(global_callbacks)
         if dynamic_success_callbacks is None:
