@@ -597,9 +597,12 @@ class _WriterRoutedDatabase(Protocol):
 
 
 @runtime_checkable
-class _DegradableWriterDatabase(Protocol):
+class _DegradableRoutedDatabase(Protocol):
     @property
     def writer_unavailable(self) -> bool: ...
+
+    @property
+    def reader_unavailable(self) -> bool: ...
 
 
 class _SchedulerWithJobLookup(Protocol):
@@ -899,10 +902,13 @@ async def _find_file_row_just_created(
     where: Final = {"unified_file_id": unified_file_id}
     row: Final = await database.litellm_managedfiletable.find_first(where=where)
     writer: Final = _writer_database(database)
-    writer_is_down: Final = isinstance(database, _DegradableWriterDatabase) and database.writer_unavailable
+    degraded: Final = isinstance(database, _DegradableRoutedDatabase)
+    writer_is_down: Final = degraded and database.writer_unavailable
+    already_read_the_writer: Final = degraded and database.reader_unavailable
     # A provider-format id's ownership check reads the replica only, so its row must come from there too.
     is_managed_id: Final = bool(_is_base64_encoded_unified_file_id(unified_file_id))
-    if row is not None or writer is database or writer_is_down or not is_managed_id:
+    primary_has_nothing_to_add: Final = writer is database or writer_is_down or already_read_the_writer
+    if row is not None or primary_has_nothing_to_add or not is_managed_id:
         return row
     try:
         return await writer.litellm_managedfiletable.find_first(where=where)

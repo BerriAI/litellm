@@ -2817,6 +2817,7 @@ class _ReplicaRoutedManagedFilesDatabase:
         self.litellm_managedobjecttable: Final = _InMemoryManagedObjectTable()
         self.writer: Final = _InMemoryManagedFilesDatabase(writer)
         self.writer_unavailable: bool = False
+        self.reader_unavailable: bool = False
 
 
 class _ReplicaRoutedPrismaClient:
@@ -2876,6 +2877,19 @@ async def test_a_missing_file_is_not_looked_up_on_a_primary_that_is_down():
     found: Final = await proxy_managed_files.get_unified_file_id(row.unified_file_id)
 
     assert (found, writer.find_first_calls) == (None, [])
+
+
+@pytest.mark.asyncio
+async def test_a_missing_file_is_read_from_the_primary_once_while_the_read_replica_is_down():
+    primary: Final = _InMemoryManagedFileTable()
+    prisma_client: Final = _ReplicaRoutedPrismaClient(primary, primary)
+    prisma_client.db.reader_unavailable = True
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(prisma_client)
+    missing_id: Final = _just_uploaded_batch_input_row().unified_file_id
+
+    found: Final = await proxy_managed_files.get_unified_file_id(missing_id)
+
+    assert (found, len(primary.find_first_calls)) == (None, 1)
 
 
 class _UnreachableManagedFileTable(_InMemoryManagedFileTable):
