@@ -68,6 +68,8 @@ _MEDIA_TYPES: Final = MappingProxyType(
         "obj": "model/obj",
         "usd": "application/octet-stream",
         "usdz": "model/vnd.usdz+zip",
+        "stl": "model/stl",
+        "fbx": "application/octet-stream",
     }
 )
 router: Final = APIRouter(prefix="/v1/3d/generations", tags=["3D generation"])

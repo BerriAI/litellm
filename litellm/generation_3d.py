@@ -60,7 +60,7 @@ async def acreate_3d_generation(
         subdivision: Final = _DETAIL.validate_python(detail)
     except ValidationError as exc:
         raise config.bad_request(
-            name, "Use output_format glb, obj, usd, or usdz and detail low, medium, or high"
+            name, "Use output_format glb, obj, usd, usdz, stl, or fbx and detail low, medium, or high"
         ) from exc
     return await config.create(
         client or _transport(config.provider, timeout),

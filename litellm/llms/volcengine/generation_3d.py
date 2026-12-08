@@ -4,11 +4,12 @@ from dataclasses import dataclass
 from io import BytesIO
 from tempfile import TemporaryFile
 from time import time
-from typing import BinaryIO, Final, Literal
+from types import MappingProxyType
+from typing import Annotated, BinaryIO, Final, Literal
 from zipfile import BadZipFile, ZipFile
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 from litellm.exceptions import APIError, BadRequestError
 from litellm.secret_managers.main import get_secret_str
@@ -26,6 +27,20 @@ from litellm.types.generation_3d import (
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
+_SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
+_HITEM3D_PREFIX: Final = "hitem3d"
+_HITEM3D_FORMAT_CODES: Final = MappingProxyType({"obj": 1, "glb": 2, "stl": 3, "fbx": 4, "usdz": 5})
+_HITEM3D_FACES: Final = MappingProxyType({"low": 100_000, "medium": 500_000, "high": 1_000_000})
+_HITEM3D_COMMAND_FIELDS: Final = frozenset({"resolution", "request_type", "face"})
+_HITEM3D_RESERVED_FIELDS: Final = frozenset({"model", "content", "fileformat", "ff", "multi_images_bit"})
+
+
+class _Hitem3DCommand(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    resolution: Annotated[Literal["1536", "1536pro"], BeforeValidator(str)] = "1536"
+    request_type: Literal[1, 3] = 3
+    face: int | None = Field(default=None, ge=100_000, le=2_000_000, strict=True)
 
 
 class _Created(BaseModel):
@@ -119,6 +134,67 @@ class Ark3DConfig:
         message: Final = f"{error.code}: {error.message}" if error else "Ark rejected the 3D task request"
         raise self.upstream_error(model, message, response.status_code)
 
+    def _seed3d_payload(
+        self,
+        model: str,
+        image: str | None,
+        prompt: str | None,
+        output_format: OutputFormat3D,
+        detail: Detail3D,
+        provider_options: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        if not image or not image.startswith(("https://", "data:image/")):
+            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
+        if prompt is not None:
+            raise self.bad_request(model, "Seed3D does not accept a text prompt")
+        if output_format not in _SEED3D_FORMATS:
+            raise self.bad_request(model, "Seed3D supports output_format glb, obj, usd, or usdz")
+        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
+            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        return {
+            **provider_options,
+            "model": model,
+            "content": [{"type": "image_url", "image_url": {"url": image}}],
+            "file_format": output_format,
+            "subdivision_level": detail,
+        }
+
+    def _hitem3d_payload(
+        self,
+        model: str,
+        image: str | None,
+        prompt: str | None,
+        output_format: OutputFormat3D,
+        detail: Detail3D,
+        provider_options: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        if not image or not image.startswith("https://"):
+            raise self.bad_request(model, "Hitem3D requires an image URL")
+        if prompt is not None:
+            raise self.bad_request(model, "Hitem3D does not accept a text prompt")
+        format_code: Final = _HITEM3D_FORMAT_CODES.get(output_format)
+        if format_code is None:
+            raise self.bad_request(model, "Hitem3D supports output_format glb, obj, stl, fbx, or usdz")
+        if provider_options.keys() & _HITEM3D_RESERVED_FIELDS:
+            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        try:
+            command: Final = _Hitem3DCommand.model_validate(
+                {key: value for key, value in provider_options.items() if key in _HITEM3D_COMMAND_FIELDS}
+            )
+        except ValidationError as exc:
+            raise self.bad_request(
+                model, "Hitem3D accepts resolution 1536 or 1536pro, request_type 1 or 3, and face 100000 to 2000000"
+            ) from exc
+        face: Final = command.face if command.face is not None else _HITEM3D_FACES[detail]
+        text: Final = (
+            f"--resolution {command.resolution} --request_type {command.request_type} --ff {format_code} --face {face}"
+        )
+        return {
+            **{key: value for key, value in provider_options.items() if key not in _HITEM3D_COMMAND_FIELDS},
+            "model": model,
+            "content": [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": image}}],
+        }
+
     async def create(
         self,
         client: httpx.AsyncClient,
@@ -131,20 +207,12 @@ class Ark3DConfig:
         api_key: str | None,
         provider_options: Mapping[str, object],
     ) -> Generation3D:
-        if not image or not image.startswith(("https://", "data:image/")):
-            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
-        if prompt is not None:
-            raise self.bad_request(model, "Seed3D does not accept a text prompt")
-        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
-            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        payload: Final = (
+            self._hitem3d_payload(model, image, prompt, output_format, detail, provider_options)
+            if model.startswith(_HITEM3D_PREFIX)
+            else self._seed3d_payload(model, image, prompt, output_format, detail, provider_options)
+        )
         url, key = self.credentials(api_base, api_key, model)
-        payload: Final = {
-            **provider_options,
-            "model": model,
-            "content": [{"type": "image_url", "image_url": {"url": image}}],
-            "file_format": output_format,
-            "subdivision_level": detail,
-        }
         raw: Final = await self._request(client, "POST", url, key, model, payload)
         try:
             created: Final = _Created.model_validate_json(raw)
