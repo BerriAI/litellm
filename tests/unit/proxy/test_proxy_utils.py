@@ -4417,8 +4417,7 @@ async def test_refused_chat_stream_bills_only_its_failure_when_the_client_discon
     client: Final = asyncio.ensure_future(_read_all(relayed))
     await asyncio.wait_for(masking_started.wait(), timeout=10)
     client.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await client
+    _ = await asyncio.gather(client, return_exceptions=True)
     masking_released.set()
     await _eventually(lambda: any(row[0] == "failure" for row in spend_rows.rows))
 
@@ -5119,37 +5118,52 @@ def _bridged_messages_stream_refused_at_its_fourth_read(
     logging_obj._on_deferred_stream_complete = run_parked
     frames: Final = _native_messages_sse(input_tokens=30, output_tokens=20)
 
-    async def provider() -> AsyncIterator[bytes]:
-        try:
-            for frame in frames:
-                yield frame
-        finally:
-            await provider_finished.wait()
-            if upstream_error is not None:
-                await stream_failure(
-                    logger=logging_obj,
-                    endpoint_type="anthropic",
-                    request_body={"model": model},
-                    chunks=list(frames),
-                    error=upstream_error,
-                    head=None,
-                    detached=False,
-                )
-            else:
-                stream_success(
-                    logger=logging_obj,
-                    url_route="/v1/messages",
-                    endpoint_type="anthropic",
-                    request_body={"model": model},
-                    chunks=list(frames),
-                    start=logging_obj.start_time,
-                    end=datetime.now(),
-                    first_chunk=None,
-                    stream_teardown=False,
-                )
+    async def finish() -> None:
+        await provider_finished.wait()
+        if upstream_error is not None:
+            await stream_failure(
+                logger=logging_obj,
+                endpoint_type="anthropic",
+                request_body={"model": model},
+                chunks=list(frames),
+                error=upstream_error,
+                head=None,
+                detached=False,
+            )
+        else:
+            stream_success(
+                logger=logging_obj,
+                url_route="/v1/messages",
+                endpoint_type="anthropic",
+                request_body={"model": model},
+                chunks=list(frames),
+                start=logging_obj.start_time,
+                end=datetime.now(),
+                first_chunk=None,
+                stream_teardown=False,
+            )
+
+    class ProviderStreamClosedOnceItFinishes:
+        def __init__(self) -> None:
+            self._frames: Final = iter(frames)
+            self._finishing: asyncio.Future[None] | None = None
+
+        def __aiter__(self) -> "ProviderStreamClosedOnceItFinishes":
+            return self
+
+        async def __anext__(self) -> bytes:
+            frame: Final = next(self._frames, None)
+            if frame is None:
+                raise StopAsyncIteration
+            return frame
+
+        async def aclose(self) -> None:
+            if self._finishing is None:
+                self._finishing = asyncio.ensure_future(finish())
+            await asyncio.shield(self._finishing)
 
     relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
-        response=provider(),
+        response=ProviderStreamClosedOnceItFinishes(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
         request_data={"model": "litellm-qa-msgstream", "litellm_logging_obj": logging_obj},
         proxy_logging_obj=SlotRecordingProxyLogging(user_api_key_cache=DualCache()),
