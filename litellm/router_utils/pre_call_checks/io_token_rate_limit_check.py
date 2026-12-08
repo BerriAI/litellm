@@ -304,7 +304,9 @@ def _cached_prompt_tokens(usage: object) -> int:
         _usage_field(_usage_field(usage, "input_tokens_details"), "cached_tokens"),
         _usage_field(usage, "cache_read_input_tokens"),
     )
-    return next((int(tokens) for tokens in reported if isinstance(tokens, int | float) and tokens), 0)
+    return next(
+        (int(tokens) for tokens in reported if isinstance(tokens, int | float) and 0 < tokens < float("inf")), 0
+    )
 
 
 def stamp_tpm_counts_cached_tokens(
@@ -326,14 +328,24 @@ def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int
     return _cached_prompt_tokens(_openai_shaped_usage(usage))
 
 
-def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+def _leaves_cache_reads_out(kwargs: Mapping[str, object]) -> bool:
     litellm_params: Final = kwargs.get("litellm_params")
-    if not any(
+    return any(
         _usage_field(_usage_field(litellm_params, bucket), TPM_COUNTS_CACHED_TOKENS_KEY) is False
         for bucket in ("metadata", "litellm_metadata")
-    ):
+    )
+
+
+def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    if not _leaves_cache_reads_out(kwargs):
         return total_tokens
     return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
+
+
+def response_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    if not _leaves_cache_reads_out(kwargs):
+        return total_tokens
+    return max(0, total_tokens - cache_read_tokens({}, response_obj))
 
 
 def _get_usage_tokens(usage: object) -> tuple[int, int, int]:

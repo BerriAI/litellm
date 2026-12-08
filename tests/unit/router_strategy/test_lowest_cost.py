@@ -74,6 +74,11 @@ async def test_log_success_event_keeps_cost_bookkeeping_out_of_the_latency_routi
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
 
 
+_LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE = {
+    "metadata": {"usage_object": {"prompt_tokens_details": {"cached_tokens": 45}}}
+}
+
+
 def _chat_response_reading_30_of_50_tokens_from_cache() -> litellm.ModelResponse:
     return litellm.ModelResponse(
         model="gpt-5.5",
@@ -104,10 +109,11 @@ async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_cos
     handler = LowestCostLoggingHandler(router_cache=cache)
     call_args = {
         "kwargs": {
+            "standard_logging_object": _LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE,
             "litellm_params": {
                 **KWARGS["litellm_params"],
                 "metadata": {**KWARGS["litellm_params"]["metadata"], **deployment_setting},
-            }
+            },
         },
         "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
         "start_time": datetime(2026, 1, 1, 12, 0, 0),

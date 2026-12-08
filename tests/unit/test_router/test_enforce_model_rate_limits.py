@@ -1193,6 +1193,23 @@ async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_spend_the_de
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reported_cache_reads",
+    [pytest.param(-_CACHE_READ_TOKENS, id="negative"), pytest.param(float("inf"), id="infinite")],
+)
+async def test_a_cache_read_count_no_response_can_have_takes_nothing_off_the_tpm_of_a_deployment_that_excludes_them(
+    reported_cache_reads: float,
+) -> None:
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    impossible_usage: Final = {"prompt_tokens_details": {"cached_tokens": reported_cache_reads}}
+
+    await check.async_log_success_event(_cached_success_kwargs(False, impossible_usage), None, None, None)
+
+    assert _minute_and_day_tokens(usage) == (_CACHED_RESPONSE_TOKENS, _CACHED_RESPONSE_TOKENS)
+
+
+@pytest.mark.asyncio
 async def test_cache_reads_of_an_anthropic_messages_response_stay_out_of_the_tpm_of_a_deployment_that_excludes_them():
     usage: Final = _memory_usage()
     check: Final = _check(usage, clock=Clock(DAY_ONE))
