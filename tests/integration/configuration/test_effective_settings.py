@@ -22,6 +22,7 @@ from tests.integration._support.client import Gateway, eventually, object_value,
 from tests.integration._support.database import read_rows, scratch_database
 from tests.integration._support.process import owned_proxy, owned_proxy_process
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
+from tests.integration.management.test_sso_sign_in import CLIENT_ID, CLIENT_SECRET, _idp_reply, _sign_in
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -1152,12 +1153,13 @@ def test_moyai_page_defaults_on_and_persists_admin_opt_out(gateway: Gateway, tmp
         assert object_value(saved["source"])["enable_moyai_ui"] == "db"
 
 
-def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
-    config: Final = tmp_path / "default-team-settings.yaml"
+def _default_settings_config(tmp_path: Path, *, litellm_settings: dict[str, JsonValue] | None = None) -> Path:
+    config: Final = tmp_path / "default-settings.yaml"
     config.write_text(
         json.dumps(
             {
                 "model_list": [],
+                "litellm_settings": litellm_settings or {},
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
@@ -1166,6 +1168,11 @@ def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway:
             }
         )
     )
+    return config
+
+
+def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _default_settings_config(tmp_path)
     caps: Final = {"omitted": 100.0, "null": 200.0, "zero": 300.0}
     expected: Final = {"omitted": 100.0, "null": 200.0, "zero": 0.0}
     teams: Final[list[JsonValue]] = [
@@ -1214,10 +1221,21 @@ def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway:
 
 
 def test_default_user_settings_save_max_parallel_requests_for_new_users(gateway: Gateway, tmp_path: Path) -> None:
-    defaults: Final = {"user_role": "internal_user", "max_parallel_requests": 5}
-    with scratch_database("default_user_max_parallel") as database_url:
-        environment: Final = {"DATABASE_URL": database_url}
-        with owned_proxy(gateway, tmp_path / "save", environment, workers=2) as proxy:
+    config: Final = _default_settings_config(tmp_path)
+    defaults: Final = {"user_role": "internal_user", "max_parallel_requests": 5, "max_budget": 25}
+    with scratch_database("default_user_max_parallel") as database_url, wire_server(_idp_reply) as idp:
+        environment: Final = {
+            "DATABASE_URL": database_url,
+            "GENERIC_CLIENT_ID": CLIENT_ID,
+            "GENERIC_CLIENT_SECRET": CLIENT_SECRET,
+            "GENERIC_AUTHORIZATION_ENDPOINT": f"{idp.url}/authorize",
+            "GENERIC_TOKEN_ENDPOINT": f"{idp.url}/token",
+            "GENERIC_USERINFO_ENDPOINT": f"{idp.url}/userinfo",
+            "OAUTHLIB_INSECURE_TRANSPORT": "1",
+        }
+        with owned_proxy(
+            gateway, tmp_path / "save", environment, config=config, workers=2, remove_environment=("PROXY_BASE_URL",)
+        ) as proxy:
             negative: Final = proxy.request(
                 "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", "max_parallel_requests": -1}
             )
@@ -1226,10 +1244,33 @@ def test_default_user_settings_save_max_parallel_requests_for_new_users(gateway:
             assert saved.status_code == 200, saved.text
             assert object_value(saved.json()["settings"]) == defaults
 
-        with owned_proxy(gateway, tmp_path / "reload", environment, workers=2) as restarted:
+        with owned_proxy(
+            gateway, tmp_path / "reload", environment, config=config, workers=2, remove_environment=("PROXY_BASE_URL",)
+        ) as restarted:
             values: Final = object_value(restarted.get("/get/internal_user_settings")["values"])
             user: Final = restarted.post("/user/new", {"user_role": "internal_user", "auto_create_key": False})
             assert (values.get("max_parallel_requests"), user.get("max_parallel_requests")) == (5, 5)
+
+            subject: Final = f"sso-default-cap-{uuid.uuid4().hex}"
+            signed_in: Final = _sign_in(restarted, subject)
+            assert signed_in.status_code == 303, signed_in.text
+            info: Final = object_value(restarted.get(f"/user/info?user_id={subject}")["user_info"])
+            assert (info["max_parallel_requests"], info["max_budget"], info["user_role"]) == (5, 25, "internal_user")
+
+
+def test_internal_user_settings_read_invalid_legacy_parallel_limit(gateway: Gateway, tmp_path: Path) -> None:
+    config: Final = _default_settings_config(
+        tmp_path,
+        litellm_settings={
+            "default_internal_user_params": {"user_role": "internal_user", "max_budget": 25, "max_parallel_requests": -1}
+        },
+    )
+    with scratch_database("legacy_user_parallel_limit") as database_url:
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=config, workers=2) as proxy:
+            values: Final = object_value(proxy.get("/get/internal_user_settings")["values"])
+            assert (values["user_role"], values["max_budget"], values.get("max_parallel_requests")) == (
+                "internal_user", 25, None
+            )
 
 
 def _push_schema_with_environment_variables_revision_trigger() -> None:

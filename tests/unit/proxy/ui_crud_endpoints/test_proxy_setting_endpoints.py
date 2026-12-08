@@ -3476,6 +3476,21 @@ def test_update_internal_user_settings_keeps_max_parallel_requests(mock_proxy_co
     assert client.get("/get/internal_user_settings").json()["values"]["max_parallel_requests"] == 5
 
 
+@pytest.mark.parametrize("limit", [-1, 2_147_483_648, 1.5, "unlimited"])
+def test_get_internal_user_settings_with_invalid_stored_parallel_limit(
+    mock_proxy_config, mock_auth, limit: float | str
+) -> None:
+    params: Final = mock_proxy_config["config"]["litellm_settings"]["default_internal_user_params"]
+    params["max_parallel_requests"] = limit
+
+    response: Final = client.get("/get/internal_user_settings")
+
+    assert response.status_code == 200, response.text
+    values: Final = response.json()["values"]
+    assert values["max_parallel_requests"] is None
+    assert values["max_budget"] == params["max_budget"]
+
+
 @pytest.mark.parametrize("limit", [-1, 2_147_483_648])
 def test_update_internal_user_settings_rejects_out_of_range_parallel_limit(mock_proxy_config, mock_auth, limit: int):
     resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": limit})

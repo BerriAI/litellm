@@ -5675,6 +5675,13 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     )
 
 
+class StoredDefaultInternalUserParams(DefaultInternalUserParams):
+    __doc__ = DefaultInternalUserParams.__doc__
+    model_config = ConfigDict(frozen=True)
+
+    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
+
+
 class BaseDailySpendTransaction(TypedDict):
     date: str
     api_key: str
