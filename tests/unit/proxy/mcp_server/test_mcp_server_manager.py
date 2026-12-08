@@ -20700,10 +20700,10 @@ async def test_scheduled_catalog_retries_incomplete_hydration_at_the_same_revisi
     monkeypatch.setattr(manager, "hydrate_config_servers_dcr_clients", hydrate)
 
     await manager.reload_servers_from_database()
-    assert not manager.registry
+    assert manager.registry["catalog-server"].name == "initial"
     await manager.reload_servers_from_database(skip_unchanged=True)
     await manager.reload_servers_from_database(skip_unchanged=True)
-    read_rows.assert_awaited_once()
+    assert read_rows.await_count == 2
     assert hydrate.await_count == 2
 
 

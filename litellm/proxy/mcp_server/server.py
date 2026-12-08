@@ -1949,6 +1949,11 @@ if MCP_AVAILABLE:
         """
         for server_name in mcp_servers or []:
             server = operations.global_mcp_server_manager.get_mcp_server_by_name(server_name, client_ip=client_ip)
+            if (
+                server is not None
+                and operations.global_mcp_server_manager.catalog.oauth_client_unavailable(server) is True
+            ):
+                continue
             if server is not None and allowed_server_ids is not None and server.server_id not in allowed_server_ids:
                 # Caller's narrowed scope excludes this server — skip the
                 # preemptive challenge and let downstream authorization

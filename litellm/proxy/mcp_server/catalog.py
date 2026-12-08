@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from functools import partial, wraps
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Generic, Literal, ParamSpec, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Generic, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import CacheableResult
@@ -26,8 +26,10 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
+from litellm.proxy.mcp_server.oauth_utils import oauth_client_registration_matches
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.types.mcp import MCPAuth
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
@@ -63,9 +65,7 @@ class CatalogSnapshot:
     identity: str
     tools: Mapping[str, MCPTool]
     routing: MutableMapping[str, str]
-
-
-_CatalogRefreshResult: TypeAlias = Result[bool, Literal["oauth_hydration_unavailable"]]
+    unavailable_oauth_clients: frozenset[str] = frozenset()
 
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
@@ -107,7 +107,9 @@ def _check_oauth_revision(selected: MCPServer, candidate: MCPServer | None) -> N
         raise HTTPException(status_code=503, detail="OAuth metadata discovery changed repeatedly; retry shortly")
 
 
-def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnapshot:
+def _snapshot(
+    manager: MCPServerManager, database_identity: str, unavailable_oauth_clients: frozenset[str] = frozenset()
+) -> CatalogSnapshot:
     from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
 
     servers: Final = manager.live_registry()
@@ -118,6 +120,7 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             tuple(sorted(manager.registry)),
             tuple((key, _configuration_identity(value)) for key, value in sorted(manager.config_mcp_servers.items())),
             tuple(_configuration_identity(value) for value in servers.values() if isinstance(value, BuiltinLensServer)),
+            tuple(sorted(unavailable_oauth_clients)),
         ),
         sort_keys=True,
     )
@@ -126,6 +129,7 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
         hashlib.sha256(serialized.encode()).hexdigest(),
         MappingProxyType(dict(global_mcp_tool_registry.published_tools)),
         dict(manager.published_tool_routes),
+        unavailable_oauth_clients,
     )
 
 
@@ -139,6 +143,7 @@ class CatalogSnapshots:
         self._shared_snapshot: CatalogSnapshot | None = None
         self._applied_revision: int | None = None
         self._refresh_complete = False
+        self._oauth_refresh_pending = False
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
         self._warned_capturing_config_server_ids: frozenset[str] = frozenset()
         self._operation: ContextVar[tuple[CatalogSnapshot, asyncio.Event] | None] = ContextVar(
@@ -182,8 +187,9 @@ class CatalogSnapshots:
 
         try:
             revision: Final = await get_mcp_catalog_revision(prisma_client)
-            if revision is not None and revision == self._applied_revision and self._shared_snapshot is not None:
-                return self._shared_snapshot
+            reusable: Final = None if self._oauth_refresh_pending else self._shared_snapshot
+            if revision is not None and revision == self._applied_revision and reusable is not None:
+                return reusable
             self._arrival_ticket += 1
             arrival: Final = self._arrival_ticket
             async with self._refresh_lock:
@@ -198,6 +204,16 @@ class CatalogSnapshots:
     async def list(self) -> Mapping[str, MCPServer]:
         async with self.operation() as snapshot:
             return snapshot.servers
+
+    def oauth_client_unavailable(self, server: MCPServer) -> bool:
+        snapshot: Final = self.current()
+        return snapshot is not None and server.server_id in snapshot.unavailable_oauth_clients
+
+    def require_oauth_client_available(self, server: MCPServer) -> None:
+        from fastapi import HTTPException
+
+        if self.oauth_client_unavailable(server):
+            raise HTTPException(status_code=503, detail="MCP OAuth client registration is temporarily unavailable")
 
     def assert_current(self, server: MCPServer) -> None:
         from fastapi import HTTPException
@@ -270,9 +286,12 @@ class CatalogSnapshots:
 
     async def resolve(self, identifier: str, client_ip: str | None = None) -> MCPServer | None:
         async with self.operation():
-            return self.manager.get_mcp_server_by_name(
+            server: Final = self.manager.get_mcp_server_by_name(
                 identifier, client_ip=client_ip
             ) or self.manager.get_mcp_server_by_id(identifier, client_ip=client_ip)
+            if server is not None:
+                self.require_oauth_client_available(server)
+            return server
 
     async def resolve_oauth_metadata(
         self,
@@ -333,17 +352,19 @@ class CatalogSnapshots:
             raise
         else:
             if isinstance(result, Error):
-                self._shared_snapshot = None
+                self._shared_snapshot = _snapshot(self.manager, self._database_identity, result.error)
+                self._oauth_refresh_pending = True
                 self._completed_ticket = covered
                 return
             self._shared_snapshot = _snapshot(self.manager, self._database_identity)
             self._applied_revision = revision
             self._refresh_complete = result.ok
+            self._oauth_refresh_pending = False
             self._completed_ticket = covered
         finally:
             self._operation.reset(token)
 
-    async def _reload_and_publish(self, *, reuse_unchanged: bool) -> _CatalogRefreshResult:
+    async def _reload_and_publish(self, *, reuse_unchanged: bool) -> Result[bool, frozenset[str]]:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
         from litellm.proxy.mcp_server.utils import normalize_server_name
 
@@ -360,8 +381,7 @@ class CatalogSnapshots:
         staged_config: Final = MappingProxyType(
             {key: self.manager.stage_config_server_for_dcr_hydration(value) for key, value in previous_config.items()}
         )
-        if await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values())) is False:
-            return Error("oauth_hydration_unavailable")
+        hydrated: Final = await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values()))
         initial_routing: Final = MappingProxyType(dict(self.manager.published_tool_routes))
         staged_routing: Final = dict(initial_routing)
         closed: Final = asyncio.Event()
@@ -424,7 +444,7 @@ class CatalogSnapshots:
                 )
                 self.manager.config_mcp_servers = {
                     key: self.manager.publish_config_server_dcr_client(value, staged_config[key])
-                    if config_identities.get(key) == _configuration_identity(value)
+                    if hydrated is not False and config_identities.get(key) == _configuration_identity(value)
                     else value
                     for key, value in self.manager.config_mcp_servers.items()
                 }
@@ -439,10 +459,26 @@ class CatalogSnapshots:
                     | concurrent_tools
                 )
                 self.manager.published_tool_routes = live_routes | retained_staged_routes | concurrent_routes
+                if hydrated is False:
+                    return Error(self._unavailable_oauth_clients())
                 return Ok(registered_all)
         finally:
             closed.set()
             self._staged_routing.reset(routing_token)
+
+    def _unavailable_oauth_clients(self) -> frozenset[str]:
+        return frozenset(
+            key
+            for key, server in self.manager.config_mcp_servers.items()
+            if key not in self.manager.registry
+            and (server.auth_type == MCPAuth.oauth2 or server.is_dcr_bridge)
+            and not (
+                server.client_id
+                and oauth_client_registration_matches(
+                    server.dcr_issuer, server.dcr_server_url, server.issuer, server.url
+                )
+            )
+        )
 
     async def _stage_servers(self, rows: Sequence[BaseModel], *, reuse_unchanged: bool) -> Mapping[str, MCPServer]:
         from litellm.proxy.mcp_server.db import LiteLLM_MCPServerTable
@@ -818,7 +854,6 @@ async def prepare_tool_listing_headers(
         _get_user_oauth_extra_headers_from_db,
         _prepare_mcp_server_headers,
     )
-    from litellm.types.mcp import MCPAuth
 
     user_api_key_auth, mcp_auth_header, _, mcp_server_auth_headers, oauth2_headers, raw_headers, _ = (
         context.legacy_auth()
@@ -900,7 +935,7 @@ async def get_filtered_server_tools(
     from mcp.types import ListToolsResult
 
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
-    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault, ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
         apply_display_name_overrides,
         filter_tools_by_allowed_tools,
@@ -912,6 +947,8 @@ async def get_filtered_server_tools(
     mcp_proxy_mode: Final = context.mcp_proxy_mode
     if server is None:
         return ListToolsResult(tools=[]), ServerListOk(tool_count=0)
+    if global_mcp_server_manager.catalog.oauth_client_unavailable(server) is True:
+        return ListToolsResult(tools=[]), ServerListFault(tag="internal", status_code=503)
 
     prepared_auth, prepared_headers, prepared_catalog_auth = await prepare_tool_listing_headers(
         server, context, allowed_mcp_servers, prefetched_oauth_creds

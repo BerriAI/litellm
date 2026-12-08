@@ -879,12 +879,13 @@ async def _server_with_oauth_endpoints(
     Capability discovery is optional when manual endpoints already resolve; the manager
     preserves those endpoints if discovery fails. No discovery slot remains a no-op.
     """
-    if needed_endpoint(mcp_server) is not None and not needs_cimd_discovery(mcp_server):
-        return mcp_server
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # circular import with mcp_server_manager at module load
         global_mcp_server_manager,
     )
 
+    global_mcp_server_manager.catalog.require_oauth_client_available(mcp_server)
+    if needed_endpoint(mcp_server) is not None and not needs_cimd_discovery(mcp_server):
+        return mcp_server
     if needed_endpoint(mcp_server) is None:
         return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server)
     return await global_mcp_server_manager.ensure_oauth_metadata_discovered(mcp_server, needed_endpoint=needed_endpoint)

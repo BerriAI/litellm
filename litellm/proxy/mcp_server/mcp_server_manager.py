@@ -4672,6 +4672,7 @@ class MCPServerManager:
         protocol_version_override: MCPUpstreamProtocol | None = None,
         for_tool_listing: bool = False,
     ) -> MCPClient:
+        self.catalog.require_oauth_client_available(server)
         self.catalog.assert_current(server)
         record_auth_resolution(server.server_id, AuthResolution.unresolved)
         resolved_server: Final = await self.ensure_oauth_metadata_discovered(server)
@@ -6516,6 +6517,7 @@ class MCPServerManager:
             global_mcp_tool_registry,
         )
 
+        self.catalog.require_oauth_client_available(server)
         # Registration used add_server_prefix_to_name(base, get_server_prefix(server)),
         # and tool_name is the bare base name by the time call_tool reaches here, so
         # rebuilding the key the same way reproduces it exactly
