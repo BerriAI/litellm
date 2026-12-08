@@ -4611,13 +4611,35 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
     )
 
 
-def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None) -> bool:
-    """The proxy-wide Soniox credential requires a proxy-wide deployment."""
+def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target: str, api_key: str) -> bool:
+    params: Final = deployment["litellm_params"]
+    if params.get("litellm_credential_name") is not None:
+        return False
+    configured_key: Final = params.get("api_key")
+    if configured_key is not None:
+        key: Final = get_secret_str(configured_key) if configured_key.startswith("os.environ/") else configured_key
+        if key is None or not hmac.compare_digest(key.encode(), api_key.encode()):
+            return False
+    configured_base: Final = params.get("api_base")
+    if configured_base is None:
+        return True
+    base: Final = get_secret_str(configured_base) if configured_base.startswith("os.environ/") else configured_base
+    try:
+        return base is not None and soniox_passthrough_url(base) == target
+    except ValueError:
+        return False
+
+
+def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None, target: str, api_key: str) -> bool:
+    """The native route must agree with every eligible proxy-wide deployment's upstream."""
     if llm_router is None:
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
     available: Final = filter_reserved_deployments(deployments, team_id, datetime.now(timezone.utc))
-    return any(map(_is_proxy_wide_soniox_deployment, available.deployments))
+    eligible: Final = tuple(filter(_is_proxy_wide_soniox_deployment, available.deployments))
+    return bool(eligible) and all(
+        _soniox_deployment_matches_upstream(deployment, target, api_key) for deployment in eligible
+    )
 
 
 def _soniox_has_unsupported_content_controls() -> bool:
@@ -4687,7 +4709,6 @@ async def soniox_websocket_route(
             )
             is not None
             or _soniox_has_unsupported_content_controls()
-            or not _soniox_has_enabled_deployment(llm_router, user_api_key_dict.team_id)
         ):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured policy")
             return
@@ -4700,6 +4721,9 @@ async def soniox_websocket_route(
             target: Final = soniox_passthrough_url(get_secret_str("SONIOX_REALTIME_API_BASE"))
         except ValueError:
             await websocket.close(code=1011, reason="Invalid Soniox upstream WebSocket URL")
+            return
+        if not _soniox_has_enabled_deployment(llm_router, user_api_key_dict.team_id, target, api_key):
+            await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")
             return
 
         async def prepare_session() -> SonioxPassthroughSession | None:

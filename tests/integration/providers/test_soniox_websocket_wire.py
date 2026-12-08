@@ -351,7 +351,40 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers=first_headers):
                     pytest.fail("A key outside the reserving team opened a Soniox socket")
             assert reserved.value.response.status_code == 403
-            scenario.model(name=MODEL, model=MODEL)
+            matching_id: Final = uuid4().hex
+            proxy.post(
+                "/model/new",
+                {
+                    "model_name": MODEL,
+                    "litellm_params": {
+                        "model": MODEL,
+                        "api_base": provider_env["SONIOX_REALTIME_API_BASE"],
+                        "api_key": "os.environ/SONIOX_API_KEY",
+                    },
+                    "model_info": {"id": matching_id},
+                },
+            )
+            scenario.cleanups.callback(scenario.delete_model, matching_id)
+            for overrides in (
+                {"api_base": f"ws://127.0.0.1:{port}/regional-transcription"},
+                {"api_key": "<deployment credential>"},
+            ):
+                conflicting_id = uuid4().hex
+                proxy.post(
+                    "/model/new",
+                    {
+                        "model_name": MODEL,
+                        "litellm_params": {"model": MODEL, **overrides},
+                        "model_info": {"id": conflicting_id},
+                    },
+                )
+                try:
+                    with pytest.raises(InvalidStatus) as conflicting_upstream:
+                        async with connect(endpoint, additional_headers=first_headers):
+                            pytest.fail("Soniox accepted a deployment with different upstream settings")
+                    assert conflicting_upstream.value.response.status_code == 403
+                finally:
+                    scenario.delete_model(conflicting_id)
             with pytest.raises(InvalidStatus) as missing_trace:
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
                     pytest.fail("A key for a team that requires trace IDs upgraded without a trace")

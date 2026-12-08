@@ -195,7 +195,9 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
+    FIXED_MODEL_WEBSOCKET_SCOPE_KEY,
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    is_fixed_model_websocket,
     realtime_request_body,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -1615,7 +1617,7 @@ def _websocket_model_was_remapped(request: Request, authorized: UserAPIKeyAuth, 
     from litellm.proxy.proxy_server import llm_router
 
     authorized_body: Final = safe_get_request_parsed_body(request) or {}
-    if authorized_body.get("model", model) != model:
+    if authorized_body.get("model") != model:
         return True
     aliases: Final = (
         key_model_aliases_for_auth_check(authorized),
@@ -1639,7 +1641,7 @@ async def user_api_key_auth_websocket_for_model(
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
         "method": "GET",
-        "litellm_fixed_model_websocket": fixed_model,
+        FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
@@ -1656,6 +1658,8 @@ async def user_api_key_auth_websocket_for_model(
         return realtime_request_body(model)
 
     request.body = return_body
+    if fixed_model:
+        safe_set_request_parsed_body(request=request, parsed_body={"model": model})
 
     authorization: Final = websocket.headers.get("authorization")
     # If no Authorization header, try the api-key header
@@ -2379,7 +2383,7 @@ async def user_api_key_auth_builder(
                     route=route,
                     defer_team_checks=defer_team_checks,
                 )
-            fixed_model_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
+            fixed_model_websocket: Final = is_fixed_model_websocket(request)
             pass_through_endpoints: Final[list[dict] | None] = (
                 None if fixed_model_websocket else general_settings.get("pass_through_endpoints")
             )
@@ -2906,11 +2910,7 @@ async def run_centralized_common_checks(
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
     pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if (
-        not force_virtual_key_checks
-        and request.scope.get("litellm_fixed_model_websocket") is not True
-        and pass_through_endpoints is not None
-    ):
+    if not force_virtual_key_checks and not is_fixed_model_websocket(request) and pass_through_endpoints is not None:
         for endpoint in pass_through_endpoints:
             if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
                 return
@@ -3589,7 +3589,7 @@ async def _authorize_customer_request(
 
     request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
     customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(general_settings)
-    fixed_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
+    fixed_websocket: Final = is_fixed_model_websocket(request)
     key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata")) or {}
     has_ws_customer_binding: Final = fixed_websocket and (
         key_metadata.get("customer_team_id") is not None or key_metadata.get("customer_member_id") is not None

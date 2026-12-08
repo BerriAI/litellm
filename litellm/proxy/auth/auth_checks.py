@@ -126,6 +126,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -892,7 +893,7 @@ def _enforce_user_param_check(
     if not general_settings.get("enforce_user_param", False):
         return
 
-    if request.scope.get("litellm_fixed_model_websocket") is True:
+    if is_fixed_model_websocket(request):
         if get_end_user_id_from_request_body({}, request.headers) is None:
             raise HTTPException(400, "This WebSocket requires an end-user ID header")
         return
@@ -1558,10 +1559,7 @@ async def common_checks(
     team_trace_id_gate_applies: Final = (
         team_object is not None
         and _team_metadata_requires_trace_id(team_object)
-        and (
-            request.scope.get("litellm_fixed_model_websocket") is True
-            or request.method not in ("GET", "HEAD", "OPTIONS")
-        )
+        and (is_fixed_model_websocket(request) or request.method not in ("GET", "HEAD", "OPTIONS"))
         and (RouteChecks.runs_inference_checks(route) or pass_through_route)
         and not RouteChecks.check_route_access(
             route=route,
