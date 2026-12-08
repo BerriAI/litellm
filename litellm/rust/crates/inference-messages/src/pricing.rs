@@ -508,7 +508,12 @@ impl StreamWatch {
     }
 
     fn merge(&mut self, usage: Option<Map<String, Value>>) {
-        self.usage.extend(usage.into_iter().flatten());
+        self.usage.extend(
+            usage
+                .into_iter()
+                .flatten()
+                .filter(|(_, count)| !count.is_null()),
+        );
     }
 
     /// Prices the stream's merged usage at its `message_stop`, which a caller may stop reading at, or else where the
@@ -1446,6 +1451,7 @@ mod tests {
     const HELLO: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
     const WORLD: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n";
     const FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n";
+    const NULLED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":null,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
     const STOPPED: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
@@ -1509,6 +1515,11 @@ mod tests {
     #[case::ended_by_its_provider_after_content(frames(&WHOLE[..4]), usize::MAX, Some((1_022e-6, Some(11))))]
     #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, Some(50))))]
     #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, Some(50))))]
+    #[case::final_usage_nulling_the_counts_message_start_reported(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, NULLED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((1_100e-6, Some(50)))
+    )]
     #[case::more_content_after_its_final_usage_keeps_the_reported_output(
         frames(&[STARTED, TEXT_BLOCK, HELLO, FINAL_USAGE, WORLD]),
         usize::MAX,
