@@ -83,6 +83,12 @@ def _enforced_endpoints(model_info: object) -> tuple[str, ...] | None:
     return declaration.supported_endpoints if declaration.enforce_supported_endpoints else None
 
 
+def enforced_endpoint_paths(model_info: object) -> frozenset[str] | None:
+    """The endpoints a deployment is held to, as routing compares them, or None when it serves every endpoint."""
+    enforced: Final = _enforced_endpoints(model_info)
+    return None if enforced is None else frozenset(_endpoint_path(endpoint) for endpoint in enforced)
+
+
 def warn_on_unenforced_endpoint_flag(model_name: str, model_info: Mapping[str, object]) -> str | None:
     try:
         flagged: Final = _ENFORCE_FLAG.validate_python(model_info.get("enforce_supported_endpoints"))

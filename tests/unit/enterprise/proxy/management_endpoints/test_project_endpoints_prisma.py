@@ -1737,6 +1737,23 @@ def test_quota_route_of_an_alias_reads_the_team_deployments_its_target_routes_to
     assert TeamDeployment(provider="vertex_ai", called_model="gemini-3.8-flash") in route_of("media").team_deployments
 
 
+def test_quota_route_of_a_listed_model_is_the_proxy_wide_wildcard_whose_order_serves_the_team():
+    router: Final = litellm.Router(
+        model_list=[
+            _team_deployment("or/*", "t1", {"model": "runwayml/*"}),
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "vertex_ai/*", "vertex_project": "qa-project"},
+                "model_info": {"wildcard_order": 1},
+            },
+        ]
+    )
+
+    assert router_model_routes(router, "media-team")("or/google/gemini") == ModelRoute(
+        providers=frozenset({"vertex_ai"})
+    )
+
+
 def _team_pattern_router() -> "litellm.Router":
     return litellm.Router(
         model_list=[

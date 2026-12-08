@@ -2,6 +2,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -23,6 +24,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
 )
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.router_utils.endpoint_eligibility import enforced_endpoint_paths
 from litellm.secret_managers.main import get_secret_str
 
 if TYPE_CHECKING:
@@ -205,7 +207,7 @@ def _named_deployments(llm_router: "Router", model: str, team_id: str | None) ->
 def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
     target: Final = llm_router.registry().resolve(model)
     return _named_deployments(llm_router, target, team_id) or llm_router.registry().deployments(
-        target, source="wildcard", team_id=team_id
+        target, source="wildcard", team_id=team_id, allowed_models=(target,)
     )
 
 
@@ -302,11 +304,35 @@ def _proxy_wide_route_for_team(
     return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
 
 
-def _proxy_wide_route_outranks(
-    team_id: str, proxy_wide: Sequence[Mapping[str, object]], team_route: Sequence[Mapping[str, object]]
-) -> bool:
+_Route: TypeAlias = Sequence[Mapping[str, object]]
+_UNLISTED_ENDPOINT: Final = ""
+
+
+def _serving_endpoint(route: _Route, endpoint: str) -> _Route:
+    return tuple(
+        deployment
+        for deployment in route
+        if (enforced := enforced_endpoint_paths(deployment.get("model_info"))) is None or endpoint in enforced
+    )
+
+
+def _proxy_wide_route_by_endpoint(team_id: str, proxy_wide: _Route, team_route: _Route) -> Sequence[_Route]:
+    """For each endpoint either route is held to, and one for every other endpoint, the proxy-wide deployments
+    serving the team's requests on it, none where the team route keeps them."""
     open_to_team: Final = filter_reserved_deployments(team_route, team_id, datetime.now(timezone.utc)).deployments
-    return wildcard_rank(proxy_wide) < wildcard_rank(open_to_team)
+    endpoints: Final = frozenset((_UNLISTED_ENDPOINT,)).union(
+        *(enforced_endpoint_paths(deployment.get("model_info")) or () for deployment in (*proxy_wide, *open_to_team))
+    )
+
+    def serving(endpoint: str) -> _Route:
+        shared: Final = _serving_endpoint(proxy_wide, endpoint)
+        return shared if wildcard_rank(shared) < wildcard_rank(_serving_endpoint(open_to_team, endpoint)) else ()
+
+    return tuple(serving(endpoint) for endpoint in sorted(endpoints))
+
+
+def _proxy_wide_route_outranks(team_id: str, proxy_wide: _Route, team_route: _Route) -> bool:
+    return all(_proxy_wide_route_by_endpoint(team_id, proxy_wide, team_route))
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,19 +440,21 @@ def _team_wildcard_route_after(
     proxy_wide: Final = (
         () if asked is None else _proxy_wide_route_for_team(llm_router, team_id, asked.proxy_wide_requests)
     )
-    if _proxy_wide_route_outranks(team_id, proxy_wide, _team_route_after(llm_router, team_id, pattern, write)):
-        return ModelRoute(
-            providers=frozenset(
-                provider
-                for deployment in proxy_wide
-                if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
-            )
-        )
+    by_endpoint: Final = _proxy_wide_route_by_endpoint(
+        team_id, proxy_wide, _team_route_after(llm_router, team_id, pattern, write)
+    )
     request: Final = model if asked is None else asked.request
     return ModelRoute(
-        team_deployments=frozenset(
+        providers=frozenset(
+            provider
+            for deployment in chain.from_iterable(by_endpoint)
+            if (provider := deployment_provider(deployment.get("litellm_params"))) is not None
+        ),
+        team_deployments=frozenset()
+        if all(by_endpoint)
+        else frozenset(
             team_deployment(_served_params(litellm_params, pattern, request)) for litellm_params in team_params
-        )
+        ),
     )
 
 

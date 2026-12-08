@@ -12884,3 +12884,85 @@ async def test_rename_judged_on_the_locked_row_not_the_stale_read(monkeypatch: p
         ):
             pytest.fail("a stale write reached the table")
     assert exc_info.value.status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("chat_order", "served_by", "refused"),
+    [
+        pytest.param(5, "shared", True, id="chat-member-ordered-after-the-proxy-wide-wildcard"),
+        pytest.param(2, "team-row", False, id="chat-member-ordered-before-the-proxy-wide-wildcard"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_wildcard_patch_rechecks_the_proxy_wide_route_its_order_hands_chat_calls_to(
+    monkeypatch: pytest.MonkeyPatch, chat_order: int, served_by: str, refused: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    project_model: Final = "or/google/gemini"
+    team_params: Final = {"model": "runwayml/*"}
+
+    def router_with(order: int) -> Router:
+        return Router(
+            model_list=[
+                {
+                    "model_name": "model_name_media-team_embeddings",
+                    "litellm_params": dict(team_params),
+                    "model_info": {
+                        "id": "team-embeddings",
+                        "team_id": "media-team",
+                        "team_public_model_name": "or/*",
+                        "wildcard_order": 1,
+                        "enforce_supported_endpoints": True,
+                        "supported_endpoints": ["/v1/embeddings"],
+                    },
+                },
+                {
+                    "model_name": "model_name_media-team_team-row",
+                    "litellm_params": dict(team_params),
+                    "model_info": {
+                        "id": "team-row",
+                        "team_id": "media-team",
+                        "team_public_model_name": "or/*",
+                        "wildcard_order": order,
+                    },
+                },
+                {
+                    "model_name": "or/google/*",
+                    "litellm_params": {"model": "vertex_ai/*"},
+                    "model_info": {"id": "shared", "wildcard_order": 3},
+                },
+            ]
+        )
+
+    prisma: Final = _media_team_db(project_model, {})
+    stored: Final = _team_model_row("or/*", team_params)
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
+        return_value=stored.model_copy(update={"model_info": {**stored.model_info, "wildcard_order": 2}})
+    )
+    _use_quota_proxy(monkeypatch, prisma, router_with(2))
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    chat_route: Final = (
+        router_with(chat_order)
+        .registry()
+        .deployments(
+            project_model,
+            source="routable",
+            request={"metadata": {"user_api_key_team_id": "media-team"}},
+            call_type="acompletion",
+        )
+    )
+
+    outcome: Final = await asyncio.gather(
+        patch_model(
+            model_id="team-row",
+            patch_data=updateDeployment(model_info=ModelInfo(wildcard_order=chat_order)),
+            user_api_key_dict=_ADMIN,
+        ),
+        return_exceptions=True,
+    )
+
+    quota_refusal: Final = isinstance(outcome[0], ProxyException) and outcome[0].message.startswith(
+        f"projects video-gen list '{project_model}' without a positive rpm and tpm quota"
+    )
+    assert ([d["model_info"]["id"] for d in chat_route], quota_refusal) == ([served_by], refused), outcome[0]
