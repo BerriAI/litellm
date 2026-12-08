@@ -13004,3 +13004,22 @@ def test_transform_request_leaves_the_callers_extra_body_for_a_repeat_call() -> 
 
     assert [request.get("top_k") for request in requests] == [5, 5]
     assert all("extra_body" not in request for request in requests)
+
+
+def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_carries():
+    executor: Final = "claude-sonnet-5-5"
+    advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
+    nested: Final = {"type": "message", "input_tokens": 1, "output_tokens": 1}
+
+    def cost(iteration: dict[str, object]) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={"input_tokens": 0, "output_tokens": 0, "iterations": [iteration]},
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+        )
+
+    assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0

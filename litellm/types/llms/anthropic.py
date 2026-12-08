@@ -141,13 +141,19 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
 
 
-class AnthropicAdvisorIteration(TypedDict, extra_items=object):
+class AnthropicAdvisorCacheCreation(TypedDict):
+    ephemeral_5m_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    ephemeral_1h_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+
+
+class AnthropicAdvisorIteration(TypedDict):
     type: ReadOnly[Literal["advisor_message"]]
     model: ReadOnly[str]
     input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
     output_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
     cache_creation_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
     cache_read_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_creation: ReadOnly[NotRequired[AnthropicAdvisorCacheCreation | None]]
 
 
 _ADVISOR_ITERATION: Final[TypeAdapter[AnthropicAdvisorIteration]] = TypeAdapter(AnthropicAdvisorIteration)
