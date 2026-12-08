@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment, wildcard_rank
@@ -270,6 +271,10 @@ def deployment_clientside_auth_params(litellm_params: LiteLLMParamsTypedDict) ->
 _DEPLOYMENT_LIST: Final = TypeAdapter(tuple[DeploymentTypedDict, ...], config=ConfigDict(arbitrary_types_allowed=True))
 
 
+def _model_info_of(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(deployment.get("model_info")) or {}
+
+
 def _wildcard_deployments_that_can_serve(model: str, llm_router: Router, team_id: str) -> Sequence[DeploymentTypedDict]:
     """The team's wildcard route for ``model`` and, once a ``wildcard_order`` is set on it, the proxy-wide one too:
     which of the two serves depends on the caller's grant and the endpoint, and neither is known here."""
@@ -280,14 +285,14 @@ def _wildcard_deployments_that_can_serve(model: str, llm_router: Router, team_id
     proxy_wide: Final = tuple(
         deployment
         for deployment in _DEPLOYMENT_LIST.validate_python(registry.deployments(model, source="wildcard"))
-        if team_may_use_deployment(deployment.get("model_info", {}).get("team_id"), team_id)
+        if team_may_use_deployment(_model_info_of(deployment).get("team_id"), team_id)
     )
     if wildcard_rank(proxy_wide)[0]:
         return team_route
-    listed: Final = frozenset(deployment.get("model_info", {}).get("id") for deployment in team_route)
+    listed: Final = frozenset(_model_info_of(deployment).get("id") for deployment in team_route)
     return (
         *team_route,
-        *(deployment for deployment in proxy_wide if deployment.get("model_info", {}).get("id") not in listed),
+        *(deployment for deployment in proxy_wide if _model_info_of(deployment).get("id") not in listed),
     )
 
 
