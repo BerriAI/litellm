@@ -291,11 +291,7 @@ class PreRoutingStrategies:
             model_name = entry.get("model_name")
             if not model_name or not params:
                 continue
-            deployment = Deployment(
-                model_name=str(model_name),
-                litellm_params=LiteLLM_Params.model_validate(params),
-                model_info=entry.get("model_info"),  # pyright: ignore[reportArgumentType]  # the entry's model_info
-            )
+            deployment = Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry, read as _core_get_deployment reads it
             if _has_registered_strategy(self.adaptive, str(model_name), _deployment_tags(deployment)):
                 continue
             self._init_adaptive_router(deployment)

@@ -6,10 +6,13 @@ holds and when it is released, the licensed capability ceiling, and the adaptive
 inputs and post-call hooks.
 """
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 import pytest
 
+import litellm
 from litellm.router_api import ChangeSet
 from litellm.types.router import Deployment
 from tests.unit.test_router.core.gaps_l11100_helpers import (
@@ -326,9 +329,16 @@ def test_a_failed_edit_without_ignore_invalid_deployments_raises_and_keeps_the_r
 # --- the adaptive router -------------------------------------------------------------------------------
 
 
-def _adaptive_list() -> list[dict[str, object]]:  # mutable-ok: a model_list
+TOP_LEVEL_DEPLOYMENT_FIELDS: Final = pytest.mark.parametrize(
+    "top_level",
+    [{}, {"rpm": 10}, {"tpm": 1000}, {"blocked": False}],
+    ids=["no-top-level-field", "rpm", "tpm", "blocked"],
+)
+
+
+def _adaptive_list(top_level: Mapping[str, object] = MappingProxyType({})) -> list[dict[str, object]]:  # mutable-ok: a model_list
     return [
-        adaptive_marker("ar", "ar1", ["x", "y", "z"]),
+        {**adaptive_marker("ar", "ar1", ["x", "y", "z"]), **top_level},
         deployment(
             "x",
             "x",
@@ -428,11 +438,29 @@ def test_an_upsert_that_turns_adaptive_off_releases_the_adaptive_companion(make_
     assert registered_tags(core, "adaptive") == {}
 
 
-def test_editing_an_adaptive_router_rebuilds_it(make_core: MakeCore) -> None:
-    core: Final = make_core(model_list=_adaptive_list())
+@TOP_LEVEL_DEPLOYMENT_FIELDS
+def test_editing_an_adaptive_router_rebuilds_it(make_core: MakeCore, top_level: Mapping[str, object]) -> None:
+    core: Final = make_core(model_list=_adaptive_list(top_level))
 
-    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar1", ["y"]))]))  # pyright: ignore[reportArgumentType]
+    core.apply(ChangeSet(upsert=[Deployment(**{**adaptive_marker("ar", "ar1", ["y"]), **top_level})]))  # pyright: ignore[reportArgumentType]
 
     registry: Final = core.registry().plugins("adaptive")
     assert registered_tags(core, "adaptive") == {"ar": [()]}
     assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
+
+
+@TOP_LEVEL_DEPLOYMENT_FIELDS
+@pytest.mark.asyncio
+async def test_renaming_an_adaptive_router_stops_serving_its_old_name(
+    make_core: MakeCore, top_level: Mapping[str, object]
+) -> None:
+    core: Final = make_core(model_list=_adaptive_list(top_level))
+
+    core.apply(ChangeSet(upsert=[Deployment(**{**adaptive_marker("renamed", "ar1", ["x", "y"]), **top_level})]))  # pyright: ignore[reportArgumentType]
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="renamed", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] in {"x", "y"}
+    with pytest.raises(litellm.BadRequestError):
+        await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert registered_tags(core, "adaptive") == {"renamed": [()]}
