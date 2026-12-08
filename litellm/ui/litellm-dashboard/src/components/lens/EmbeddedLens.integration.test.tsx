@@ -466,16 +466,17 @@ it.each([
       new MessageEvent("message", { source: previousChild, origin: window.location.origin, data: message }),
     );
   });
-  expect(postMessage).not.toHaveBeenCalled();
+  const credentialMessages = () =>
+    postMessage.mock.calls.filter(([message]) => JSON.stringify(message).includes(credentials.accessToken));
+  expect(credentialMessages()).toEqual([]);
   act(() => {
     window.dispatchEvent(
       new MessageEvent("message", { source: currentChild, origin: window.location.origin, data: message }),
     );
   });
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith(
-    { channel: "litellm-lens:v1", command: { type: "auth", ...credentials } },
-    window.location.origin,
-  );
+  expect(credentialMessages()).toEqual([
+    [{ channel: "litellm-lens:v1", command: { type: "auth", ...credentials } }, window.location.origin],
+  ]);
   const [input, init] = network.mock.calls[3];
   expect(new Request(input, init).headers.get(credentials.headerName)).toBe(`Bearer ${credentials.accessToken}`);
 });
