@@ -376,36 +376,38 @@ def _answered_ids_by_index(messages: Sequence[object]) -> Mapping[int, frozenset
     )
 
 
-def _unresolved_tool_search_id(tool_call: object, message: object) -> str | None:
+def _tool_search_id(tool_call: object) -> str | None:
     tool_id: Final = message_field(tool_call, "id")
     tool_name: Final = message_field(message_field(tool_call, "function"), "name")
     if not isinstance(tool_id, str) or not isinstance(tool_name, str):
         return None
     if not is_anthropic_tool_search_use(tool_id, tool_name):
         return None
+    return tool_id
+
+
+def _server_result_id(result: object) -> object:
+    result_id: Final = message_field(result, "tool_use_id")
+    return result_id if isinstance(result, dict) else None
+
+
+def _server_result_ids(message: object) -> frozenset[str]:
     provider_fields: Final = message_field(message, "provider_specific_fields")
-    server_result: Final = find_anthropic_server_tool_result(
-        tool_id,
+    results: Final = chain(
         parts_of(message_field(provider_fields, "web_search_results")),
         parts_of(message_field(provider_fields, "tool_results")),
     )
-    return tool_id if server_result is None else None
-
-
-def _unresolved_tool_search_ids(message: object) -> tuple[str, ...]:
-    return tuple(
-        tool_id
-        for tool_call in parts_of(message_field(message, "tool_calls"))
-        if (tool_id := _unresolved_tool_search_id(tool_call, message)) is not None
-    )
+    return frozenset(result_id for result in results if isinstance(result_id := _server_result_id(result), str))
 
 
 def _tool_calls_render(message: object, answered: frozenset[str]) -> bool:
     tool_calls: Final = parts_of(message_field(message, "tool_calls"))
-    search_ids: Final = _unresolved_tool_search_ids(message)
-    if len(search_ids) < len(tool_calls):
+    search_ids: Final = tuple(
+        tool_id for tool_call in tool_calls if (tool_id := _tool_search_id(tool_call)) is not None
+    )
+    if len(search_ids) < len(tool_calls) or not answered.isdisjoint(search_ids):
         return True
-    return bool(search_ids) and not answered.isdisjoint(search_ids)
+    return bool(search_ids) and not _server_result_ids(message).isdisjoint(search_ids)
 
 
 def _assistant_renders(message: object, answered: frozenset[str]) -> bool:
