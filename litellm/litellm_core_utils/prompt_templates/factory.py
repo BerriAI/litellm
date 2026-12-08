@@ -32,8 +32,9 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    anthropic_server_tool_result,
+    anthropic_server_tool_results_by_id,
     anthropic_system_messages,
-    find_anthropic_server_tool_result,
     is_anthropic_server_tool_use,
     is_anthropic_tool_search_use,
     message_field,
@@ -2269,10 +2270,11 @@ def _messages_until_the_next_assistant(messages: Sequence[object], index: int) -
 
 
 def _tool_call_ids_with_a_kept_server_result(message: object) -> frozenset[str]:
-    from litellm.llms.anthropic.common_utils import tool_call_is_rebuilt_as_server_tool_use
+    from litellm.llms.anthropic.common_utils import rebuilt_server_tool_use_ids
 
     provider_specific_fields: Final = message_field(message, "provider_specific_fields")
-    if provider_specific_fields is None:
+    rebuilt_ids: Final = rebuilt_server_tool_use_ids(provider_specific_fields)
+    if not rebuilt_ids:
         return frozenset()
     return frozenset(
         tool_call_id
@@ -2280,8 +2282,7 @@ def _tool_call_ids_with_a_kept_server_result(message: object) -> frozenset[str]:
             *parts_of(message_field(message, "tool_calls")),
             *parts_of(message_field(provider_specific_fields, "server_tool_calls")),
         )
-        if isinstance(tool_call_id := message_field(tool_call, "id"), str)
-        and tool_call_is_rebuilt_as_server_tool_use(tool_call_id, provider_specific_fields)
+        if isinstance(tool_call_id := message_field(tool_call, "id"), str) and tool_call_id in rebuilt_ids
     )
 
 
@@ -2601,6 +2602,7 @@ def convert_to_anthropic_tool_invoke(
     Fixes: https://github.com/BerriAI/litellm/issues/17737
     """
     anthropic_tool_invoke: Final[list[AnthropicMessagesToolUseParam | dict[str, object]]] = []
+    server_tool_results: Final = anthropic_server_tool_results_by_id(web_search_results, tool_results)
 
     for tool in tool_calls:
         if get_attribute_or_key(tool, "type") != "function":
@@ -2619,9 +2621,7 @@ def convert_to_anthropic_tool_invoke(
         )
 
         server_tool_result = (
-            None
-            if tool_id in answered_tool_ids
-            else find_anthropic_server_tool_result(tool_id, web_search_results, tool_results)
+            None if tool_id in answered_tool_ids else anthropic_server_tool_result(tool_id, server_tool_results)
         )
         if server_tool_result is not None:
             _reject_split_server_tool_call(tool_inputs, tool_name)
@@ -2633,7 +2633,7 @@ def convert_to_anthropic_tool_invoke(
                     "input": tool_inputs[0][1],
                 }
             )
-            anthropic_tool_invoke.append(server_tool_result)
+            anthropic_tool_invoke.append(dict(server_tool_result))
         elif is_anthropic_tool_search_use(tool_id, tool_name) and tool_id not in answered_tool_ids:
             continue
         elif (

@@ -1057,8 +1057,22 @@ def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = Fa
     return instructions if isinstance(instructions, str) and instructions and not skip_system else None
 
 
+def _is_code_run(item: object) -> bool:
+    return stream_item_field(item, "type") == "code_interpreter_call"
+
+
+def _code_run_texts(item: object) -> tuple[tuple[int | None, str], ...]:
+    code: Final = stream_item_field(item, "code")
+    logs: Final = tuple(
+        (index, text)
+        for index, output in enumerate(stream_item_items(item, "outputs"))
+        if isinstance(text := stream_item_field(output, "logs"), str) and text
+    )
+    return (*(((None, code),) if isinstance(code, str) and code else ()), *logs)
+
+
 def _input_item_role(item: object) -> str:
-    if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+    if _is_code_run(item) or stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
         return "tool"
     role: Final = item.get("role") if isinstance(item, Mapping) else None
     return role.lower() if isinstance(role, str) else ""
@@ -1170,6 +1184,13 @@ def _assignable(item: object) -> _SupportsSetItem:
     if isinstance(item, _SupportsSetItem):
         return item
     raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
+
+
+def _write_code_run_text(item: object, output_index: int | None, text: str) -> None:
+    if output_index is None:
+        _assignable(item)["code"] = text
+        return
+    _assignable(stream_item_items(item, "outputs")[output_index])["logs"] = text
 
 
 def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
@@ -1627,8 +1648,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             texts_to_check.append(summary)
             task_mappings.append((msg_idx, None))
             return
-        if message.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
-            for content_idx, text in tool_output_texts(message):
+        if _is_code_run(message) or message.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+            for content_idx, text in _code_run_texts(message) if _is_code_run(message) else tool_output_texts(message):
                 texts_to_check.append(text)
                 task_mappings.append((msg_idx, content_idx))
             return
@@ -1677,6 +1698,10 @@ class OpenAIResponsesHandler(BaseTranslation):
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(int | None, mapping[1])
             item = messages[msg_idx]
+
+            if _is_code_run(item):
+                _write_code_run_text(item, content_idx_optional, guardrail_response)
+                continue
 
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:
