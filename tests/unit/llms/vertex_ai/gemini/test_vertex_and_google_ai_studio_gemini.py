@@ -14880,8 +14880,8 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
 GEMINI_RATE_LIMIT_INSIDE_503: Final = '{"error": {"code": 429, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}'
 
 
-def _gemini_503_transport() -> httpx.MockTransport:
-    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=GEMINI_RATE_LIMIT_INSIDE_503))
+def _gemini_503_transport(body: str = GEMINI_RATE_LIMIT_INSIDE_503) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
 
 
 def _gemini_call(stream: bool) -> dict[str, object]:
@@ -14917,3 +14917,19 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
     assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+@pytest.mark.asyncio
+async def test_gemini_streamed_error_body_does_not_echo_a_key_from_the_upstream_body():
+    echoed_key: Final = "abc" + "123"
+    body: Final = "upstream gateway failed calling /v1beta/models?key=" + echoed_key
+    sync_client: Final = HTTPHandler()
+    sync_client.client._transport = _gemini_503_transport(body)
+    async_client: Final = AsyncHTTPHandler()
+    async_client.client._transport = _gemini_503_transport(body)
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as sync_streamed:
+        list(litellm.completion(client=sync_client, **_gemini_call(stream=True)))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as async_streamed:
+        _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **_gemini_call(stream=True))]
+    assert echoed_key not in str(sync_streamed.value) + str(async_streamed.value)
+    assert "upstream gateway failed" in str(sync_streamed.value) and "upstream gateway failed" in str(async_streamed.value)
