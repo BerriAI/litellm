@@ -8047,19 +8047,31 @@ async def _pending_receive():
     await asyncio.Event().wait()
 
 
-@pytest.mark.parametrize("hook_name", ["during_call", "pre_deployment_call"])
+@pytest.mark.parametrize(
+    ("hook_name", "rewrite_field"),
+    [
+        ("during_call", None),
+        ("pre_deployment_call", None),
+        ("pre_deployment_call", "provider_request_body"),
+        ("post_deployment_success", None),
+        ("post_deployment_success", "response"),
+        ("post_call_success", None),
+        ("post_call_success", "response"),
+    ],
+)
 async def test_soniox_refuses_active_v2_policy_hooks_but_allows_observers(
-    monkeypatch: pytest.MonkeyPatch, hook_name: str
+    monkeypatch: pytest.MonkeyPatch, hook_name: str, rewrite_field: str | None
 ) -> None:
     from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Hook, on
-    from litellm.integrations.custom_logger_v2.enums import Activation
+    from litellm.integrations.custom_logger_v2.enums import Activation, Field
     from litellm.integrations.custom_logger_v2.selection import Selection
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
 
     hook: Final = Hook(hook_name)
+    writes: Final = frozenset({Field(rewrite_field)}) if rewrite_field is not None else frozenset()
 
     class Policy(CustomLoggerV2):
-        @on(hook, may_abort=True)
+        @on(hook, writes=writes, may_abort=not writes)
         async def enforce(self, _context: object) -> None:
             return None
 

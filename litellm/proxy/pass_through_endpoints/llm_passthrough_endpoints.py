@@ -4918,6 +4918,13 @@ async def _soniox_has_unsupported_content_controls(
         GuardrailEventHooks.post_call,
         GuardrailEventHooks.realtime_input_transcription,
     )
+    # The native relay cannot apply these hooks to setup or transcript frames.
+    unsupported_policy_hooks: Final = (
+        Hook.during_call,
+        Hook.pre_deployment_call,
+        Hook.post_deployment_success,
+        Hook.post_call_success,
+    )
     return (
         bool(resolved.get("guardrails") or resolved.get("applied_policies"))
         or any(
@@ -4931,12 +4938,12 @@ async def _soniox_has_unsupported_content_controls(
             capabilities.has_v2
             and any(
                 any(
-                    entry.subscription.may_abort
+                    (entry.subscription.may_abort or entry.subscription.writes)
                     and not entry.subscription.legacy
                     and entry.activation is not Activation.opt_in
                     for entry in hook_subscribers(hook, capabilities.hook_callbacks).entries
                 )
-                for hook in (Hook.during_call, Hook.pre_deployment_call)
+                for hook in unsupported_policy_hooks
             )
         )
     )
