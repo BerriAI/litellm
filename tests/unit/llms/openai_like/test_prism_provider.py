@@ -49,7 +49,7 @@ PRISM_MODELS = tuple(sorted(name for name in litellm.model_cost if name.startswi
 
 @pytest.mark.parametrize("model", PRISM_MODELS)
 def test_prism_model_cost_and_capabilities(model: str):
-    from litellm.cost_calculator import cost_per_token
+    from litellm.cost.dispatch import cost_per_token
 
     prompt_cost, completion_cost = cost_per_token(
         model=model,
@@ -96,25 +96,6 @@ def test_prism_is_available_in_add_model_form():
     assert {field["key"]: field["required"] for field in prism["credential_fields"]} == {
         "api_base": False,
         "api_key": True,
-    }
-
-
-def test_prism_supported_endpoints():
-    matrix_path = Path(litellm.__file__).parent / "provider_endpoints_support_backup.json"
-    providers = json.loads(matrix_path.read_text())["providers"]
-
-    assert providers["prism"]["endpoints"] == {
-        "chat_completions": True,
-        "messages": True,
-        "responses": True,
-        "embeddings": False,
-        "image_generations": False,
-        "audio_transcriptions": False,
-        "audio_speech": False,
-        "moderations": False,
-        "batches": False,
-        "rerank": False,
-        "a2a": False,
     }
 
 

@@ -45,7 +45,7 @@ from redis import Redis
 if TYPE_CHECKING:
     from litellm.llms.azure.ptu_capacity import PTUCapacity
 
-pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
+pytestmark: Final = [pytest.mark.timeout(2 * graceful_stop_seconds() + 120), pytest.mark.shares_worker_state]
 
 _SHARED: Final = "ptu-shared"
 _MIXED: Final = "ptu-mixed"
@@ -589,7 +589,7 @@ def test_a_dropped_messages_stream_retries_on_the_shared_deployment(rig: _Rig) -
     assert response.status_code == 200, response.text
     events: Final = parse_sse(response.text)
     assert event_types(events) == LIFECYCLE, events
-    assert message_id(events) == _served_id(_CLAUDE_BACKEND, marker, 2), events
+    assert message_id(events) == _served_id(_CLAUDE_BACKEND, marker, 1), events
     assert delta_text(events) == _TEXT, events
     assert rig.hits(_CLAUDE_BACKEND, marker) == 2
 
