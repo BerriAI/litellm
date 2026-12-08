@@ -780,6 +780,13 @@ async def test_budget_waiver_judges_the_model_request_preparation_serves(
     assert skip is expected_skip
 
 
+def test_soniox_stream_still_checks_budgets_when_token_prices_are_zero(free_and_paid_router: Router) -> None:
+    from litellm.proxy.auth.auth_checks import request_skips_budget_checks
+
+    assert request_skips_budget_checks("/chat/completions", "free-model", free_and_paid_router)
+    assert not request_skips_budget_checks("/soniox", "free-model", free_and_paid_router)
+
+
 @pytest.mark.asyncio
 async def test_sub_call_is_judged_by_its_own_model_not_the_callers_aliases(free_and_paid_router: Router) -> None:
     from litellm.proxy.auth.user_api_key_auth import _should_skip_budget_checks

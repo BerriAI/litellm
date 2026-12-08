@@ -1252,6 +1252,9 @@ def request_skips_budget_checks(
     request_body: Mapping[str, object] | None = None,
     http_method: str | None = None,
 ) -> bool:
+    if route == "/soniox":
+        # The native stream is billed by elapsed time, regardless of token prices.
+        return False
     if route_skips_budget_checks(route=route) or is_video_retrieval_request(route=route, http_method=http_method):
         return True
     if request_body is not None and (

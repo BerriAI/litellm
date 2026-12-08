@@ -4738,16 +4738,23 @@ def _soniox_has_unsupported_content_controls() -> bool:
     )
 
 
-def _soniox_key_deadline(expires: str | datetime | None) -> float | None:
-    if expires is None:
-        return None
+def _soniox_auth_seconds_remaining(auth: UserAPIKeyAuth, now: datetime) -> float | None:
+    expires: Final = auth.expires
     expiry: Final = datetime.fromisoformat(expires) if isinstance(expires, str) else expires
-    key_expiry: Final = expiry if expiry.tzinfo is not None else expiry.replace(tzinfo=timezone.utc)
-    return asyncio.get_running_loop().time() + (key_expiry - datetime.now(timezone.utc)).total_seconds()
+    key_expiry: Final = expiry.replace(tzinfo=timezone.utc) if expiry is not None and expiry.tzinfo is None else expiry
+    claims: Final = as_str_mapping(attribute_or_none(auth, "jwt_claims"))
+    jwt_expiry: Final = claims.get("exp") if claims is not None else None
+    # JWT auth validates NumericDate and treats its whole seconds as the expiration.
+    expirations: Final = (
+        key_expiry.timestamp() if key_expiry is not None else None,
+        int(jwt_expiry) if isinstance(jwt_expiry, (int, float)) else None,
+    )
+    earliest: Final = min((value for value in expirations if value is not None), default=None)
+    return earliest - now.timestamp() if earliest is not None else None
 
 
 async def _prepare_soniox_session(
-    websocket: WebSocket, api_key: str, rate: float, expires: str | datetime | None, lease_deadline: float | None
+    websocket: WebSocket, api_key: str, rate: float, auth: UserAPIKeyAuth, lease_deadline: float | None
 ) -> SonioxPassthroughSession | None:
     from litellm.proxy.proxy_server import configured_max_request_size_mb, premium_user
 
@@ -4758,16 +4765,19 @@ async def _prepare_soniox_session(
         message: Final[Mapping[str, object]] = await asyncio.wait_for(websocket.receive(), timeout=10)
         if message["type"] == "websocket.disconnect":
             return None
-        key_deadline: Final = _soniox_key_deadline(expires)
-        if key_deadline is not None and key_deadline <= asyncio.get_running_loop().time():
-            await websocket.close(code=1008, reason="Virtual key expired before Soniox setup")
+        auth_remaining: Final = _soniox_auth_seconds_remaining(auth, datetime.now(timezone.utc))
+        if auth_remaining is not None and auth_remaining <= 0:
+            await websocket.close(code=1008, reason="Credential expired before Soniox setup")
             return None
         config: Final = message.get("text")
         if isinstance(config, str):
             if websocket_message_exceeds_limit(config, max_bytes):
                 await websocket.close(code=1009, reason="Soniox setup exceeds the configured request size limit")
                 return None
-            deadlines: Final = tuple(d for d in (key_deadline, lease_deadline) if d is not None)
+            auth_deadline: Final = (
+                asyncio.get_running_loop().time() + auth_remaining if auth_remaining is not None else None
+            )
+            deadlines: Final = tuple(d for d in (auth_deadline, lease_deadline) if d is not None)
             return SonioxPassthroughSession(
                 config, api_key, rate, max_client_message_bytes=max_bytes, deadline=min(deadlines, default=None)
             )
@@ -4848,7 +4858,7 @@ async def soniox_websocket_route(
             )
             await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
             session = await _prepare_soniox_session(  # rebind-ok: setup completed
-                websocket, api_key, rate, user_api_key_dict.expires, deadline
+                websocket, api_key, rate, user_api_key_dict, deadline
             )
             return session
 

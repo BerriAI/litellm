@@ -12,7 +12,7 @@ import zlib
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Final, Optional, cast
@@ -8041,6 +8041,29 @@ def _patched_websocket_passthrough_environment(upstream_ws):
 
 async def _pending_receive():
     await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    ("key_expiry_seconds", "jwt_expiry_seconds", "expected_seconds"),
+    (
+        pytest.param(300, 30, 30, id="jwt-expires-first"),
+        pytest.param(30, 300, 30, id="key-expires-first"),
+        pytest.param(None, 30, 30, id="only-jwt-expires"),
+        pytest.param(30, None, 30, id="only-key-expires"),
+        pytest.param(None, None, None, id="no-expiry"),
+    ),
+)
+def test_soniox_uses_the_first_credential_expiry(
+    key_expiry_seconds: int | None, jwt_expiry_seconds: int | None, expected_seconds: int | None
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_auth_seconds_remaining
+
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    expires: Final = now + timedelta(seconds=key_expiry_seconds) if key_expiry_seconds is not None else None
+    jwt_claims: Final = {"exp": int(now.timestamp()) + jwt_expiry_seconds} if jwt_expiry_seconds is not None else None
+    auth: Final = UserAPIKeyAuth(api_key="mapped-key", expires=expires, jwt_claims=jwt_claims)
+
+    assert _soniox_auth_seconds_remaining(auth, now) == expected_seconds
 
 
 def test_configured_websocket_returns_the_handshake_error_without_following_redirects() -> None:

@@ -449,6 +449,7 @@ async def get_bound_customer_organization_hierarchy(
     return customer_hierarchy_from_organization_row(row.model_dump(), utc_now()) if row is not None else None
 
 
+@with_service_target(AUTH_OBJECTS_TARGET)
 async def get_customer_organization_hierarchy(
     customer_org_alias: str,
     prisma_client: "PrismaClient",
