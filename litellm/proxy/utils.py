@@ -237,7 +237,11 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import partial_usage_recorder, stream_served_from_cache
+from litellm.litellm_core_utils.stream_usage_chunks import (
+    RecordsPartialStreamUsage,
+    partial_usage_recorder,
+    stream_served_from_cache,
+)
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -6130,7 +6134,10 @@ class ProxyLogging:
             )
             return
         log_served_stream: Final = partial(ProxyLogging._log_served_stream_output, request_data, served_chunks)
-        if not isinstance(error, _STREAM_REFUSAL_ERRORS):
+        if (
+            not isinstance(error, _STREAM_REFUSAL_ERRORS)
+            or ProxyLogging._refusable_stream_recorder(request_data, upstream) is None
+        ):
             await log_served_stream()
             return
         await ProxyLogging._bill_refused_stream(request_data, log_served_stream, fail_request)
@@ -6285,16 +6292,23 @@ class ProxyLogging:
         return ProxyLogging._refuse_cut_off_stream(request_data, provider_stream)
 
     @staticmethod
+    def _refusable_stream_recorder(
+        request_data: Mapping[str, object], provider_stream: object
+    ) -> RecordsPartialStreamUsage | None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(logging_obj, Logging) or logging_obj.stream_success_claimed:
+            return None
+        if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
+            return None
+        return partial_usage_recorder(provider_stream)
+
+    @staticmethod
     def _refuse_cut_off_stream(
         request_data: Mapping[str, object], provider_stream: object
     ) -> "Callable[[], Awaitable[object]] | None":
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        recorder: Final = partial_usage_recorder(provider_stream)
-        if not isinstance(logging_obj, Logging) or recorder is None or logging_obj.stream_success_claimed:
-            return None
-        if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
-            return None
-        if not recorder.has_streamed_usage_to_record:
+        recorder: Final = ProxyLogging._refusable_stream_recorder(request_data, provider_stream)
+        if not isinstance(logging_obj, Logging) or recorder is None or not recorder.has_streamed_usage_to_record:
             return None
         logging_obj.refuse_stream_success()
         logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators

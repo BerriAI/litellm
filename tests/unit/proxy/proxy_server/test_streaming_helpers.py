@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -38,7 +39,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind, StatusCode
 from prometheus_client import REGISTRY
 from prometheus_client.registry import Collector
-from pydantic import BaseModel, model_serializer
+from pydantic import BaseModel, TypeAdapter, model_serializer
 
 import litellm
 import litellm.proxy.proxy_server as ps
@@ -57,7 +58,13 @@ from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.proxy._types import ProxyException, SpendLogsPayload, StreamingCallbackError, UserAPIKeyAuth
+from litellm.proxy._types import (
+    Litellm_EntityType,
+    ProxyException,
+    SpendLogsPayload,
+    StreamingCallbackError,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -3006,40 +3013,84 @@ class _RefusesServedText(CustomGuardrail):
                 raise HTTPException(status_code=400, detail="birch is not allowed")
 
 
-@pytest.mark.parametrize(
-    "drains_to_provider_usage", [True, False], ids=["drained-to-provider-usage", "billed-on-what-was-sent"]
-)
-@pytest.mark.asyncio
-async def test_a_refused_responses_stream_the_client_hangs_up_on_bills_one_success_that_keeps_the_disconnect(
+class _FailureHooksSeen(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.errors: tuple[str, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.errors = (*self.errors, type(original_exception).__name__)
+
+
+class _SpendRow(BaseModel, frozen=True):
+    status: str
+    completion_tokens: int
+    spend: float
+
+
+class _QueuedSpend(BaseModel, frozen=True):
+    entity_type: Litellm_EntityType
+    response_cost: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusedResponsesHangUp:
+    successes: tuple[StandardLoggingPayload, ...]
+    failures: tuple[StandardLoggingPayload, ...]
+    failure_hooks: tuple[str, ...]
+    rows: tuple[_SpendRow, ...]
+    key_charges: tuple[float, ...]
+
+
+async def _hang_up_on_a_refused_responses_stream(
     monkeypatch: pytest.MonkeyPatch, drains_to_provider_usage: bool
-) -> None:
+) -> _RefusedResponsesHangUp:
     import threading
 
     from litellm.constants import TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.litellm_core_utils.token_counter import offload_token_count
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.proxy.utils import hash_token
     from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 
     guardrail: Final = _RefusesServedText()
     logged: Final = _LoggedEvents()
-    monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    monkeypatch.setattr(litellm, "_async_success_callback", [logged])
+    failure_hooks: Final = _FailureHooksSeen()
+    db_logger: Final = ProxyDBLogger()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    written_rows: Final[list[object]] = []
+    monkeypatch.setattr(database, "spend_log_transactions", written_rows)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, failure_hooks, db_logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logged, db_logger])
     monkeypatch.setattr(litellm, "_async_failure_callback", [logged])
-    monkeypatch.setattr(ps, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    monkeypatch.setattr(ps, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(ps, "prisma_client", database)
+    monkeypatch.setitem(ps.general_settings, "use_spend_logs_ledger", False)
     logging_obj: Final = Logging(
         model="gpt-5.4-nano",
         messages=[{"role": "user", "content": "name four trees"}],
         stream=True,
         call_type="aresponses",
-        start_time=0.0,
+        start_time=datetime.now(timezone.utc),
         litellm_call_id="refused-responses-hang-up",
         function_id="refused-responses-hang-up",
     )
     logging_obj.update_environment_variables(
         model="gpt-5.4-nano",
         optional_params={"stream": True},
-        litellm_params={"custom_llm_provider": "openai", "aresponses": True, "metadata": {}},
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "aresponses": True,
+            "metadata": {"user_api_key": hash_token(_VIRTUAL_KEY), "user_api_key_user_id": "u"},
+        },
     )
     provider: Final = _ProviderStillGenerating()
     stream: Final = ResponsesAPIStreamingIterator(
@@ -3060,45 +3111,77 @@ async def test_a_refused_responses_stream_the_client_hangs_up_on_bills_one_succe
 
     async def _client() -> None:
         async for _ in async_data_generator(
-            response=stream, user_api_key_dict=user_api_key_dict, request_data=request_data, responses_stream_errors=True
+            response=stream,
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+            responses_stream_errors=True,
         ):
             pass
-
-    async def _provider_finishes_once_the_failure_report_took_the_logging_object() -> None:
-        while "litellm_logging_obj" in request_data:
-            await asyncio.sleep(0.01)
-        provider.finish.set()
 
     counting_released: Final = threading.Event()
     counts_in_flight: Final = [
         asyncio.ensure_future(offload_token_count(counting_released.wait)())
         for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
     ]
-    finishing: Final = asyncio.ensure_future(_provider_finishes_once_the_failure_report_took_the_logging_object())
     client: Final = asyncio.ensure_future(_client())
     try:
         await asyncio.wait_for(guardrail.refused.wait(), timeout=10)
         await asyncio.sleep(0.1)
         client.cancel()
         counting_released.set()
+        provider.finish.set()
         _ = await asyncio.wait((client,), timeout=30)
         assert client.cancelled()
     finally:
         counting_released.set()
+        provider.finish.set()
         await asyncio.gather(*counts_in_flight)
-        finishing.cancel()
     await GLOBAL_LOGGING_WORKER.flush()
     await drain_logging_tasks()
+    await drain_logging_tasks()
+    spend_queue: Final = proxy_logging.db_spend_update_writer.spend_update_queue
+    flushed: Final[list[object]] = await spend_queue.flush_all_updates_from_in_memory_queue()
+    queued: Final = TypeAdapter(tuple[_QueuedSpend, ...]).validate_python(flushed)
+    return _RefusedResponsesHangUp(
+        successes=logged.successes,
+        failures=logged.failures,
+        failure_hooks=failure_hooks.errors,
+        rows=TypeAdapter(tuple[_SpendRow, ...]).validate_python(written_rows),
+        key_charges=tuple(item.response_cost or 0.0 for item in queued if item.entity_type == Litellm_EntityType.KEY),
+    )
 
-    (success,) = logged.successes
-    (failure,) = logged.failures
+
+@pytest.mark.parametrize(
+    "drains_to_provider_usage", [True, False], ids=["drained-to-provider-usage", "billed-on-what-was-sent"]
+)
+@pytest.mark.asyncio
+async def test_a_refused_responses_stream_the_client_hangs_up_on_logs_one_499_success_and_no_failure(
+    monkeypatch: pytest.MonkeyPatch, drains_to_provider_usage: bool
+) -> None:
+    hang_up: Final = await _hang_up_on_a_refused_responses_stream(monkeypatch, drains_to_provider_usage)
+
+    assert (hang_up.failures, hang_up.failure_hooks) == ((), ())
+    (success,) = hang_up.successes
     assert success["error_information"].get("error_class") == "ClientDisconnected"
-    assert failure["error_information"].get("error_class") == "HTTPException"
     assert success["response_cost"] > 0
     if drains_to_provider_usage:
         assert (success["prompt_tokens"], success["completion_tokens"]) == (1200, 900)
     else:
         assert success["completion_tokens"] > 0
+    assert [(row.status, row.completion_tokens) for row in hang_up.rows] == [("success", success["completion_tokens"])]
+
+
+@pytest.mark.parametrize(
+    "drains_to_provider_usage", [True, False], ids=["drained-to-provider-usage", "billed-on-what-was-sent"]
+)
+@pytest.mark.asyncio
+async def test_a_refused_responses_stream_the_client_hangs_up_on_charges_the_key_what_its_one_spend_row_bills(
+    monkeypatch: pytest.MonkeyPatch, drains_to_provider_usage: bool
+) -> None:
+    hang_up: Final = await _hang_up_on_a_refused_responses_stream(monkeypatch, drains_to_provider_usage)
+
+    assert sum(hang_up.key_charges) > 0
+    assert [row.spend for row in hang_up.rows] == [sum(hang_up.key_charges)]
 
 
 # ---------------------------------------------------------------------------
