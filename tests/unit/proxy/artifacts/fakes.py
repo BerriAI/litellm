@@ -142,8 +142,6 @@ class FakeTransaction:
             return [{"found": 1}] if args[0] in self.litellm_teamtable.team_ids else []
         if "ANY($1::text[])" in query and "FOR KEY SHARE" in query:
             return [{"user_id": user_id} for user_id in args[0] if user_id in self.users]
-        if 'FROM "LiteLLM_UserTable"' in query and "FOR KEY SHARE" in query:
-            return [{"found": 1}] if args[0] in self.users else []
         if query.startswith("DELETE"):
             (user_ids,) = args
             rows = self.litellm_artifacttable.rows

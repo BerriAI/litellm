@@ -439,13 +439,44 @@ async def _invited_user_ids(
         )
     invitable: Final = frozenset(user.user_id for user in users)
     refused: Final = [user_id for user_id in wanted if user_id not in invitable]
-    if refused:
-        return Refused(
-            "share_with takes the user IDs of gateway users you can invite, and these are not: "
-            + ", ".join(refused)
-            + ". Pick people by name or email with Share on the dashboard's Artifacts tab."
-        )
-    return wanted
+    return _not_invitable(refused) if refused else wanted
+
+
+def _not_invitable(user_ids: Sequence[str]) -> Refused:
+    return Refused(
+        "share_with takes the user IDs of gateway users you can invite, and these are not: "
+        + ", ".join(user_ids)
+        + ". Pick people by name or email with Share on the dashboard's Artifacts tab."
+    )
+
+
+_USERS_HELD_SQL: Final = (
+    'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR KEY SHARE'
+)
+
+
+async def _held(tx: "Prisma", user_ids: Sequence[str]) -> frozenset[str]:
+    """The users among these that still exist, with their rows held until the transaction ends. Whatever deletes
+    a user locks the row first and cleans up its artifacts and invites after, so it either waits for this write
+    and cleans it up too, or finishes first and the user is missing here. The rows are taken in the order a
+    deletion takes them, so the two cannot deadlock."""
+    wanted: Final = sorted(set(user_ids))
+    if not wanted:
+        return frozenset()
+    held: Final = _INVITABLE_USERS.validate_python(await tx.query_raw(_USERS_HELD_SQL, wanted))
+    return frozenset(user.user_id for user in held)
+
+
+async def _invited_gone(tx: "Prisma", invited: Sequence[str] | None) -> Refused | None:
+    """An invite list is checked before the page is stored and saved after it. An invited user deleted in between
+    had their invites withdrawn before this one existed, and whoever is next given that user id would inherit it.
+    So the write that saves the list holds the invited rows and is refused when one of them is gone."""
+    return _missing(invited, await _held(tx, invited or ()))
+
+
+def _missing(invited: Sequence[str] | None, held: frozenset[str]) -> Refused | None:
+    gone: Final = [user_id for user_id in dict.fromkeys(invited or ()) if user_id not in held]
+    return _not_invitable(gone) if gone else None
 
 
 def _tags(tags: Sequence[str]) -> tuple[str, ...]:
@@ -508,7 +539,6 @@ class _WithinTransaction:
 
 _OWNER_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext('artifact-owner:' || $1)) IS NULL AS locked"
 _TEAM_STILL_THERE_SQL: Final = 'SELECT 1 AS found FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR KEY SHARE'
-_OWNER_STILL_THERE_SQL: Final = 'SELECT 1 AS found FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR KEY SHARE'
 
 
 _Written = TypeVar("_Written")
@@ -531,14 +561,19 @@ def _quota_reached(settings: ArtifactSettings) -> Refused:
 
 
 async def _create(
-    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, data: Mapping[str, object]
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+    data: Mapping[str, object],
+    invited: Sequence[str] | None,
 ) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
-    """Insert the row only while its team and its owner still exist, and hold both rows until the insert commits.
-    Whatever deletes a team or a user locks that row first and then cleans up its artifacts, so it either waits
-    for this insert and cleans it up too, or finishes first and this insert is refused. Otherwise the row would
-    outlive them and open for whoever is later given that team id or user id. ``/team/delete`` detaches a team's
-    artifacts before it reaches the team row, so the team's advisory lock it holds is taken here as well. The
-    owner's advisory lock makes the count against the limit exact when one user publishes several pages at once."""
+    """Insert the row only while its team, its owner and the users it invites still exist, and hold those rows
+    until the insert commits. Whatever deletes a team or a user locks that row first and then cleans up its
+    artifacts, so it either waits for this insert and cleans it up too, or finishes first and this insert is
+    refused. Otherwise the row would outlive them and open for whoever is later given that team id or user id.
+    ``/team/delete`` detaches a team's artifacts before it reaches the team row, so the team's advisory lock it
+    holds is taken here as well. The owner's advisory lock makes the count against the limit exact when one user
+    publishes several pages at once."""
     team_id: Final = data.get("team_id")
     owner: Final = viewer.user_id
     assert owner is not None
@@ -548,8 +583,12 @@ async def _create(
             if not await tx.query_raw(_TEAM_STILL_THERE_SQL, team_id):
                 return Refused("The team this key belongs to no longer exists")
         _ = await tx.query_raw(_OWNER_LOCK_SQL, owner)
-        if owner != LITELLM_PROXY_ADMIN_NAME and not await tx.query_raw(_OWNER_STILL_THERE_SQL, owner):
+        held: Final = await _held(tx, [owner, *(invited or ())])
+        if owner != LITELLM_PROXY_ADMIN_NAME and owner not in held:
             return Refused("The user this key belongs to no longer exists")
+        gone: Final = _missing(invited, held)
+        if gone is not None:
+            return gone
         table: Final = ArtifactRepository(_WithinTransaction(tx), use_writer=True).table
         if await table.count(where=owned_filter(viewer)) >= settings.max_artifacts_per_user:
             return _quota_reached(settings)
@@ -574,21 +613,30 @@ async def _replace_page(
     existing: "prisma_models.LiteLLM_ArtifactTable",
     fields: Mapping[str, object],
     new_page: str,
+    invited: Sequence[str] | None,
 ) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
     """Point the artifact at its new page only while it still holds the page this publish read, then drop that
     old page. Two publishes that raced would otherwise both discard the one old page and leave the loser's upload
     behind for good. An artifact deleted right after it took the new page is not found, and that delete has
     discarded the new page."""
-    table: Final = _table(prisma_client)
     try:
-        swapped: Final = await table.update_many(
-            where={"artifact_id": existing.artifact_id, "storage_url": existing.storage_url},
-            data={**fields, "storage_url": new_page},
-        )
+        async with prisma_client.tx() as tx:
+            gone: Final = await _invited_gone(tx, invited)
+            swapped: Final = (
+                0
+                if gone is not None
+                else await ArtifactRepository(_WithinTransaction(tx), use_writer=True).table.update_many(
+                    where={"artifact_id": existing.artifact_id, "storage_url": existing.storage_url},
+                    data={**fields, "storage_url": new_page},
+                )
+            )
     except BaseException:
         await _discard(new_page, settings, prisma_client)
         raise
-    saved: Final = await table.find_unique(where={"artifact_id": existing.artifact_id})
+    if gone is not None:
+        await _discard(new_page, settings, prisma_client)
+        return gone
+    saved: Final = await _table(prisma_client).find_unique(where={"artifact_id": existing.artifact_id})
     if not swapped:
         await _discard(new_page, settings, prisma_client)
         return (
@@ -641,7 +689,7 @@ async def _published(
         "storage_url": page,
     }
     try:
-        created: Final = await _create(prisma_client, settings, viewer, row)
+        created: Final = await _create(prisma_client, settings, viewer, row, request.share_with)
     except BaseException:
         await _discard(page, settings, prisma_client)
         raise
@@ -674,7 +722,12 @@ async def _republished(
     if isinstance(page, Refused):
         return page
     return await _replace_page(
-        prisma_client, settings, existing, _written_fields(request, _visibility_fields(change, viewer), shared), page
+        prisma_client,
+        settings,
+        existing,
+        _written_fields(request, _visibility_fields(change, viewer), shared),
+        page,
+        request.share_with,
     )
 
 
@@ -696,10 +749,7 @@ async def publish_artifact(
         if request.artifact_id
         else _published(prisma_client, settings, viewer, audience, request, content)
     )
-    if isinstance(saved, Refused):
-        return saved
-    settled: Final = await _without_invites_of_users_deleted_meanwhile(prisma_client, saved, request.share_with)
-    return (await _summaries(prisma_client, [settled], viewer))[0]
+    return saved if isinstance(saved, Refused) else (await _summaries(prisma_client, [saved], viewer))[0]
 
 
 def _scope_filter(viewer: Viewer, audience: Audience, scope: ListScope) -> Mapping[str, object] | None:
@@ -778,38 +828,15 @@ async def update_artifact(
     shared: Final = await _share_fields(prisma_client, request.share_with, viewer, audience)
     if isinstance(shared, Refused):
         return shared
-    updated: Final = await table.update(
-        where={"artifact_id": artifact_id},
-        data={**_visibility_fields(change, viewer), **shared},
-    )
-    if updated is None:
-        return NOT_FOUND
-    settled: Final = await _without_invites_of_users_deleted_meanwhile(prisma_client, updated, request.share_with)
-    return (await _summaries(prisma_client, [settled], viewer))[0]
-
-
-_INVITED_STILL_THERE_SQL: Final = (
-    'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR KEY SHARE'
-)
-
-
-async def _without_invites_of_users_deleted_meanwhile(
-    prisma_client: "PrismaClient", saved: "prisma_models.LiteLLM_ArtifactTable", invited: Sequence[str] | None
-) -> "prisma_models.LiteLLM_ArtifactTable":
-    """An invite list is checked before the page is stored and saved after it. A user deleted in between had
-    their invites withdrawn before this one existed, so whoever is next given that user id would inherit it.
-    Reading the invited rows under a lock waits for a deletion still in flight, and anyone gone by then is
-    withdrawn the way the deletion withdraws them."""
-    if not invited:
-        return saved
-    wanted: Final = sorted(set(invited))
     async with prisma_client.tx() as tx:
-        there: Final = _INVITABLE_USERS.validate_python(await tx.query_raw(_INVITED_STILL_THERE_SQL, wanted))
-        gone: Final = sorted(set(wanted) - {user.user_id for user in there})
-        if not gone:
-            return saved
-        _ = await tx.execute_raw(_WITHDRAW_INVITES_SQL, gone)
-    return await _table(prisma_client).find_unique(where={"artifact_id": saved.artifact_id}) or saved
+        gone: Final = await _invited_gone(tx, request.share_with)
+        if gone is not None:
+            return gone
+        updated: Final = await ArtifactRepository(_WithinTransaction(tx), use_writer=True).table.update(
+            where={"artifact_id": artifact_id},
+            data={**_visibility_fields(change, viewer), **shared},
+        )
+    return NOT_FOUND if updated is None else (await _summaries(prisma_client, [updated], viewer))[0]
 
 
 async def _delete_row_then_page(

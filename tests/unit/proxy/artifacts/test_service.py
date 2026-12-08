@@ -24,7 +24,7 @@ from litellm.proxy.artifacts.service import (
 from litellm.proxy.common_utils.state_cache import StateCache
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, UI_SETTINGS_CACHE_TTL
 from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
-from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma, settings
+from tests.unit.proxy.artifacts.fakes import FakeTransaction, db_settings, fake_prisma, settings
 
 OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a"}), publish_team_id="team-a")
 TEAMMATE = Viewer(user_id="mate", team_ids=frozenset({"team-a"}))
@@ -823,18 +823,21 @@ async def test_deleting_an_artifact_republished_meanwhile_discards_the_page_it_a
 
 async def _delete_the_user(prisma: SimpleNamespace, user_id: str) -> None:
     del prisma.db.litellm_usertable.users[user_id]
-    async with prisma.tx() as deletion:
+    async with FakeTransaction(prisma.db) as deletion:
         _ = await service.forget_users(deletion, [user_id])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("republish", [False, True], ids=["a new page", "a republish"])
-async def test_an_invite_for_a_user_deleted_while_the_page_was_being_stored_is_not_left_behind(monkeypatch, republish):
+async def test_an_invite_for_a_user_deleted_while_the_page_was_being_stored_is_refused_and_leaves_nothing_behind(
+    monkeypatch, republish
+):
     """Deleting a user withdraws the invites that exist at that moment. One saved just after it would open the
     page for whoever is next given that user id."""
     prisma = fake_prisma()
     pages = prisma.db.litellm_managedfilecontenttable
     replaced = {"artifact_id": (await _publish(prisma, config=db_settings())).artifact_id} if republish else {}
+    stored_before = dict(pages.rows)
     store = pages.create
 
     async def store_while_the_recipient_is_deleted(data):
@@ -842,33 +845,35 @@ async def test_an_invite_for_a_user_deleted_while_the_page_was_being_stored_is_n
         return await store(data)
 
     monkeypatch.setattr(pages, "create", store_while_the_recipient_is_deleted)
-    published = await _publish(prisma, config=db_settings(), share_with=["guest", "mate"], **replaced)
+    refused = await _try_publish(
+        prisma, config=db_settings(), share_with=["guest", "mate"], html="<p>v2</p>", **replaced
+    )
 
-    row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
-    assert (row.shared_with_user_ids, [invited.user_id for invited in published.shared_with]) == (["mate"], ["mate"])
+    assert "you can invite, and these are not: guest." in _refusal(refused)
+    assert [row.shared_with_user_ids for row in prisma.db.litellm_artifacttable.rows.values()] == [[]] * republish
+    assert pages.rows == stored_before
 
 
 @pytest.mark.asyncio
-async def test_an_invite_for_a_user_deleted_while_the_sharing_was_being_saved_is_not_left_behind(monkeypatch):
+async def test_an_invite_for_a_user_deleted_while_the_sharing_was_being_saved_is_refused(monkeypatch):
     prisma = fake_prisma()
     table = prisma.db.litellm_artifacttable
     page = (await _publish(prisma, config=db_settings())).artifact_id
-    update = table.update
 
-    async def update_once_the_recipient_is_deleted(where, data):
-        await _delete_the_user(prisma, "guest")
-        return await update(where, data)
+    class _RecipientDeletedRightAfterTheLookup(FakeTransaction):
+        async def query_raw(self, query, *args):
+            found = await super().query_raw(query, *args)
+            if "LiteLLM_OrganizationMembership" in query:
+                await _delete_the_user(prisma, "guest")
+            return found
 
-    monkeypatch.setattr(table, "update", update_once_the_recipient_is_deleted)
-    shared = await service.update_artifact(
+    monkeypatch.setattr(prisma, "tx", lambda: _RecipientDeletedRightAfterTheLookup(prisma.db))
+    refused = await service.update_artifact(
         prisma, db_settings(), OWNER, page, ArtifactSharingUpdate.model_validate({"share_with": ["guest", "mate"]})
     )
 
-    assert not isinstance(shared, Refused), shared.reason
-    assert (table.rows[page].shared_with_user_ids, [invited.user_id for invited in shared.shared_with]) == (
-        ["mate"],
-        ["mate"],
-    )
+    assert "you can invite, and these are not: guest." in _refusal(refused)
+    assert table.rows[page].shared_with_user_ids == []
 
 
 @pytest.mark.asyncio
