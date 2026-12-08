@@ -2278,6 +2278,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -2370,6 +2371,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -2466,6 +2468,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -2559,6 +2562,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -2647,6 +2651,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -2735,6 +2740,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -4349,6 +4355,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -17355,6 +17362,7 @@
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     "claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "supports_low_reasoning_effort": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -17854,6 +17862,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_native_structured_output": true,
         "supports_sampling_params": false,
@@ -22967,6 +22976,7 @@
         "supports_output_config": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -26530,6 +26540,30 @@
             "/v1/realtime"
         ]
     },
+    "gnani/timbre-v2.5": {
+        "litellm_provider": "gnani",
+        "mode": "audio_speech",
+        "provider_specific_entry": {
+            "gnani_max_speed": 1.15,
+            "gnani_min_speed": 0.85
+        },
+        "source": "https://docs.gnani.ai/api/TTS/tts-inference",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
+    "gnani/timbre-v3.0": {
+        "litellm_provider": "gnani",
+        "mode": "audio_speech",
+        "provider_specific_entry": {
+            "gnani_max_speed": 1.2,
+            "gnani_min_speed": 0.8
+        },
+        "source": "https://docs.gnani.ai/api/TTS/tts-inference",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ]
+    },
     "elevenlabs/scribe_v1": {
         "input_cost_per_second": 6.11e-05,
         "litellm_provider": "elevenlabs",
@@ -27068,6 +27102,7 @@
         "supports_tool_choice": false
     },
     "eu.mistral.pixtral-large-2502-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "input_cost_per_token": 2e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 128000,
@@ -34992,6 +35027,7 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_vision": true,
         "thinking_always_on": false
@@ -35088,6 +35124,7 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_vision": true,
         "thinking_always_on": true
@@ -35131,6 +35168,7 @@
             "/v1/messages"
         ],
         "supports_adaptive_thinking": true,
+        "supports_between_tools_thinking": true,
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_reasoning": true,
@@ -43916,7 +43954,7 @@
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
-        "meta/muse-ember-1.0": {
+    "meta/muse-ember-1.0": {
             "cache_read_input_token_cost": 4e-09,
             "cache_read_input_token_cost_above_200k_tokens": 1.2e-08,
             "input_cost_per_token": 1e-07,
@@ -44593,6 +44631,7 @@
         ]
     },
     "mistral.devstral-2-123b": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "successor_model": "mistral/mistral-medium-3-5",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -44617,6 +44656,7 @@
         "supports_vision": false
     },
     "mistral.magistral-small-2509": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -44638,6 +44678,7 @@
         "supports_vision": true
     },
     "mistral.ministral-3-14b-instruct": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 2e-07,
         "input_cost_per_token_batches": 1e-07,
         "input_cost_per_token_flex": 1e-07,
@@ -44660,6 +44701,7 @@
         "supports_vision": true
     },
     "mistral.ministral-3-3b-instruct": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 1e-07,
         "input_cost_per_token_batches": 5e-08,
         "input_cost_per_token_flex": 5e-08,
@@ -44682,6 +44724,7 @@
         "supports_vision": true
     },
     "mistral.ministral-3-8b-instruct": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7e-08,
         "input_cost_per_token_flex": 7e-08,
@@ -44704,6 +44747,7 @@
         "supports_vision": true
     },
     "mistral.mistral-7b-instruct-v0:2": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "successor_model": "mistral.ministral-3-8b-instruct",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
@@ -44717,6 +44761,7 @@
         "supports_tool_choice": true
     },
     "mistral.mistral-large-2402-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "input_cost_per_token": 4e-06,
         "litellm_provider": "bedrock",
         "max_input_tokens": 32000,
@@ -44727,6 +44772,7 @@
         "supports_function_calling": true
     },
     "mistral.mistral-large-2407-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "input_cost_per_token": 2e-06,
         "litellm_provider": "bedrock",
         "max_input_tokens": 128000,
@@ -44738,6 +44784,7 @@
         "supports_tool_choice": true
     },
     "mistral.mistral-large-3-675b-instruct": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -44753,6 +44800,7 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
         "supports_audio_input": false,
         "supports_function_calling": true,
+        "supports_logit_bias": false,
         "supports_system_messages": true,
         "supports_native_structured_output": true,
         "supports_response_schema": true,
@@ -44760,6 +44808,7 @@
         "supports_vision": true
     },
     "mistral.mistral-small-2402-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "litellm_provider": "bedrock",
@@ -44772,6 +44821,7 @@
         "supports_function_calling": true
     },
     "mistral.mixtral-8x7b-instruct-v0:1": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "successor_model": "mistral/mistral-small-2603",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
@@ -44785,6 +44835,7 @@
         "supports_tool_choice": true
     },
     "mistral.voxtral-mini-3b-2507": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "successor_model": "mistral/voxtral-mini-2602",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -44806,6 +44857,7 @@
         "supports_native_structured_output": true
     },
     "mistral.voxtral-small-24b-2507": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "input_cost_per_token": 1e-07,
@@ -45433,6 +45485,28 @@
             "max"
         ],
         "source": "https://docs.mistral.ai/models/zai-glm-5-3-flash",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "mistral/zai-glm-5-4": {
+        "cache_read_input_token_cost": 1.4e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://docs.mistral.ai/models/zai-glm-5-4",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -49748,7 +49822,9 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_native_structured_output": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-coder-480b-a35b-instruct.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-coder-480b-a35b-instruct.html",
+        "bedrock_invoke_takes_openai_chat_body": true,
+        "supports_logit_bias": false
     },
     "qwen.qwen3-235b-a22b-2507-v1:0": {
         "input_cost_per_token": 2.2e-07,
@@ -49765,7 +49841,8 @@
         "supports_native_structured_output": true,
         "input_cost_per_token_batches": 1.1e-07,
         "output_cost_per_token_batches": 4.4e-07,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-235b-a22b-2507.html"
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-qwen-qwen3-235b-a22b-2507.html",
+        "bedrock_invoke_takes_openai_chat_body": true
     },
     "qwen.qwen3-coder-30b-a3b-v1:0": {
         "successor_model": "qwen.qwen3-coder-next",
@@ -49785,9 +49862,12 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_native_structured_output": true
+        "supports_native_structured_output": true,
+        "bedrock_invoke_takes_openai_chat_body": true,
+        "supports_logit_bias": false
     },
     "qwen.qwen3-32b-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 1.5e-07,
         "input_cost_per_token_batches": 7.5e-08,
         "input_cost_per_token_flex": 7.5e-08,
@@ -49802,6 +49882,7 @@
         "output_cost_per_token_priority": 1.05e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
         "supports_function_calling": true,
+        "supports_logit_bias": false,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_native_structured_output": true
@@ -49823,7 +49904,8 @@
         "supports_system_messages": true,
         "supports_native_structured_output": true,
         "supports_response_schema": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_invoke_takes_openai_chat_body": true
     },
     "bedrock/ap-northeast-1/qwen.qwen3-next-80b-a3b": {
         "input_cost_per_token": 1.8e-07,
@@ -49954,9 +50036,11 @@
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_native_structured_output": true,
-        "supports_response_schema": false
+        "supports_response_schema": false,
+        "bedrock_invoke_takes_openai_chat_body": true
     },
     "qwen.qwen3-coder-next": {
+        "bedrock_invoke_takes_openai_chat_body": true,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -52535,6 +52619,8 @@
         "output_cost_per_token": 1e-07
     },
     "together_ai/Qwen/Qwen2.5-7B-Instruct-Turbo": {
+        "deprecation_date": "2026-11-23",
+        "deprecation_source": "https://docs.together.ai/docs/serverless/models",
         "litellm_provider": "together_ai",
         "mode": "chat",
         "supports_function_calling": true,
@@ -53488,6 +53574,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -54103,6 +54190,7 @@
         "supports_tool_choice": false
     },
     "us.mistral.pixtral-large-2502-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "input_cost_per_token": 2e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 128000,
@@ -56343,6 +56431,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -56386,6 +56475,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -63585,7 +63675,7 @@
     "gemini-2.5-flash-native-audio-preview-12-2025": {
         "deprecation_date": "2027-03-31",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
-        "successor_model": "gemini/gemini-3.8-live",
+        "successor_model": "gemini/gemini-4-live",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "gemini",
@@ -63616,7 +63706,7 @@
         "supports_web_search": true
     },
     "gemini-3.1-flash-live-preview": {
-        "successor_model": "gemini/gemini-3.8-live",
+        "successor_model": "gemini/gemini-4-live",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_image_token": 1e-06,
         "input_cost_per_token": 7.5e-07,
@@ -63682,6 +63772,7 @@
         "supports_vision": true,
         "supports_web_search": true,
         "gemini_audio_only_live": true,
+        "successor_model": "gemini/gemini-4-live",
         "supports_response_schema": false
     },
     "gemini-3.8-live-extended-thinking": {
@@ -63715,6 +63806,7 @@
         "supports_vision": true,
         "supports_web_search": true,
         "gemini_audio_only_live": true,
+        "successor_model": "gemini/gemini-4-live",
         "supports_reasoning": true,
         "supports_response_schema": false
     },
@@ -63777,7 +63869,7 @@
     "gemini/gemini-2.5-flash-native-audio-preview-12-2025": {
         "deprecation_date": "2027-03-31",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
-        "successor_model": "gemini/gemini-3.8-live",
+        "successor_model": "gemini/gemini-4-live",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "gemini",
@@ -63811,7 +63903,7 @@
         "supports_reasoning": true
     },
     "gemini/gemini-3.1-flash-live-preview": {
-        "successor_model": "gemini/gemini-3.8-live",
+        "successor_model": "gemini/gemini-4-live",
         "input_cost_per_audio_token": 3e-06,
         "input_cost_per_image_token": 1e-06,
         "input_cost_per_token": 7.5e-07,
@@ -63823,6 +63915,12 @@
         "mode": "realtime",
         "output_cost_per_audio_token": 1.2e-05,
         "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "supported_endpoints": [
             "/v1/realtime"
@@ -65923,6 +66021,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -65948,6 +66047,7 @@
         "cache_read_input_token_cost": 1.1e-07,
         "input_cost_per_token": 2.2e-06,
         "litellm_provider": "bedrock_mantle",
+        "supports_between_tools_thinking": true,
         "supports_tool_search": true,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -66904,6 +67004,264 @@
         "deprecation_date": "2026-06-30",
         "deprecation_source": "https://docs.soniox.com/stt/models",
         "successor_model": "soniox/stt-rt-v5"
+    },
+    "zoom_ai/add-on/diarization": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Diarization add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/language_detection": {
+        "input_cost_per_second": 1.333e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0008/60 seconds = $0.00001333 per second",
+            "note": "Language Detection add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0008
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/add-on/text_polishing": {
+        "input_cost_per_second": 2.833e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0017/60 seconds = $0.00002833 per second",
+            "note": "Text Polishing add-on, billed on top of the Scribe model's own rate",
+            "original_pricing_per_minute": 0.0017
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/auto": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "note": "zoom.ai/pricing has no auto rate. Used only when the model Scribe picked has no row of its own, at the Fast rate since Scribe's automatic selection picks a standard model and the multilingual and whisper models have rows",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/whisper": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "note": "zoom.ai/pricing has no Whisper line, so this assumes the Multilingual tier Whisper's languages fall under. Scribe does not auto-detect for Whisper, so pass language",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ar": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-de": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-en-pro": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-es": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-fr": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-it": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ja": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-ko": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-multilingual": {
+        "input_cost_per_second": 9.667e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0058/60 seconds = $0.00009667 per second",
+            "original_pricing_per_minute": 0.0058,
+            "pricing_tier": "Scribe API Pro High-Accuracy / Multilingual Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supports_continuous_language_detection": true
+    },
+    "zoom_ai/zoom-scribe-pt": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "zoom_ai/zoom-scribe-zh": {
+        "input_cost_per_second": 5.5e-05,
+        "litellm_provider": "zoom_ai",
+        "metadata": {
+            "calculation": "$0.0033/60 seconds = $0.00005500 per second",
+            "original_pricing_per_minute": 0.0033,
+            "pricing_tier": "Scribe API Fast"
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://www.zoom.ai/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
     },
     "tensormesh/Qwen/Qwen3.5-397B-A17B-FP8": {
         "litellm_provider": "tensormesh",
@@ -68968,10 +69326,18 @@
             },
             {
                 "name": "claude-always-on-thinking",
-                "pattern": "claude-(?:fable|mythos)-",
-                "description": "Any Claude Fable or Mythos id, under any provider namespace and any version. These families always think and reject thinking.type=disabled with a 400; the Anthropic transformations omit the param instead, so the model falls back to its default adaptive thinking.",
+                "pattern": "claude-(?:fable|mythos)-|claude-(?:opus|sonnet)-(?:5[-._](?:[5-9]|[1-9]\\d)|[6-9])(?!\\d)",
+                "description": "Any Claude Fable or Mythos id, and Claude Opus or Sonnet at 5.5 or higher, under any provider namespace. These always think and reject thinking.type=disabled with a 400, like their mapped rows, so an unmapped id such as a new provider namespace for Sonnet 5.5 never gets disabled. Opus and Sonnet 5 accept disabled and stay out. The minor is capped at two digits so a date suffix such as claude-opus-5-20261001 is never read as a minor.",
                 "model_info": {
                     "thinking_always_on": true
+                }
+            },
+            {
+                "name": "claude-between-tools-thinking",
+                "pattern": "claude-sonnet-(?:5[-._](?:[5-9]|[1-9]\\d)|[6-9])(?!\\d)",
+                "description": "Claude Sonnet at 5.5 or higher, under any provider namespace, like the mapped Sonnet 5.5 rows. These accept thinking.type=between_tools, which reasoning_effort none maps to since they cannot turn thinking off. The minor is capped at two digits so a date suffix is never read as a minor.",
+                "model_info": {
+                    "supports_between_tools_thinking": true
                 }
             },
             {
@@ -68980,6 +69346,15 @@
                 "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>. Anthropic's thinking docs list every Claude 5+ model as thinking by default (on or always on) when the request sends no thinking param, and every 4.x as off. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. The response_format json tool is then left unforced, since a forced tool call skips the model's thinking.",
                 "model_info": {
                     "thinking_on_by_default": true
+                }
+            },
+            {
+                "name": "claude-xhigh-effort",
+                "pattern": "claude-[a-z]+-[5-9](?!\\d)",
+                "description": "Claude at major 5 or higher, in any id shape that contains claude-<family>-<major>, with the same version boundary as claude-thinking-on-by-default. Every mapped Claude 5+ row that declares supports_xhigh_reasoning_effort sets it true on every host that lists it, so an unmapped 5+ id accepts reasoning_effort xhigh and forwards output_config.effort=xhigh instead of being rejected before the request is sent. Claude 4.x is deliberately not matched, since 4.6 rows carry no xhigh and only some 4.7 and 4.8 rows do. Two-digit majors are deliberately not matched so ids like claude-opus-41 (4.1) are not read as major 41. It has no fill_missing_for_providers, so a mapped row keeps its own answer. supports_max_reasoning_effort and supports_speed stay off this rule because mapped 5+ rows disagree on them. supports_none_reasoning_effort is false because an unmapped id cannot show whether its thinking can be turned off, and Opus and Sonnet 5.5 refuse thinking.type.disabled, so a client that picks its default from these levels, like the Codex model catalog, starts at medium instead of none.",
+                "model_info": {
+                    "supports_xhigh_reasoning_effort": true,
+                    "supports_none_reasoning_effort": false
                 }
             },
             {
@@ -69092,6 +69467,7 @@
         "output_cost_per_token": 2.1e-05,
         "rpm": 10,
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "successor_model": "gemini/gemini-4-live-translate",
         "supported_endpoints": [
             "/v1/realtime"
         ],
@@ -73311,6 +73687,8 @@
         "alias_of": "together_ai/Qwen/Qwen3.8-Flash"
     },
     "together_ai/moonshotai/Kimi-K2.5-fp4": {
+        "deprecation_date": "2026-11-23",
+        "deprecation_source": "https://docs.together.ai/docs/serverless/models",
         "input_cost_per_token": 5e-07,
         "output_cost_per_token": 2.8e-06,
         "litellm_provider": "together_ai",
@@ -73425,6 +73803,39 @@
         "metadata": {
             "calculation": "$0.05/hour = $0.000013889 per second",
             "note": "Keyterm prompting add-on for Scribe v2 Realtime, billed on top of the base rate",
+            "original_pricing_per_hour": 0.05
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api"
+    },
+    "elevenlabs/scribe_v3_live": {
+        "input_cost_per_second": 6.1111e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.22/hour = $0.003667/minute = $0.000061111 per second",
+            "original_pricing_per_hour": 0.22
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/pricing/api",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
+    },
+    "elevenlabs/scribe_v3_live/keyterms": {
+        "input_cost_per_second": 1.3889e-05,
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "$0.05/hour = $0.000013889 per second",
+            "note": "Keyterm prompting add-on for Scribe v3 Live, billed on top of the base rate",
             "original_pricing_per_hour": 0.05
         },
         "mode": "audio_transcription",
@@ -74032,6 +74443,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -74391,6 +74803,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -74817,6 +75230,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -74835,6 +75249,7 @@
         "cache_read_input_token_cost": 1.2e-07,
         "input_cost_per_token": 2.4e-06,
         "litellm_provider": "bedrock_mantle",
+        "supports_between_tools_thinking": true,
         "supports_tool_search": true,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -76689,6 +77104,8 @@
         "supports_vision": true
     },
     "together_ai/arcee-ai/trinity-mini": {
+        "deprecation_date": "2026-11-23",
+        "deprecation_source": "https://docs.together.ai/docs/serverless/models",
         "input_cost_per_token": 4.5e-08,
         "litellm_provider": "together_ai",
         "mode": "chat",
@@ -76742,7 +77159,17 @@
         "litellm_provider": "vertex_ai",
         "mode": "audio_transcription",
         "output_cost_per_token": 2.1e-05,
-        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true
     },
     "vertex_ai/gemini-omni-1.1-flash": {
         "input_cost_per_token": 1.5e-06,
@@ -76821,6 +77248,8 @@
         "source": "https://developers.openai.com/api/docs/pricing"
     },
     "together_ai/meta-llama/Llama-3.1-405B-Instruct": {
+        "deprecation_date": "2026-11-23",
+        "deprecation_source": "https://docs.together.ai/docs/serverless/models",
         "input_cost_per_token": 3.5e-06,
         "litellm_provider": "together_ai",
         "mode": "chat",
@@ -76900,6 +77329,8 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/meta-llama/Meta-Llama-3.1-8B": {
+        "deprecation_date": "2026-11-23",
+        "deprecation_source": "https://docs.together.ai/docs/serverless/models",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "together_ai",
         "max_input_tokens": 16384,
@@ -77835,6 +78266,7 @@
         "tpm": 250000,
         "rpm": 10,
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
+        "successor_model": "gemini/gemini-4-live",
         "supports_function_calling": true,
         "supports_response_schema": false,
         "supports_vision": true,
@@ -77852,12 +78284,18 @@
         "mode": "realtime",
         "output_cost_per_audio_token": 1.2e-05,
         "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ],
         "source": "https://ai.google.dev/gemini-api/docs/pricing",
         "supports_audio_input": true,
         "supports_audio_output": true,
         "tpm": 250000,
         "rpm": 10,
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
+        "successor_model": "gemini/gemini-4-live",
         "supports_function_calling": true,
         "supports_response_schema": false,
         "supports_vision": true,
@@ -81378,6 +81816,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -81556,6 +81995,7 @@
         "supports_tool_choice": false
     },
     "mistral.pixtral-large-2502-v1:0": {
+        "bedrock_invoke_takes_openai_chat_body": false,
         "input_cost_per_token": 2e-06,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 128000,
@@ -81594,6 +82034,7 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-foundry-models/mistral-ai/"
     },
     "anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -81641,6 +82082,7 @@
         "supports_tool_schema_defs": true
     },
     "apac.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "litellm_provider": "bedrock_converse",
         "supports_tool_search": true,
@@ -81678,6 +82120,7 @@
         "supports_tool_schema_defs": true
     },
     "au.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "token_count_model": {
             "model": "au.anthropic.claude-opus-5-5",
             "litellm_provider": "bedrock_mantle",
@@ -81725,6 +82168,7 @@
         "supports_tool_schema_defs": true
     },
     "azure_ai/claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -81765,6 +82209,7 @@
         "alias_of": "azure_ai/claude-sonnet-5-5"
     },
     "bedrock/us-gov-east-1/anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -81802,6 +82247,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -81844,6 +82290,7 @@
         "supports_tool_schema_defs": true
     },
     "eu.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -81886,6 +82333,7 @@
         "supports_tool_schema_defs": true
     },
     "global.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -81936,6 +82384,7 @@
         "alias_of": "global.anthropic.claude-sonnet-5-5"
     },
     "jp.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -82227,6 +82676,7 @@
         "supports_prompt_cache_breakpoint": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -82334,6 +82784,7 @@
         "supports_prompt_cache_breakpoint": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -83459,6 +83910,7 @@
         "supports_tool_choice": true
     },
     "us-gov.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 3e-06,
@@ -83501,6 +83953,7 @@
         "supports_tool_schema_defs": true
     },
     "us.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
@@ -83548,6 +84001,7 @@
         "supports_tool_schema_defs": true
     },
     "vertex_ai/claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -83590,6 +84044,7 @@
         "alias_of": "vertex_ai/claude-sonnet-5-5"
     },
     "vertex_ai/claude-sonnet-5-5@default": {
+        "supports_between_tools_thinking": true,
         "regional_endpoint_uplift_multiplier": 1.1,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -84414,7 +84869,7 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-"claude-haiku-5-5": {
+    "claude-haiku-5-5": {
         "supports_low_reasoning_effort": true,
         "input_cost_per_token_above_100k_tokens_batches": 2.5e-07,
         "output_cost_per_token_above_100k_tokens_batches": 1.25e-06,
@@ -84449,6 +84904,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84504,6 +84960,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84556,6 +85013,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84600,6 +85058,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84638,6 +85097,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84697,6 +85157,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84745,6 +85206,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84796,6 +85258,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84839,6 +85302,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84882,6 +85346,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84936,6 +85401,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -84988,6 +85454,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -85056,6 +85523,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -85104,6 +85572,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -85156,6 +85625,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -85204,6 +85674,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -85837,6 +86308,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -86415,6 +86887,7 @@
         "max_input_tokens": 1000000,
         "supports_function_calling": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_vision": true,
         "tiered_pricing": [
             {
@@ -87036,6 +87509,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -87305,6 +87779,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_native_structured_output": true,
         "supports_sampling_params": false,
@@ -87446,6 +87921,7 @@
         "supports_tool_schema_defs": true
     },
     "bedrock/claude_platform/claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -88296,6 +88772,7 @@
         "supports_vision": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_pdf_input": true,
         "supports_adaptive_thinking": true,
@@ -88348,6 +88825,7 @@
         "supports_vision": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_pdf_input": true,
         "supports_adaptive_thinking": true,
@@ -89516,6 +89994,7 @@
         "supports_mid_conversation_system": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -89525,6 +90004,7 @@
         "alias_of": "databricks/databricks-claude-haiku-5-5"
     },
     "databricks/databricks-claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "cache_creation_input_token_cost": 2.49998e-06,
         "cache_creation_input_token_cost_above_1hr": 4.00001e-06,
         "cache_read_input_token_cost": 1.0003e-07,
@@ -89550,7 +90030,7 @@
         "supports_reasoning": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
-        "supports_vision": false,
+        "supports_vision": true,
         "thinking_always_on": true
     },
     "databricks/claude-sonnet-latest": {
@@ -109530,6 +110010,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -117993,6 +118474,7 @@
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
+        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
@@ -118004,6 +118486,7 @@
         "supports_tool_schema_defs": true
     },
     "ca.anthropic.claude-sonnet-5-5": {
+        "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "cache_creation_input_token_cost": 2.75e-06,
@@ -127455,5 +127938,61 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "token_count_framing": 100.0
+    },
+    "gemini/gemini-4-live": {
+        "gemini_audio_only_live": true,
+        "input_cost_per_audio_token": 3e-06,
+        "input_cost_per_image_token": 1e-06,
+        "input_cost_per_token": 7.5e-07,
+        "input_cost_per_video_token": 1e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 131072,
+        "max_output_tokens": 65536,
+        "mode": "realtime",
+        "output_cost_per_audio_token": 1.2e-05,
+        "output_cost_per_token": 4.5e-06,
+        "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
+        "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-live",
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": false,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "tpm": 250000.0
+    },
+    "gemini/gemini-4-live-translate": {
+        "input_cost_per_audio_token": 3.5e-06,
+        "input_cost_per_token": 3.5e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 16384,
+        "max_output_tokens": 32768,
+        "mode": "realtime",
+        "output_cost_per_audio_token": 2.1e-05,
+        "output_cost_per_token": 2.1e-05,
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-live-translate",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "audio",
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": true,
+        "supports_function_calling": false,
+        "supports_response_schema": false,
+        "supports_web_search": false,
+        "tpm": 100000.0
     }
 }

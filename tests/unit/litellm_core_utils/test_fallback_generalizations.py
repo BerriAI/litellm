@@ -17,6 +17,8 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.exceptions import BadRequestError
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -562,6 +564,29 @@ def test_shipped_rules_flag_unmapped_fable_as_always_on_thinking(shipped_cost_ma
     other = litellm.get_model_info("claude-opus-4-9", custom_llm_provider="anthropic")
     assert other.get("thinking_always_on") is None
 
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("claude-sonnet-5-7", "anthropic", {"type": "between_tools"}),
+        ("claude-sonnet-6", "anthropic", {"type": "between_tools"}),
+        ("claude-opus-5-7", "anthropic", None),
+        ("in.anthropic.claude-opus-5-5", "bedrock_converse", None),
+        ("claude-haiku-5-7", "anthropic", {"type": "disabled"}),
+        ("claude-opus-5-20261001", "anthropic", {"type": "disabled"}),
+    ],
+)
+def test_shipped_rules_never_disable_thinking_on_unmapped_always_thinking_claudes(
+    shipped_cost_map, model, provider, expected
+):
+    assert model not in litellm.model_cost
+    assert AnthropicConfig.map_reasoning_effort("none", model, provider, drop_params=True) == expected
+
+
+def test_shipped_rules_refuse_none_on_an_unmapped_always_thinking_opus(shipped_cost_map):
+    assert "claude-opus-5-7" not in litellm.model_cost
+    with pytest.raises(BadRequestError, match="cannot disable thinking"):
+        AnthropicConfig.map_reasoning_effort("none", "claude-opus-5-7", "anthropic")
+
 
 @pytest.mark.parametrize(
     ("model", "provider", "on_by_default"),
@@ -578,6 +603,44 @@ def test_shipped_rules_flag_unmapped_claude_5_and_later_as_thinking_by_default(
     assert model not in litellm.model_cost
     info = litellm.get_model_info(model, custom_llm_provider=provider)
     assert info.get("thinking_on_by_default") is on_by_default
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "xhigh"),
+    [
+        ("claude-newfamily-7", "anthropic", True),
+        ("claude-newfamily-7.1", "anthropic", True),
+        ("us.anthropic.claude-newfamily-7-v1:0", "bedrock", True),
+        ("claude-newfamily-7@20270101", "vertex_ai", True),
+        ("claude-newfamily-4-6", "anthropic", None),
+        ("claude-newfamily-41", "anthropic", None),
+    ],
+)
+def test_shipped_rules_let_unmapped_claude_5_and_later_accept_xhigh_effort(
+    shipped_cost_map: None, model: str, provider: str, xhigh: bool | None
+) -> None:
+    assert model not in litellm.model_cost
+    info: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    assert info.get("supports_xhigh_reasoning_effort") is xhigh
+
+
+@pytest.mark.parametrize(
+    "cost_map_path",
+    ["model_prices_and_context_window.json", "litellm/model_prices_and_context_window_backup.json"],
+)
+def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(cost_map_path: str) -> None:
+    document: Final = json.loads((REPO_ROOT / cost_map_path).read_text())
+    rule: Final = next(
+        rule for rule in document["fallback_generalizations"]["rules"] if rule["name"] == "claude-xhigh-effort"
+    )
+    pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
+    flag: Final = "supports_xhigh_reasoning_effort"
+    granted: Final = rule["model_info"][flag]
+    declared: Final = {
+        key: row[flag] for key, row in document.items() if isinstance(row, dict) and flag in row and pattern.search(key)
+    }
+    assert declared
+    assert {key: value for key, value in declared.items() if value != granted} == {}
 
 
 @pytest.mark.parametrize(

@@ -151,7 +151,7 @@ from litellm.litellm_core_utils.tool_fields import (
     tools_without_hosted_mcp,
 )
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
-from litellm.rust_bridge._native import NativeModelCostMap, NativeRegistered
+from litellm.rust_bridge._native import NativeModelCostMap, NativePrices, NativeRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 
@@ -1225,6 +1225,56 @@ def messages_without_foreign_thought_signatures(
         return None
     verbose_logger.debug("Removing thought signatures from tool call IDs for non-Gemini model %s", model)
     return [_unsigned_message(message, THOUGHT_SIGNATURE_SEPARATOR) for message in message_list]
+
+
+_THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
+_ResponsesInputT = TypeVar("_ResponsesInputT")
+
+
+def _responses_item_fields(item: object) -> Mapping[str, object] | None:
+    return _fields(item.model_dump(exclude_none=True) if isinstance(item, BaseModel) else item)
+
+
+def _is_thought_signed(fields: Mapping[str, object], provider_fields: Mapping[str, object], separator: str) -> bool:
+    return "thought_signature" in provider_fields or any(
+        isinstance(value, str) and separator in value
+        for key, value in fields.items()
+        if key in _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS
+    )
+
+
+def _unsigned_responses_item(item: object, separator: str) -> object:
+    fields: Final = _responses_item_fields(item)
+    if fields is None:
+        return item
+    provider_fields: Final = _fields(fields.get("provider_specific_fields")) or {}
+    if not _is_thought_signed(fields, provider_fields, separator):
+        return item
+    return {
+        key: _unsigned(value, separator) if key in _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS else value
+        for key, value in fields.items()
+        if key != "provider_specific_fields"
+    }
+
+
+def responses_input_without_foreign_thought_signatures(
+    request_input: _ResponsesInputT, model: str, custom_llm_provider: str | None
+) -> _ResponsesInputT:
+    """Builds new items, so a fallback to a Gemini deployment still replays the caller's signed ids.
+
+    A litellm_proxy target keeps them, since the LiteLLM behind it strips them for the deployment it routes to."""
+    from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+
+    if custom_llm_provider == "litellm_proxy" or _is_gemini_model(model, custom_llm_provider):
+        return request_input
+    try:
+        items: Final = _TOOL_LIST.validate_python(request_input, strict=True)
+    except ValidationError:
+        return request_input
+    unsigned_items: Final = [_unsigned_responses_item(item, THOUGHT_SIGNATURE_SEPARATOR) for item in items]
+    return cast(  # cast-ok: each item keeps its shape, minus its Gemini thought signature
+        _ResponsesInputT, unsigned_items
+    )
 
 
 def _restore_correlation_context_if_supported(logging_obj: object) -> None:
@@ -4376,10 +4426,12 @@ def _without_synthesized_costs(
     )
 
 
+_REASONING_RATE: Final = "output_cost_per_reasoning_token"
+_SERVICE_REASONING_TIERS: Final = ("priority", "flex", "ultrafast", "balanced")
 _DIRECTION_RATE_FIELDS: Final = MappingProxyType(
     {
         "input_cost_per_token": ("input_cost_per_token",),
-        "output_cost_per_token": ("output_cost_per_token", "output_cost_per_reasoning_token"),
+        "output_cost_per_token": ("output_cost_per_token", _REASONING_RATE),
     }
 )
 _RATE_TABLE: Final = TypeAdapter(Mapping[str, object])
@@ -4397,31 +4449,112 @@ def _without_overridden_rates(rates: Mapping[str, object], overridden_fields: tu
     )
 
 
+def _scheduled_token_tier_overrides(
+    tier: Mapping[str, object],
+    flat_prices: Mapping[str, object],
+    input_rates: Mapping[str, object],
+) -> Mapping[str, object]:
+    # Billing inherits the registered row's text output rather than falling back to image output
+    # when the override replaced a tier's billable text rate.
+    registered_output: Final = "output_cost_per_token" in flat_prices and NativePrices.is_unit_price(
+        tier.get("output_cost_per_token")
+    )
+    return {**input_rates, **({"_use_registered_text_output": True} if registered_output else {})}
+
+
 def _rate_table_with_flat_prices(
-    name: str, table: object, overridden_fields: tuple[str, ...], flat_prices: Mapping[str, object]
+    name: str,
+    table: object,
+    overridden_fields: tuple[str, ...],
+    flat_prices: Mapping[str, object],
+    *,
+    preserve_scheduled_precedence: bool,
+    registered_prices: Mapping[str, object],
 ) -> object:
     try:
         if name == "tiered_pricing":
+            tiers: Final = _RATE_TIERS.validate_python(table)
+            input_price: Final = flat_prices.get("input_cost_per_token")
+            # Once the ladder prices input, every prompt band must keep the registered input rate.
+            input_rates: Final = (
+                {"input_cost_per_token": input_price}
+                if preserve_scheduled_precedence
+                and input_price is not None
+                and NativePrices.token_tiers_price_input(tiers)
+                else {}
+            )
             return [
-                {**_without_overridden_rates(tier, overridden_fields), **flat_prices}
-                for tier in _RATE_TIERS.validate_python(table)
+                {
+                    **_without_overridden_rates(tier, overridden_fields),
+                    **(
+                        _scheduled_token_tier_overrides(tier, flat_prices, input_rates)
+                        if preserve_scheduled_precedence and "range" in tier
+                        else flat_prices
+                    ),
+                }
+                for tier in tiers
             ]
         if name == "off_peak_pricing":
-            return dict(_without_overridden_rates(_RATE_TABLE.validate_python(table), overridden_fields))
+            rates: Final = _RATE_TABLE.validate_python(table)
+            kept: Final = _without_overridden_rates(rates, overridden_fields)
+            if not preserve_scheduled_precedence:
+                return dict(kept)
+            # Only a billable window rate takes precedence over the underlying rate.
+            registered_reasoning: Final = registered_prices.get(_REASONING_RATE)
+            overrides: Final = (
+                {
+                    **flat_prices,
+                    _REASONING_RATE: (
+                        registered_reasoning
+                        if NativePrices.is_unit_price(registered_reasoning)
+                        else flat_prices["output_cost_per_token"]
+                    ),
+                }
+                if "output_cost_per_token" in flat_prices
+                else flat_prices
+            )
+            # Only exact customer reasoning rates take precedence over the masked window rate.
+            service_reasoning: Final = (
+                {
+                    tier: rate
+                    for tier in _SERVICE_REASONING_TIERS
+                    if NativePrices.is_unit_price(rate := registered_prices.get(f"{_REASONING_RATE}_{tier}"))
+                }
+                if _REASONING_RATE in overrides and NativePrices.is_unit_price(rates.get(_REASONING_RATE))
+                else {}
+            )
+            return {
+                **kept,
+                **{
+                    rate_field: overrides[rate_field] if NativePrices.is_unit_price(original) else original
+                    for rate_field, original in rates.items()
+                    if rate_field in overrides
+                },
+                **({"_registered_reasoning_by_tier": service_reasoning} if service_reasoning else {}),
+            }
     except ValidationError:
         return table
     return table
 
 
-def _without_overridden_price_variants(
-    entry: Mapping[str, object], value: Mapping[str, object]
+def without_overridden_price_variants(
+    entry: Mapping[str, object],
+    value: Mapping[str, object],
+    *,
+    preserve_scheduled_precedence: bool = False,
 ) -> Mapping[str, object]:
     """A caller's flat ``input_cost_per_token`` / ``output_cost_per_token`` is that direction's price above every
     token threshold, for every service tier and batch, in every ``tiered_pricing`` tier and off-peak window, so each
     inherited rate that would stand in for it there, the reasoning-token rate included for output, is dropped, and
-    each tier carries the flat price instead."""
+    each tier carries the flat price instead. Scheduled token tiers inherit output prices from the registered row.
+    Scheduled windows carry these registered prices only in place of billable rates the window already sets."""
     flat_prices: Final = MappingProxyType(
-        {cost_field: value[cost_field] for cost_field in _TOKEN_COST_FIELDS if value.get(cost_field) is not None}
+        {
+            cost_field: price
+            for cost_field in _TOKEN_COST_FIELDS
+            if (price := value.get(cost_field)) is not None
+            and (not preserve_scheduled_precedence or NativePrices.is_unit_price(price))
+        }
     )
     overridden_fields: Final = tuple(
         itertools.chain.from_iterable(_DIRECTION_RATE_FIELDS[cost_field] for cost_field in flat_prices)
@@ -4430,7 +4563,14 @@ def _without_overridden_price_variants(
         return entry
     return MappingProxyType(
         {
-            name: _rate_table_with_flat_prices(name, field_value, overridden_fields, flat_prices)
+            name: _rate_table_with_flat_prices(
+                name,
+                field_value,
+                overridden_fields,
+                flat_prices,
+                preserve_scheduled_precedence=preserve_scheduled_precedence,
+                registered_prices=value,
+            )
             for name, field_value in entry.items()
             if not _is_overridden_rate(name, overridden_fields)
         }
@@ -4445,7 +4585,7 @@ def pricing_with_overrides(
     overrides: Final = {
         name: value for name, value in registration.items() if value is not None and is_server_derived_pricing_key(name)
     }
-    return update_dictionary(dict(_without_overridden_price_variants(model_info, overrides)), overrides)
+    return update_dictionary(dict(without_overridden_price_variants(model_info, overrides)), overrides)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4474,7 +4614,7 @@ def _fallback_registration(key: str, provider: str, value: Mapping[str, object])
     generalized: Final[Mapping[str, object]] = match_capability_generalizations(key) or {}
     if match is None:
         return _FallbackRegistration(entry=generalized, matched_builtin=False)
-    inherited: Final = match.entry if match.names_the_row else _without_overridden_price_variants(match.entry, value)
+    inherited: Final = match.entry if match.names_the_row else without_overridden_price_variants(match.entry, value)
     own_fields: Final = {name: field_value for name, field_value in inherited.items() if name != "litellm_provider"}
     return _FallbackRegistration(entry={**generalized, **own_fields}, matched_builtin=True)
 
@@ -6779,6 +6919,11 @@ def get_optional_params(
         for path in nested_paths:
             optional_params = delete_nested_value(optional_params, path)
 
+    if thinking is not None and _should_drop_param(k="thinking", additional_drop_params=additional_drop_params):
+        from litellm.llms.anthropic.common_utils import drop_clear_thinking_edits_for_model
+
+        drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)
+
     return optional_params
 
 
@@ -7460,6 +7605,21 @@ class PotentialModelNamesAndCustomLLMProvider(TypedDict):
     combined_stripped_model_name: str
     provider_prefixed_model_name: ReadOnly[str]
     custom_llm_provider: str
+
+
+def cost_map_entry_foreign_provider(entry: Mapping[str, object], custom_llm_provider: str | None) -> str | None:
+    provider: Final = entry.get("litellm_provider")
+    if not isinstance(provider, str) or _check_provider_match(dict(entry), custom_llm_provider):
+        return None
+    return provider
+
+
+def declares_foreign_provider(model_info: Mapping[str, object], model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return model_info.get("litellm_provider") is not None and (
+        cost_map_entry_foreign_provider(model_info, custom_llm_provider or inferred_provider(model)) is not None
+    )
 
 
 def _first_registered_match(
@@ -8196,6 +8356,7 @@ def _look_up_model_info(
                 supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),
+                supports_between_tools_thinking=_model_info.get("supports_between_tools_thinking", None),
                 thinking_on_by_default=_model_info.get("thinking_on_by_default", None),
                 supports_tool_search=_model_info.get("supports_tool_search", None),
                 supports_per_turn_control=_model_info.get("supports_per_turn_control", None),
@@ -10175,7 +10336,7 @@ def last_assistant_with_tool_calls_has_no_thinking_blocks(
 
 def thinking_param_needs_replayed_thinking_blocks(thinking: object) -> bool:
     match thinking:
-        case None | {"type": "adaptive"}:
+        case None | {"type": "adaptive"} | {"type": "between_tools"} | {"type": "disabled"}:
             return False
         case _:
             return True
@@ -11246,6 +11407,12 @@ class ProviderConfigManager:
             )
 
             return SonioxAudioTranscriptionConfig()
+        elif litellm.LlmProviders.ZOOM_AI == provider:
+            from litellm.llms.zoom_ai.audio_transcription.transformation import (
+                ZoomAIAudioTranscriptionConfig,
+            )
+
+            return ZoomAIAudioTranscriptionConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             bare_vertex_model: Final = model.removeprefix("vertex_ai/")
             if bare_vertex_model.startswith("gemini") and "transcribe" in bare_vertex_model:
@@ -12319,6 +12486,21 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
+    def _get_vertex_ai_text_to_speech_config(model: str) -> BaseTextToSpeechConfig | None:
+        if "gemini" in model:
+            # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
+            # mapping would drop response_format before the bridge sees it (LIT-6501)
+            return None
+        from litellm.llms.vertex_ai.text_to_speech.transformation import (
+            VertexAILyriaTextToSpeechConfig,
+            VertexAITextToSpeechConfig,
+        )
+
+        if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
+            return VertexAILyriaTextToSpeechConfig()
+        return VertexAITextToSpeechConfig()
+
+    @staticmethod
     def get_provider_text_to_speech_config(
         model: str,
         provider: LlmProviders,
@@ -12345,6 +12527,10 @@ class ProviderConfigManager:
             )
 
             return ElevenLabsTextToSpeechConfig()
+        elif litellm.LlmProviders.GNANI == provider:
+            from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
+
+            return GnaniTextToSpeechConfig()
         elif litellm.LlmProviders.GRADIUM == provider:
             from litellm.llms.gradium.text_to_speech.transformation import (
                 GradiumTextToSpeechConfig,
@@ -12358,18 +12544,7 @@ class ProviderConfigManager:
 
             return RunwayMLTextToSpeechConfig()
         elif litellm.LlmProviders.VERTEX_AI == provider:
-            if "gemini" in model:
-                # Gemini TTS uses the speech_to_completion bridge, and Google Cloud TTS param
-                # mapping would drop response_format before the bridge sees it (LIT-6501)
-                return None
-            from litellm.llms.vertex_ai.text_to_speech.transformation import (
-                VertexAILyriaTextToSpeechConfig,
-                VertexAITextToSpeechConfig,
-            )
-
-            if VertexAILyriaTextToSpeechConfig.is_lyria_model(model):
-                return VertexAILyriaTextToSpeechConfig()
-            return VertexAITextToSpeechConfig()
+            return ProviderConfigManager._get_vertex_ai_text_to_speech_config(model)
         elif litellm.LlmProviders.MINIMAX == provider:
             from litellm.llms.minimax.text_to_speech.transformation import (
                 MinimaxTextToSpeechConfig,

@@ -53,6 +53,7 @@ attributes! {
     aliases: Vec<String>,
     audio_transcription_config: String,
     bedrock_converse_supports_strict_tools: bool,
+    bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     comment: String,
@@ -313,6 +314,8 @@ mod tests {
     #[case::negative_dbu("input_dbu_cost_per_token", json!(-1), false)]
     #[case::successor_model("successor_model", json!("gpt-6-luna"), true)]
     #[case::successor_model_not_a_name("successor_model", json!(["gpt-6-luna"]), false)]
+    #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
+    #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::deprecation_source("deprecation_source", json!("https://developers.openai.com/api/docs/deprecations"), true)]
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]

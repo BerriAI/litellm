@@ -1266,6 +1266,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_tool_search": {"type": "boolean"},
             "supports_video_input": {"type": "boolean"},
             "supports_box_questions": {"type": "boolean"},
+            "supports_continuous_language_detection": {"type": "boolean"},
             "supports_vision": {"type": "boolean"},
             "supports_web_search": {"type": "boolean"},
             "token_count_framing": {"type": "integer"},
@@ -1287,6 +1288,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_multimodal": {"type": "boolean"},
             "uses_embed_content": {"type": "boolean"},
             "supports_logprobs": {"type": "boolean"},
+            "supports_logit_bias": {"type": "boolean"},
             "supports_reasoning": {"type": "boolean"},
             "supports_minimal_reasoning_effort": {"type": "boolean"},
             "supports_low_reasoning_effort": {"type": "boolean"},
@@ -1304,6 +1306,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
             },
             "supports_adaptive_thinking": {"type": "boolean"},
+            "supports_between_tools_thinking": {"type": "boolean"},
             "supports_anthropic_thinking_payload": {"type": "boolean"},
             "supports_legacy_thinking": {"type": "boolean"},
             "thinking_always_on": {"type": "boolean"},
@@ -1330,6 +1333,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
+            "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
             "tpm": {"type": "number"},
@@ -1512,6 +1516,12 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
         error_message = "Cost validation failed:\n" + "\n".join(violations)
         error_message += "\n\nTo add exceptions, add the model ID to the 'exceptions' list in the test function."
         raise AssertionError(error_message)
+
+
+@pytest.mark.parametrize("value, valid", [(True, True), (False, True), ("true", False), (None, False)])
+def test_cost_map_schema_requires_boolean_between_tools_capability(value: object, valid: bool) -> None:
+    row: Final = {"supports_between_tools_thinking": value}
+    assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-thinking-model": row}) is valid
 
 
 def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
@@ -3632,6 +3642,41 @@ class TestAdditionalDropParamsForNonOpenAIProviders:
     providers, but not for other providers like Bedrock. This caused OpenAI-specific
     params like prompt_cache_key to be passed to Bedrock, resulting in errors.
     """
+
+    @pytest.mark.usefixtures("local_model_cost_map")
+    @pytest.mark.parametrize(
+        ("model", "thinking", "kept_thinking_edit"),
+        [
+            pytest.param(
+                "claude-sonnet-4-5",
+                {"type": "enabled", "budget_tokens": 1024},
+                False,
+                id="dropped-thinking-takes-the-edit",
+            ),
+            pytest.param("claude-sonnet-5-5", {"type": "adaptive"}, True, id="model-thinking-by-default-keeps-the-edit"),
+            pytest.param("claude-sonnet-4-5", None, True, id="no-thinking-sent-keeps-the-edit"),
+        ],
+    )
+    def test_deployment_dropped_thinking_drops_the_clear_thinking_edit(
+        self, model: str, thinking: dict[str, object] | None, kept_thinking_edit: bool
+    ):
+        from litellm.utils import get_optional_params
+
+        clear_thinking: Final = {"type": "clear_thinking_20251015"}
+        clear_tool_uses: Final = {"type": "clear_tool_uses_20250919"}
+        result: Final = get_optional_params(
+            model=model,
+            custom_llm_provider="anthropic",
+            thinking=thinking,
+            context_management={"edits": [clear_thinking, clear_tool_uses]},
+            max_tokens=2048,
+            additional_drop_params=["thinking"],
+        )
+
+        assert "thinking" not in result
+        assert result["context_management"] == {
+            "edits": [clear_thinking, clear_tool_uses] if kept_thinking_edit else [clear_tool_uses]
+        }
 
     def test_additional_drop_params_filters_for_bedrock(self):
         """
@@ -9343,6 +9388,8 @@ def test_completion_finishes_response_metadata_before_handing_the_response_to_th
 def test_get_model_info_gemini(monkeypatch):
     """
     Check rate-limit metadata for supported non-video Gemini model families.
+    Gemini 4 Live and Live Translate list RPM as "Not set" in every tier:
+    https://ai.google.dev/gemini-api/docs/rate-limits#gemini-4-live
     """
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     litellm.model_cost = litellm.get_model_cost_map(url="")
@@ -9364,7 +9411,8 @@ def test_get_model_info_gemini(monkeypatch):
             and "genie" not in model
         ):
             assert info.get("tpm") is not None, f"{model} does not have tpm"
-            assert info.get("rpm") is not None, f"{model} does not have rpm"
+            if model not in ("gemini/gemini-4-live", "gemini/gemini-4-live-translate"):
+                assert info.get("rpm") is not None, f"{model} does not have rpm"
 
 
 def test_register_model_without_a_provider_never_inherits_another_providers_entry(

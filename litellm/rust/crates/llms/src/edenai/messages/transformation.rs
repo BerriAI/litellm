@@ -1,4 +1,6 @@
-use crate::anthropic::messages::transformation::retry_anthropic_messages_after_http_error;
+use crate::anthropic::messages::transformation::{
+    ANTHROPIC_MESSAGES_CONFIG, retry_anthropic_messages_after_http_error,
+};
 use litellm_auth::CredentialPlacement;
 use litellm_host::interceptors::RetriedRequest;
 use litellm_secret_value::SecretValue;
@@ -89,6 +91,14 @@ impl MessagesAuth for EdenAiMessagesConfig {
 }
 
 impl MessagesDialect for EdenAiMessagesConfig {
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        ANTHROPIC_MESSAGES_CONFIG.without_dropped_thinking(request, context)
+    }
+
     fn tool_custom_field(&self, _model: &str) -> crate::base_llm::messages::tools::ToolCustomField {
         crate::base_llm::messages::tools::ToolCustomField::Rewrite {
             hoist_defer_loading: false,

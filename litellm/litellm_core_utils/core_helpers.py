@@ -1122,7 +1122,7 @@ def independent_snapshot(
     return {key: _copied_value(key, value) for key, value in sanitized.items()}
 
 
-def filter_exceptions_from_params(data: object, max_depth: int = 20) -> object:
+def filter_exceptions_from_params(data: object, max_depth: int = 20, keep_none: bool = False) -> object:
     """
     Recursively filter out Exception objects and callable objects from dicts/lists.
 
@@ -1134,27 +1134,27 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> object:
     Args:
         data: The data structure to filter (dict, list, or any other type)
         max_depth: Maximum recursion depth to prevent infinite loops
+        keep_none: Keep None values and None list entries instead of dropping them
 
     Returns:
         Filtered data structure with Exception and callable objects removed, or None if the
         entire input was an Exception or callable
     """
-    return _filter_exceptions_from_params(data, max_depth)
+    return _filter_exceptions_from_params(data, max_depth, keep_none)
 
 
-def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
+def _is_unserializable(value: object) -> bool:
+    return (
+        isinstance(value, Exception)
+        or (callable(value) and not isinstance(value, type))
+        or type(value).__name__ in ("Logging", "LiteLLMLoggingObj", "Router")
+    )
+
+
+def _filter_exceptions_from_params(data: object, max_depth: int, keep_none: bool) -> object:
     if max_depth <= 0:
         return data
-
-    # Skip exception objects
-    if isinstance(data, Exception):
-        return None
-    # Skip callable objects (functions, methods, lambdas) but not classes (type objects)
-    if callable(data) and not isinstance(data, type):
-        return None
-    # Skip known non-serializable object types (Logging, Router, etc.)
-    obj_type_name: Final = type(data).__name__
-    if obj_type_name in ["Logging", "LiteLLMLoggingObj", "Router"]:
+    if _is_unserializable(data):
         return None
 
     if isinstance(data, dict):
@@ -1164,8 +1164,8 @@ def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
             if isinstance(v, Exception) or (callable(v) and not isinstance(v, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(v, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(v, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and v is None):
                     result[k] = filtered
             except Exception:
                 # Skip values that cause errors during filtering
@@ -1178,8 +1178,8 @@ def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
             if isinstance(item, Exception) or (callable(item) and not isinstance(item, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(item, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(item, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and item is None):
                     result_list.append(filtered)
             except Exception:
                 # Skip items that cause errors during filtering

@@ -6776,7 +6776,7 @@ def _declare_levels(monkeypatch: pytest.MonkeyPatch, route: str, levels: Sequenc
 
 def _mapped_thinking(
     config_cls: Literal["vertex", "studio"],
-    reasoning_effort: str | Mapping[str, str],
+    reasoning_effort: str | Mapping[str, str | None],
     *,
     drop_params: bool,
     model: str = _LEVELS_MODEL,
@@ -6828,11 +6828,15 @@ def test_global_drop_params_removes_an_undeclared_thinking_level(monkeypatch: py
 
 @pytest.mark.parametrize(
     ("reasoning_effort", "thoughts_default", "expected_thoughts"),
-    [("low", False, False), ({"effort": "low", "summary": "auto"}, False, True)],
-    ids=["default_off", "summary_requested"],
+    [
+        ("low", False, False),
+        ({"effort": "low", "summary": "auto"}, False, True),
+        ({"effort": "low", "summary": None}, True, False),
+    ],
+    ids=["default_off", "summary_requested", "summary_declined"],
 )
 def test_removing_a_thinking_level_keeps_the_mapped_include_thoughts(
-    reasoning_effort: str | Mapping[str, str],
+    reasoning_effort: str | Mapping[str, str | None],
     thoughts_default: bool,
     expected_thoughts: bool,
     monkeypatch: pytest.MonkeyPatch,
