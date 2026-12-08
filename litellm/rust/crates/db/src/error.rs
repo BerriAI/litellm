@@ -2,6 +2,8 @@
 pub enum Error {
     #[error("database query failed")]
     Query(#[from] sqlx::Error),
+    #[error("database query failed during connection acquisition")]
+    ConnectProbe(#[source] std::io::Error),
     #[error("invalid pool duration")]
     InvalidDuration(#[from] std::time::TryFromFloatSecsError),
     /// A transaction did not commit within the deadline its caller gave it, so it was rolled back.
@@ -26,7 +28,9 @@ pub enum ErrorKind {
 impl Error {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Query(sqlx::Error::Io(_) | sqlx::Error::Tls(_)) => ErrorKind::Unreachable,
+            Self::ConnectProbe(_) | Self::Query(sqlx::Error::Io(_) | sqlx::Error::Tls(_)) => {
+                ErrorKind::Unreachable
+            }
             Self::Query(sqlx::Error::PoolTimedOut) => ErrorKind::Capacity,
             Self::Query(sqlx::Error::Database(error)) => {
                 sqlstate_kind(error.code().as_deref(), error.message())
@@ -57,7 +61,8 @@ impl Error {
 
     pub fn is_requeue_safe(&self) -> bool {
         match self {
-            Self::Query(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed)
+            Self::ConnectProbe(_)
+            | Self::Query(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed)
             | Self::TransactionTimedOut => true,
             Self::Query(sqlx::Error::Database(_)) => self.kind() != ErrorKind::DataRejected,
             _ => false,

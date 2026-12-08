@@ -19,6 +19,7 @@ from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
 from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -174,6 +175,7 @@ async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
         await release.wait()
         return () if allowed else ({"user_id": "owner"},)
 
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
     monkeypatch.setattr(proxy_server.app.state, "lens_callback_loop", asyncio.get_running_loop(), raising=False)
     endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
@@ -185,7 +187,7 @@ async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
     }
     start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     await asyncio.to_thread(callback.log_success_event, details, None, start, start)
-    await reading.wait()
+    await asyncio.wait_for(reading.wait(), timeout=5)
     assert endpoint.call_count == 0
     release.set()
     await GLOBAL_LOGGING_WORKER.flush()
@@ -214,6 +216,7 @@ async def test_slow_owner_lookup_preserves_preprocessing_on_the_finished_proxy_s
     async def mark_scheduled() -> None:
         scheduled.set()
 
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
     requests_mock.post("https://lens.example/v1/traces", content=b"")
     callback: Final = LensLogger("https://lens.example", "<API_KEY>")
@@ -241,7 +244,7 @@ async def test_slow_owner_lookup_preserves_preprocessing_on_the_finished_proxy_s
     }
     response: Final = litellm.ModelResponse()
     await callback.async_post_call_success_hook({"litellm_logging_obj": logger}, auth, response)
-    await first_read.wait()
+    await asyncio.wait_for(first_read.wait(), timeout=5)
     await callback.async_log_success_event(logger.model_call_details, response, start, start)
     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(mark_scheduled())
     await scheduled.wait()
