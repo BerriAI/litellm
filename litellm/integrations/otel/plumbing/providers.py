@@ -1232,7 +1232,11 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         if destination.callback_name in suppressed or sink is None:
             return False
         operator_scope: Final = self._operator_sinks.get(sink)
-        return operator_scope is not None and _in_scope(span, operator_scope)
+        return (
+            operator_scope is not None
+            and _in_scope(span, operator_scope)
+            and not _is_excluded_database_span(span.attributes or _NO_ATTRIBUTES, self._excluded_db_systems)
+        )
 
     def shutdown(self) -> None:
         """Close every destination processor, once the spans in flight have landed.
@@ -1457,6 +1461,7 @@ class _OverriddenBackendFilter(SpanProcessor):
         sink: _SinkKey | None = None,
         global_captures: bool = True,
         filter_content: bool = True,
+        excluded_db_systems: frozenset[str] = frozenset(),
     ) -> None:
         self._inner: Final = inner
         self._owner: Final = owner
@@ -1464,12 +1469,15 @@ class _OverriddenBackendFilter(SpanProcessor):
         self._sink: Final = sink
         self._global_captures: Final = global_captures
         self._filter_content: Final = filter_content
+        self._excluded_db_systems: Final = excluded_db_systems
 
     def on_start(self, span: SDKSpan, parent_context: Context | None = None) -> None:
         self._inner.on_start(span, parent_context)
 
     def on_end(self, span: ReadableSpan) -> None:
         if self._owner in suppressed_backends() or not _in_scope(span, self._scope):
+            return
+        if _is_excluded_database_span(span.attributes or _NO_ATTRIBUTES, self._excluded_db_systems):
             return
         scoped: Final = _scoped(span, self._account_scope())
         self._inner.on_end(
@@ -1906,6 +1914,7 @@ def build_tracer_provider(
     tenant_overrides: bool = False,
     strip_message_content: bool = False,
     console_default: bool = False,
+    excluded_db_systems: frozenset[str] = frozenset(),
 ) -> TracerProvider:
     """Build the shared :class:`TracerProvider`.
 
@@ -1972,11 +1981,13 @@ def build_tracer_provider(
                 sink,
                 config.capture_span_content,
                 tenant_overrides,
+                excluded_db_systems,
             )
             if owner is not None
             or scope != "full"
             or sink is not None
             or (tenant_overrides and not config.capture_span_content)
+            or excluded_db_systems
             else processor
         )
     return provider
@@ -1997,8 +2008,8 @@ def attach_tenant_fan_out(
     config per v2 logger since each keeps its own provider and still writes its
     account, so an additive destination pointing at any of them is delivered once
     rather than twice. The first is the config of the logger that owns ``provider``,
-    whose model calls the fan-out carries. ``excluded_db_systems`` only filters what
-    the fan-out delivers, never the operator's own exporters.
+    whose model calls the fan-out carries. ``excluded_db_systems`` is the operator's
+    exclusion set and the default for tenant delivery.
     """
     with _FAN_OUT_ATTACH_LOCK:
         if any(isinstance(processor, TenantFanOutSpanProcessor) for processor in _attached_processors(provider)):

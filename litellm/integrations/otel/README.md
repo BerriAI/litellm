@@ -301,8 +301,8 @@ nothing here imports outside it:
   request parent and the post-response work (the response-cache write, the Redis batch flush, success-callback DB
   reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
   made after the response, like a shadow eval's classifier call, stays in its request's trace.
-  `excluded_services` withholds datastore spans from key/team `callback_vars`
-  destinations while the operator's own exporters keep them: set
+  `excluded_services` withholds datastore spans from the operator's exporters and,
+  by default, from key/team `callback_vars` destinations. Set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`
   (a YAML list) under `callback_settings.otel`, naming the datastore services
   to withhold (`redis`, `postgres`, `batch_write_to_db`, `redis_*`, or their

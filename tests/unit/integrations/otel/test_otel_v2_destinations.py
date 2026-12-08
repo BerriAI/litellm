@@ -138,6 +138,85 @@ def emit(provider: TracerProvider, name: str = "chat gpt-4") -> None:
         pass
 
 
+@pytest.mark.parametrize(
+    ("callback_name", "owner"),
+    [("otel", None), ("arize", ExporterOwner.ARIZE_AX), ("langfuse_otel", ExporterOwner.LANGFUSE_OTEL)],
+)
+def test_operator_exporters_use_yaml_datastore_exclusions(monkeypatch, callback_name, owner):
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_LANGFUSE_SPAN_SCOPE", "full")
+    monkeypatch.setattr(litellm, "callback_settings", {"otel": {"excluded_services": ["postgres"]}})
+    exported = InMemorySpanExporter()
+    monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, "otlp_http", lambda _spec: exported)
+    logger = OpenTelemetryV2(
+        config=OpenTelemetryV2Config(
+            capture_message_content="span_only",
+            exporters=[ExporterSpec(kind="otlp_http", owner=owner, use_simple_processor=True)],
+        ),
+        callback_name=callback_name,
+    )
+
+    tracer = get_tracer(logger.tracer_provider, "litellm")
+    with tracer.start_as_current_span("POST /v1/chat/completions"):
+        with tracer.start_as_current_span("auth /v1/chat/completions"):
+            pass
+        with tracer.start_as_current_span("chat gpt-4"):
+            pass
+        with tracer.start_as_current_span("postgres.select", attributes={"db.system.name": "postgresql"}):
+            pass
+        with tracer.start_as_current_span("redis.get", attributes={"db.system": "redis"}):
+            pass
+
+    assert {span.name for span in exported.get_finished_spans()} == {
+        "POST /v1/chat/completions",
+        "auth /v1/chat/completions",
+        "chat gpt-4",
+        "redis.get",
+    }
+
+
+def test_additive_shared_account_receives_operator_excluded_datastore_span_once(monkeypatch):
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.setenv("LITELLM_OTEL_LANGFUSE_SPAN_SCOPE", "full")
+    monkeypatch.setattr(litellm, "callback_settings", {})
+    monkeypatch.setattr(litellm, "otel_tenant_destination_mode", "additive")
+    operator, tenant = InMemorySpanExporter(), InMemorySpanExporter()
+    monkeypatch.setitem(
+        otel_providers._EXPORTER_FACTORIES,
+        "otlp_http",
+        lambda spec: operator if spec.owner is ExporterOwner.LANGFUSE_OTEL else tenant,
+    )
+    logger = OpenTelemetryV2(
+        config=OpenTelemetryV2Config(
+            exporters=[
+                ExporterSpec(
+                    kind="otlp_http",
+                    endpoint=LANGFUSE_DEST.endpoint + "/v1/traces",
+                    owner=ExporterOwner.LANGFUSE_OTEL,
+                    headers="Authorization=" + LANGFUSE_DEST.headers["Authorization"],
+                    use_simple_processor=True,
+                )
+            ]
+        ),
+        callback_name="langfuse_otel",
+    )
+    publish_global_otel_v2_provider([], lambda _p: None, registered=logger)
+    destination = LANGFUSE_DEST.model_copy(update={"excluded_db_systems": parse_excluded_services("none")})
+
+    def run():
+        set_request_destinations((destination,))
+        tracer = get_tracer(logger.tracer_provider, "litellm")
+        with tracer.start_as_current_span("POST /v1/chat/completions"):
+            with tracer.start_as_current_span("redis.get", attributes={"db.system.name": "redis"}):
+                pass
+
+    in_fresh_context(run)
+    logger.tracer_provider.force_flush()
+
+    assert [span.name for span in operator.get_finished_spans()] == ["POST /v1/chat/completions"]
+    assert [span.name for span in tenant.get_finished_spans()] == ["redis.get"]
+
+
 def wired_provider(dest_exporter: InMemorySpanExporter, global_exporter: InMemorySpanExporter) -> TracerProvider:
     """The operator's provider: one owned exporter plus the tenant fan-out."""
     provider = TracerProvider()

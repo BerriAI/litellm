@@ -232,7 +232,12 @@ class OpenTelemetryV2(CustomLogger):
         self._tracer_provider: TracerProvider = (
             tracer_provider
             if tracer_provider is not None
-            else build_tracer_provider(self.config, tenant_overrides=True, console_default=console_default)
+            else build_tracer_provider(
+                self.config,
+                tenant_overrides=True,
+                console_default=console_default,
+                excluded_db_systems=_excluded_db_systems(self),
+            )
         )
         self.tracer: Tracer = get_tracer(self._tracer_provider, LITELLM_TRACER_NAME)
         self._metrics_recorder = self._init_metrics(meter_provider)
@@ -1065,7 +1070,7 @@ def publish_global_otel_v2_provider(
 
 
 def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
-    """The datastore services withheld from tenant destinations.
+    """The datastore services withheld by default.
 
     ``callback_settings.otel.excluded_services`` wins over the env var whichever
     logger got published: with ``callbacks: [langfuse_otel, otel]`` the ``otel``

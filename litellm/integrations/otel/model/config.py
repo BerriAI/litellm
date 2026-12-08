@@ -259,8 +259,8 @@ class OpenTelemetryV2Config(BaseSettings):
         default_factory=frozenset,
         validation_alias=AliasChoices("LITELLM_OTEL_EXCLUDED_SERVICES"),
         description=(
-            "Datastore services whose spans are withheld from key/team ``callback_vars`` "
-            "OTel destinations (the operator's own exporters still receive them). Accepted "
+            "Datastore services whose spans are withheld from the operator's OTel exporters "
+            "and, by default, from key/team ``callback_vars`` OTel destinations. Accepted "
             "values are the datastore ``ServiceTypes`` names (``redis``, ``postgres``, "
             "``batch_write_to_db``, ``redis_*``) or their ``db.system.name`` spellings "
             "(``redis``, ``postgresql``); stored normalized to ``db.system.name`` values. "
