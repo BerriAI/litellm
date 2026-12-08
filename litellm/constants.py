@@ -62,6 +62,15 @@ KUBERNETES_POD_DISCOVERY_IDLE_EVICTION_SECONDS: Final = get_env_float(
 )
 KUBERNETES_POD_DISCOVERY_DNS_TIMEOUT_SECONDS: Final = 2.0
 KUBERNETES_POD_ROUTING_KEY: Final = "kubernetes_pod_routing"
+PROXY_STAMPED_AGENT_METADATA_KEYS: Final = (
+    "actor_agent_id",
+    "target_agent_id",
+    "billing_agent_id",
+    "agent_execution_mode",
+    "verified_human_user_id",
+    "agent_actor_chain",
+)
+AGENT_ATTRIBUTION_METADATA_KEYS: Final = ("agent_id", *PROXY_STAMPED_AGENT_METADATA_KEYS)
 AZURE_DEFAULT_RESPONSES_API_VERSION: Final = str(os.getenv("AZURE_DEFAULT_RESPONSES_API_VERSION", "preview"))
 AZURE_OPENAI_AUDIO_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 ROUTER_MAX_FALLBACKS: Final = get_env_int("ROUTER_MAX_FALLBACKS", 5)
