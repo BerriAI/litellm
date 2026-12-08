@@ -390,7 +390,7 @@ def _tool_turn(tool_call_id: str) -> list[AllMessageValues]:
     ]
 
 
-def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id():
+def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id() -> None:
     signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
     plain_id: Final = "call_abc123_" + "weather" * 20
 

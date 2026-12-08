@@ -1012,7 +1012,9 @@ def test_e2e_responses_per_user_credential(per_user_credential):
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
 @pytest.mark.asyncio
-async def test_chat_bridged_to_responses_uses_per_user_credential(per_user_credential, is_async, stream):
+async def test_chat_bridged_to_responses_uses_per_user_credential(
+    per_user_credential: None, is_async: bool, stream: bool
+) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path != "/responses" or not stream:
             return _copilot_surface_responder(_responses_payload())(request)
