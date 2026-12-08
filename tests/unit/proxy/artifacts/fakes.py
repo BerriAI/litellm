@@ -143,9 +143,9 @@ class FakeTransaction:
 
     async def execute_raw(self, _query, user_ids):
         for row in self.litellm_artifacttable.rows.values():
-            row.shared_with_user_ids = [kept for kept in row.shared_with_user_ids if kept not in user_ids]
-            held = {str(self.users[kept].get("user_email", "")).lower() for kept in row.shared_with_user_ids}
-            row.shared_with = [email for email in row.shared_with if email in held]
+            kept = [pair for pair in zip(row.shared_with, row.shared_with_user_ids) if pair[1] not in user_ids]
+            row.shared_with = [email for email, _ in kept]
+            row.shared_with_user_ids = [user_id for _, user_id in kept]
         return 0
 
 

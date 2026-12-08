@@ -621,3 +621,34 @@ async def test_deleting_a_user_deletes_their_artifacts_and_withdraws_their_invit
         assert len(objects) == 1
         assert await service.read_artifact_html(prisma, settings(), Viewer(user_id="out"), owned.artifact_id) is None
         assert await service.read_artifact_html(prisma, settings(), Viewer(user_id="out"), shared.artifact_id) is None
+
+
+@pytest.mark.asyncio
+async def test_deleting_one_recipient_keeps_the_listed_address_of_another_who_changed_their_email(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch):
+        shared = await _publish(prisma, share_with=["out@example.com", "mate@example.com"])
+        prisma.db.litellm_usertable.users["mate"]["user_email"] = "renamed@example.com"
+
+        await service.forget_users(prisma, settings(), ["out"])
+
+        row = prisma.db.litellm_artifacttable.rows[shared.artifact_id]
+        assert (row.shared_with, row.shared_with_user_ids) == (["mate@example.com"], ["mate"])
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_artifact_republished_meanwhile_discards_the_page_it_actually_removed(monkeypatch):
+    prisma = fake_prisma()
+    table = prisma.db.litellm_artifacttable
+    with fake_s3(monkeypatch) as objects:
+        first = await _publish(prisma)
+        delete = table.delete
+
+        async def delete_after_a_republish(where):
+            _ = await _publish(prisma, artifact_id=first.artifact_id, html="<p>v2</p>")
+            return await delete(where)
+
+        monkeypatch.setattr(table, "delete", delete_after_a_republish)
+        await service.delete_artifact(prisma, settings(), OWNER, first.artifact_id)
+
+        assert objects == {}

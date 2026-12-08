@@ -336,7 +336,9 @@ async def _invited_user_ids(prisma_client: "PrismaClient", emails: Sequence[str]
             "share_with needs addresses that belong to exactly one gateway user who has signed in: "
             + ", ".join(unusable)
         )
-    return tuple(sorted(user.user_id for user in users))
+    # In the order of the addresses, so each id sits at the position of the address it was resolved from.
+    holder_of: Final = {normalize_email(user.user_email): user.user_id for user in users}
+    return tuple(holder_of[email] for email in emails)
 
 
 def _shared_with(emails: Sequence[str]) -> tuple[str, ...]:
@@ -556,8 +558,9 @@ async def delete_artifact(
     existing: Final = await table.find_unique(where={"artifact_id": artifact_id})
     if existing is None or not can_edit(existing, viewer):
         raise ArtifactError(ARTIFACT_NOT_FOUND)
-    await table.delete(where={"artifact_id": artifact_id})
-    await _discard(existing.storage_url, settings, prisma_client)
+    # The row may have been republished since it was read, so the page to discard is the one the delete removed.
+    deleted: Final = await table.delete(where={"artifact_id": artifact_id})
+    await _discard((deleted or existing).storage_url, settings, prisma_client)
 
 
 _WITHDRAW_INVITES_SQL: Final = """
@@ -567,13 +570,9 @@ SET shared_with_user_ids = ARRAY(
     WHERE kept.user_id <> ALL($1::text[])
     ORDER BY kept.position
 ), shared_with = ARRAY(
-    SELECT listed.email FROM unnest(shared_with) WITH ORDINALITY AS listed(email, position)
-    WHERE EXISTS (
-        SELECT 1 FROM "LiteLLM_UserTable" AS holder
-        WHERE lower(holder.user_email) = listed.email
-          AND holder.user_id = ANY(shared_with_user_ids)
-          AND holder.user_id <> ALL($1::text[])
-    )
+    SELECT listed.email
+    FROM unnest(shared_with, shared_with_user_ids) WITH ORDINALITY AS listed(email, user_id, position)
+    WHERE listed.email IS NOT NULL AND listed.user_id <> ALL($1::text[])
     ORDER BY listed.position
 )
 WHERE shared_with_user_ids && $1::text[]
@@ -599,8 +598,9 @@ async def forget_users(
             for row in owned:
                 if settings is not None or row.storage_url.startswith(LITELLM_DB_STORAGE_URL_PREFIX):
                     await _discard(row.storage_url, settings or ArtifactSettings(), prisma_client)
-    # One statement filters both lists in place, so an invite the owner withdraws meanwhile is not written back
-    # and the address of a deleted user does not stay behind to fail the next save of the share list.
+    # One statement filters both lists in place, so an invite the owner withdraws meanwhile is not written back.
+    # The lists are written position for position, so the address dropped is the one the deleted id was resolved
+    # from, whatever address any remaining recipient holds now.
     async with prisma_client.tx() as tx:
         _ = await tx.execute_raw(_WITHDRAW_INVITES_SQL, list(user_ids))
 
