@@ -99,8 +99,8 @@ TRIPO_ACCOUNT_NEEDS_ADMIN: Final = _TripoClientFault(
 TRIPO_INVALID_PATH: Final = _TripoClientFault(
     http_status=status.HTTP_400_BAD_REQUEST,
     code=9107,
-    message="Tripo paths must start with v3/ and use only letters, digits, '-', '_', '.' and '~', with no empty "
-    "or relative segments",
+    message="Tripo paths must start with v3/ and one of generation, models, mesh, animations, tasks, files or "
+    "account, and use only letters, digits, '-', '_', '.' and '~', with no empty or relative segments",
     suggestion="Call a path from the Tripo v3 API reference",
 )
 

@@ -549,6 +549,9 @@ async def test_tripo_task_reads_stay_open_to_keys_with_model_access(monkeypatch:
         "v3/tasks/a:b",
         "v3/tasks/a b",
         "v3/tasks/a\\b",
+        "v3/task",
+        "v3/openai/images/generations",
+        "v3/OpenAI/images/edits",
     ],
 )
 async def test_tripo_rejects_paths_outside_the_v3_api(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
@@ -564,6 +567,32 @@ async def test_tripo_rejects_paths_outside_the_v3_api(monkeypatch: pytest.Monkey
     assert status_code == 400
     assert body["code"] == 9107
     assert forwarded == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "v3/generation/text-to-model",
+        "v3/models/texture",
+        "v3/mesh/uv",
+        "v3/animations/rig",
+        "v3/tasks/list",
+        "v3/files/presign",
+    ],
+)
+async def test_tripo_forwards_every_tripo_api_group(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
+    status_code, _, forwarded = await _call_tripo(
+        monkeypatch,
+        f"/tripo/{endpoint}",
+        endpoint,
+        UserAPIKeyAuth(models=["tripo-test"]),
+        method="POST",
+        body=b'{"prompt": "a red chair"}',
+    )
+
+    assert status_code == 200
+    assert forwarded == (f"https://openapi.tripo3d.ai/{endpoint}",)
 
 
 @pytest.mark.asyncio
@@ -584,16 +613,16 @@ async def test_tripo_deployment_behind_a_custom_host_serves_the_global_route(mon
 async def test_tripo_task_create_asking_to_stream_still_gets_one_json_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     status_code, body, forwarded = await _call_tripo(
         monkeypatch,
-        "/tripo/v3/task",
-        "v3/task",
+        "/tripo/v3/generation/text-to-model",
+        "v3/generation/text-to-model",
         UserAPIKeyAuth(models=["tripo-test"]),
         method="POST",
-        body=b'{"type": "text_to_model", "prompt": "a red chair", "stream": true}',
+        body=b'{"prompt": "a red chair", "stream": true}',
     )
 
     assert status_code == 200
     assert body == {"code": 0, "data": {"balance": 1}}
-    assert forwarded == ("https://openapi.tripo3d.ai/v3/task",)
+    assert forwarded == ("https://openapi.tripo3d.ai/v3/generation/text-to-model",)
 
 
 @pytest.mark.asyncio
@@ -637,11 +666,11 @@ async def test_tripo_failed_task_create_is_logged_under_the_tripo_task_model(mon
 
     status_code, _, _ = await _call_tripo(
         monkeypatch,
-        "/tripo/v3/task",
-        "v3/task",
+        "/tripo/v3/generation/text-to-model",
+        "v3/generation/text-to-model",
         UserAPIKeyAuth(models=["tripo-test"]),
         method="POST",
-        body=b'{"type": "text_to_model", "model": "caller-chosen-name"}',
+        body=b'{"prompt": "a red chair", "model": "caller-chosen-name"}',
         upstream_status=400,
     )
 

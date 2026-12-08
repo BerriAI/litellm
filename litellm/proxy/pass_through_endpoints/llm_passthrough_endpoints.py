@@ -237,7 +237,7 @@ from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_REJECTED_ENVELOPE_FIELDS,
     is_allowed_tinyfish_endpoint,
 )
-from litellm.types.passthrough_endpoints.tripo import TRIPO_COST_MAP_KEY
+from litellm.types.passthrough_endpoints.tripo import TRIPO_COST_MAP_KEY, tripo_api_base
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import LiteLLMParamsTypedDict, RouterRateLimitError
 from litellm.types.utils import (
@@ -901,10 +901,15 @@ def get_passthrough_endpoint_router() -> PassthroughEndpointRouter:
 
 
 _TRIPO_PATH: Final = re.compile(r"v3(?:/[A-Za-z0-9._~-]+)+")
+_TRIPO_API_GROUPS: Final = frozenset({"generation", "models", "mesh", "animations", "tasks", "files", "account"})
 
 
 def _valid_tripo_path(endpoint: str) -> bool:
-    return _TRIPO_PATH.fullmatch(endpoint) is not None and frozenset(endpoint.split("/")).isdisjoint((".", ".."))
+    return (
+        _TRIPO_PATH.fullmatch(endpoint) is not None
+        and frozenset(endpoint.split("/")).isdisjoint((".", ".."))
+        and endpoint.split("/")[1].lower() in _TRIPO_API_GROUPS
+    )
 
 
 def _tripo_account_path(endpoint: str) -> bool:
@@ -973,8 +978,8 @@ async def tripo_proxy_route(
         valid_token=user_api_key_dict,
         llm_router=credentials_router.llm_router_getter(),
     )
-    base: Final = httpx.URL(credentials.api_base)
-    if base.path.rstrip("/") != "/v3" or base.query or base.fragment:
+    base: Final = tripo_api_base(credentials.api_base)
+    if base is None:
         return tripo_error_response(
             tripo_proxy_misconfigured("Tripo deployment api_base must end in /v3 without a query or fragment")
         )

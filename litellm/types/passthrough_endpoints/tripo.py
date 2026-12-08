@@ -1,6 +1,7 @@
 from typing import Final
 from urllib.parse import urlsplit
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 TRIPO_COST_MAP_KEY: Final = "tripo/task"
@@ -36,3 +37,8 @@ def tripo_region_from_route(route: str) -> str | None:
 
 def tripo_region_from_url(url: str) -> str:
     return "cn" if urlsplit(url).hostname == "openapi.tripo3d.com" else "global"
+
+
+def tripo_api_base(api_base: str) -> httpx.URL | None:
+    base: Final = httpx.URL(api_base)
+    return base if base.path.rstrip("/") == "/v3" and not base.query and not base.fragment else None

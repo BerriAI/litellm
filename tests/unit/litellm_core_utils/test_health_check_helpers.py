@@ -2371,6 +2371,46 @@ async def test_ahealth_check_never_sends_an_unresolvable_tripo_oidc_reference(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["/v3#fragment", "/v3?region=cn", "/v4", "", "/v3/openai"])
+async def test_ahealth_check_sends_no_tripo_probe_to_an_api_base_outside_v3(suffix: str) -> None:
+    with recording_service() as server:
+        server.expected_requests = 0
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "tripo-key", "api_base": f"{server.base_url}{suffix}"}
+        )
+
+        assert "error" in result
+        assert server.requests == []
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_does_not_follow_a_tripo_balance_redirect() -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(
+            body={}, status=302, headers={"Location": f"{server.base_url}/redirect-target"}
+        )
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "tripo-key", "api_base": f"{server.base_url}/v3"}
+        )
+
+        assert "error" in result
+        assert "redirect-target" not in str(result["error"])
+        assert [sent.path for sent in server.requests] == ["/v3/account/balance"]
+
+
+@pytest.mark.asyncio
+async def test_ahealth_check_keeps_an_unexpected_tripo_balance_body_out_of_the_error() -> None:
+    with recording_service() as server:
+        server.default_response = ResponseSpec(body=b"upstream-only-text", status=200)
+        result: Final = await ahealth_check(
+            {"model": "tripo/task", "api_key": "tripo-key", "api_base": f"{server.base_url}/v3"}
+        )
+
+        assert "error" in result
+        assert "upstream-only-text" not in str(result["error"])
+
+
+@pytest.mark.asyncio
 async def test_ahealth_check_keeps_the_tripo_balance_probe_off_other_providers_3d_models() -> None:
     with recording_service() as server:
         server.expected_requests = 0

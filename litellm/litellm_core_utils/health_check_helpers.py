@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.base_llm.ocr.transformation import DocumentType
 from litellm.rust_bridge import runtime
@@ -323,14 +323,22 @@ class HealthCheckHelpers:
     async def _tripo_health_check(deployment: _TripoProbeParams) -> Mapping[str, object]:
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
         from litellm.types.llms.custom_http import httpxSpecialProvider
-        from litellm.types.passthrough_endpoints.tripo import TripoResponse
+        from litellm.types.passthrough_endpoints.tripo import TripoResponse, tripo_api_base
 
+        base: Final = tripo_api_base(deployment.api_base)
+        if base is None:
+            raise ValueError("Tripo api_base must end in /v3 without a query or fragment")
         response: Final = await get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint).get(
-            f"{deployment.api_base.rstrip('/')}/account/balance",
+            str(base.copy_with(path="/v3/account/balance")),
             headers={"Authorization": f"Bearer {deployment.api_key}"},
+            follow_redirects=False,
         )
-        response.raise_for_status()
-        reply: Final = TripoResponse.model_validate_json(response.content)
+        if not response.is_success:
+            raise ValueError(f"Tripo answered the balance probe with HTTP {response.status_code}")
+        try:
+            reply: Final = TripoResponse.model_validate_json(response.content)
+        except ValidationError:
+            raise ValueError("Tripo answered the balance probe with a body that is not a Tripo reply") from None
         if reply.code != 0:
             raise ValueError(f"Tripo answered the balance probe with code {reply.code}")
         return {}
