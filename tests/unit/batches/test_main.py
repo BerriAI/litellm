@@ -774,6 +774,26 @@ def test_retrieve__keeps_the_deployment_bucket_settings_in_litellm_params(seams:
     }
 
 
+@pytest.mark.parametrize("custom_llm_provider", ("openai", "bedrock"))
+def test_retrieve__a_bedrock_job_arn_is_priced_as_bedrock_whatever_provider_the_caller_names(
+    seams: Seams, custom_llm_provider: str
+) -> None:
+    logging_obj: Final = MagicMock()
+
+    bm.retrieve_batch(
+        batch_id="arn:aws:bedrock:us-east-1:123456789012:model-invocation-job/xyz789",
+        custom_llm_provider=custom_llm_provider,
+        litellm_logging_obj=logging_obj,
+    )
+
+    seams.bedrock_arn.handle_model_invocation_job_status.assert_called_once()
+    logged_call: Final = logging_obj.update_from_kwargs.call_args.kwargs
+    assert (logged_call["custom_llm_provider"], logged_call["litellm_params"]["custom_llm_provider"]) == (
+        "bedrock",
+        "bedrock",
+    )
+
+
 # =========================================================================== #
 # mistral - a provider-config provider, like bedrock, so it requires `model`
 # =========================================================================== #

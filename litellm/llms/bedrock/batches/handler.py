@@ -47,6 +47,10 @@ def _sigv4_config() -> "Config":
     return Config(signature_version="v4")
 
 
+def is_bedrock_batch_job_arn(batch_id: str) -> bool:
+    return batch_id.startswith("arn:aws") and ":bedrock:" in batch_id and ":model-invocation-job/" in batch_id
+
+
 def _extract_region_from_bedrock_arn(arn: str) -> str | None:
     """ARN shape: ``arn:aws:bedrock:<region>:<account>:<type>/<id>``"""
     try:

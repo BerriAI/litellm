@@ -28,7 +28,7 @@ from litellm.litellm_core_utils.core_helpers import callable_of, float_of, requi
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
-from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
+from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler, is_bedrock_batch_job_arn
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.openai import OpenAIBatchesAPI
@@ -590,10 +590,12 @@ def retrieve_batch(
         optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
         raw_logging_obj: Final = kwargs.get("litellm_logging_obj", None)
         litellm_logging_obj: Final = None if raw_logging_obj is None else logging_obj_of(raw_logging_obj)
+        bedrock_batch_job: Final = is_bedrock_batch_job_arn(batch_id)
+        served_by_provider: Final = "bedrock" if bedrock_batch_job else custom_llm_provider
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
         litellm_params: Final[dict[str, object]] = get_litellm_params(  # mutable-ok: update_from_kwargs pops from it
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=served_by_provider,
             **kwargs,
         )
         if litellm_logging_obj is not None:
@@ -603,7 +605,7 @@ def retrieve_batch(
                 user=None,
                 optional_params=optional_params.model_dump(),
                 litellm_params=litellm_params,
-                custom_llm_provider=custom_llm_provider,
+                custom_llm_provider=served_by_provider,
             )
 
         if (
@@ -646,7 +648,7 @@ def retrieve_batch(
                     logging_obj=litellm_logging_obj,
                     **async_kwargs,
                 )
-            if ":model-invocation-job/" in batch_id:
+            if bedrock_batch_job:
                 mij_kwargs: Final = kwargs.copy()
                 mij_kwargs.pop("aws_region_name", None)
 
