@@ -37,7 +37,11 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
-from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
+from litellm.litellm_core_utils.aws_partition import (
+    get_aws_dns_suffix,
+    get_bedrock_arn_region,
+    get_bedrock_host_region,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -1293,6 +1297,45 @@ def split_bedrock_region_path(model: str) -> tuple[str | None, str]:
     if separator and region in get_all_bedrock_regions():
         return region, model_id
     return None, stripped
+
+
+_RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "chat_completions"})
+_MODEL_ID_REGION_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "invoke"})
+
+
+def bedrock_runtime_endpoint(params: Mapping[str, object]) -> str | None:
+    configured_endpoint: Final = params.get("aws_bedrock_runtime_endpoint")
+    return (configured_endpoint if isinstance(configured_endpoint, str) else None) or get_secret_str(
+        "AWS_BEDROCK_RUNTIME_ENDPOINT"
+    )
+
+
+def bedrock_served_endpoint(route: BedrockRoute, api_base: str | None, params: Mapping[str, object]) -> str | None:
+    runtime_endpoint: Final = bedrock_runtime_endpoint(params)
+    if route in _RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES:
+        return runtime_endpoint or api_base
+    return api_base or runtime_endpoint
+
+
+def _bedrock_model_id_price_region(route: BedrockRoute, model: str, params: Mapping[str, object]) -> str | None:
+    model_id: Final = params.get("model_id")
+    if route not in _MODEL_ID_REGION_BEDROCK_ROUTES or not isinstance(model_id, str):
+        return None
+    path_region, _ = split_bedrock_region_path(model)
+    arn_region: Final = get_bedrock_arn_region(model_id)
+    return None if path_region is None or arn_region in (None, path_region) else arn_region
+
+
+def bedrock_price_region(
+    route: BedrockRoute, model: str, served_endpoint: str | None, params: Mapping[str, object]
+) -> str | None:
+    if route == "claude_platform":
+        return None
+    configured_region: Final = params.get("aws_region_name")
+    caller_region: Final = configured_region if isinstance(configured_region, str) else None
+    if served_endpoint is not None:
+        return get_bedrock_host_region(served_endpoint) or caller_region
+    return caller_region or _bedrock_model_id_price_region(route, model, params)
 
 
 _MODEL_COST_ENTRY_ADAPTER: Final = TypeAdapter(dict[str, object])

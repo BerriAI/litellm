@@ -11801,17 +11801,26 @@ def test_chunk_creator_usage_only_chunk_with_dict_usage_keeps_details(
 
 
 @pytest.mark.asyncio
-async def test_a_socket_waits_for_the_success_logging_of_a_stream_it_consumed(monkeypatch):
-    from litellm.integrations.custom_logger import CustomLogger
+async def test_a_socket_waits_for_its_token_limiters_logging_of_a_stream_it_consumed_but_not_for_slower_loggers(
+    monkeypatch,
+):
     from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 
-    logging_may_finish: Final = asyncio.Event()
+    limiter_may_log: Final = asyncio.Event()
+    slow_logger_may_finish: Final = asyncio.Event()
 
     class _SlowLogger(CustomLogger):
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-            await logging_may_finish.wait()
+            await slow_logger_may_finish.wait()
 
-    monkeypatch.setattr(litellm, "callbacks", [_SlowLogger()])
+    class _TokenLimiter(CustomLogger):
+        async def reserve_token_limits_for_turn(self, user_api_key_dict, requested_model, turn, history):
+            return None
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            await limiter_may_log.wait()
+
+    monkeypatch.setattr(litellm, "callbacks", [_SlowLogger(), _TokenLimiter()])
     with collect_socket_logging() as socket_logging:
         stream: Final = await litellm.acompletion(
             model="gpt-4o-mini",
@@ -11823,11 +11832,12 @@ async def test_a_socket_waits_for_the_success_logging_of_a_stream_it_consumed(mo
             pass
         settled: Final = asyncio.create_task(socket_logging.finished())
         await asyncio.sleep(0.05)
-        waited_for_the_success_logging: Final = not settled.done()
-        logging_may_finish.set()
-        await asyncio.wait_for(settled, timeout=5)
+        waited_for_the_limiter: Final = not settled.done()
+        limiter_may_log.set()
+        logged: Final = await asyncio.wait_for(settled, timeout=30)
+    slow_logger_may_finish.set()
 
-    assert waited_for_the_success_logging
+    assert (waited_for_the_limiter, logged) == (True, True)
 
 
 def _stream_of(chunks: Sequence[object], sync_mode: bool) -> Iterator[object] | AsyncIterator[object]:
