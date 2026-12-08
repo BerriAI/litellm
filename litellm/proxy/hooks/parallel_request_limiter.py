@@ -512,7 +512,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     local_only=True,
                     litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
                 )
-        _model: Final = data.get("model", None)
+        _model: Final = None if call_type == CallTypes.acreate_file.value else data.get("model", None)
         model_limits: Final = _key_model_limits(user_api_key_dict, _model)
 
         for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):

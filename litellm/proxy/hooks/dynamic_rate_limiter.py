@@ -23,7 +23,7 @@ from litellm.proxy.hooks.rate_limiter_utils import (
 )
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET
 from litellm.types.router import ModelGroupInfo
-from litellm.types.utils import CallTypesLiteral, LLMResponseTypes
+from litellm.types.utils import CallTypes, CallTypesLiteral, LLMResponseTypes
 from litellm.utils import get_utc_datetime
 
 
@@ -199,6 +199,8 @@ class _PROXY_DynamicRateLimitHandler(CustomLogger):
         - Check if tpm/rpm available
         - Raise RateLimitError if no tpm/rpm available
         """
+        if call_type == CallTypes.acreate_file.value:
+            return None
         if "model" in data:
             key_priority: Final[str | None] = user_api_key_dict.metadata.get("priority", None)
             (

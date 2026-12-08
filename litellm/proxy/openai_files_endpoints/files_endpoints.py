@@ -37,7 +37,7 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
@@ -48,7 +48,12 @@ from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, sh
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
 )
-from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket, has_attributes, int_of
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    get_or_create_metadata_bucket,
+    has_attributes,
+    int_of,
+)
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
@@ -370,6 +375,114 @@ async def _scan_batch_upload(
     if outcome.changes and outcome.submitted_records == 0:
         raise_nothing_to_submit()
     return outcome
+
+
+_HOOK_TARGETS_ADAPTER: Final = TypeAdapter(Sequence[str])
+
+
+@dataclass(frozen=True, slots=True)
+class _PostHookUploadState:
+    model: str | None
+    target_model_names: tuple[str, ...]
+    passthrough: bool
+    request_metadata: Mapping[str, object]
+
+
+def _normalize_hook_target_models(raw_targets: object) -> tuple[str, ...]:
+    if raw_targets is None:
+        return ()
+    if isinstance(raw_targets, str):
+        split_names: Final = tuple(part.strip() for part in raw_targets.split(","))
+        return tuple(dict.fromkeys(part for part in split_names if part))
+    if isinstance(raw_targets, (bytes, bytearray)):
+        raise ProxyException(
+            message=(
+                "Invalid target_model_names value set by pre_call_hook: "
+                "expected a sequence of strings or comma-separated string."
+            ),
+            type="invalid_request_error",
+            param="target_model_names",
+            code=400,
+        )
+    try:
+        validated: Final = _HOOK_TARGETS_ADAPTER.validate_python(raw_targets, strict=True)
+    except ValidationError as exc:
+        raise ProxyException(
+            message=(
+                "Invalid target_model_names value set by pre_call_hook: "
+                "expected a sequence of strings or comma-separated string."
+            ),
+            type="invalid_request_error",
+            param="target_model_names",
+            code=400,
+        ) from exc
+    stripped: Final = tuple(item.strip() for item in validated)
+    return tuple(dict.fromkeys(name for name in stripped if name))
+
+
+def _extract_post_hook_state(raw_data: object, *, default_passthrough: bool) -> _PostHookUploadState:
+    request_view: Final = as_str_mapping(raw_data)
+    if request_view is None:
+        return _PostHookUploadState(
+            model=None,
+            target_model_names=(),
+            passthrough=default_passthrough,
+            request_metadata=EMPTY_MAPPING,
+        )
+    raw_model: Final = request_view.get("model")
+    if raw_model is not None and not isinstance(raw_model, str):
+        raise ProxyException(
+            message="Invalid model value set by pre_call_hook: expected a string or None.",
+            type="invalid_request_error",
+            param="model",
+            code=400,
+        )
+    effective_model: Final = (raw_model.strip() or None) if isinstance(raw_model, str) else None
+    effective_targets: Final = _normalize_hook_target_models(request_view.get("target_model_names"))
+    litellm_meta: Final = as_str_mapping(request_view.get("litellm_metadata"))
+    hook_meta: Final = as_str_mapping(request_view.get("metadata"))
+    merged_metadata: Final[Mapping[str, object]] = (
+        {**hook_meta, **litellm_meta} if litellm_meta and hook_meta else (litellm_meta or hook_meta or EMPTY_MAPPING)
+    )
+    return _PostHookUploadState(
+        model=effective_model,
+        target_model_names=effective_targets,
+        passthrough=default_passthrough or request_view.get("passthrough") is True,
+        request_metadata=merged_metadata,
+    )
+
+
+async def _revalidate_hook_routing_changes(
+    *,
+    initial_model: str | None,
+    initial_targets: Sequence[str],
+    effective_model: str | None,
+    effective_targets: Sequence[str],
+    purpose: OpenAIFilesPurpose,
+    passthrough: bool,
+    target_storage: str,
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    if effective_model == initial_model and tuple(effective_targets) == tuple(initial_targets):
+        return
+    validate_managed_files_requirement(target_model_names=list(effective_targets), model=effective_model)
+    if passthrough:
+        _validate_passthrough_upload(
+            purpose=purpose,
+            target_model_names=effective_targets,
+            model=effective_model,
+            target_storage=target_storage,
+            llm_router=llm_router,
+            team_id=user_api_key_dict.team_id,
+        )
+    candidates: Final = tuple(dict.fromkeys((*((effective_model,) if effective_model else ()), *effective_targets)))
+    await asyncio.gather(
+        *(
+            authorize_model_for_key(model_id=candidate, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
+            for candidate in candidates
+        )
+    )
 
 
 def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
@@ -698,6 +811,11 @@ async def create_file(
 
     Supports Identical Params as: https://platform.openai.com/docs/api-reference/files/create
 
+    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, and any `model` or
+    `target_model_names` selector in `data`. Hooks may reject the upload or rewrite `model` and
+    `target_model_names`, which are re-validated against managed-files, passthrough, and key
+    model-access policies before routing and stripped before forwarding upstream.
+
     Example Curl
     ```
     curl http://localhost:4000/v1/files \
@@ -922,16 +1040,27 @@ async def create_file(
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
+        post_hook_state: Final = _extract_post_hook_state(data, default_passthrough=passthrough)
         for hook_key in ("purpose", "file", "target_model_names", "model"):
             data.pop(hook_key, None)
+        await _revalidate_hook_routing_changes(
+            initial_model=model_param,
+            initial_targets=target_model_names_list,
+            effective_model=post_hook_state.model,
+            effective_targets=post_hook_state.target_model_names,
+            purpose=purpose,
+            passthrough=post_hook_state.passthrough,
+            target_storage=target_storage,
+            llm_router=llm_router,
+            user_api_key_dict=user_api_key_dict,
+        )
 
         # /v1/files stores its proxy metadata under litellm_metadata, not metadata
-        request_metadata: Final = data.get("metadata") or data.get("litellm_metadata") or EMPTY_MAPPING
         scan_result: Final = await _scan_batch_upload(
             file_source=file_source,
             purpose=purpose,
-            passthrough=passthrough,
-            request_metadata=request_metadata,
+            passthrough=post_hook_state.passthrough,
+            request_metadata=post_hook_state.request_metadata,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
         )
@@ -1006,11 +1135,11 @@ async def create_file(
             purpose=purpose,
             proxy_logging_obj=proxy_logging_obj,
             user_api_key_dict=user_api_key_dict,
-            target_model_names_list=target_model_names_list,
+            target_model_names_list=list(post_hook_state.target_model_names),
             is_router_model=is_router_model,
             router_model=router_model,
             custom_llm_provider=custom_llm_provider,
-            model=model_param,
+            model=post_hook_state.model,
             target_storage=target_storage,
         )
 
