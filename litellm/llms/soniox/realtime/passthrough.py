@@ -62,10 +62,9 @@ class SonioxPassthroughSession:
             self._ended = self._clock()
 
     def usage(self) -> WebSocketSessionUsage:
-        seconds = 0.0  # rebind-ok: only sent configurations incur a charge
-        if self._started is not None:
-            ended: Final = self._ended if self._ended is not None else self._clock()
-            seconds = ended - self._started
+        started: Final = self._started
+        ended: Final = self._ended
+        seconds: Final = 0.0 if started is None else (ended if ended is not None else self._clock()) - started
         return WebSocketSessionUsage(
             model=SONIOX_REALTIME_REGISTRY_KEY,
             custom_llm_provider="soniox",

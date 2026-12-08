@@ -3847,9 +3847,11 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-    hook_data: Final = {"litellm_call_id": litellm_call_id}
-    if configured_session is not None and model is not None:
-        hook_data["model"] = model
+    hook_data: Final = (
+        {"litellm_call_id": litellm_call_id, "model": model}
+        if configured_session is not None and model is not None
+        else {"litellm_call_id": litellm_call_id}
+    )
     websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
     try:
         await proxy_logging_obj.pre_call_hook(
