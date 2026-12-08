@@ -77,6 +77,31 @@ def test_commentary_is_inspected_and_redacted_separately_from_the_answer(answer:
     assert response.choices[0].message.provider_specific_fields == {"commentary": "Checking [REDACTED]."}
 
 
+def test_a_note_beside_non_text_content_leaves_the_next_choice_its_own_redaction() -> None:
+    guardrail: Final = _make_guardrail()
+    image: Final = [{"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}}]
+    noted: Final = {"role": "assistant", "content": None, "provider_specific_fields": {"commentary": "Private note"}}
+    response: Final = ModelResponse(
+        choices=[
+            {"index": 0, "message": noted},
+            {"index": 1, "message": {"role": "assistant", "content": "Private answer"}},
+        ]
+    )
+    response.choices[0].message.content = image
+    assert guardrail._extract_response_messages(response) == [
+        {"role": "assistant", "content": "Private note"},
+        {"role": "assistant", "content": "Private answer"},
+    ]
+    masked: Final = [
+        {"role": "assistant", "content": "[REDACTED] note"},
+        {"role": "assistant", "content": "[REDACTED] answer"},
+    ]
+    assert guardrail._redact_chat_output(response, None, masked)
+    assert response.choices[0].message.provider_specific_fields == {"commentary": "[REDACTED] note"}
+    assert response.choices[0].message.content == image
+    assert response.choices[1].message.content == "[REDACTED] answer"
+
+
 def test_cisco_ai_defense_config_via_init_v2_chat(monkeypatch):
     monkeypatch.setenv("CISCO_AI_DEFENSE_API_KEY", "test-key")
     litellm.guardrail_name_config_map = {}

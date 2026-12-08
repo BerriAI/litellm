@@ -936,8 +936,9 @@ def test_a_custom_tool_call_replays_with_its_custom_output(stream: bool) -> None
     ]
 
 
+@pytest.mark.parametrize("model", [OPENAI_MODEL, XAI_MODEL])
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
-def test_separated_commentary_keeps_citations_relative_to_the_notes(stream: bool) -> None:
+def test_separated_commentary_keeps_citations_relative_to_the_notes(stream: bool, model: str) -> None:
     citation: Final = {
         "type": "url_citation",
         "url": "https://example.com/weather",
@@ -958,14 +959,14 @@ def test_separated_commentary_keeps_citations_relative_to_the_notes(stream: bool
         "content": [{"type": "output_text", "text": "rain again", "annotations": [citation]}],
     }
     answer: Final = {**FINAL_ANSWER, "content": [{"type": "output_text", "text": "rain", "annotations": [citation]}]}
-    assistant: Final = _assistant_turn((first, _with_text(COMMENTARY, ""), second, answer), stream=stream)
+    assistant: Final = _assistant_turn((first, _with_text(COMMENTARY, ""), second, answer), stream=stream, model=model)
     assert assistant["content"] == "rain"
     assert _replayed_fields(assistant)["commentary"] == "See rain\n\nrain again"
     assert _replayed_fields(assistant)["commentary_annotations"] == [
         {**citation, "start_index": 4, "end_index": 8},
         {**citation, "start_index": 10, "end_index": 14},
     ]
-    assert assistant.get("annotations") == _assistant_turn((answer,), stream=stream).get("annotations")
+    assert assistant.get("annotations") == _assistant_turn((answer,), stream=stream, model=model).get("annotations")
     if not stream:
         assert assistant["annotations"] == [citation]
 

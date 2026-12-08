@@ -1653,7 +1653,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     )
                     applied = True
                     if not (
-                        choice.message.content
+                        CiscoAIDefenseGuardrail._normalize_message_content(choice.message.content)
                         or CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(choice.message)
                         or CiscoAIDefenseGuardrail._extract_message_reasoning_parts(choice.message)
                     ):

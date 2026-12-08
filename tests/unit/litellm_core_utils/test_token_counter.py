@@ -4633,6 +4633,13 @@ def test_commentary_count_mode_follows_summary_aliases_that_bridge_to_responses(
     assert commentary_count_mode("openai/gpt-5", {"litellm_params": {**plain, **summary_params}}) == "replay"
 
 
+def test_commentary_count_mode_routes_on_the_deployment_model_over_the_request_alias() -> None:
+    deployment: Final = {"model": "openai/responses/gpt-5.6"}
+    assert commentary_count_mode("gpt-5.6", {"model": "gpt-5.6", "litellm_params": deployment}) == (
+        commentary_count_mode("gpt-5.6", {"litellm_params": deployment})
+    )
+
+
 @pytest.mark.parametrize("text_completion", [False, True])
 def test_ollama_counts_a_replayed_note_only_when_its_prompt_sends_it(text_completion: bool) -> None:
     from litellm.llms.ollama.completion.transformation import OllamaConfig

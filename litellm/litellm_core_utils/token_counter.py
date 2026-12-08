@@ -1278,7 +1278,8 @@ def commentary_count_mode(
     from litellm.responses.bridge_check import bridge_reasoning_effort, chat_completion_ends_in_responses_api
 
     context: Final = request_context or {}
-    fields: Final = {**(as_str_mapping(context.get("litellm_params")) or {}), **context}
+    deployment: Final = as_str_mapping(context.get("litellm_params")) or {}
+    fields: Final = {**deployment, **context, "model": deployment.get("model", context.get("model"))}
     route: Final = _CommentaryRoute.model_validate(fields)
     deployment_provider: Final = _commentary_provider(route.model, route.custom_llm_provider) if route.model else None
     served_model: Final = route.model if route.model and deployment_provider else model

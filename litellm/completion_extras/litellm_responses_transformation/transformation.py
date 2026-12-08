@@ -645,6 +645,11 @@ def _stream_output_index(chunk: _StreamEvent) -> int | None:
     return output_index if isinstance(output_index, int) and not isinstance(output_index, bool) else None
 
 
+def _completed_commentary_annotations(chunk: _StreamEvent) -> tuple[Mapping[str, object], ...]:
+    response: Final = as_str_mapping(chunk.get("response")) or {}
+    return output_commentary_annotations(as_object_list(response.get("output")) or ())
+
+
 _TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
@@ -2924,9 +2929,16 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         if not text:
             return translated
         choice: Final = translated.choices[0]
+        annotations: Final = _completed_commentary_annotations(chunk)
         delta: Final = choice.delta.model_copy(
             update=(
-                {"provider_specific_fields": {**(choice.delta.provider_specific_fields or {}), "commentary": text}}
+                {
+                    "provider_specific_fields": {
+                        **(choice.delta.provider_specific_fields or {}),
+                        "commentary": text,
+                        **({"commentary_annotations": list(annotations)} if annotations else {}),
+                    }
+                }
                 if self._answer_streamed
                 else {"content": text}
             )
