@@ -368,8 +368,8 @@ def parse_data_uri_leniently(url: str) -> DataUri | None:
 
 
 def pdf_data_uri_payload(data: str) -> str | None:
-    parsed: Final = parse_data_uri(data)
-    return parsed.data if parsed is not None and parsed.is_base64 and parsed.media_type == "application/pdf" else None
+    parsed: Final = parse_data_uri(data) if is_pdf_data_uri(data) else None
+    return None if parsed is None else parsed.data
 
 
 def is_pdf_data_uri(data: str) -> bool:
