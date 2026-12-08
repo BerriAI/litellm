@@ -2,12 +2,13 @@ import copy
 import json
 import os
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from enum import Enum
-from itertools import chain
+from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
@@ -17,7 +18,8 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.exceptions import MissingMessageRoleError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
@@ -38,6 +40,7 @@ _EFFORT_DEGRADATION_CHAIN: Final[Mapping[str, tuple[str, ...]]] = MappingProxyTy
 REASONING_EFFORT_OFF: Final = "none"
 KNOWN_REASONING_EFFORTS: Final = frozenset(get_args(REASONING_EFFORT))
 RESPONSES_API_PROVIDERS: Final = frozenset({"openai"})
+_PROVIDERS_ROUNDING_REASONING_EFFORT: Final = frozenset({"zai"})
 _LOWEST_REASONING_TIERS: Final = ("minimal", "low")
 _UNCONFIRMED_MINIMAL_LOWEST_TIERS: Final = ("low",)
 
@@ -83,16 +86,105 @@ def openai_strict_json_schema(schema: object) -> object:
     properties: Final = object_mapping(source.get("properties"))
     closing: Final[Mapping[str, object]] = (
         {"required": list(properties), "additionalProperties": False}
-        if properties is not None and _is_object_type(source.get("type"))
+        if properties is not None and _includes_type(source.get("type"), "object")
         else {}
     )
     return {**{key: _strict_subschema(key, value) for key, value in source.items()}, **closing}
 
 
-def _is_object_type(schema_type: object) -> bool:
-    """Whether a ``type`` keyword names an object, alone or in a union such as ``["object", "null"]``."""
+_OPENAI_STRICT_MODE_KEYWORDS: Final = frozenset(
+    {
+        "type",
+        "enum",
+        "const",
+        "format",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "items",
+        "properties",
+        "required",
+        "additionalProperties",
+        "anyOf",
+        *_SUBSCHEMA_MAP_KEYWORDS,
+        "title",
+        "description",
+        "default",
+        "examples",
+        "$schema",
+        "$id",
+        "$comment",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "nullable",
+        "contentEncoding",
+        "contentMediaType",
+        "discriminator",
+    }
+)
+_OPENAI_STRICT_MODE_FORMATS: Final = frozenset(
+    {"date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6", "uuid"}
+)
+_OPENAI_STRICT_MODE_TYPE_KEYWORDS: Final = frozenset({"type", "anyOf", "enum"})
+
+
+def fits_openai_strict_mode(schema: object) -> bool:
+    source: Final = object_mapping(schema)
+    if source is None:
+        return False
+    if "$ref" in source:
+        return all(key == "$ref" or key in _SUBSCHEMA_MAP_KEYWORDS for key in source) and _subschemas_fit(source)
+    return (
+        all(key in _OPENAI_STRICT_MODE_KEYWORDS or key.startswith("x-") for key in source)
+        and not _OPENAI_STRICT_MODE_TYPE_KEYWORDS.isdisjoint(source)
+        and _has_strict_mode_format(source)
+        and _has_strict_mode_shape(source)
+        and _subschemas_fit(source)
+    )
+
+
+def _has_strict_mode_format(source: Mapping[str, object]) -> bool:
+    if "format" not in source:
+        return True
+    schema_format: Final = source["format"]
+    return isinstance(schema_format, str) and schema_format in _OPENAI_STRICT_MODE_FORMATS
+
+
+def _has_strict_mode_shape(source: Mapping[str, object]) -> bool:
+    schema_type: Final = source.get("type")
+    if _includes_type(schema_type, "array") and "items" not in source:
+        return False
+    return not _includes_type(schema_type, "object") or object_mapping(source.get("properties")) is not None
+
+
+def _subschemas_fit(source: Mapping[str, object]) -> bool:
+    subschemas: Final = chain.from_iterable(_subschemas(key, value) for key, value in source.items())
+    return all(fits_openai_strict_mode(subschema) for subschema in subschemas)
+
+
+def _subschemas(key: str, value: object) -> tuple[object, ...]:
+    if key == "items":
+        return (value,)
+    if key == "properties" or key in _SUBSCHEMA_MAP_KEYWORDS:
+        named: Final = object_mapping(value)
+        return (None,) if named is None else tuple(named.values())
+    if key in _SUBSCHEMA_LIST_KEYWORDS:
+        variants: Final = _json_array(value)
+        return (None,) if variants is None else tuple(variants)
+    return ()
+
+
+def _includes_type(schema_type: object, name: str) -> bool:
     types: Final = _json_array(schema_type)
-    return schema_type == "object" if types is None else "object" in types
+    return schema_type == name if types is None else name in types
 
 
 def _strict_subschema(key: str, value: object) -> object:
@@ -153,6 +245,9 @@ PROXY_SUB_CALL_METADATA_KEYS: Final = (
     "user_api_key_user_model_max_budget",
     "user_api_key_team_member_model_max_budget",
     "user_api_key_end_user_model_max_budget",
+    "user_api_key_organization_model_max_budgets",
+    "user_api_key_project_model_max_budgets",
+    "user_api_key_tag_model_max_budgets",
     "litellm_call_id",
     "litellm_parent_otel_span",
     "headers",
@@ -495,15 +590,70 @@ def is_unconfirmed_none(
     ) is None and _reasons_without_confirming_none(model_info)
 
 
-def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
-    from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+def model_excludes_effort(
+    effort: str, *, model: str, custom_llm_provider: str | None, deployment_model_info: object
+) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import deployment_rounds_reasoning_effort
 
-    model_info: Final = _deployment_model_info(model, custom_llm_provider, deployment_model_info)
+    if deployment_rounds_reasoning_effort(deployment_model_info):
+        return False
+    row_model: Final = _cost_map_model(model, deployment_model_info)
+    levels: Final = deployment_reasoning_efforts(row_model, custom_llm_provider, deployment_model_info) or ()
+    return (bool(levels) and effort not in levels) or is_unconfirmed_none(
+        effort, row_model, custom_llm_provider, deployment_model_info=deployment_model_info
+    )
+
+
+def deployment_base_model(deployment_model_info: object) -> str | None:
+    own_info: Final = as_str_mapping(deployment_model_info)
+    base_model: Final = own_info.get("base_model") if own_info is not None else None
+    return base_model if isinstance(base_model, str) and base_model else None
+
+
+def _cost_map_model(model: str, deployment_model_info: object) -> str:
+    return deployment_base_model(deployment_model_info) or model
+
+
+def maps_bare_output_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import (
+        deployment_rounds_reasoning_effort,
+        resolve_supported_reasoning_efforts,
+    )
+
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
     return (
         model_info is not None
         and model_info.get("default_reasoning_effort") != REASONING_EFFORT_OFF
-        and resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        and model_info.get("supports_reasoning") is not False
+        and (
+            deployment_rounds_reasoning_effort(deployment_model_info)
+            or resolve_supported_reasoning_efforts(model_info, deployment_is_mapped=True) != ()
+        )
     )
+
+
+def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deployment_model_info: object) -> str:
+    from litellm.litellm_core_utils.reasoning_effort_utils import ANTHROPIC_DEFAULT_EFFORT
+
+    model_info: Final = _deployment_model_info(
+        _cost_map_model(model, deployment_model_info), custom_llm_provider, deployment_model_info
+    )
+    declared: Final = model_info.get("default_reasoning_effort") if model_info is not None else None
+    return (
+        declared
+        if isinstance(declared, str) and declared in KNOWN_REASONING_EFFORTS and declared != REASONING_EFFORT_OFF
+        else ANTHROPIC_DEFAULT_EFFORT
+    )
+
+
+def _provider_rounds_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
+    try:
+        _, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    except litellm.exceptions.BadRequestError:
+        return False
+    return provider in _PROVIDERS_ROUNDING_REASONING_EFFORT
 
 
 def normalize_reasoning_effort_value(
@@ -515,7 +665,8 @@ def normalize_reasoning_effort_value(
     """Lower a tier the deployment does not accept to the nearest one it does, leaving others alone.
 
     A deployment whose own reasoning_effort_levels name a strength tier keeps the tier as sent, since
-    completion() and responses() round it onto those levels.
+    completion() and responses() round it onto those levels. So does a provider whose chat config rounds
+    the tier onto its models' levels itself, like zai.
 
     The accepted set is resolved by the same owner that answers ``/model_group/info``, so a level
     the proxy advertises is a level this path forwards.
@@ -533,12 +684,96 @@ def normalize_reasoning_effort_value(
 
     from litellm.litellm_core_utils.reasoning_effort_capability import deployment_rounds_reasoning_effort
 
-    if deployment_rounds_reasoning_effort(deployment_model_info):
+    if deployment_rounds_reasoning_effort(deployment_model_info) or _provider_rounds_reasoning_effort(
+        model, custom_llm_provider
+    ):
         return effort
 
-    supported: Final = model_reasoning_efforts(model, custom_llm_provider)
+    supported: Final = model_reasoning_efforts(_cost_map_model(model, deployment_model_info), custom_llm_provider)
     if not supported:
         return chain[-1]
 
     accepted_tiers: Final = tuple(level for level in supported if level != REASONING_EFFORT_OFF)
     return next((level for level in (*chain, *accepted_tiers) if level in supported), chain[-1])
+
+
+_MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})
+_DROP_MALFORMED_MESSAGES_WARNING: Final = (
+    "Dropping %d message(s) with an unsupported role for model=%s (drop_params=True), the first at %s. The provider "
+    "never sees them, so the reply ignores what they held."
+)
+_Message = TypeVar("_Message")
+
+
+@dataclass(frozen=True, slots=True)
+class _MalformedMessage:
+    param: str
+    message: str
+    droppable: bool = False
+
+
+def _not_an_object(index: int) -> _MalformedMessage:
+    return _MalformedMessage(f"messages.{index}", f"messages.{index}: Input does not match the expected shape.")
+
+
+def message_fields(message: object) -> Mapping[str, object] | None:
+    return as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message)
+
+
+def _malformed_message(index: int, message: object) -> _MalformedMessage | None:
+    match message_fields(message):
+        case None:
+            return _not_an_object(index)
+        case {"role": str() as role} if role in _MESSAGE_ROLES:
+            return None
+        case {"role": str() as role} if role:
+            return _MalformedMessage(
+                f"messages.{index}.role",
+                f'messages: Unexpected role "{role}". Allowed roles are "user", "assistant" or "system"',
+                droppable=True,
+            )
+        case {"role": _}:
+            return _MalformedMessage(
+                f"messages.{index}.role", f"messages.{index}.role: Input should be 'user', 'assistant', 'system'"
+            )
+        case _:
+            return _MalformedMessage(f"messages.{index}.role", f"messages.{index}.role: Field required")
+
+
+def has_valid_role(message: object) -> bool:
+    return _malformed_message(0, message) is None
+
+
+def _rejection(error: _MalformedMessage, model: str, custom_llm_provider: str | None) -> MissingMessageRoleError:
+    return MissingMessageRoleError(
+        message=error.message,
+        model=model,
+        llm_provider=custom_llm_provider,
+        body={"type": "invalid_request_error", "param": error.param},
+    )
+
+
+def reject_messages_that_are_not_objects(messages: Sequence[object], model: str) -> None:
+    index: Final = next((index for index, message in enumerate(messages) if message_fields(message) is None), None)
+    if index is not None:
+        raise _rejection(_not_an_object(index), model, None)
+
+
+def messages_with_valid_roles(
+    messages: Sequence[_Message], model: str, custom_llm_provider: str | None, drop_params: object
+) -> Sequence[_Message]:
+    malformed: Final = tuple(starmap(_malformed_message, enumerate(messages)))
+    first_malformed: Final = next((error for error in malformed if error is not None), None)
+    if first_malformed is None:
+        return messages
+    kept: Final = tuple(message for message, error in zip(messages, malformed, strict=True) if error is None)
+    drops: Final = drops_unsupported_params(drop_params)
+    first_undroppable: Final = next(
+        (error for error in malformed if error is not None and not (drops and error.droppable)), None
+    )
+    if kept and first_undroppable is None:
+        litellm.verbose_logger.warning(
+            _DROP_MALFORMED_MESSAGES_WARNING, len(messages) - len(kept), model, first_malformed.param
+        )
+        return kept
+    raise _rejection(first_undroppable or first_malformed, model, custom_llm_provider)

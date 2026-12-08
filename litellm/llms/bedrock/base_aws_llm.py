@@ -30,7 +30,12 @@ from litellm.constants import (
     BEDROCK_MAX_POLICY_SIZE,
     STS_CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECONDS,
 )
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn, get_aws_dns_suffix
+from litellm.litellm_core_utils.aws_partition import (
+    contains_bedrock_arn,
+    get_aws_dns_suffix,
+    get_bedrock_arn_region,
+    get_bedrock_host_region,
+)
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity
@@ -616,13 +621,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
 
     @staticmethod
     def get_bedrock_model_id(
-        optional_params: dict,
+        optional_params: dict[str, object],
         provider: BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
         model: str,
     ) -> str:
-        model_id = optional_params.pop("model_id", None)
-        if model_id is not None:
-            model_id = BaseAWSLLM.encode_model_id(model_id=model_id)
+        model_id_param: Final = optional_params.pop("model_id", None)
+        if model_id_param is not None:
+            model_id = BaseAWSLLM.encode_model_id(model_id=str(model_id_param))
         else:
             model_id = model
             # Strip LiteLLM routing prefixes (e.g. "bedrock/", "invoke/",
@@ -738,6 +743,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from litellm.llms.bedrock.common_utils import split_bedrock_region_path
 
         return split_bedrock_region_path(model)[0]
+
+    @staticmethod
+    def _get_unpinned_model_id_region(optional_params: Mapping[str, object]) -> str | None:
+        model_id: Final = optional_params.get("model_id")
+        if optional_params.get("aws_region_name") is not None or not isinstance(model_id, str):
+            return None
+        return get_bedrock_arn_region(model_id)
 
     def _get_aws_region_name(
         self,
@@ -1648,7 +1660,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(credentials, "bedrock", aws_region_name)
+            sigv4: Final = SigV4Auth(credentials, "bedrock", get_bedrock_host_region(endpoint_url) or aws_region_name)
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
@@ -1739,7 +1751,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from botocore.credentials import Credentials
 
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_region_name: Final = self._get_aws_region_name(optional_params=optional_params, model=model)
+        aws_region_name: Final = get_bedrock_host_region(api_base) or self._get_aws_region_name(
+            optional_params=optional_params, model=model
+        )
         credentials: Final[Credentials] = self.resolve_credentials(
             auth_params,
             aws_region_name,

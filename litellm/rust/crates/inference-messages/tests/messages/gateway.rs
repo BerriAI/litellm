@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::future::BoxFuture;
-use litellm_inference_messages::{HostAnswer, MessagesRoute};
+use litellm_inference_messages::{HostResponder, MessagesRoute};
 use rstest::rstest;
 
 use super::*;
@@ -9,8 +9,8 @@ use super::*;
 #[derive(Default)]
 struct CountingGateway(AtomicUsize);
 
-impl HostAnswer for CountingGateway {
-    fn answer(&self, _stream: bool) -> BoxFuture<'_, Result<(), Error>> {
+impl HostResponder for CountingGateway {
+    fn respond(&self, _stream: bool) -> BoxFuture<'_, Result<(), Error>> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
@@ -33,11 +33,8 @@ fn gateway_call(call: MessagesCall, api_base: String, mcp_gateway: bool) -> Mess
 
 async fn run_through(route: MessagesRoute, call: MessagesCall) -> Result<MessagesOutput, Error> {
     let host = LocalMessagesHost::new(call);
-    litellm_host_native::in_process::run_hosted(
-        route.machine(host.request()?, None),
-        host.runtime(),
-    )
-    .await
+    litellm_host_rust::in_process::run_hosted(route.machine(host.request()?, None), host.runtime())
+        .await
 }
 
 #[rstest]
@@ -46,7 +43,7 @@ async fn a_call_the_host_hands_to_the_mcp_gateway_never_reaches_the_provider(cal
     let upstream = upstream([message_response()]).await;
     let gateway = Arc::new(CountingGateway::default());
     let route =
-        messages_route(Arc::new(RecordingSecrets::empty())).with_host_answer(gateway.clone());
+        messages_route(Arc::new(RecordingSecrets::empty())).with_host_responder(gateway.clone());
 
     let output = run_through(route, gateway_call(call, upstream.uri(), true))
         .await
@@ -66,7 +63,7 @@ async fn a_call_the_host_keeps_reaches_the_provider_past_the_gateway(call: Messa
     let upstream = upstream([message_response()]).await;
     let gateway = Arc::new(CountingGateway::default());
     let route =
-        messages_route(Arc::new(RecordingSecrets::empty())).with_host_answer(gateway.clone());
+        messages_route(Arc::new(RecordingSecrets::empty())).with_host_responder(gateway.clone());
 
     let output = run_through(route, gateway_call(call, upstream.uri(), false))
         .await
@@ -85,7 +82,7 @@ async fn a_call_the_host_keeps_reaches_the_provider_past_the_gateway(call: Messa
 async fn a_mock_answers_before_the_gateway(call: MessagesCall) {
     let gateway = Arc::new(CountingGateway::default());
     let route =
-        messages_route(Arc::new(RecordingSecrets::empty())).with_host_answer(gateway.clone());
+        messages_route(Arc::new(RecordingSecrets::empty())).with_host_responder(gateway.clone());
     let mut mocked = gateway_call(call, UNREACHABLE_BASE.into(), true);
     mocked.shaping.settings.mock_response = Some(object(json!({"mocked": true})));
 

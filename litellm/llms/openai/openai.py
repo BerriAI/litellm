@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 )
 from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
     speech_create_params,
     speech_request_body,
@@ -80,11 +81,13 @@ from .chat.o_series_transformation import OpenAIOSeriesConfig
 from .common_utils import (
     BaseOpenAILLM,
     OpenAIError,
+    asend_create_without_duplicates,
     build_output_token_limit_response,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
     is_output_token_limit_error,
     model_dump_provider_response,
+    send_create_without_duplicates,
     upstream_error_response,
 )
 from .speech_usage_stream import speech_response_with_usage, with_usage_stream
@@ -332,6 +335,11 @@ class OpenAIConfig(BaseConfig):
             headers=headers,
         )
 
+    def _transform_chat_request_params(
+        self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return optional_params
+
     def transform_request(
         self,
         model: str,
@@ -339,9 +347,10 @@ class OpenAIConfig(BaseConfig):
         optional_params: dict[str, object],
         litellm_params: dict[str, object],
         headers: dict[str, object],
-    ) -> dict:
+    ) -> dict[str, object]:
         messages = self._transform_messages(messages=messages, model=model)
-        return {"model": model, "messages": messages, **optional_params}
+        request_params: Final = self._transform_chat_request_params(optional_params, litellm_params)
+        return {"model": model, "messages": messages, **request_params}
 
     def transform_response(
         self,
@@ -362,7 +371,7 @@ class OpenAIConfig(BaseConfig):
         final_response_obj: Final = cast(
             ModelResponse,
             convert_to_model_response_object(
-                response_object=raw_response.json(),
+                response_object=decoded_json(raw_response),
                 model_response_object=model_response,
                 hidden_params={"headers": raw_response.headers},
                 _response_headers=dict(raw_response.headers),
@@ -1637,7 +1646,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         model: str | None,
         prompt: str,
         timeout: float,
-        optional_params: Mapping[str, Any],
+        optional_params: Mapping[str, object],
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None = None,
         api_base: str | None = None,
@@ -1920,7 +1929,9 @@ class OpenAIFilesAPI(BaseLLM):
         create_file_data: CreateFileRequest,
         openai_client: AsyncOpenAI,
     ) -> OpenAIFileObject:
-        response: Final = await openai_client.files.create(**create_file_data)
+        response: Final = await asend_create_without_duplicates(
+            openai_client, create_file_data, lambda client, request: client.files.create(**request)
+        )
         return OpenAIFileObject.model_validate(response.model_dump())
 
     def create_file(
@@ -1956,7 +1967,9 @@ class OpenAIFilesAPI(BaseLLM):
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
             return self.acreate_file(create_file_data=create_file_data, openai_client=openai_client)
-        response: Final = cast(OpenAI, openai_client).files.create(**create_file_data)
+        response: Final = send_create_without_duplicates(
+            cast(OpenAI, openai_client), create_file_data, lambda client, request: client.files.create(**request)
+        )
         return OpenAIFileObject.model_validate(response.model_dump())
 
     async def afile_content(
@@ -2303,7 +2316,9 @@ class OpenAIBatchesAPI(BaseLLM):
         create_batch_data: CreateBatchRequest,
         openai_client: AsyncOpenAI,
     ) -> LiteLLMBatch:
-        response: Final = await openai_client.batches.create(**create_batch_data)
+        response: Final = await asend_create_without_duplicates(
+            openai_client, create_batch_data, lambda client, request: client.batches.create(**request)
+        )
         return LiteLLMBatch.model_validate(response.model_dump())
 
     def create_batch(
@@ -2339,7 +2354,9 @@ class OpenAIBatchesAPI(BaseLLM):
                     "OpenAI client is not an instance of AsyncOpenAI. Make sure you passed an AsyncOpenAI client."
                 )
             return self.acreate_batch(create_batch_data=create_batch_data, openai_client=openai_client)
-        response: Final = cast(OpenAI, openai_client).batches.create(**create_batch_data)
+        response: Final = send_create_without_duplicates(
+            cast(OpenAI, openai_client), create_batch_data, lambda client, request: client.batches.create(**request)
+        )
 
         return LiteLLMBatch.model_validate(response.model_dump())
 
@@ -2830,7 +2847,7 @@ class OpenAIAssistantsAPI(BaseLLM):
     def add_message(
         self, 
         thread_id: str,
-        message_data: dict,
+        message_data: dict[str, object],
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -2847,7 +2864,7 @@ class OpenAIAssistantsAPI(BaseLLM):
     def add_message(
         self, 
         thread_id: str,
-        message_data: dict,
+        message_data: dict[str, object],
         api_key: str | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
@@ -3392,7 +3409,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         organization: str | None,
-        client,
+        client: object,
         arun_thread: Literal[True], 
         event_handler: AssistantEventHandler | None,
         *,
@@ -3416,7 +3433,7 @@ class OpenAIAssistantsAPI(BaseLLM):
         timeout: float | httpx.Timeout,
         max_retries: int | None,
         organization: str | None,
-        client,
+        client: object,
         arun_thread: Literal[False] | None, 
         event_handler: AssistantEventHandler | None,
         *,

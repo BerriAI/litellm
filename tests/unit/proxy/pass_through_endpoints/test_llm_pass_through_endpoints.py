@@ -79,7 +79,6 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     openai_proxy_route,
     openrouter_proxy_route,
     relay_nvidia_nim_request,
-    typesafe_proxy_route,
     vertex_discovery_proxy_route,
     vertex_proxy_route,
     vllm_proxy_route,
@@ -3823,7 +3822,7 @@ class TestMilvusProxyRoute:
     @pytest.mark.asyncio
     async def test_milvus_proxy_route_no_index_registry(self):
         """
-        Test that missing index registry raises HTTPException
+        With no index registry and no DB row, the collection is not a managed index
         """
         from fastapi import HTTPException
 
@@ -3853,8 +3852,10 @@ class TestMilvusProxyRoute:
                     user_api_key_dict=mock_user_api_key_dict,
                 )
 
-            assert exc_info.value.status_code == 500
-            assert "Unable to find Milvus vector store index registry" in str(exc_info.value.detail)
+            assert exc_info.value.status_code == 400
+            assert "Collection test-collection is not a litellm managed vector store index" in str(
+                exc_info.value.detail
+            )
 
     @pytest.mark.asyncio
     async def test_milvus_proxy_route_not_managed_index(self):
@@ -4736,6 +4737,73 @@ def test_a_delete_with_nothing_finished_to_settle_bills_nobody_and_forwards(
     assert events == ["admitted", "forwarded"]
     assert len(fetch.requests) == reads
     assert set(creators.rows) == {DELETED_RESPONSE_ID}
+
+
+def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_sends(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map
+) -> None:
+    from litellm.proxy import proxy_server
+
+    interaction_id: Final = "v1_ChdZ0hPM2ZhYWJwOG8x"
+    interactions_url: Final = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    billed: Final[list[str]] = []
+
+    async def record_creator_bill(*, logging_obj: LiteLLMLoggingObj, **kwargs: object) -> None:
+        billed.append(logging_obj.litellm_call_id)
+
+    creators: Final = _TrackedCreators()
+    creators.rows.clear()
+    creators.rows[interaction_id] = _TrackedCreatorRow(
+        interaction_id,
+        interactions_url,
+        BackgroundResponseCreateContext(
+            model="gemini-3.5-flash",
+            custom_llm_provider="gemini",
+            litellm_call_id=DELETED_RESPONSE_CREATOR_CALL_ID,
+            litellm_trace_id="5f1d2c3b-8e7a-4b69-9c0d-1a2b3c4d5e6f",
+            start_time=datetime(2026, 10, 17, 13, 47, 3, tzinfo=timezone.utc),
+            metadata={"user_api_key_team_id": "team-creator"},
+        ).model_dump(mode="json"),
+    )
+    fetch: Final = _ReadBeforeDelete(
+        Fetched(
+            body={
+                "id": interaction_id,
+                "status": "completed",
+                "model": "gemini-3.5-flash",
+                "usage": {"total_tokens": 21, "total_input_tokens": 12, "total_output_tokens": 9},
+            }
+        )
+    )
+    claims: Final = _SettlementClaims()
+    passthrough_logging: Final = PassThroughEndpointLogging(
+        log_dispatch=record_creator_bill,
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(table=lambda: claims, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: True),
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "upstream-gemini-key")
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with (
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_endpoint_logging",
+            passthrough_logging,
+        ),
+        respx.mock(assert_all_called=True) as upstream,
+    ):
+        upstream.delete(f"{interactions_url}/{interaction_id}").mock(return_value=httpx.Response(200, json={}))
+        deleted: Final = TestClient(proxy_server.app).delete(
+            f"/gemini/v1beta/interactions/{interaction_id}", headers={"x-goog-api-key": "sk-virtual"}
+        )
+
+    assert deleted.status_code == 200
+    (read,) = fetch.requests
+    assert read.url == httpx.URL(f"{interactions_url}/{interaction_id}", params={"key": "upstream-gemini-key"})
+    assert billed.count(DELETED_RESPONSE_CREATOR_CALL_ID) == 1
+    assert creators.rows == {}
 
 
 @pytest.mark.asyncio
@@ -6268,6 +6336,240 @@ class TestAzureProxyRouteCrossIndexAuthorization:
             mock_is_allowed.assert_not_called()
             mock_handler.assert_awaited_once()
             assert mock_handler.await_args.kwargs["custom_llm_provider"] == litellm.LlmProviders.AZURE
+
+
+def _serve_proxy_with_vector_store_tables(
+    monkeypatch: pytest.MonkeyPatch, index_rows: AsyncMock, store_rows: AsyncMock
+) -> TestClient:
+    from litellm.proxy import proxy_server
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedvectorstoreindextable.find_many = index_rows
+    prisma_client.db.litellm_managedvectorstorestable.find_many = store_rows
+    monkeypatch.delenv("AZURE_API_BASE", raising=False)
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(model_list=[{"model_name": "chat-model", "litellm_params": {"model": "openai/gpt-5.4-mini"}}]),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setitem(
+        proxy_server.app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="sk-virtual", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    return TestClient(proxy_server.app)
+
+
+@pytest.mark.usefixtures("fresh_vector_store_read_throughs")
+class TestManagedIndexCreatedOnAnotherReplica:
+    """A store from POST /vector_store/new and an index from POST /v1/indexes are only in
+    the DB until the periodic registry sync, so every replica has to find both there on
+    the first request, including one that booted with no vector stores at all."""
+
+    def test_azure_ai_search_reaches_the_store_on_the_first_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.unit.proxy.conftest import FakeVectorStoreIndexRow, FakeVectorStoreRow
+
+        index_rows: Final = AsyncMock(return_value=[FakeVectorStoreIndexRow("kb-new", "store-made-on-a")])
+        store_rows: Final = AsyncMock(
+            return_value=[
+                FakeVectorStoreRow(
+                    "store-made-on-a",
+                    "azure_ai",
+                    {"api_base": "https://svc.search.windows.net", "api_key": "search-service-key"},
+                )
+            ]
+        )
+        client: Final = _serve_proxy_with_vector_store_tables(monkeypatch, index_rows, store_rows)
+
+        with respx.mock(assert_all_called=True) as upstream:
+            search: Final = upstream.post("https://svc.search.windows.net/indexes/kb-new/docs/search").mock(
+                return_value=httpx.Response(200, json={"value": [{"id": "doc-1"}]})
+            )
+            response: Final = client.post(
+                "/azure_ai/indexes/kb-new/docs/search?api-version=2024-07-01", json={"search": "refund policy"}
+            )
+
+        assert (response.status_code, response.json()) == (200, {"value": [{"id": "doc-1"}]})
+        index_rows.assert_awaited_once_with()
+        assert search.calls.last.request.headers["api-key"] == "search-service-key"
+        assert json.loads(search.calls.last.request.content) == {"search": "refund policy"}
+
+    def test_azure_ai_search_on_an_unregistered_index_without_azure_api_base_answers_404_naming_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch, AsyncMock(return_value=[]), AsyncMock(return_value=[])
+        )
+
+        with respx.mock(assert_all_mocked=True) as upstream:
+            response: Final = client.post(
+                "/azure_ai/indexes/kb-never-created/docs/search?api-version=2024-07-01",
+                json={"search": "refund policy"},
+            )
+
+        assert response.status_code == 404
+        assert response.json()["detail"]["error"] == (
+            "Azure AI Search index 'kb-never-created' is not registered on this proxy"
+        )
+        assert upstream.calls.call_count == 0
+
+    def test_azure_ai_search_without_azure_api_base_answers_503_when_the_index_table_read_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch, AsyncMock(side_effect=RuntimeError("db down")), AsyncMock(return_value=[])
+        )
+
+        with respx.mock(assert_all_mocked=True) as upstream:
+            response: Final = client.post(
+                "/azure_ai/indexes/kb-new/docs/search?api-version=2024-07-01", json={"search": "refund policy"}
+            )
+
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == (
+            "Could not read vector store index 'kb-new' from the database in time. Retry the request"
+        )
+        assert upstream.calls.call_count == 0
+
+    def test_azure_ai_search_on_a_relay_proxy_relays_the_index_when_the_index_table_read_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch, AsyncMock(side_effect=RuntimeError("db down")), AsyncMock(return_value=[])
+        )
+        monkeypatch.setenv("AZURE_API_BASE", "https://relay.search.windows.net")
+        monkeypatch.setenv("AZURE_API_KEY", "relay-key")
+
+        with respx.mock(assert_all_called=True) as upstream:
+            relayed: Final = upstream.post(url__startswith="https://relay.search.windows.net/").mock(
+                return_value=httpx.Response(200, json={"value": [{"id": "doc-relay"}]})
+            )
+            response: Final = client.post(
+                "/azure_ai/indexes/kb-new/docs/search?api-version=2024-07-01", json={"search": "refund policy"}
+            )
+
+        assert (response.status_code, response.json()) == (200, {"value": [{"id": "doc-relay"}]})
+        assert relayed.calls.last.request.url.path.endswith("/indexes/kb-new/docs/search")
+
+    def test_azure_ai_search_on_a_relay_proxy_relays_an_index_the_table_read_did_not_find(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch, AsyncMock(return_value=[]), AsyncMock(return_value=[])
+        )
+        monkeypatch.setenv("AZURE_API_BASE", "https://relay.search.windows.net")
+        monkeypatch.setenv("AZURE_API_KEY", "relay-key")
+
+        with respx.mock(assert_all_called=True) as upstream:
+            relayed: Final = upstream.post(url__startswith="https://relay.search.windows.net/").mock(
+                return_value=httpx.Response(200, json={"value": [{"id": "doc-relay"}]})
+            )
+            response: Final = client.post(
+                "/azure_ai/indexes/kb-unmanaged/docs/search?api-version=2024-07-01", json={"search": "refund policy"}
+            )
+
+        assert (response.status_code, response.json()) == (200, {"value": [{"id": "doc-relay"}]})
+        assert relayed.calls.last.request.url.path.endswith("/indexes/kb-unmanaged/docs/search")
+
+    def test_milvus_search_reaches_the_store_on_the_first_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.unit.proxy.conftest import FakeVectorStoreIndexRow, FakeVectorStoreRow
+
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch,
+            AsyncMock(return_value=[FakeVectorStoreIndexRow("collection-made-on-a", "milvus-store-made-on-a")]),
+            AsyncMock(
+                return_value=[
+                    FakeVectorStoreRow(
+                        "milvus-store-made-on-a",
+                        "milvus",
+                        {"api_base": "https://milvus.example.test", "api_key": "milvus-key"},
+                    )
+                ]
+            ),
+        )
+
+        with respx.mock(assert_all_called=True) as upstream:
+            search: Final = upstream.post("https://milvus.example.test/vectors/search").mock(
+                return_value=httpx.Response(200, json={"code": 0, "data": []})
+            )
+            response: Final = client.post(
+                "/milvus/vectors/search", json={"collectionName": "collection-made-on-a", "data": [[0.1, 0.2]]}
+            )
+
+        assert (response.status_code, response.json()) == (200, {"code": 0, "data": []})
+        assert search.calls.last.request.headers["authorization"] == "Bearer milvus-key"
+        assert json.loads(search.calls.last.request.content)["collectionName"] == "physical-index"
+
+    def test_opensearch_search_reaches_the_store_on_the_first_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tests.unit.proxy.conftest import FakeVectorStoreIndexRow, FakeVectorStoreRow
+
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch,
+            AsyncMock(return_value=[FakeVectorStoreIndexRow("docs-made-on-a", "opensearch-store-made-on-a")]),
+            AsyncMock(
+                return_value=[
+                    FakeVectorStoreRow(
+                        "opensearch-store-made-on-a",
+                        "opensearch",
+                        {
+                            "api_base": f"https://{OPENSEARCH_HOST}",
+                            "aws_access_key_id": OPENSEARCH_ACCESS_KEY,
+                            "aws_secret_access_key": OPENSEARCH_SECRET_KEY,
+                        },
+                    )
+                ]
+            ),
+        )
+
+        with respx.mock(assert_all_called=True) as upstream:
+            search: Final = upstream.post(f"https://{OPENSEARCH_HOST}/physical-index/_search").mock(
+                return_value=httpx.Response(200, json={"hits": {"hits": []}})
+            )
+            response: Final = client.post(
+                "/opensearch/docs-made-on-a/_search",
+                content=b'{"query":{"match_all":{}}}',
+                headers={"Content-Type": JSON_TYPE},
+            )
+
+        assert (response.status_code, response.json()) == (200, {"hits": {"hits": []}})
+        assert _verified_sigv4_scope(search.calls.last.request) == ("aoss", "us-east-1")
+
+    def test_milvus_search_answers_503_when_the_index_table_read_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch, AsyncMock(side_effect=RuntimeError("db down")), AsyncMock(return_value=[])
+        )
+
+        response: Final = client.post(
+            "/milvus/vectors/search", json={"collectionName": "collection-made-on-a", "data": [[0.1, 0.2]]}
+        )
+
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == (
+            "Could not read vector store index 'collection-made-on-a' from the database in time. Retry the request"
+        )
+
+    def test_opensearch_search_answers_503_when_the_index_table_read_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = _serve_proxy_with_vector_store_tables(
+            monkeypatch, AsyncMock(side_effect=RuntimeError("db down")), AsyncMock(return_value=[])
+        )
+
+        response: Final = client.post(
+            "/opensearch/docs-made-on-a/_search",
+            content=b'{"query":{"match_all":{}}}',
+            headers={"Content-Type": JSON_TYPE},
+        )
+
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == (
+            "Could not read vector store index 'docs-made-on-a' from the database in time. Retry the request"
+        )
 
 
 class TestAzureProxyRouteServiceLevelIndexCreate:
@@ -8868,16 +9170,22 @@ _BEDROCK_COUNT_BODY: Final = MappingProxyType(
 
 
 def _bedrock_count_deployment(
-    model_name: str, model: str, model_info: Mapping[str, object], tags: Sequence[str] = ()
+    model_name: str,
+    model: str,
+    model_info: Mapping[str, object],
+    tags: Sequence[str] = (),
+    endpoint_params: Mapping[str, str] = MappingProxyType({}),
+    aws_region_name: str | None = "us-east-1",
 ) -> dict[str, object]:
     return {
         "model_name": model_name,
         "litellm_params": {
             "model": model,
-            "aws_region_name": "us-east-1",
+            **({"aws_region_name": aws_region_name} if aws_region_name is not None else {}),
             "aws_access_key_id": "AKIATESTACCESSKEY",
             "aws_secret_access_key": "test-secret",
             **({"tags": list(tags)} if tags else {}),
+            **endpoint_params,
         },
         "model_info": dict(model_info),
     }
@@ -9566,6 +9874,235 @@ async def test_bedrock_native_count_tokens_with_a_region_only_model_answers_the_
             "status_code": exc_info.value.status_code,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_model", ("bedrock/mantle/anthropic.claude-opus-5-5", "bedrock_mantle/anthropic.claude-opus-5-5")
+)
+async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_the_mantle_count_path(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    deployment_model: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    respx_mock.post(host="bedrock-mantle.us-east-1.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert [str(call.request.url) for call in respx_mock.calls] == [
+        "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
+    ]
+    assert token_count_log_lines()[-1]["model_used"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "aws_region_name", "counted_region"),
+    (
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", None, "us-west-2"),
+        ("bedrock_mantle/us-west-2/anthropic.claude-haiku-4-5", None, "us-west-2"),
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", "eu-west-1", "eu-west-1"),
+    ),
+)
+async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_in_the_region_its_config_names(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+    aws_region_name: str | None,
+    counted_region: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    respx_mock.post(host=f"bedrock-mantle.{counted_region}.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}, aws_region_name=aws_region_name
+            ),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert [str(call.request.url) for call in respx_mock.calls] == [
+        f"https://bedrock-mantle.{counted_region}.api.aws/anthropic/v1/messages/count_tokens"
+    ]
+    assert json.loads(respx_mock.calls[0].request.content)["model"] == "anthropic.claude-haiku-4-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "aws_region_name"),
+    (
+        ("bedrock/mantle/us-west-2/anthropic.claude-haiku-4-5", None),
+        ("bedrock/mantle/anthropic.claude-haiku-4-5", "us-west-2"),
+    ),
+)
+async def test_bedrock_native_count_tokens_signs_a_mantle_count_for_the_region_of_the_host_it_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+    aws_region_name: str | None,
+) -> None:
+    monkeypatch.setenv("BEDROCK_MANTLE_API_BASE", "https://bedrock-mantle.eu-west-1.api.aws/v1")
+    respx_mock.post(host="bedrock-mantle.eu-west-1.api.aws", path="/anthropic/v1/messages/count_tokens").mock(
+        return_value=httpx.Response(200, json={"input_tokens": 20})
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(
+                _BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}, aws_region_name=aws_region_name
+            ),
+        ),
+    )
+
+    assert result == {"input_tokens": 20}
+    assert len(respx_mock.calls) == 1
+    assert "/eu-west-1/bedrock/aws4_request" in respx_mock.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b"))
+async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_on_the_runtime_count_path(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    deployment_model: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch,
+        respx_mock,
+        httpx.Response(200, json={"inputTokens": 12}),
+        Response(),
+        model_list=(
+            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
+        ),
+    )
+
+    assert result == {"input_tokens": 12}
+    assert [call.request.url.host for call in respx_mock.calls] == ["bedrock-runtime.us-east-1.amazonaws.com"]
+
+
+_MANTLE_COUNT_DEPLOYMENT: Final = _bedrock_count_deployment(
+    _BEDROCK_COUNT_ALIAS, "bedrock/mantle/anthropic.claude-opus-5-5", {"id": "mantle-deployment"}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("malformed_fields", "problem"),
+    (
+        ({"messages": ["hi"]}, "messages.0: Input should be a valid dictionary"),
+        ({"messages": []}, "messages parameter is required"),
+        ({"messages": [{"role": "user", "content": "hi"}], "tools": "search"}, "tools: Input should be a valid list"),
+    ),
+)
+async def test_bedrock_native_count_tokens_refuses_a_malformed_mantle_count_as_the_callers_400(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    malformed_fields: Mapping[str, object],
+    problem: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            request_body={"model": _BEDROCK_COUNT_ALIAS, **malformed_fields},
+            model_list=(_MANTLE_COUNT_DEPLOYMENT,),
+        )
+
+    assert (exc_info.value.status_code, exc_info.value.detail) == (400, {"error": problem})
+    assert respx_mock.calls.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_sends_a_mantle_count_without_messages_where_main_did(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            request_body={"model": _BEDROCK_COUNT_ALIAS, "system": "You are terse."},
+            model_list=(_MANTLE_COUNT_DEPLOYMENT,),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert [call.request.url.host for call in respx_mock.calls] == ["bedrock-runtime.us-east-1.amazonaws.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint_param", ("api_base", "aws_bedrock_runtime_endpoint"))
+async def test_bedrock_native_count_tokens_keeps_a_mantle_deployment_pinned_to_its_own_endpoint_off_the_public_host(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    endpoint_param: str,
+) -> None:
+    monkeypatch.delenv("BEDROCK_MANTLE_API_BASE", raising=False)
+    private_host: Final = "vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com"
+    respx_mock.post(host=private_host, path__regex=r"/count-tokens$").mock(
+        return_value=httpx.Response(404, json={"message": "Not Found"})
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
+            Response(),
+            model_list=(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS,
+                    "bedrock/mantle/anthropic.claude-opus-5-5",
+                    {"id": "mantle-deployment"},
+                    endpoint_params={endpoint_param: f"https://{private_host}"},
+                ),
+            ),
+        )
+
+    assert exc_info.value.status_code == 404
+    assert [call.request.url.host for call in respx_mock.calls] == [private_host]
 
 
 class _AzureGroupRouter:
@@ -10749,21 +11286,11 @@ class TestVertexPassthroughAuthenticatesOncePerRequest:
         assert not google.called
 
 
-class TestTypeSafePassthroughRoute:
-    @staticmethod
-    def _request(body: object, query_params: Mapping[str, str] | None = None) -> MagicMock:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.query_params = query_params or {}
-        request.json = AsyncMock(return_value=body)
-        return request
-
+class TestDecisionPassthroughTokenLimits:
     @pytest.fixture
     def client(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
         from litellm.proxy.proxy_server import app
 
-        monkeypatch.setenv("TYPESAFE_API_KEY", "typesafe-test-key")
-        monkeypatch.setenv("TYPESAFE_API_BASE", "https://typesafe.example/base")
         monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
         monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
         litellm.in_memory_llm_clients_cache.flush_cache()
@@ -10771,56 +11298,10 @@ class TestTypeSafePassthroughRoute:
         yield TestClient(app)
 
     @pytest.mark.parametrize(
-        "method, body",
-        [
-            ("GET", None),
-            ("POST", {"state": "x"}),
-            ("PUT", {"state": "x"}),
-            ("DELETE", None),
-            ("PATCH", {"state": "x"}),
-        ],
-    )
-    def test_forwards_every_method_and_body_upstream(
-        self, client: TestClient, method: str, body: dict[str, str] | None
-    ) -> None:
-        with respx.mock(assert_all_called=True) as upstream:
-            route = upstream.request(method, "https://typesafe.example/base/v1/systemone").mock(
-                return_value=httpx.Response(200, json={"id": "upstream_123"})
-            )
-            response = client.request(method, "/typesafe/v1/systemone", json=body)
-
-            assert (response.status_code, response.json()) == (200, {"id": "upstream_123"})
-            sent: Final = route.calls.last.request
-            assert sent.headers["authorization"] == "Bearer typesafe-test-key"
-            assert json.loads(sent.content or b"{}") == (body or {})
-
-    def test_forwards_only_the_typesafe_danger_zone_headers_upstream(self, client: TestClient) -> None:
-        with respx.mock(assert_all_called=True) as upstream:
-            route = upstream.post("https://typesafe.example/base/v1/systemone").mock(
-                return_value=httpx.Response(200, json={"id": "upstream_123"})
-            )
-            client.post(
-                "/typesafe/v1/systemone",
-                json={"state": "x"},
-                headers={"TypeSafe-Danger-Zone-Images": "true", "X-Unrelated": "1"},
-            )
-
-            sent: Final = route.calls.last.request.headers
-            assert (sent.get("typesafe-danger-zone-images"), sent.get("x-unrelated")) == ("true", None)
-
-    @pytest.mark.parametrize(
         "provider, endpoint, is_decision_request",
         (
-            ("typesafe", "systemone", True),
             ("laya", "systemone", True),
             ("bespoke", "systemone", True),
-            ("typesafe", "systemone/", True),
-            ("typesafe", "systemone?trace=1", True),
-            ("typesafe", "systemone/?trace=1", True),
-            ("typesafe", "systemone/other", False),
-            ("typesafe", "systemone/other/", False),
-            ("typesafe", "systemone-other", False),
-            ("typesafe", "chat/completions?next=/typesafe/v1/systemone", False),
             ("openrouter", "systemone", False),
             ("openrouter", "systemone/", False),
             ("openrouter", "chat/completions", False),
@@ -10832,7 +11313,7 @@ class TestTypeSafePassthroughRoute:
         self,
         client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
-        provider: Literal["typesafe", "openrouter", "laya", "bespoke"],
+        provider: Literal["openrouter", "laya", "bespoke"],
         endpoint: str,
         is_decision_request: bool,
         quota_scope: Literal["key", "project_output"],
@@ -10852,9 +11333,7 @@ class TestTypeSafePassthroughRoute:
         monkeypatch.setenv("OPENROUTER_API_BASE", "https://typesafe.example/base")
         monkeypatch.setenv("LAYA_API_BASE", "https://typesafe.example/base")
         monkeypatch.setenv("BESPOKE_API_BASE", "https://typesafe.example/base")
-        model: Final = {"typesafe": "jev-latest", "laya": "english", "bespoke": "nimble-latest"}.get(
-            provider, "test-generative-model"
-        )
+        model: Final = {"laya": "english", "bespoke": "nimble-latest"}.get(provider, "test-generative-model")
         permission_model: Final = f"{provider}/{model}" if provider in ("laya", "bespoke") else model
         auth: Final = UserAPIKeyAuth(
             api_key="sk-limited",
@@ -10891,44 +11370,6 @@ class TestTypeSafePassthroughRoute:
 
         assert response.status_code == (429 if token_limit == 0 else 200), response.text
         assert route.call_count == (0 if token_limit == 0 else 1)
-
-    @pytest.mark.asyncio
-    async def test_forwards_target_auth_headers_provider_and_query(self, monkeypatch):
-        monkeypatch.setenv("TYPESAFE_API_KEY", "typesafe-test-key")
-        monkeypatch.setenv("TYPESAFE_API_BASE", "https://typesafe.example/base")
-
-        async def fake_upstream(request, *_args):
-            target: Final = create_route.call_args.kwargs["target"]
-            upstream_url: Final = httpx.URL(target).copy_merge_params(request.query_params)
-            return {"upstream_query": parse_qs(upstream_url.query.decode())}
-
-        endpoint_func = AsyncMock(side_effect=fake_upstream)
-        create_route = Mock(return_value=endpoint_func)
-        monkeypatch.setattr(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            create_route,
-        )
-
-        request = self._request({"state": "x"}, {"trace": "yes"})
-        result = await typesafe_proxy_route(
-            endpoint="v1/systemone",
-            request=request,
-            fastapi_response=MagicMock(spec=Response),
-            user_api_key_dict=UserAPIKeyAuth(api_key="virtual-key"),
-        )
-
-        assert result == {"upstream_query": {"trace": ["yes"]}}
-        endpoint_func.assert_awaited_once()
-        create_route.assert_called_once_with(
-            endpoint="v1/systemone",
-            target="https://typesafe.example/base/v1/systemone",
-            custom_headers={
-                "Authorization": "Bearer typesafe-test-key",
-                "Content-Type": "application/json",
-            },
-            custom_llm_provider="typesafe",
-            is_streaming_request=False,
-        )
 
 
 class _RecordsPreCallModel(CustomLogger):
@@ -11597,36 +12038,32 @@ class TestFalAIPassthroughRoute:
             assert "no pricing entry" in response.text
             assert not route.calls
 
-    def test_submit_to_endpoint_billed_by_reported_units_returns_400_without_upstream_call(
+    def test_submit_to_endpoint_billed_by_reported_units_is_forwarded_without_a_request_body_price(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setitem(
             litellm.model_cost,
             "fal_ai/acme/unit-billed-model",
-            {
-                "litellm_provider": "fal_ai",
-                "mode": "image_generation",
-                "output_cost_per_billable_unit": 1.0,
-                "output_cost_per_image": 0.04,
-            },
+            {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
         )
-        with respx.mock(assert_all_called=False) as upstream:
-            route = upstream.post("https://queue.fal.run/acme/unit-billed-model").mock(
-                return_value=httpx.Response(200, json={"request_id": "req-1"})
+        body: Final = {"prompt": "a red boat"}
+        with respx.mock(assert_all_called=True) as upstream:
+            route: Final = upstream.post("https://queue.fal.run/acme/unit-billed-model").mock(
+                return_value=httpx.Response(200, json={"request_id": "req-1", "status": "IN_QUEUE"})
             )
-            response = client.post("/fal_ai/acme/unit-billed-model", json={"prompt": "a red boat"})
+            response: Final = client.post("/fal_ai/acme/unit-billed-model", json=body)
 
-            assert response.status_code == 400, response.text
-            assert "no pricing entry" in response.text
-            assert not route.calls
+            assert response.status_code == 200, response.text
+            assert response.json() == {"request_id": "req-1", "status": "IN_QUEUE"}
+            assert json.loads(route.calls.last.request.content) == body
 
     @pytest.mark.parametrize(
         "path",
         (
-            "/fal_ai/acme/x/requests/%2e%2e/%2e%2e/unit-billed-model",
-            "/fal_ai/acme/unit-billed-model/requests/%2e%2e",
-            "/fal_ai/acme/unit-billed-model%3Fa=/requests/x",
-            "/fal_ai/acme/unit-billed-model%23/requests/x",
+            "/fal_ai/acme/x/requests/%2e%2e/%2e%2e/resolution-priced-model",
+            "/fal_ai/acme/resolution-priced-model/requests/%2e%2e",
+            "/fal_ai/acme/resolution-priced-model%3Fa=/requests/x",
+            "/fal_ai/acme/resolution-priced-model%23/requests/x",
         ),
     )
     def test_submit_gate_prices_the_upstream_path_not_the_spelling_of_the_request_path(
@@ -11634,11 +12071,11 @@ class TestFalAIPassthroughRoute:
     ) -> None:
         monkeypatch.setitem(
             litellm.model_cost,
-            "fal_ai/acme/unit-billed-model",
-            {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 1.0},
+            "fal_ai/acme/resolution-priced-model",
+            {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_image_512": 0.02},
         )
         with respx.mock(assert_all_called=False) as upstream:
-            route: Final = upstream.post("https://queue.fal.run/acme/unit-billed-model").mock(
+            route: Final = upstream.post("https://queue.fal.run/acme/resolution-priced-model").mock(
                 return_value=httpx.Response(200, json={"request_id": "req-1"})
             )
             response: Final = client.post(path, json={"prompt": "a red boat"})
@@ -11677,27 +12114,27 @@ class TestFalAIPassthroughRoute:
         monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", queue_base)
         monkeypatch.setitem(
             litellm.model_cost,
-            "fal_ai/acme/unit-billed-model",
-            {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 1.0},
+            "fal_ai/acme/resolution-priced-model",
+            {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_image_512": 0.02},
         )
         with respx.mock(assert_all_called=False) as upstream:
             priced_route: Final = upstream.post(f"{sent_base}/fal-ai/trellis-2").mock(
                 return_value=httpx.Response(200, json={"request_id": "req-1"})
             )
-            unit_billed_route: Final = upstream.post(f"{sent_base}/acme/unit-billed-model").mock(
+            resolution_priced_route: Final = upstream.post(f"{sent_base}/acme/resolution-priced-model").mock(
                 return_value=httpx.Response(200, json={"request_id": "req-2"})
             )
             priced: Final = client.post(
                 "/fal_ai/fal-ai/trellis-2", json={"image_url": "https://example.com/in.png", "resolution": 1536}
             )
-            unit_billed: Final = client.post(
-                "/fal_ai/acme/x/requests/%2e%2e/%2e%2e/unit-billed-model", json={"prompt": "a red boat"}
+            resolution_priced: Final = client.post(
+                "/fal_ai/acme/x/requests/%2e%2e/%2e%2e/resolution-priced-model", json={"prompt": "a red boat"}
             )
 
             assert priced.status_code == 200, priced.text
-            assert unit_billed.status_code == 400, unit_billed.text
+            assert resolution_priced.status_code == 400, resolution_priced.text
             assert len(priced_route.calls) == 1
-            assert not unit_billed_route.calls
+            assert not resolution_priced_route.calls
 
     def test_submit_gate_prices_the_request_body_not_an_empty_one(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch

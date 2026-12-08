@@ -19,10 +19,10 @@ from typing_extensions import TypeIs, assert_never  # noqa: TID251  # these are 
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     strip_litellm_internal_message_fields,
@@ -270,7 +270,7 @@ class MistralConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
         supported_params: Final = frozenset(self.get_supported_openai_params(model))
         reasoning_level: Final = (
@@ -470,6 +470,22 @@ class MistralConfig(OpenAIGPTConfig):
         api_key: str | None,
     ) -> tuple[str, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: mirrors override contract
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: mirrors override contract
 
     def transform_messages(
         self,
@@ -891,7 +907,7 @@ class MistralConfig(OpenAIGPTConfig):
         return all_expected_values_are_empty
 
     @staticmethod
-    def _handle_empty_content_response(response_data: dict) -> dict:
+    def _handle_empty_content_response(response_data: dict) -> dict[str, object]:
         """
         Handle Mistral-specific behavior where empty string content should be converted to None.
 
@@ -920,7 +936,7 @@ class MistralConfig(OpenAIGPTConfig):
         return "\n".join([block.get("text", "") for block in thinking_blocks["thinking"]])
 
     @staticmethod
-    def _handle_content_list_to_str_conversion(response_data: dict) -> dict:
+    def _handle_content_list_to_str_conversion(response_data: dict) -> dict[str, object]:
         """
         Handle Mistral's content list format and extract thinking content.
 
@@ -965,7 +981,7 @@ class MistralConfig(OpenAIGPTConfig):
         optional_params: Mapping[str, object],
         litellm_params: dict[str, object],
         headers: dict[str, object],
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Transform the overall request to be sent to the API.
 

@@ -19,6 +19,7 @@ from pydantic import BeforeValidator, ConfigDict, Field, JsonValue, StrictBool, 
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import in_unsent_transform
 from litellm.constants import (
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
@@ -26,6 +27,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
+    DROP_UNSUPPORTED_PARAMS_HINT,
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import (
@@ -95,6 +97,7 @@ from litellm.types.responses.main import (
     with_hosted_web_tool_arguments,
 )
 from litellm.types.utils import (
+    OPENAI_RESPONSE_HEADERS,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
     Delta,
@@ -118,6 +121,10 @@ DROP_SERVER_SIDE_FALLBACK_BETA_WARNING: Final = (
     "Dropping the %s beta for model=%s (drop_params=True): neither its model_info nor the model cost map lists "
     "server-side fallback support for it. Set model_info.supports_server_side_fallback: true on a deployment whose "
     "model supports it."
+)
+DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING: Final = (
+    "Dropping %d advisor block(s) from the message history for model=%s (drop_params=True): their id is not a "
+    "non-empty string or matches no other advisor block, so the provider would reject them."
 )
 
 # Anthropic error `type` (both the JSON error body and SSE `event: error`
@@ -461,8 +468,9 @@ def tools_marked_for_a_tool_config_point(tools: object, points: object) -> tuple
     """Put the ``tool_config`` point's breakpoint on the last tool Anthropic caches.
 
     Anthropic caches tools as one prefix ending at the marked tool, so the last one carries
-    the mark, skipping tool-search tools whose transform drops cache markers. A client that
-    already marked a tool keeps its own breakpoint. Returns ``None`` when nothing is marked.
+    the mark, skipping tool-search tools whose transform drops cache markers and deferred tools,
+    which Anthropic refuses to mark. A client that already marked a tool keeps its own breakpoint.
+    Returns ``None`` when nothing is marked.
     """
     control: Final = _tool_config_point_control(points)
     tool_list: Final = validated_object_list(tools) or ()
@@ -472,7 +480,9 @@ def tools_marked_for_a_tool_config_point(tools: object, points: object) -> tuple
     cacheable: Final = tuple(
         (position, fields)
         for position, fields in enumerate(tool_fields)
-        if fields is not None and fields.get("type") not in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
+        if fields is not None
+        and fields.get("type") not in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
+        and fields.get("defer_loading") is not True
     )
     if not cacheable:
         return None
@@ -1087,10 +1097,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         elif not (litellm.drop_params or drop_params):
             supported_hint: Final = "Only temperature=1 is supported. " if param == "temperature" else ""
             raise litellm.utils.UnsupportedParamsError(
-                message=(
-                    f"{model} does not support {param}={value}. {supported_hint}"
-                    "To drop unsupported params, set `litellm.drop_params = True`."
-                ),
+                message=(f"{model} does not support {param}={value}. {supported_hint}{DROP_UNSUPPORTED_PARAMS_HINT}"),
                 status_code=400,
             )
 
@@ -1348,23 +1355,38 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return AnthropicModelInfo._supports_model_capability(model, "supports_legacy_thinking", custom_llm_provider)
 
     @staticmethod
-    def maybe_drop_disabled_thinking(
+    def always_on_thinking_off_param(
+        model: str, custom_llm_provider: str, requested: str, drop_params: bool, llm_provider: str
+    ) -> AnthropicThinkingParam | None:
+        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+            return AnthropicThinkingParam(type="between_tools")
+        if drop_params or litellm.drop_params:
+            return None
+        raise litellm.exceptions.BadRequestError(
+            message=(
+                f"{model} does not support {requested}. This model cannot disable thinking. "
+                "To drop unsupported params, set `litellm.drop_params = True`, "
+                "or `drop_params: true` under `litellm_settings` in the proxy config."
+            ),
+            model=model,
+            llm_provider=llm_provider,
+        )
+
+    @staticmethod
+    def map_disabled_thinking(
         model: str,
         optional_params: MutableMapping[str, object],  # mutable-ok: in-place out-param, as in _maybe_drop_speed_param
         custom_llm_provider: str,
     ) -> None:
-        """Omit ``thinking={'type': 'disabled'}`` for always-on-thinking models
-        (Fable 5 / Mythos 5), which 400 on it; omission is the API-documented
-        remedy and yields the model's default adaptive thinking."""
         thinking: Final = optional_params.get("thinking")
         if not isinstance(thinking, dict) or thinking.get("type") != "disabled":
             return
         if not AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
             return
-        litellm.verbose_logger.warning(
-            DROP_DISABLED_THINKING_WARNING,
-            model,
-        )
+        if AnthropicModelInfo.supports_model_capability(model, "supports_between_tools_thinking", custom_llm_provider):
+            optional_params["thinking"] = AnthropicThinkingParam(type="between_tools")  # rebind-ok: in-place out-param
+            return
+        litellm.verbose_logger.warning(DROP_DISABLED_THINKING_WARNING, model)
         optional_params.pop("thinking", None)
 
     @staticmethod
@@ -1502,7 +1524,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         container: Final = optional_params.get("container")
         if container and isinstance(container, dict):
             skills: Final = container.get("skills")
-            if skills and isinstance(skills, list) and len(skills) > 0:
+            if skills and isinstance(skills, list):
                 return True
         return False
 
@@ -1999,7 +2021,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
 
 
 def strip_advisor_blocks_from_messages(
-    messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None
+    messages: list[_MessageT], replace_with_text: bool = False, drop_params: object = None, *, model: str
 ) -> list[_MessageT]:
     """
     Remove (or replace) server_tool_use (name='advisor') and advisor_tool_result blocks
@@ -2018,50 +2040,73 @@ def strip_advisor_blocks_from_messages(
         drop_params: The request's drop_params. When it is on, advisor blocks left without
             their pair (a non-string or unmatched id) are dropped too, otherwise they reach
             the provider as sent.
+        model: The request's model, named in the warning a drop logs.
     """
     drops_unpaired: Final = drops_unsupported_params(drop_params)
-    return [_message_without_advisor_blocks(message, replace_with_text, drops_unpaired) for message in messages]
+    stripped: Final = [
+        _message_without_advisor_blocks(message, replace_with_text, drops_unpaired) for message in messages
+    ]
+    dropped: Final = sum(unpaired for _, unpaired in stripped)
+    if dropped and not in_unsent_transform():
+        litellm.verbose_logger.warning(DROP_UNPAIRED_ADVISOR_BLOCKS_WARNING, dropped, model)
+    return [message for message, _ in stripped]
 
 
-def _message_without_advisor_blocks(message: _MessageT, replace_with_text: bool, drops_unpaired: bool) -> _MessageT:
+def _message_without_advisor_blocks(
+    message: _MessageT, replace_with_text: bool, drops_unpaired: bool
+) -> tuple[_MessageT, int]:
     fields: Final = as_str_mapping(message)
     content: Final = as_object_list(fields.get("content")) if fields and fields.get("role") == "assistant" else None
-    new_content: Final = (
-        None if content is None else _without_advisor_blocks(content, replace_with_text, drops_unpaired)
-    )
-    if new_content is None:
-        return message
-    stripped: Final = copy.copy(message)
-    if isinstance(stripped, dict):
-        stripped["content"] = new_content
-    return stripped
-
-
-def _without_advisor_blocks(
-    blocks: Sequence[object], replace_with_text: bool, drops_unpaired: bool
-) -> Sequence[object] | None:
-    paired: Final = _without_advisor_exchanges(blocks, replace_with_text)
-    if not drops_unpaired:
-        return paired
-    return list(filterfalse(_is_advisor_block, blocks if paired is None else paired))
-
-
-def _without_advisor_exchanges(blocks: Sequence[object], replace_with_text: bool) -> list[object] | None:
-    advisor_ids: Final = frozenset(filter(None, map(_advisor_use_id, blocks)))
-    if not advisor_ids:
-        return None
+    if not content:
+        return message, 0
+    positions: Final = [
+        position
+        for position, block in enumerate(content)
+        if not isinstance(block, dict) or ("type" in block and block["type"] in _ADVISOR_BLOCK_TYPES)
+    ]
+    if not positions:
+        return message, 0
+    advisor_blocks: Final = [content[position] for position in positions]
+    advisor_ids: Final = frozenset(filter(None, map(_advisor_use_id, advisor_blocks)))
+    if not advisor_ids and not drops_unpaired:
+        return message, 0
     advice_by_id: Final[Mapping[str, str]] = (
         MappingProxyType(
             {
                 result_id: _advisor_result_text(block)
-                for block in blocks
+                for block in advisor_blocks
                 if (result_id := _advisor_result_id(block)) in advisor_ids
             }
         )
         if replace_with_text
         else MappingProxyType({})
     )
-    return list(chain.from_iterable(_without_advisor_exchange(block, advisor_ids, advice_by_id) for block in blocks))
+    outputs: Final = MappingProxyType(
+        {
+            position: _advisor_block_output(block, advisor_ids, advice_by_id, drops_unpaired)
+            for position, block in zip(positions, advisor_blocks)
+        }
+    )
+    kept: Final = list(
+        chain.from_iterable(
+            [outputs[position][0] if position in outputs else (block,) for position, block in enumerate(content)]
+        )
+    )
+    stripped: Final = copy.copy(message)
+    if isinstance(stripped, dict):
+        stripped["content"] = kept
+    return stripped, sum(unpaired for _, unpaired in outputs.values())
+
+
+_ADVISOR_BLOCK_TYPES: Final = ("server_tool_use", "advisor_tool_result")
+
+
+def _advisor_block_output(
+    block: object, advisor_ids: frozenset[str], advice_by_id: Mapping[str, str], drops_unpaired: bool
+) -> tuple[tuple[object, ...], int]:
+    paired: Final = _without_advisor_exchange(block, advisor_ids, advice_by_id)
+    kept: Final = tuple(filterfalse(_is_advisor_block, paired)) if drops_unpaired else paired
+    return kept, len(paired) - len(kept)
 
 
 def _is_advisor_block(block: object) -> bool:
@@ -2078,14 +2123,16 @@ def _advisor_use_id(block: object) -> str | None:
     mapping: Final = as_str_mapping(block)
     if mapping is None or mapping.get("type") != "server_tool_use" or mapping.get("name") != "advisor":
         return None
-    return string_field(mapping, "id")
+    use_id: Final = mapping.get("id")
+    return use_id if isinstance(use_id, str) else None
 
 
 def _advisor_result_id(block: object) -> str | None:
     mapping: Final = as_str_mapping(block)
     if mapping is None or mapping.get("type") != "advisor_tool_result":
         return None
-    return string_field(mapping, "tool_use_id")
+    result_id: Final = mapping.get("tool_use_id")
+    return result_id if isinstance(result_id, str) else None
 
 
 def _advisor_result_text(block: object) -> str:
@@ -2236,6 +2283,24 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     return "must contain thinking" in lower
 
 
+_ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(
+    r"(?:tool_use\.id|tool_result\.tool_use_id): String should match pattern"
+)
+
+
+def is_anthropic_tool_use_id_pattern_error(error_text: str) -> bool:
+    """messages.N.content.M.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"""
+    return _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR.search(error_text) is not None
+
+
+def messages_with_renamed_tool_use_ids(messages: object) -> Sequence[object] | None:
+    listed: Final = as_object_list(messages)
+    if listed is None:
+        return None
+    renamed: Final = sanitize_tool_use_ids_in_anthropic_messages(listed)
+    return None if renamed == listed else renamed
+
+
 _ADAPTIVE_THINKING_KEYS: Final = (
     AnthropicThinkingParam.__required_keys__ | AnthropicThinkingParam.__optional_keys__
 ) - {"budget_tokens"}
@@ -2374,6 +2439,140 @@ def strip_encrypted_reasoning_blocks_from_anthropic_messages(
     return [m for m in stripped if m is not None]
 
 
+def _is_clear_thinking_edit(edit: object) -> bool:
+    match edit:
+        case {"type": str(edit_type)}:
+            return edit_type.startswith("clear_thinking_")
+        case _:
+            return False
+
+
+def requests_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "enabled" | "adaptive"}:
+            return True
+        case _:
+            return False
+
+
+def disables_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "disabled"}:
+            return True
+        case _:
+            return False
+
+
+def drop_clear_thinking_edits(params: MutableMapping[str, object]) -> bool:  # mutable-ok: edits in place
+    raw_context_management: Final = params.get("context_management")
+    if not isinstance(raw_context_management, dict):
+        return False
+    context_management: Final = OBJECT_MAPPING_ADAPTER.validate_python(raw_context_management)
+    raw_edits: Final = context_management.get("edits")
+    if not isinstance(raw_edits, list):
+        return False
+    edits: Final = OBJECT_LIST_ADAPTER.validate_python(raw_edits)
+    kept_edits: Final = [edit for edit in edits if not _is_clear_thinking_edit(edit)]
+    if len(kept_edits) == len(edits):
+        return False
+    if not kept_edits and len(context_management) == 1:
+        params.pop("context_management")
+        return True
+    params["context_management"] = {  # rebind-ok: callers mutate their request params in place
+        **context_management,
+        "edits": kept_edits,
+    }
+    return True
+
+
+def drop_clear_thinking_edits_for_model(
+    params: MutableMapping[str, object],  # mutable-ok: edits in place
+    model: str,
+    custom_llm_provider: str,
+    *,
+    warn: bool = True,
+    effort_decided: bool = False,
+) -> None:
+    if (
+        not has_clear_thinking_edit(params)
+        or _thinking_keeps_clear_thinking_edits(params, model, custom_llm_provider)
+        or not drop_clear_thinking_edits(params)
+    ):
+        return
+    if not warn:
+        return
+    model_default_decided: Final = not effort_decided and "thinking" not in params and "reasoning_effort" not in params
+    litellm.verbose_logger.warning(
+        "litellm removed the clear_thinking context-management edit for model %s because the request goes out with "
+        "thinking off.%s",
+        model,
+        " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
+        if model_default_decided
+        else "",
+    )
+
+
+def _thinking_keeps_clear_thinking_edits(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    match params.get("thinking"):
+        case {"type": "between_tools"}:
+            return False
+        case _:
+            return AnthropicModelInfo.will_think(model, custom_llm_provider, params)
+
+
+def drop_clear_thinking_edits_for_dropped_thinking(
+    params: MutableMapping[str, object],  # mutable-ok: edits in place
+    model: str,
+    custom_llm_provider: str,
+) -> None:
+    if not has_clear_thinking_edit(params) or _effort_decides_thinking(params, model, custom_llm_provider):
+        return
+    drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
+
+
+def effort_none_pin_drops_clear_thinking_edits(
+    model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
+) -> bool:
+    if not has_clear_thinking_edit(request_params):
+        return False
+    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+    from litellm.utils import ProviderConfigManager
+
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model=model, provider=provider)
+    return isinstance(
+        config, AnthropicMessagesConfig
+    ) and not AnthropicMessagesConfig().keeps_clear_thinking_edits_under_effort_none(
+        request_params["context_management"],
+        model,
+        custom_llm_provider,
+        max_tokens if isinstance(max_tokens, int) else None,
+    )
+
+
+def _effort_decides_thinking(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    output_config: Final = as_str_mapping(params.get("output_config"))
+    if output_config is None or output_config.get("effort") is None:
+        return False
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    return not AnthropicConfig.is_adaptive_thinking_model(
+        model, custom_llm_provider
+    ) and not AnthropicConfig.model_supports_effort_param(model, custom_llm_provider)
+
+
+def has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, object]) -> bool:
+    raw_context_management: Final = params.get("context_management")
+    if not isinstance(raw_context_management, dict):
+        return False
+    raw_edits: Final = OBJECT_MAPPING_ADAPTER.validate_python(raw_context_management).get("edits")
+    if not isinstance(raw_edits, list):
+        return False
+    return any(_is_clear_thinking_edit(edit) for edit in OBJECT_LIST_ADAPTER.validate_python(raw_edits))
+
+
 def _without_unsignable_thinking(
     message: dict[str, object],  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
 ) -> dict[str, object] | None:  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
@@ -2449,12 +2648,21 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
 ) -> None:
     """
     Mutate an Anthropic Messages-style request dict: strip thinking blocks from
-    ``messages`` and remove the top-level ``thinking`` extended-thinking param.
+    ``messages`` and remove ``thinking`` unless a ``clear_thinking_*`` edit needs it.
     """
     msgs: Final = data.get("messages")
     if isinstance(msgs, list):
         data["messages"] = strip_thinking_blocks_from_anthropic_messages(msgs)
-    data.pop("thinking", None)
+    if not has_clear_thinking_edit(data):
+        data.pop("thinking", None)
+
+
+def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
+    messages: Final = as_object_list(request_body.get("messages"))
+    drops_thinking: Final = "thinking" in request_body and not has_clear_thinking_edit(request_body)
+    return drops_thinking or (
+        messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
+    )
 
 
 _DROP_ANTHROPIC_MESSAGE: Final = object()
@@ -2464,8 +2672,11 @@ def _strip_empty_content_blocks_from_message(message: object) -> object:
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
         return message
     content: Final = message["content"]
+    from_user: Final = message.get("role") in ("user",)
     filtered: Final = [
-        block for block in content if not _is_empty_text_block(block) and not is_empty_unsigned_thinking_block(block)
+        block
+        for block in content
+        if not _is_empty_text_block(block, from_user) and not is_empty_unsigned_thinking_block(block)
     ]
     if len(filtered) == len(content):
         return message
@@ -2513,11 +2724,16 @@ def strip_empty_content_blocks_from_anthropic_messages(
     ]
 
 
-def _is_empty_text_block(block: object) -> bool:
-    if not isinstance(block, dict) or block.get("type") != "text":
-        return False
-    text: Final = block.get("text")
-    return not isinstance(text, str) or not text.strip()
+def _is_empty_text_block(block: object, from_user: bool) -> bool:
+    match block:
+        case {"type": "text", "text": str() as text}:
+            return not text.strip()
+        case {"type": "text", "text": object()}:
+            return not from_user
+        case {"type": "text"}:
+            return True
+        case _:
+            return False
 
 
 def is_empty_thinking_block(block: object) -> bool:
@@ -2565,29 +2781,35 @@ def normalize_anthropic_tool_use_id(raw_id: str) -> str:
     """
     base_id = raw_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if THOUGHT_SIGNATURE_SEPARATOR in raw_id else raw_id
     sanitized: Final = re.sub(r"[^a-zA-Z0-9_-]", "_", base_id)
-    return sanitized or "tool_use_id"
+    return fill_empty_tool_use_id(sanitized)
 
 
-def _sanitize_tool_use_id_content_block(block: object) -> object:
+def fill_empty_tool_use_id(raw_id: str) -> str:
+    return raw_id or "tool_use_id"
+
+
+def _sanitize_tool_use_id_content_block(block: object, rename: Callable[[str], str]) -> object:
     if not isinstance(block, dict):
         return block
     block_type: Final = block.get("type")
     if block_type in ("tool_use", "server_tool_use"):
         raw_id = block.get("id")
         if isinstance(raw_id, str):
-            normalized = normalize_anthropic_tool_use_id(raw_id)
+            normalized = rename(raw_id)
             if normalized != raw_id:
                 return {**block, "id": normalized}
     elif block_type == "tool_result":
         raw_id = block.get("tool_use_id")
         if isinstance(raw_id, str):
-            normalized = normalize_anthropic_tool_use_id(raw_id)
+            normalized = rename(raw_id)
             if normalized != raw_id:
                 return {**block, "tool_use_id": normalized}
     return block
 
 
-def sanitize_tool_use_ids_in_anthropic_messages(messages: Sequence[object]) -> Sequence[object]:
+def sanitize_tool_use_ids_in_anthropic_messages(
+    messages: Sequence[object], rename: Callable[[str], str] = normalize_anthropic_tool_use_id
+) -> Sequence[object]:
     """
     Return a new message list with ``tool_use`` / ``server_tool_use`` ``id`` and
     ``tool_result`` ``tool_use_id`` values rewritten to satisfy Anthropic's
@@ -2598,14 +2820,14 @@ def sanitize_tool_use_ids_in_anthropic_messages(messages: Sequence[object]) -> S
     and ``:`` — valid on the upstream provider but rejected by Anthropic when
     the session is switched to a native Anthropic deployment.
     """
-    return [_sanitize_tool_use_ids_in_message(message) for message in messages]
+    return [_sanitize_tool_use_ids_in_message(message, rename) for message in messages]
 
 
-def _sanitize_tool_use_ids_in_message(message: object) -> object:
+def _sanitize_tool_use_ids_in_message(message: object, rename: Callable[[str], str]) -> object:
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
         return message
     content: Final = message["content"]
-    new_content: Final = [_sanitize_tool_use_id_content_block(block) for block in content]
+    new_content: Final = [_sanitize_tool_use_id_content_block(block, rename) for block in content]
     return message if new_content == content else {**message, "content": new_content}
 
 
@@ -2704,6 +2926,15 @@ def tool_calls_with_server_tool_calls(
 def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:
     fields: Final = validated_object_mapping(message_field(holder, "provider_specific_fields")) or {}
     return MappingProxyType({key: fields[key] for key in _SERVER_CALL_FIELD_KEYS if fields.get(key)})
+
+
+def is_signed_or_visible_thinking_block(block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    return (
+        fields is not None
+        and fields.get("type") == "thinking"
+        and bool(fields.get("thinking") or fields.get("signature"))
+    )
 
 
 def message_dict_with_server_tool_calls(message: object) -> object:
@@ -3141,27 +3372,36 @@ def normalize_cache_control_in_anthropic_payload(
     return {key: _with_portable_cache_control_in_scoped_value(key, value) for key, value in portable.items()}
 
 
+_ANTHROPIC_RATELIMIT_TO_OPENAI_HEADERS: Final = MappingProxyType(
+    {
+        "anthropic-ratelimit-requests-limit": "x-ratelimit-limit-requests",
+        "anthropic-ratelimit-requests-remaining": "x-ratelimit-remaining-requests",
+        "anthropic-ratelimit-tokens-limit": "x-ratelimit-limit-tokens",
+        "anthropic-ratelimit-tokens-remaining": "x-ratelimit-remaining-tokens",
+    }
+)
+
+
 def process_anthropic_headers(headers: httpx.Headers | Mapping[str, str]) -> dict[str, str]:
-    openai_headers: Final[dict[str, str]] = {}
-    if "anthropic-ratelimit-requests-limit" in headers:
-        openai_headers["x-ratelimit-limit-requests"] = headers["anthropic-ratelimit-requests-limit"]
-    if "anthropic-ratelimit-requests-remaining" in headers:
-        openai_headers["x-ratelimit-remaining-requests"] = headers["anthropic-ratelimit-requests-remaining"]
-    if "anthropic-ratelimit-tokens-limit" in headers:
-        openai_headers["x-ratelimit-limit-tokens"] = headers["anthropic-ratelimit-tokens-limit"]
-    if "anthropic-ratelimit-tokens-remaining" in headers:
-        openai_headers["x-ratelimit-remaining-tokens"] = headers["anthropic-ratelimit-tokens-remaining"]
-
-    llm_response_headers: Final = {"{}-{}".format("llm_provider", k): v for k, v in headers.items()}
-
-    additional_headers: Final = {**llm_response_headers, **openai_headers}
-    return additional_headers
+    llm_response_headers: Final = {f"llm_provider-{name}": value for name, value in headers.items()}
+    provider_openai_headers: Final = {name: value for name, value in headers.items() if name in OPENAI_RESPONSE_HEADERS}
+    mapped_openai_headers: Final = {
+        openai_name: headers[anthropic_name]
+        for anthropic_name, openai_name in _ANTHROPIC_RATELIMIT_TO_OPENAI_HEADERS.items()
+        if anthropic_name in headers
+    }
+    return {**llm_response_headers, **provider_openai_headers, **mapped_openai_headers}
 
 
 def _anthropic_model_entry(
-    model: ModelInfoResponse, created_at: str, display_names: Mapping[str, str], listed_ids: Mapping[str, str]
+    model: ModelInfoResponse,
+    created_at: str,
+    display_names: Mapping[str, str],
+    listed_ids: Mapping[str, str],
+    descriptions: Mapping[str, str],
 ) -> Mapping[str, object]:
     listed_id: Final = listed_ids.get(model["id"])
+    description: Final = descriptions.get(model["id"])
     source: Final[Mapping[str, object]] = (
         MappingProxyType({"source_model": model["id"]}) if listed_id is not None else MappingProxyType({})
     )
@@ -3170,6 +3410,7 @@ def _anthropic_model_entry(
         "id": listed_id or model["id"],
         **source,
         "display_name": display_names.get(model["id"], model["id"]),
+        **({"description": description} if description is not None else {}),
         "created_at": created_at,
         "max_input_tokens": model.get("max_input_tokens"),
         "max_tokens": model.get("max_output_tokens"),
@@ -3180,6 +3421,8 @@ def create_anthropic_model_list_response(
     models: Sequence[ModelInfoResponse],
     display_names: Mapping[str, str] = MappingProxyType({}),
     listed_ids: Mapping[str, str] = MappingProxyType({}),
+    *,
+    descriptions: Mapping[str, str] = MappingProxyType({}),
 ) -> Mapping[str, object]:
     """Build the Anthropic-native /v1/models envelope.
 
@@ -3196,7 +3439,9 @@ def create_anthropic_model_list_response(
     created_at: Final = (
         datetime.fromtimestamp(DEFAULT_MODEL_CREATED_AT_TIME, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     )
-    data: Final = [_anthropic_model_entry(model, created_at, display_names, listed_ids) for model in models]
+    data: Final = [
+        _anthropic_model_entry(model, created_at, display_names, listed_ids, descriptions) for model in models
+    ]
     return {
         "data": data,
         "has_more": False,
@@ -3257,3 +3502,14 @@ def refusal_params(message: Mapping[str, object]) -> RefusalParams:
         return {}
     explanation: Final = _REFUSAL_STOP_DETAILS.validate_python(message.get("stop_details")).get("explanation")
     return {"refusal": explanation} if isinstance(explanation, str) and explanation else {}
+
+
+def supports_per_turn_effort(model: str, custom_llm_provider: str, litellm_params: object) -> bool:
+    """Whether ``model`` takes ``output_config`` on a message. The deployment's ``model_info`` wins over the cost map."""
+    from litellm.utils import deployment_model_info
+
+    match deployment_model_info(litellm_params):
+        case {"supports_per_turn_effort": bool(declared)}:
+            return declared
+        case _:
+            return AnthropicModelInfo.supports_model_capability(model, "supports_per_turn_effort", custom_llm_provider)

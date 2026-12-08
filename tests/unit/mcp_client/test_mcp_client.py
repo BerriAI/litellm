@@ -936,37 +936,46 @@ class TestExecuteSessionOperationSurfacesTransportError:
         assert caught.value is signal
         transport.__aexit__.assert_awaited_once()
 
-    @pytest.mark.asyncio
     @patch("litellm.mcp_client.client.ClientSession")
-    async def test_session_and_termination_share_one_cleanup_deadline(self, session_class):
+    def test_session_and_termination_share_one_cleanup_deadline(self, session_class):
         self._make_session(session_class, AsyncMock(return_value=_initialized()))
-        deleting: Final = asyncio.Event()
+        loop: Final = AutojumpClockLoop()
 
-        async def close_session(*args):
-            await anyio.sleep(1)
+        async def scenario() -> None:
+            deleting: Final = asyncio.Event()
 
-        async def respond(request: httpx2.Request) -> httpx2.Response:
-            deleting.set()
-            await anyio.sleep_forever()
-            raise AssertionError("termination unexpectedly resumed")
+            async def close_session(*args):
+                await anyio.sleep(1)
 
-        client: Final = MCPClient(server_url="https://example.com/mcp")
-        http_client: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(respond))()
-        session_class.return_value.__aexit__ = AsyncMock(side_effect=close_session)
+            async def respond(request: httpx2.Request) -> httpx2.Response:
+                deleting.set()
+                await anyio.sleep_forever()
+                raise AssertionError("termination unexpectedly resumed")
 
-        async def close_transport(*args):
-            await http_client.delete(client.server_url)
+            client: Final = MCPClient(server_url="https://example.com/mcp")
+            http_client: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(respond))()
+            session_class.return_value.__aexit__ = AsyncMock(side_effect=close_session)
 
-        before: Final = anyio.current_time()
+            async def close_transport(*args):
+                await http_client.delete(client.server_url)
+
+            before: Final = anyio.current_time()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await client._execute_session_operation(
+                        self._make_transport(close_transport),
+                        AsyncMock(return_value="completed"),
+                        http_client=http_client,
+                    )
+                assert deleting.is_set()
+                assert anyio.current_time() - before == pytest.approx(5)
+            finally:
+                await http_client.aclose()
+
         try:
-            with pytest.raises(asyncio.CancelledError):
-                await client._execute_session_operation(
-                    self._make_transport(close_transport), AsyncMock(return_value="completed"), http_client=http_client
-                )
-            assert deleting.is_set()
-            assert 4.8 <= anyio.current_time() - before < 5.8
+            loop.run_until_complete(scenario())
         finally:
-            await http_client.aclose()
+            loop.close()
 
 
 class TestMCPClientResolvedAuth:
@@ -1498,11 +1507,7 @@ def test_mcp_extra_matches_proxy_extra_and_supports_streamable_http():
 
     sdk2_names: Final = frozenset(("mcp", "httpx2", "pydantic"))
     mcp_extra: Final = {Requirement(req).name: req for req in extras["mcp"]}
-    assert mcp_extra == {
-        name: req
-        for req in extras["proxy"]
-        if (name := Requirement(req).name) in sdk2_names
-    }
+    assert mcp_extra == {name: req for req in extras["proxy"] if (name := Requirement(req).name) in sdk2_names}
 
     specifier: Final = Requirement(mcp_extra["mcp"]).specifier
     assert not specifier.contains("2.2.0")
@@ -2006,12 +2011,18 @@ async def test_sse_catalog_limit_reports_the_failure_and_allows_smaller_pages(pa
         if isinstance(payload, JSONRPCNotification):
             return httpx2.Response(202)
         if payload.method == "initialize":
-            return httpx2.Response(200, json={
-                "jsonrpc": "2.0", "id": payload.id, "result": {
-                    "protocolVersion": LATEST_HANDSHAKE_VERSION,
-                    "capabilities": {"tools": {}}, "serverInfo": {"name": "catalog", "version": "1"},
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": payload.id,
+                    "result": {
+                        "protocolVersion": LATEST_HANDSHAKE_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "catalog", "version": "1"},
+                    },
                 },
-            })
+            )
         assert payload.method == "tools/list"
         cursor: Final = (payload.params or {}).get("cursor")
         page: Final = catalog[1:] if cursor == "next-page" else catalog[:1] if paginated else catalog
@@ -2027,7 +2038,9 @@ async def test_sse_catalog_limit_reports_the_failure_and_allows_smaller_pages(pa
         return streamable_http_client(url, http_client=http_client, max_sse_event_size=limit)
 
     client: Final = _MockTransportClient(
-        respond, server_url="https://upstream.example/mcp", transport_context=transport_context,
+        respond,
+        server_url="https://upstream.example/mcp",
+        transport_context=transport_context,
     )
     if paginated:
         assert await client.list_tools(raise_on_error=True) == list(tools)
@@ -2771,72 +2784,89 @@ def test_public_mcp_import_preserves_incompatible_sdk_error() -> None:
     assert "litellm[mcp]" not in str(caught.value)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("grouped", (False, True))
 @pytest.mark.parametrize("raise_on_error", (False, True))
 @pytest.mark.parametrize("termination", ("ok", "failure", "hang"))
-async def test_outer_deadline_delivers_session_termination(
-    termination: str, grouped: bool, raise_on_error: bool
-) -> None:
-    deleted: Final = asyncio.Event()
-    started: Final = asyncio.Event()
-    caller_deadline: Final[asyncio.Future[anyio.CancelScope]] = asyncio.get_running_loop().create_future()
+def test_outer_deadline_delivers_session_termination(termination: str, grouped: bool, raise_on_error: bool) -> None:
+    loop: Final = AutojumpClockLoop()
 
-    async def respond(request: httpx2.Request) -> httpx2.Response:
-        await anyio.lowlevel.checkpoint()
-        if request.method == "DELETE":
-            first_termination: Final = not deleted.is_set()
-            deleted.set()
-            if termination == "hang" and first_termination:
-                await anyio.sleep_forever()
-            return httpx2.Response(500 if termination == "failure" else 200)
-        if request.method == "GET":
-            return httpx2.Response(405)
-        payload: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
-        if not isinstance(payload, JSONRPCRequest):
-            return httpx2.Response(202)
-        if payload.method == "initialize":
-            return httpx2.Response(
-                200,
-                headers={"mcp-session-id": "cancel-owned-session"},
-                json={
-                    "jsonrpc": "2.0",
-                    "id": payload.id,
-                    "result": {
-                        "protocolVersion": "2025-11-25",
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "cancellation-peer", "version": "1"},
+    async def scenario() -> None:
+        deleted: Final = asyncio.Event()
+        started: Final = asyncio.Event()
+        caller_deadline: Final[asyncio.Future[anyio.CancelScope]] = asyncio.get_running_loop().create_future()
+
+        async def respond(request: httpx2.Request) -> httpx2.Response:
+            await anyio.lowlevel.checkpoint()
+            if request.method == "DELETE":
+                first_termination: Final = not deleted.is_set()
+                deleted.set()
+                if termination == "hang" and first_termination:
+                    await anyio.sleep_forever()
+                return httpx2.Response(500 if termination == "failure" else 200)
+            if request.method == "GET":
+                return httpx2.Response(405)
+            payload: Final = _JSONRPC_MESSAGE_ADAPTER.validate_json(request.content)
+            if not isinstance(payload, JSONRPCRequest):
+                return httpx2.Response(202)
+            if payload.method == "initialize":
+                return httpx2.Response(
+                    200,
+                    headers={"mcp-session-id": "cancel-owned-session"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": payload.id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "cancellation-peer", "version": "1"},
+                        },
                     },
-                },
-            )
-        if payload.method == "tools/list":
-            return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": {"tools": []}})
-        started.set()
-        caller_deadline.result().deadline = anyio.current_time()
-        await anyio.sleep_forever()
-        raise AssertionError("cancelled request resumed")
+                )
+            if payload.method == "tools/list":
+                return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": {"tools": []}})
+            started.set()
+            caller_deadline.result().deadline = anyio.current_time()
+            await anyio.sleep_forever()
+            raise AssertionError("cancelled request resumed")
 
-    client: Final = _MockTransportClient(respond, server_url="https://example.com/mcp", timeout=30)
+        client: Final = _MockTransportClient(respond, server_url="https://example.com/mcp", timeout=30)
 
-    async def invoke() -> None:
-        with anyio.fail_after(None) as deadline:
-            caller_deadline.set_result(deadline)
-            pending: Final = client.call_tool(
-                CallToolRequestParams(name="slow", arguments={}), raise_on_error=raise_on_error
-            )
-            if grouped:
-                await asyncio.gather(pending)
-            else:
-                await pending
+        async def invoke() -> None:
+            with anyio.fail_after(None) as deadline:
+                caller_deadline.set_result(deadline)
+                pending: Final = client.call_tool(
+                    CallToolRequestParams(name="slow", arguments={}), raise_on_error=raise_on_error
+                )
+                if grouped:
+                    await asyncio.gather(pending)
+                else:
+                    await pending
 
-    with anyio.fail_after(20):
-        with pytest.raises(TimeoutError):
-            await invoke()
-    assert started.is_set()
-    assert deleted.is_set(), "Cancellation must deliver DELETE before returning to the caller"
+        async def run_the_clock_past_the_cleanup_bound() -> None:
+            await deleted.wait()
+            for seconds in (5, 1.5, 20):
+                loop.advance(seconds)
+                for _ in range(10_000):
+                    await anyio.lowlevel.checkpoint()
 
-    assert anyio.current_time() - caller_deadline.result().deadline < 6.5
-    assert await client.list_tools(raise_on_error=True) == []
+        clock: Final = asyncio.create_task(run_the_clock_past_the_cleanup_bound()) if termination == "hang" else None
+        try:
+            with anyio.fail_after(20):
+                with pytest.raises(TimeoutError):
+                    await invoke()
+        finally:
+            if clock is not None:
+                clock.cancel()
+        assert started.is_set()
+        assert deleted.is_set(), "Cancellation must deliver DELETE before returning to the caller"
+
+        assert anyio.current_time() - caller_deadline.result().deadline < 6.5
+        assert await client.list_tools(raise_on_error=True) == []
+
+    try:
+        loop.run_until_complete(scenario())
+    finally:
+        loop.close()
 
 
 @pytest.mark.asyncio
@@ -3944,7 +3974,10 @@ async def test_subscription_fingerprint_preserves_context_across_managed_renewal
     assert fingerprint != await client("renewed", tenant="bob").subscription_auth_fingerprint()
     assert await original.discovery_auth_fingerprint() != await client("renewed").discovery_auth_fingerprint()
     assert fingerprint != await client("renewed", scopes=None).subscription_auth_fingerprint()
-    assert await client("original", scopes=None).subscription_auth_fingerprint() != await client("renewed", scopes=None).subscription_auth_fingerprint()
+    assert (
+        await client("original", scopes=None).subscription_auth_fingerprint()
+        != await client("renewed", scopes=None).subscription_auth_fingerprint()
+    )
     assert (await original.prepare_request_auth()).headers[header_name] == "Bearer original"
 
 
@@ -4017,3 +4050,55 @@ async def test_a_skipped_validation_passes_the_upstreams_result_through_unchange
 
     assert isinstance(result, CallToolResult)
     assert result.structured_content == {"n": "not-an-integer"}
+
+
+@pytest.mark.asyncio
+async def test_mcp_http_headers_preserve_explicit_trace_context_and_skip_baggage() -> None:
+    from opentelemetry import baggage, context
+    from opentelemetry.context import Context as OtelContext
+    from opentelemetry.sdk.trace import TracerProvider
+
+    url: Final = "http://mcp.test/sse"
+    client: Final = MCPClient(url)
+    factory: Final = client._create_httpx_client_factory(transport=httpx2.MockTransport(lambda _: httpx2.Response(200)))
+    tracer: Final = TracerProvider().get_tracer("mcp-test")
+    foreign: Final = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+    token: Final = context.attach(baggage.set_baggage("private-key", "private-value", context=OtelContext()))
+    try:
+        async with factory() as http:
+            empty: Final = (await http.get(url)).request.headers
+            assert "traceparent" not in empty
+            with tracer.start_as_current_span("sse opener") as span:
+                generated: Final = (await http.get(url)).request.headers
+                current: Final = span.get_span_context()
+                parent: Final = f"00-{current.trace_id:032x}-{current.span_id:016x}-{current.trace_flags:02x}"
+                assert generated["traceparent"] == parent
+                assert "baggage" not in generated
+                configured: Final = (await http.get(url, headers={"tracestate": "vendor=configured"})).request.headers
+                assert configured["traceparent"] == parent
+                assert configured["tracestate"] == "vendor=configured"
+                headers: Final = [
+                    ("TraceParent", foreign),
+                    ("TraceState", "vendor=opaque"),
+                    ("X-Tag", "a"),
+                    ("X-Tag", "b"),
+                ]
+                explicit: Final = (await http.get(url, headers=headers)).request.headers
+                assert explicit.get_list("traceparent") == [foreign]
+                assert explicit["tracestate"] == "vendor=opaque"
+                assert explicit.get_list("x-tag") == ["a", "b"]
+    finally:
+        context.detach(token)
+
+
+@pytest.mark.asyncio
+async def test_stdio_session_that_cancels_itself_keeps_its_cancellation_message():
+    from litellm.mcp_client.client import SESSION_CLEANUP_TIMEOUT_MESSAGE, _await_stdio_session
+
+    async def session_whose_cleanup_times_out() -> None:
+        raise asyncio.CancelledError(SESSION_CLEANUP_TIMEOUT_MESSAGE)
+
+    with pytest.raises(asyncio.CancelledError) as cancellation:
+        await _await_stdio_session(session_whose_cleanup_times_out())
+
+    assert cancellation.value.args == (SESSION_CLEANUP_TIMEOUT_MESSAGE,)

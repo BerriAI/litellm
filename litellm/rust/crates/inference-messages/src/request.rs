@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use litellm_auth::{AuthServices, CredentialPlacement};
 use litellm_core_utils::{
-    dot_notation_indexing::delete_nested_value,
+    dot_notation_indexing::{OverlappingPaths, delete_nested_values},
     get_provider_specific_headers::get_provider_specific_headers,
 };
 use litellm_env::Lookup;
@@ -78,12 +78,6 @@ pub(super) struct ProviderCall {
     pub(super) requested_pricing: RequestedPricing,
 }
 
-impl ProviderCall {
-    pub(super) fn cacheable(&self) -> bool {
-        self.signer.is_none()
-    }
-}
-
 /// What a provider call may authenticate with beyond its config: the shared token caches, a
 /// workload identity federation host and the Entra ID token sources of the caller and host.
 pub(super) struct CallerCredentials<'a> {
@@ -105,13 +99,13 @@ pub(super) struct NativeOutputFallback {
 
 impl NativeOutputFallback {
     pub(super) fn body(&self, config: &dyn BaseMessagesConfig) -> Result<Value, Error> {
-        let transformed = self
-            .transform
-            .transformed(config, self.input.clone(), &self.context)?;
+        let transformed =
+            self.transform
+                .transform_request(config, self.input.clone(), &self.context)?;
         let body = self
             .transform
             .sent_to(config, transformed, &self.headers, &self.url)?;
-        Ok(finalized(config, body, self.headers.clone(), &self.context)?.wire_body)
+        Ok(finalize_request(config, body, self.headers.clone(), &self.context)?.wire_body)
     }
 }
 
@@ -123,7 +117,7 @@ struct BodyTransform {
 }
 
 impl BodyTransform {
-    fn transformed(
+    fn transform_request(
         self,
         config: &dyn BaseMessagesConfig,
         request: MessagesRequest,
@@ -248,7 +242,7 @@ pub(super) async fn provider_call(
     let fallback = config
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
-    let transformed = transform.transformed(
+    let transformed = transform.transform_request(
         config,
         config.without_rejected_params(trimmed, &connection_params)?,
         &transform_context,
@@ -278,7 +272,7 @@ pub(super) async fn provider_call(
         transform,
     });
 
-    let finalized = finalized(config, body, headers, &transform_context)?;
+    let finalized = finalize_request(config, body, headers, &transform_context)?;
 
     let request_context = RequestContext {
         model: config.logged_model(&finalized.body.model),
@@ -292,7 +286,7 @@ pub(super) async fn provider_call(
         auth_services,
         ValidatedEnvironment {
             headers: finalized.headers,
-            auth: validated.auth,
+            auth: validated.auth.signed_for_aws_host(&url),
         },
         &process_env,
     )
@@ -354,9 +348,11 @@ fn effective_request(
         .config()
         .shape_request(request, shaping.settings.shape_options())?;
     requested_optional_params(
-        without_additional_drop_params(
+        without_dropped_keys(
             shaped,
             &top_level_paths(&shaping.settings.additional_drop_params),
+            provider,
+            context,
         )?,
         provider,
         context,
@@ -455,12 +451,31 @@ fn without_additional_drop_params(
         return Ok(request);
     }
     let params = serde_json::to_value(request.params).map_err(invalid_request)?;
-    let trimmed = paths
-        .iter()
-        .fold(params, |params, path| delete_nested_value(params, path));
+    let trimmed = delete_nested_values(params, paths.iter().map(String::as_str)).map_err(|_| {
+        Error::invalid_request(litellm_llms::ErrorDetail::Expected {
+            subject: "additional_drop_params",
+            expected: OverlappingPaths::EXPECTED,
+        })
+    })?;
     Ok(MessagesRequest {
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
+    })
+}
+
+fn without_dropped_keys(
+    request: MessagesRequest,
+    keys: &[String],
+    provider: MessagesProvider,
+    context: &MessagesTransformContext,
+) -> Result<MessagesRequest, Error> {
+    let drops_sent_thinking =
+        request.params.thinking.is_some() && keys.iter().any(|key| key == "thinking");
+    let trimmed = without_additional_drop_params(request, keys)?;
+    Ok(if drops_sent_thinking {
+        provider.config().without_dropped_thinking(trimmed, context)
+    } else {
+        trimmed
     })
 }
 
@@ -673,7 +688,7 @@ fn with_requested_output_format(
     }
 }
 
-fn finalized(
+fn finalize_request(
     config: &dyn BaseMessagesConfig,
     body: MessagesRequest,
     headers: Headers,
@@ -1169,7 +1184,8 @@ mod tests {
             detail.to_string(),
             "claude-test does not support temperature=1. anthropic-version 2026-10-21 removed \
              temperature, top_p and top_k. To drop unsupported params, set \
-             `litellm.drop_params = True`."
+             `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the \
+             proxy config."
         );
     }
 
@@ -1200,19 +1216,19 @@ mod tests {
 
     struct ScriptedIdentity {
         minted: Result<Option<&'static str>, ()>,
-        asked: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
+        requests_seen: std::sync::Mutex<Vec<(Option<Value>, Option<String>)>>,
     }
 
     impl ScriptedIdentity {
         fn new(minted: Result<Option<&'static str>, ()>) -> Self {
             Self {
                 minted,
-                asked: std::sync::Mutex::new(Vec::new()),
+                requests_seen: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn asked(&self) -> Vec<(Option<Value>, Option<String>)> {
-            self.asked.lock().unwrap().clone()
+        fn requests_seen(&self) -> Vec<(Option<Value>, Option<String>)> {
+            self.requests_seen.lock().unwrap().clone()
         }
     }
 
@@ -1223,7 +1239,7 @@ mod tests {
             api_base: Option<&'a str>,
         ) -> futures_util::future::BoxFuture<'a, Result<Option<SecretValue>, litellm_auth::Error>>
         {
-            self.asked.lock().unwrap().push((
+            self.requests_seen.lock().unwrap().push((
                 litellm_params
                     .extra
                     .get("anthropic_federation_rule_id")
@@ -1305,7 +1321,7 @@ mod tests {
         );
         sent.sort_unstable();
         assert_eq!(
-            (sent.as_slice(), identity.asked()),
+            (sent.as_slice(), identity.requests_seen()),
             (
                 expected,
                 vec![(Some(json!("fdrl_1")), Some("https://anthropic.test".into()))]
@@ -1338,7 +1354,7 @@ mod tests {
         assert_eq!(
             (
                 sent_headers(&call, &["authorization", "x-api-key"]),
-                identity.asked()
+                identity.requests_seen()
             ),
             (expected.to_vec(), Vec::new())
         );
@@ -1421,6 +1437,19 @@ mod tests {
             "max_tokens": 1024,
             "metadata": {"user_id": "u1"},
             "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
+        }),
+    )]
+    #[case::dropped_thinking_takes_clear_thinking_edit_when_effort_is_none(
+        json!({
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "none",
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        }),
+        &["thinking"],
+        json!({
+            "max_tokens": 4096,
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
         }),
     )]
     #[case::no_paths(
@@ -1606,6 +1635,52 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn drop_paths_overlapping_past_the_cap_are_a_request_error(shaping: MessagesShaping) {
+        let depth = 7;
+        let additional_drop_params = (0..1usize << depth)
+            .map(|combo| {
+                let steps: String = (0..depth)
+                    .map(|level| {
+                        if combo >> level & 1 == 1 {
+                            "[*]"
+                        } else {
+                            "[0]"
+                        }
+                    })
+                    .collect();
+                format!("tools[0].input_schema.x{steps}[*].drop")
+            })
+            .collect();
+        let shaping = MessagesShaping {
+            settings: MessagesSettings {
+                additional_drop_params,
+                ..shaping.settings
+            },
+            ..shaping
+        };
+        let nested = (0..depth).fold(json!([{"drop": 1}]), |inner, _| json!([inner]));
+        assert_eq!(
+            wire_body(
+                json!({
+                    "model": "claude-test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 16,
+                    "tools": [{"name": "t", "input_schema": {"type": "object", "x": nested}}]
+                }),
+                shaping,
+            )
+            .await,
+            Err(Error::invalid_request(
+                litellm_llms::ErrorDetail::Expected {
+                    subject: "additional_drop_params",
+                    expected: OverlappingPaths::EXPECTED,
+                }
+            ))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn wire_body_rejects_invalid_metadata_before_the_call(shaping: MessagesShaping) {
         assert_eq!(
             wire_body(
@@ -1640,6 +1715,12 @@ mod tests {
         "https://aws-external-anthropic.us-west-2.api.aws",
         "/v1/messages",
         "aws-external-anthropic"
+    )]
+    #[case::invoke(
+        "bedrock/invoke/anthropic.claude-test",
+        "https://bedrock-runtime.us-west-2.amazonaws.com",
+        "/model/anthropic.claude-test/invoke",
+        "bedrock"
     )]
     #[tokio::test]
     async fn explicit_endpoint_region_is_used_by_the_signer(
@@ -1685,6 +1766,73 @@ mod tests {
         let authorization = signed.headers()["authorization"].to_str().unwrap();
         assert!(
             authorization.contains(&format!("/us-west-2/{service}/aws4_request")),
+            "{authorization}"
+        );
+    }
+
+    #[rstest]
+    #[case::a_gateway_host_keeps_the_model_path_region(
+        "https://bedrock-gateway.internal.example",
+        &[("model_id", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123")],
+        "us-west-2"
+    )]
+    #[case::an_aws_host_beats_aws_region_name(
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+        &[("aws_region_name", "us-west-2")],
+        "us-east-1"
+    )]
+    #[case::an_api_gateway_host_keeps_aws_region_name(
+        "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+        &[("aws_region_name", "eu-central-1")],
+        "eu-central-1"
+    )]
+    #[tokio::test]
+    async fn the_invoke_signer_region_follows_the_aws_host_else_the_model_path(
+        shaping: MessagesShaping,
+        #[case] base: &str,
+        #[case] params: &[(&str, &str)],
+        #[case] signing_region: &str,
+    ) {
+        let model = "bedrock/invoke/us-west-2/us.anthropic.claude-test";
+        let call = provider_call_with_secrets(
+            MessagesCall {
+                body: body(json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})),
+                api_key: None,
+                api_base: Some(base.into()),
+                custom_llm_provider: None,
+                litellm_params: crate::litellm_params(Map::from_iter(
+                    [
+                        ("model".to_string(), json!(model)),
+                        ("aws_access_key_id".to_string(), json!("<AWS_ACCESS_KEY_ID>")),
+                        ("aws_secret_access_key".to_string(), json!("<AWS_SECRET_ACCESS_KEY>")),
+                    ]
+                    .into_iter()
+                    .chain(params.iter().map(|(name, value)| (name.to_string(), json!(value)))),
+                ))
+                .unwrap(),
+                extra_headers: None,
+                provider_specific_header: None,
+                timeout: None,
+                shaping,
+            },
+            &|_: &str| None,
+        )
+        .await
+        .unwrap();
+        assert!(call.wire.url.starts_with(base), "{}", call.wire.url);
+        let signed = serialized_outbound_request(
+            Authenticated {
+                headers: call.wire.headers,
+                signer: call.signer,
+            },
+            &call.wire.url,
+            raw_leaf_body(&call.wire.body).unwrap(),
+            None,
+        )
+        .unwrap();
+        let authorization = signed.headers()["authorization"].to_str().unwrap();
+        assert!(
+            authorization.contains(&format!("/{signing_region}/bedrock/aws4_request")),
             "{authorization}"
         );
     }

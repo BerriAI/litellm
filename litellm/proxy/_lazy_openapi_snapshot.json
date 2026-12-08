@@ -2819,9 +2819,13 @@
                   "$ref": "#/components/schemas/EntraIdentityConfig"
                 },
                 {
+                  "$ref": "#/components/schemas/OktaIdentityConfig"
+                },
+                {
                   "type": "null"
                 }
-              ]
+              ],
+              "title": "Identity"
             },
             "kill_switch": {
               "anyOf": [
@@ -2983,7 +2987,10 @@
               "title": "Last Authenticated At"
             },
             "provider": {
-              "const": "microsoft_entra",
+              "enum": [
+                "microsoft_entra",
+                "okta"
+              ],
               "title": "Provider",
               "type": "string"
             },
@@ -3023,6 +3030,17 @@
             "tenant_id": {
               "title": "Tenant Id",
               "type": "string"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
             }
           },
           "required": [
@@ -4700,6 +4718,54 @@
           "title": "OAuthFlows",
           "type": "object"
         },
+        "OktaIdentityConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "client_id": {
+              "pattern": "^\\S+$",
+              "title": "Client Id",
+              "type": "string"
+            },
+            "issuer": {
+              "pattern": "^https://[^\\s/?#]+(/oauth2/[^\\s/?#]+)?$",
+              "title": "Issuer",
+              "type": "string"
+            },
+            "provider": {
+              "const": "okta",
+              "title": "Provider",
+              "type": "string"
+            },
+            "required_scopes": {
+              "default": [],
+              "items": {
+                "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$",
+                "type": "string"
+              },
+              "title": "Required Scopes",
+              "type": "array"
+            },
+            "workload_principal_id": {
+              "anyOf": [
+                {
+                  "pattern": "^wlp\\S+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Principal Id"
+            }
+          },
+          "required": [
+            "provider",
+            "issuer",
+            "client_id"
+          ],
+          "title": "OktaIdentityConfig",
+          "type": "object"
+        },
         "OpenIdConnectSecurityScheme": {
           "description": "Defines a security scheme using OpenID Connect.",
           "properties": {
@@ -4787,9 +4853,13 @@
                   "$ref": "#/components/schemas/EntraIdentityConfig"
                 },
                 {
+                  "$ref": "#/components/schemas/OktaIdentityConfig"
+                },
+                {
                   "type": "null"
                 }
-              ]
+              ],
+              "title": "Identity"
             },
             "kill_switch": {
               "anyOf": [
@@ -6260,6 +6330,36 @@
             }
           ],
           "summary": "Get Agent Identity Providers",
+          "tags": [
+            "agents"
+          ]
+        }
+      },
+      "/v1/agents/identity/providers/okta": {
+        "get": {
+          "operationId": "get_okta_agent_identity_providers_v1_agents_identity_providers_okta_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": "Response Get Okta Agent Identity Providers V1 Agents Identity Providers Okta Get",
+                    "type": "array"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Okta Agent Identity Providers",
           "tags": [
             "agents"
           ]
@@ -12947,7 +13047,7 @@
       },
       "/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_systemone_post",
           "requestBody": {
             "content": {
@@ -13422,6 +13522,518 @@
                     "model"
                   ],
                   "title": "DecisionsRequest",
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "encoding": {
+                  "request": {
+                    "contentType": "application/json"
+                  }
+                },
+                "schema": {
+                  "additionalProperties": {
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "properties": {
+                    "request": {
+                      "additionalProperties": true,
+                      "properties": {
+                        "assets": {
+                          "anyOf": [
+                            {
+                              "patternProperties": {
+                                "\\S": {
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "format": {
+                                          "anyOf": [
+                                            {
+                                              "enum": [
+                                                "png",
+                                                "jpg",
+                                                "jpeg"
+                                              ],
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "description": "The image's format, in lowercase. The proxy reads it from the bytes when they show it",
+                                          "title": "Format"
+                                        },
+                                        "part": {
+                                          "description": "The name of the multipart part holding the image's bytes",
+                                          "title": "Part",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
+                                        }
+                                      },
+                                      "required": [
+                                        "part"
+                                      ],
+                                      "title": "DecisionsUploadedAsset",
+                                      "type": "object"
+                                    },
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "data_base64": {
+                                          "description": "Base64-encoded image bytes, no data: prefix",
+                                          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+                                          "title": "Data Base64",
+                                          "type": "string"
+                                        },
+                                        "format": {
+                                          "description": "The image's format, in lowercase",
+                                          "enum": [
+                                            "png",
+                                            "jpg",
+                                            "jpeg"
+                                          ],
+                                          "title": "Format",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
+                                        }
+                                      },
+                                      "required": [
+                                        "format",
+                                        "data_base64"
+                                      ],
+                                      "title": "DecisionsAsset",
+                                      "type": "object"
+                                    }
+                                  ]
+                                }
+                              },
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "title": "Assets"
+                        },
+                        "audio": {
+                          "default": [],
+                          "description": "Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^data:audio/[^;,\\s]+;base64,.+$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded audio bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "An audio/* media type, such as audio/wav",
+                                    "pattern": "^audio/\\S+$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Audio",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "maxItems": 4,
+                          "title": "Audio",
+                          "type": "array"
+                        },
+                        "images": {
+                          "anyOf": [
+                            {
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "pattern": "^(?i:data:image/[^;,\\s]+(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "base64": {
+                                        "description": "Base64-encoded image bytes",
+                                        "minLength": 1,
+                                        "title": "Base64",
+                                        "type": "string"
+                                      },
+                                      "content_type": {
+                                        "description": "An image/* media type, such as image/png",
+                                        "pattern": "^image/\\S+$",
+                                        "title": "Content Type",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "content_type",
+                                      "base64"
+                                    ],
+                                    "title": "DecisionsBase64Image",
+                                    "type": "object"
+                                  }
+                                ]
+                              },
+                              "type": "array"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "Images as data URLs or content_type plus base64, for providers that look at images",
+                          "title": "Images"
+                        },
+                        "model": {
+                          "description": "A decision model from the proxy model_list",
+                          "title": "Model",
+                          "type": "string"
+                        },
+                        "questions": {
+                          "additionalProperties": {
+                            "discriminator": {
+                              "propertyName": "type"
+                            },
+                            "oneOf": [
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "criteria": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "additionalProperties": true,
+                                              "type": "object"
+                                            },
+                                            {
+                                              "items": {},
+                                              "type": "array"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        },
+                                        "propertyNames": {
+                                          "enum": [
+                                            "true",
+                                            "false"
+                                          ]
+                                        },
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Optional descriptions of what makes the answer true and what makes it false",
+                                    "title": "Criteria"
+                                  },
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "The yes/no question to ask about the state",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "noul",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type"
+                                ],
+                                "title": "NoulQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "criteria": {
+                                    "additionalProperties": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string"
+                                        },
+                                        {
+                                          "additionalProperties": true,
+                                          "type": "object"
+                                        },
+                                        {
+                                          "items": {},
+                                          "type": "array"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
+                                    "description": "Candidate labels mapped to an optional description of each",
+                                    "maxProperties": 255,
+                                    "minProperties": 1,
+                                    "title": "Criteria",
+                                    "type": "object"
+                                  },
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "The question to ask about the state",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "choice",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "criteria"
+                                ],
+                                "title": "ChoiceQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "criteria": {
+                                    "description": "Scale levels from lowest to highest. The score is a level index",
+                                    "items": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string"
+                                        },
+                                        {
+                                          "additionalProperties": true,
+                                          "type": "object"
+                                        },
+                                        {
+                                          "items": {},
+                                          "type": "array"
+                                        }
+                                      ]
+                                    },
+                                    "maxItems": 10,
+                                    "minItems": 1,
+                                    "title": "Criteria",
+                                    "type": "array"
+                                  },
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "The question to ask about the state",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "score",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "criteria"
+                                ],
+                                "title": "ScoreQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "box",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions"
+                                ],
+                                "title": "BoxQuestion",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "description": "Named noul, choice and score questions. Each key becomes a key in the answers",
+                          "minProperties": 1,
+                          "propertyNames": {
+                            "minLength": 1
+                          },
+                          "title": "Questions",
+                          "type": "object"
+                        },
+                        "state": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object"
+                            },
+                            {
+                              "items": {},
+                              "type": "array"
+                            }
+                          ],
+                          "description": "The thing being judged, such as a support ticket, a document or a chat transcript",
+                          "title": "State"
+                        },
+                        "videos": {
+                          "default": [],
+                          "description": "Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^data:video/[^;,\\s]+;base64,.+$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded video bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "A video/* media type, such as video/mp4",
+                                    "pattern": "^video/\\S+$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Video",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "maxItems": 2,
+                          "title": "Videos",
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "questions",
+                        "model"
+                      ],
+                      "title": "DecisionsFormRequest",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ],
                   "type": "object"
                 }
               }
@@ -14503,7 +15115,7 @@
       },
       "/v1/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe models also take images in `assets`, each one referenced by its key in `state`. A `multipart/form-data`\nbody works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part, and each asset names\nthe file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_v1_systemone_post",
           "requestBody": {
             "content": {
@@ -14978,6 +15590,518 @@
                     "model"
                   ],
                   "title": "DecisionsRequest",
+                  "type": "object"
+                }
+              },
+              "multipart/form-data": {
+                "encoding": {
+                  "request": {
+                    "contentType": "application/json"
+                  }
+                },
+                "schema": {
+                  "additionalProperties": {
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "properties": {
+                    "request": {
+                      "additionalProperties": true,
+                      "properties": {
+                        "assets": {
+                          "anyOf": [
+                            {
+                              "patternProperties": {
+                                "\\S": {
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "format": {
+                                          "anyOf": [
+                                            {
+                                              "enum": [
+                                                "png",
+                                                "jpg",
+                                                "jpeg"
+                                              ],
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "description": "The image's format, in lowercase. The proxy reads it from the bytes when they show it",
+                                          "title": "Format"
+                                        },
+                                        "part": {
+                                          "description": "The name of the multipart part holding the image's bytes",
+                                          "title": "Part",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
+                                        }
+                                      },
+                                      "required": [
+                                        "part"
+                                      ],
+                                      "title": "DecisionsUploadedAsset",
+                                      "type": "object"
+                                    },
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "data_base64": {
+                                          "description": "Base64-encoded image bytes, no data: prefix",
+                                          "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+                                          "title": "Data Base64",
+                                          "type": "string"
+                                        },
+                                        "format": {
+                                          "description": "The image's format, in lowercase",
+                                          "enum": [
+                                            "png",
+                                            "jpg",
+                                            "jpeg"
+                                          ],
+                                          "title": "Format",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "anyOf": [
+                                            {
+                                              "const": "image",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Type"
+                                        }
+                                      },
+                                      "required": [
+                                        "format",
+                                        "data_base64"
+                                      ],
+                                      "title": "DecisionsAsset",
+                                      "type": "object"
+                                    }
+                                  ]
+                                }
+                              },
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "TypeSafe only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "title": "Assets"
+                        },
+                        "audio": {
+                          "default": [],
+                          "description": "Clef-omni only. Up to 4 embedded audio clips, each a base64 data URL or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^data:audio/[^;,\\s]+;base64,.+$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded audio bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "An audio/* media type, such as audio/wav",
+                                    "pattern": "^audio/\\S+$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Audio",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "maxItems": 4,
+                          "title": "Audio",
+                          "type": "array"
+                        },
+                        "images": {
+                          "anyOf": [
+                            {
+                              "items": {
+                                "anyOf": [
+                                  {
+                                    "pattern": "^(?i:data:image/[^;,\\s]+(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "base64": {
+                                        "description": "Base64-encoded image bytes",
+                                        "minLength": 1,
+                                        "title": "Base64",
+                                        "type": "string"
+                                      },
+                                      "content_type": {
+                                        "description": "An image/* media type, such as image/png",
+                                        "pattern": "^image/\\S+$",
+                                        "title": "Content Type",
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "content_type",
+                                      "base64"
+                                    ],
+                                    "title": "DecisionsBase64Image",
+                                    "type": "object"
+                                  }
+                                ]
+                              },
+                              "type": "array"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ],
+                          "description": "Images as data URLs or content_type plus base64, for providers that look at images",
+                          "title": "Images"
+                        },
+                        "model": {
+                          "description": "A decision model from the proxy model_list",
+                          "title": "Model",
+                          "type": "string"
+                        },
+                        "questions": {
+                          "additionalProperties": {
+                            "discriminator": {
+                              "propertyName": "type"
+                            },
+                            "oneOf": [
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "criteria": {
+                                    "anyOf": [
+                                      {
+                                        "additionalProperties": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "additionalProperties": true,
+                                              "type": "object"
+                                            },
+                                            {
+                                              "items": {},
+                                              "type": "array"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        },
+                                        "propertyNames": {
+                                          "enum": [
+                                            "true",
+                                            "false"
+                                          ]
+                                        },
+                                        "type": "object"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "Optional descriptions of what makes the answer true and what makes it false",
+                                    "title": "Criteria"
+                                  },
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "The yes/no question to ask about the state",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "noul",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type"
+                                ],
+                                "title": "NoulQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "criteria": {
+                                    "additionalProperties": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string"
+                                        },
+                                        {
+                                          "additionalProperties": true,
+                                          "type": "object"
+                                        },
+                                        {
+                                          "items": {},
+                                          "type": "array"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
+                                    "description": "Candidate labels mapped to an optional description of each",
+                                    "maxProperties": 255,
+                                    "minProperties": 1,
+                                    "title": "Criteria",
+                                    "type": "object"
+                                  },
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "The question to ask about the state",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "choice",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "criteria"
+                                ],
+                                "title": "ChoiceQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "criteria": {
+                                    "description": "Scale levels from lowest to highest. The score is a level index",
+                                    "items": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string"
+                                        },
+                                        {
+                                          "additionalProperties": true,
+                                          "type": "object"
+                                        },
+                                        {
+                                          "items": {},
+                                          "type": "array"
+                                        }
+                                      ]
+                                    },
+                                    "maxItems": 10,
+                                    "minItems": 1,
+                                    "title": "Criteria",
+                                    "type": "array"
+                                  },
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ],
+                                    "description": "The question to ask about the state",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "score",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "criteria"
+                                ],
+                                "title": "ScoreQuestion",
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": true,
+                                "properties": {
+                                  "instructions": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string"
+                                      },
+                                      {
+                                        "additionalProperties": true,
+                                        "type": "object"
+                                      },
+                                      {
+                                        "items": {},
+                                        "type": "array"
+                                      }
+                                    ],
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "title": "Instructions"
+                                  },
+                                  "type": {
+                                    "const": "box",
+                                    "title": "Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "instructions"
+                                ],
+                                "title": "BoxQuestion",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "description": "Named noul, choice and score questions. Each key becomes a key in the answers",
+                          "minProperties": 1,
+                          "propertyNames": {
+                            "minLength": 1
+                          },
+                          "title": "Questions",
+                          "type": "object"
+                        },
+                        "state": {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "additionalProperties": true,
+                              "type": "object"
+                            },
+                            {
+                              "items": {},
+                              "type": "array"
+                            }
+                          ],
+                          "description": "The thing being judged, such as a support ticket, a document or a chat transcript",
+                          "title": "State"
+                        },
+                        "videos": {
+                          "default": [],
+                          "description": "Clef-omni only. Up to 2 embedded videos, each a base64 data URL or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^data:video/[^;,\\s]+;base64,.+$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded video bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "A video/* media type, such as video/mp4",
+                                    "pattern": "^video/\\S+$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Video",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "maxItems": 2,
+                          "title": "Videos",
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "questions",
+                        "model"
+                      ],
+                      "title": "DecisionsFormRequest",
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "request"
+                  ],
                   "type": "object"
                 }
               }
@@ -17331,7 +18455,7 @@
                   "type": "null"
                 }
               ],
-              "description": "When True, unified guardrails only evaluate tool results, the untrusted data an agent feeds back into the model, and skip system, user, and assistant content. Intended for agent harnesses whose own prompt scaffolding is trusted but often trips prompt-attack detectors.",
+              "description": "When True, unified guardrails only evaluate tool results, the untrusted data an agent feeds back into the model, and skip system, user, and assistant message text. It limits message text only, so tool calls and tool descriptions are still scanned when scan_tool_calls_as_text or scan_tool_descriptions_as_text is also set. Intended for agent harnesses whose own prompt scaffolding is trusted but often trips prompt-attack detectors.",
               "title": "Scan Only Tool Results"
             },
             "scan_raw_request": {
@@ -17355,7 +18479,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For the bedrock guardrail, whose ApplyGuardrail API has no tool-call content type. When True, the name and arguments of every tool call are also scanned as text: tool calls in the request history as input, tool calls generated by the model as output. A blocked tool call blocks the request or response. A tool call the policy masks is blocked too: masked text is never written into the arguments, so they stay valid JSON. Costs one extra guardrail call when tool calls are present.",
+              "description": "For the bedrock guardrail, whose ApplyGuardrail API has no tool-call content type. When True, every tool call is also scanned as text, its name and each argument key and value as a separate block. Tool calls in the request history, including Gemini functionCall parts, are scanned as input, and a masked argument value is written back into the request in the shape the caller sent. Tool calls generated by the model are scanned as output, and a mask there blocks the response. A blocked tool call blocks the request or response, and so does a mask that touches a tool name or argument key.",
               "title": "Scan Tool Calls As Text"
             },
             "scan_tool_descriptions_as_text": {
@@ -17367,7 +18491,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For text-only guardrails (panw_prisma_airs, presidio, bedrock). Guardrails whose APIs accept the request's tools[] already scan it natively. When True, a pre_call guardrail also scans every description string in tools[] (tool and parameter descriptions) as text, blocking or masking them like message text. Costs one extra guardrail call per tool that has a description.",
+              "description": "For text-only guardrails (panw_prisma_airs, presidio, bedrock). Guardrails whose APIs accept the request's tools[] already scan it natively. When True, the guardrail also scans every description string in tools[] (tool and parameter descriptions) as text. A pre_call guardrail blocks or masks them like message text, and a logging_only guardrail whose logging_only_scope covers the request records its verdict on a copy. Mode must include pre_call, or logging_only on a guardrail that supports logging_only_scope, otherwise the guardrail is rejected on create or update and the setting is ignored at config load. Costs one extra guardrail call per tool that has a description.",
               "title": "Scan Tool Descriptions As Text"
             },
             "sensitive_data_route_to_model": {
@@ -20405,7 +21529,7 @@
                   "type": "null"
                 }
               ],
-              "description": "When True, unified guardrails only evaluate tool results, the untrusted data an agent feeds back into the model, and skip system, user, and assistant content. Intended for agent harnesses whose own prompt scaffolding is trusted but often trips prompt-attack detectors.",
+              "description": "When True, unified guardrails only evaluate tool results, the untrusted data an agent feeds back into the model, and skip system, user, and assistant message text. It limits message text only, so tool calls and tool descriptions are still scanned when scan_tool_calls_as_text or scan_tool_descriptions_as_text is also set. Intended for agent harnesses whose own prompt scaffolding is trusted but often trips prompt-attack detectors.",
               "title": "Scan Only Tool Results"
             },
             "scan_raw_request": {
@@ -20429,7 +21553,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For the bedrock guardrail, whose ApplyGuardrail API has no tool-call content type. When True, the name and arguments of every tool call are also scanned as text: tool calls in the request history as input, tool calls generated by the model as output. A blocked tool call blocks the request or response. A tool call the policy masks is blocked too: masked text is never written into the arguments, so they stay valid JSON. Costs one extra guardrail call when tool calls are present.",
+              "description": "For the bedrock guardrail, whose ApplyGuardrail API has no tool-call content type. When True, every tool call is also scanned as text, its name and each argument key and value as a separate block. Tool calls in the request history, including Gemini functionCall parts, are scanned as input, and a masked argument value is written back into the request in the shape the caller sent. Tool calls generated by the model are scanned as output, and a mask there blocks the response. A blocked tool call blocks the request or response, and so does a mask that touches a tool name or argument key.",
               "title": "Scan Tool Calls As Text"
             },
             "scan_tool_descriptions_as_text": {
@@ -20441,7 +21565,7 @@
                   "type": "null"
                 }
               ],
-              "description": "For text-only guardrails (panw_prisma_airs, presidio, bedrock). Guardrails whose APIs accept the request's tools[] already scan it natively. When True, a pre_call guardrail also scans every description string in tools[] (tool and parameter descriptions) as text, blocking or masking them like message text. Costs one extra guardrail call per tool that has a description.",
+              "description": "For text-only guardrails (panw_prisma_airs, presidio, bedrock). Guardrails whose APIs accept the request's tools[] already scan it natively. When True, the guardrail also scans every description string in tools[] (tool and parameter descriptions) as text. A pre_call guardrail blocks or masks them like message text, and a logging_only guardrail whose logging_only_scope covers the request records its verdict on a copy. Mode must include pre_call, or logging_only on a guardrail that supports logging_only_scope, otherwise the guardrail is rejected on create or update and the setting is ignored at config load. Costs one extra guardrail call per tool that has a description.",
               "title": "Scan Tool Descriptions As Text"
             },
             "send_user_api_key_alias": {
@@ -24720,6 +25844,36 @@
                 }
               ],
               "title": "Image[]"
+            },
+            "markup": {
+              "anyOf": [
+                {
+                  "items": {
+                    "contentMediaType": "application/octet-stream",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Markup"
+            },
+            "markup[]": {
+              "anyOf": [
+                {
+                  "items": {
+                    "contentMediaType": "application/octet-stream",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Markup[]"
             },
             "mask": {
               "anyOf": [
@@ -37330,228 +38484,6 @@
           ]
         }
       },
-      "/typesafe/{endpoint}": {
-        "delete": {
-          "description": "[Docs](https://docs.litellm.ai/docs/pass_through/typesafe)",
-          "operationId": "typesafe_proxy_route_typesafe__endpoint__delete",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {}
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Typesafe Proxy Route",
-          "tags": [
-            "llm_passthrough"
-          ]
-        },
-        "get": {
-          "description": "[Docs](https://docs.litellm.ai/docs/pass_through/typesafe)",
-          "operationId": "typesafe_proxy_route_typesafe__endpoint__get",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {}
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Typesafe Proxy Route",
-          "tags": [
-            "llm_passthrough"
-          ]
-        },
-        "patch": {
-          "description": "[Docs](https://docs.litellm.ai/docs/pass_through/typesafe)",
-          "operationId": "typesafe_proxy_route_typesafe__endpoint__patch",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {}
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Typesafe Proxy Route",
-          "tags": [
-            "llm_passthrough"
-          ]
-        },
-        "post": {
-          "description": "[Docs](https://docs.litellm.ai/docs/pass_through/typesafe)",
-          "operationId": "typesafe_proxy_route_typesafe__endpoint__post",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {}
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Typesafe Proxy Route",
-          "tags": [
-            "llm_passthrough"
-          ]
-        },
-        "put": {
-          "description": "[Docs](https://docs.litellm.ai/docs/pass_through/typesafe)",
-          "operationId": "typesafe_proxy_route_typesafe__endpoint__put",
-          "parameters": [
-            {
-              "in": "path",
-              "name": "endpoint",
-              "required": true,
-              "schema": {
-                "title": "Endpoint",
-                "type": "string"
-              }
-            }
-          ],
-          "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {}
-                }
-              },
-              "description": "Successful Response"
-            },
-            "422": {
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              },
-              "description": "Validation Error"
-            }
-          },
-          "security": [
-            {
-              "APIKeyHeader": []
-            }
-          ],
-          "summary": "Typesafe Proxy Route",
-          "tags": [
-            "llm_passthrough"
-          ]
-        }
-      },
       "/vertex_ai/discovery/{endpoint}": {
         "delete": {
           "description": "Call any vertex discovery endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/vertex_ai/discovery/{endpoint:path}`\n\nTarget url: `https://discoveryengine.googleapis.com`",
@@ -39088,6 +40020,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [
@@ -40928,6 +41865,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "has_user_credential": {
               "anyOf": [
                 {
@@ -41039,6 +41981,16 @@
                 }
               ],
               "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "oauth_passthrough": {
               "default": false,
@@ -41731,6 +42683,69 @@
           "title": "MCPEnvVarScope",
           "type": "string"
         },
+        "MCPOAuthIdentityBinding": {
+          "description": "Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.\n\nWhen enabled for an interactive oauth2 server, the token relay validates the upstream OIDC\n``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its\nprincipal claim to the LiteLLM caller's trusted identity before the token is returned, stored,\nor cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with\n403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which\nwould otherwise bypass validation with an arbitrary opaque token.",
+          "properties": {
+            "audiences": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Audiences",
+              "type": "array"
+            },
+            "caller_field": {
+              "default": "user_email",
+              "enum": [
+                "user_email",
+                "user_id"
+              ],
+              "title": "Caller Field",
+              "type": "string"
+            },
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "jwks_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Jwks Url"
+            },
+            "mode": {
+              "default": "disabled",
+              "enum": [
+                "disabled",
+                "audit",
+                "enforce"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "principal_claim": {
+              "default": "email",
+              "title": "Principal Claim",
+              "type": "string"
+            },
+            "require_email_verified": {
+              "default": true,
+              "title": "Require Email Verified",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "issuer",
+            "audiences"
+          ],
+          "title": "MCPOAuthIdentityBinding",
+          "type": "object"
+        },
         "MCPServerEventsConfig": {
           "additionalProperties": false,
           "properties": {
@@ -41983,6 +42998,11 @@
                 }
               ],
               "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
             },
             "instructions": {
               "anyOf": [
@@ -43937,6 +44957,531 @@
   "mcp_management": {
     "components": {
       "schemas": {
+        "AdminNewMCPServerRequest": {
+          "properties": {
+            "alias": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alias"
+            },
+            "allow_all_keys": {
+              "default": false,
+              "title": "Allow All Keys",
+              "type": "boolean"
+            },
+            "allowed_tools": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Allowed Tools"
+            },
+            "approval_status": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Approval Status"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Args",
+              "type": "array"
+            },
+            "audience": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Audience"
+            },
+            "auth_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "none",
+                    "api_key",
+                    "bearer_token",
+                    "basic",
+                    "authorization",
+                    "oauth2",
+                    "aws_sigv4",
+                    "token",
+                    "oauth2_token_exchange",
+                    "oauth2_id_jag",
+                    "true_passthrough",
+                    "oauth_delegate"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Auth Type"
+            },
+            "authorization_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization Url"
+            },
+            "available_on_public_internet": {
+              "default": true,
+              "title": "Available On Public Internet",
+              "type": "boolean"
+            },
+            "byok_api_key_help_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Byok Api Key Help Url"
+            },
+            "byok_description": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Byok Description",
+              "type": "array"
+            },
+            "command": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Command"
+            },
+            "credentials": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPCredentials"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dcr_bridge": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dcr Bridge"
+            },
+            "delegate_auth_to_upstream": {
+              "default": false,
+              "title": "Delegate Auth To Upstream",
+              "type": "boolean"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Description"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Env",
+              "type": "object"
+            },
+            "env_vars": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/MCPEnvVar"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Env Vars"
+            },
+            "events": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPServerEventsConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "extra_headers": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
+            "instructions": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Instructions"
+            },
+            "is_byok": {
+              "default": false,
+              "title": "Is Byok",
+              "type": "boolean"
+            },
+            "issuer": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Issuer"
+            },
+            "max_concurrent_requests": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Concurrent Requests"
+            },
+            "mcp_access_groups": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Mcp Access Groups",
+              "type": "array"
+            },
+            "mcp_info": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mcp Info"
+            },
+            "oauth2_flow": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "client_credentials",
+                    "authorization_code"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "oauth_passthrough": {
+              "default": false,
+              "title": "Oauth Passthrough",
+              "type": "boolean"
+            },
+            "per_server_oauth_discovery": {
+              "default": false,
+              "title": "Per Server Oauth Discovery",
+              "type": "boolean"
+            },
+            "registration_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Registration Url"
+            },
+            "rpm": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rpm"
+            },
+            "server_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Id"
+            },
+            "server_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Name"
+            },
+            "source_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Url"
+            },
+            "spec_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Spec Path"
+            },
+            "static_headers": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Static Headers"
+            },
+            "subject_token_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Token Type"
+            },
+            "submitted_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Submitted At"
+            },
+            "submitted_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Submitted By"
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Timeout"
+            },
+            "token_exchange_endpoint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Exchange Endpoint"
+            },
+            "token_exchange_profile": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Exchange Profile"
+            },
+            "token_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Url"
+            },
+            "tool_name_to_description": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool Name To Description"
+            },
+            "tool_name_to_display_name": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool Name To Display Name"
+            },
+            "transport": {
+              "default": "sse",
+              "enum": [
+                "sse",
+                "http",
+                "stdio"
+              ],
+              "title": "Transport",
+              "type": "string"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Url"
+            }
+          },
+          "title": "AdminNewMCPServerRequest",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -44186,6 +45731,11 @@
               "title": "Extra Headers",
               "type": "array"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "has_user_credential": {
               "anyOf": [
                 {
@@ -44297,6 +45847,16 @@
                 }
               ],
               "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "oauth_passthrough": {
               "default": false,
@@ -45407,6 +46967,69 @@
           "title": "MCPGatewaySessionsTerminateResponse",
           "type": "object"
         },
+        "MCPOAuthIdentityBinding": {
+          "description": "Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.\n\nWhen enabled for an interactive oauth2 server, the token relay validates the upstream OIDC\n``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its\nprincipal claim to the LiteLLM caller's trusted identity before the token is returned, stored,\nor cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with\n403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which\nwould otherwise bypass validation with an arbitrary opaque token.",
+          "properties": {
+            "audiences": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Audiences",
+              "type": "array"
+            },
+            "caller_field": {
+              "default": "user_email",
+              "enum": [
+                "user_email",
+                "user_id"
+              ],
+              "title": "Caller Field",
+              "type": "string"
+            },
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "jwks_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Jwks Url"
+            },
+            "mode": {
+              "default": "disabled",
+              "enum": [
+                "disabled",
+                "audit",
+                "enforce"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "principal_claim": {
+              "default": "email",
+              "title": "Principal Claim",
+              "type": "string"
+            },
+            "require_email_verified": {
+              "default": true,
+              "title": "Require Email Verified",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "issuer",
+            "audiences"
+          ],
+          "title": "MCPOAuthIdentityBinding",
+          "type": "object"
+        },
         "MCPOAuthUserCredentialRequest": {
           "description": "Stores a user's OAuth2 token for an OpenAPI MCP server.",
           "properties": {
@@ -46086,6 +47709,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -46651,6 +48279,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -46722,6 +48355,16 @@
                 }
               ],
               "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "oauth_passthrough": {
               "default": false,
@@ -47346,7 +48989,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NewMCPServerRequest"
+                  "$ref": "#/components/schemas/AdminNewMCPServerRequest"
                 }
               }
             },
@@ -49615,6 +51258,11 @@
               ],
               "title": "Extra Headers"
             },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
             "instructions": {
               "anyOf": [
                 {
@@ -50845,6 +52493,11 @@
         },
         "ChatCompletionAudioObject": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "cache_control": {
               "$ref": "#/components/schemas/ChatCompletionCachedContent"
             },
@@ -51085,6 +52738,11 @@
         },
         "ChatCompletionImageUrlObject": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "detail": {
               "title": "Detail",
               "type": "string"
@@ -51111,6 +52769,11 @@
         },
         "ChatCompletionInputAudio": {
           "properties": {
+            "audio_metadata": {
+              "additionalProperties": true,
+              "title": "Audio Metadata",
+              "type": "object"
+            },
             "data": {
               "title": "Data",
               "type": "string"
@@ -51225,6 +52888,20 @@
           "title": "ChatCompletionRedactedThinkingBlock",
           "type": "object"
         },
+        "ChatCompletionSpeechMetadata": {
+          "properties": {
+            "speaker": {
+              "title": "Speaker",
+              "type": "string"
+            },
+            "style": {
+              "title": "Style",
+              "type": "string"
+            }
+          },
+          "title": "ChatCompletionSpeechMetadata",
+          "type": "object"
+        },
         "ChatCompletionSystemMessage": {
           "properties": {
             "cache_control": {
@@ -51263,6 +52940,9 @@
           "properties": {
             "cache_control": {
               "$ref": "#/components/schemas/ChatCompletionCachedContent"
+            },
+            "speech_metadata": {
+              "$ref": "#/components/schemas/ChatCompletionSpeechMetadata"
             },
             "text": {
               "title": "Text",
@@ -60238,6 +61918,17 @@
             "search_provider": {
               "title": "Search Provider",
               "type": "string"
+            },
+            "search_tool_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search Tool Name"
             },
             "timeout": {
               "anyOf": [

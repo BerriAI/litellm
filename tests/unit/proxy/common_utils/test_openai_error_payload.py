@@ -21,6 +21,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     proxy_exception_for,
     relayed_provider_specific_fields,
+    route_failure_proxy_exception,
+    status_typed_proxy_exception,
+    under_caller_headers,
     with_litellm_call_id,
 )
 from litellm.types.router import RouterErrors
@@ -237,6 +240,21 @@ def test_a_proxy_error_keeps_the_call_id_it_was_raised_with():
     assert with_litellm_call_id(ProxyException(message="nope", type="None", param=None, code=400), None).headers == {}
 
 
+def test_a_proxy_error_raised_with_a_differently_cased_call_id_still_answers_the_logged_one() -> None:
+    raised: Final = ProxyException(
+        message="nope", type="None", param=None, code=400, headers={"X-Litellm-Call-Id": "hook-call-id"}
+    )
+
+    assert with_litellm_call_id(raised, "logged-call-id").headers.get("x-litellm-call-id") == "logged-call-id"
+
+
+def test_a_callers_header_replaces_a_raised_one_whose_name_differs_only_in_case() -> None:
+    assert under_caller_headers({"retry-after": "9", "X-Trace": "raised"}, {"Retry-After": "3"}) == {
+        "X-Trace": "raised",
+        "Retry-After": "3",
+    }
+
+
 @pytest.mark.parametrize(
     "raised_status, expected_type",
     [
@@ -288,6 +306,57 @@ def test_an_http_exceptions_detail_survives_the_wrapping() -> None:
     )
 
     assert "Invalid budget_duration" in wrapped.message
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        status_typed_proxy_exception,
+        functools.partial(proxy_exception_for, default_status_code=500),
+        functools.partial(route_failure_proxy_exception, message="busy, retry later", default_status_code=500),
+    ],
+)
+def test_an_http_exceptions_safe_headers_survive_the_wrapping_without_touching_the_raised_ones(
+    wrap: Callable[[HTTPException], ProxyException],
+) -> None:
+    raised_headers: Final = {
+        "Retry-After": "3",
+        "Content-Length": "1",
+        "Access-Control-Allow-Origin": "*",
+        "Authorization": "<GUARDRAIL_CREDENTIAL>",
+        "X-Busy-Reason": "queue full \u2192 retry",
+        "X-Split": "1\r\nSet-Cookie: session=stolen",
+        "X Spaced": "1",
+        "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
+        "X-Busy-Note": "caf\xe9\tfull",
+        "X-Padded": " 3",
+        "X-Trailing-Tab": "3\t",
+    }
+    raised: Final = HTTPException(status_code=429, detail="busy, retry later", headers=dict(raised_headers))
+
+    answered: Final = with_litellm_call_id(wrap(raised), "call-1")
+
+    assert answered.headers == {
+        "Retry-After": "3",
+        "X-Retry-At": "Wed, 21 Oct 2026 07:28:00 GMT",
+        "X-Busy-Note": "caf\xe9\tfull",
+        "X-Padded": "3",
+        "X-Trailing-Tab": "3",
+        "x-litellm-call-id": "call-1",
+    }, answered.headers
+    assert raised.headers == raised_headers, raised.headers
+
+
+def test_a_header_the_route_sets_replaces_a_raised_one_spelled_in_another_case() -> None:
+    raised: Final = HTTPException(
+        status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised"}
+    )
+
+    answered: Final = route_failure_proxy_exception(
+        raised, message="busy", default_status_code=500, headers={"x-litellm-call-id": "call-1"}
+    )
+
+    assert answered.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
 
 
 def test_a_carried_type_survives_the_wrapping() -> None:
@@ -781,7 +850,67 @@ def test_relayed_provider_specific_fields_redact_any_credential_field_name(field
 
 
 @pytest.mark.parametrize(
-    "field", ["max_tokens", "prompt_tokens", "token_count", "request_id", "key_id", "keyword", "passed", "bypass"]
+    "field",
+    [
+        "api_key_used",
+        "password_max",
+        "secret_type",
+        "token_expires",
+        "token_count",
+        "subscription_key",
+        "license_key",
+        "connectionString",
+        "accountKey",
+        "sharedKey",
+        "masterKey",
+        "encryption_key",
+    ],
+)
+@pytest.mark.parametrize(
+    "nesting",
+    [
+        lambda fields: fields,
+        lambda fields: {"debug": fields},
+        lambda fields: {"debug": [fields]},
+    ],
+    ids=["top_level", "nested", "inside_a_list"],
+)
+def test_relayed_provider_specific_fields_redact_text_under_a_credential_name_that_also_reads_as_a_quantity_or_key(
+    field: str,
+    nesting: Callable[[dict[str, str]], dict[str, object]],
+) -> None:
+    rejected: Final = litellm.BadRequestError(
+        message="rejected",
+        model="qwen",
+        llm_provider="hosted_vllm",
+        body={"message": "rejected", "region": "eu", **nesting({field: "opaque-upstream-credential"})},
+    )
+
+    relayed: Final = relayed_provider_specific_fields(rejected)
+
+    assert relayed is not None
+    assert relayed["region"] == "eu"
+    assert "opaque-upstream-credential" not in json.dumps(relayed)
+
+
+@pytest.mark.parametrize(
+    "quantity",
+    [3, 2.5, True, None, {"prompt": 3, "completion": 4}, [3, 4]],
+    ids=["int", "float", "bool", "null", "object_of_counts", "list_of_counts"],
+)
+@pytest.mark.parametrize("field", ["token_count", "password_max", "api_key_used", "token_usage", "session_ttl"])
+def test_relayed_provider_specific_fields_keep_a_quantity_under_a_credential_sounding_name(
+    field: str, quantity: object
+) -> None:
+    rejected: Final = litellm.BadRequestError(
+        message="rejected", model="qwen", llm_provider="hosted_vllm", body={"message": "rejected", field: quantity}
+    )
+
+    assert relayed_provider_specific_fields(rejected) == {field: quantity}
+
+
+@pytest.mark.parametrize(
+    "field", ["max_tokens", "prompt_tokens", "request_id", "key_id", "keyword", "passed", "bypass", "cache_key"]
 )
 def test_relayed_provider_specific_fields_keep_a_plain_field_name(field: str) -> None:
     rejected: Final = litellm.BadRequestError(

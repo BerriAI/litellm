@@ -38,12 +38,14 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import (
+    CLAUDE_CODE_GATEWAY_PREFIX,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import get_model_from_request
+from litellm.proxy.auth.budget_refusal_alert import alert_budget_refusal
 from litellm.proxy.auth.budget_throttle import should_throttle_budget_exceeded
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.timezone_utils import (
@@ -92,7 +94,7 @@ from litellm.redis.stores.spend_counters.types import customer_window_counter
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
-from litellm.rust_bridge._native import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
+from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
     CustomerScopeKey,
@@ -280,7 +282,7 @@ async def reserve_budget_for_request(
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
-) -> dict | None:
+) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
     if RouteChecks.is_unbilled_route(route):
@@ -288,8 +290,12 @@ async def reserve_budget_for_request(
     model: Final = get_model_from_request(request_body, route, llm_router=llm_router, path_params=path_params)
     if model is None:
         return None
-    if isinstance(model, str) and await _forwards_subscription_oauth(
-        request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+    if (
+        not litellm.price_subscriptions_at_api_rates
+        and isinstance(model, str)
+        and await _forwards_subscription_oauth(
+            request, model, route, llm_router, valid_token, _WINDOW_OBJECT.validate_python(request_body)
+        )
     ):
         return None
 
@@ -340,6 +346,7 @@ async def reserve_budget_for_request(
             hold.input_cost, key_customer_cost_margin(valid_token, valid_token.customer_hierarchy)
         ),
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
+        proxy_logging_obj=proxy_logging_obj,
     )
 
 
@@ -502,6 +509,7 @@ async def _native_budget_plan(
     input_token_counts: Mapping[str, int | None],
     input_cost: float | None,
     fail_closed_budget_enforcement: bool,
+    proxy_logging_obj: ProxyLogging,
 ) -> dict[str, object] | None:  # mutable-ok: settlement stamps finalized on the reservation it returns
     with _counters_batch_scope(frozenset(counter.counter_key for counter in counters)):
         reservable: Final = await _initialize_reservation_counters(
@@ -536,6 +544,12 @@ async def _native_budget_plan(
         },
         valid_token,
         {counter.counter_key: counter.reset_at.isoformat() for counter in reservable if counter.reset_at is not None},
+        on_refusal=partial(
+            alert_budget_refusal,
+            counters=reservable,
+            valid_token=valid_token,
+            proxy_logging_obj=proxy_logging_obj,
+        ),
     )
 
 
@@ -613,7 +627,7 @@ async def release_budget_reservation_on_cancel(
 
 
 async def invalidate_budget_reservation_counters(
-    budget_reservation: dict | None,
+    budget_reservation: dict[str, object] | None,
 ) -> None:
     if budget_reservation is None:
         return
@@ -686,6 +700,8 @@ async def _get_budget_counters(
     apply_user_budget_to_team_keys: bool = False,
 ) -> list[_BudgetCounter]:
     counters: Final[list[_BudgetCounter]] = []
+
+    counters.extend(counter.for_accounting() for counter in valid_token.budget_scope_counters)
 
     if valid_token.customer_hierarchy is not None:
         for scope in valid_token.customer_hierarchy.scopes:
@@ -971,15 +987,23 @@ async def _get_team_member_budget_counter(
         team_member_budget = team_membership.effective_budget_with_rollover(now=now)
     else:
         default_budget_id: Final = (team_object.metadata or {}).get("team_member_budget_id")
-        if isinstance(default_budget_id, str):
-            default_budget: Final = _CACHED_VALUE.validate_python(
-                await user_api_key_cache.async_get_cache(key=AuthObject.team_member_default_budget(default_budget_id))
-            )
-            default_cap: Final = _to_float(_get_value(default_budget, "max_budget"))
-            if default_cap is not None and default_cap > 0:
-                team_member_budget = default_cap + (
-                    member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        default_cap: Final = (
+            _to_float(
+                _get_value(
+                    _CACHED_VALUE.validate_python(
+                        await user_api_key_cache.async_get_cache(
+                            key=AuthObject.team_member_default_budget(default_budget_id)
+                        )
+                    ),
+                    "max_budget",
                 )
+            )
+            if isinstance(default_budget_id, str)
+            else None
+        )
+        team_member_budget = (default_cap if default_cap is not None and default_cap > 0 else 0.0) + (
+            member_budget_row.active_temp_budget_increase(now=now) if member_budget_row is not None else 0.0
+        )
 
     if team_member_budget is None or team_member_budget <= 0:
         return None
@@ -1741,7 +1765,6 @@ _PASS_THROUGH_OUTPUT_TOKEN_FIELDS: Final = (
 _OutputCapSurface: TypeAlias = Literal[
     "completion", "responses", "messages", "generate_content", "pass_through", "uncapped"
 ]
-_CLAUDE_CODE_GATEWAY_PREFIX: Final = "/claude_code_gateway"
 _INTERACTIONS_ROUTES: Final = frozenset({"/interactions", "/v1beta/interactions"})
 _GENERATE_CONTENT_ROUTE_SUFFIXES: Final = (":generateContent", ":streamGenerateContent")
 
@@ -1753,7 +1776,7 @@ def _output_cap_surface(route: str, request_body: Mapping[str, object]) -> _Outp
         return "uncapped"
     if route.endswith(_GENERATE_CONTENT_ROUTE_SUFFIXES):
         return "generate_content"
-    call_types: Final = frozenset(get_call_types_for_route(route.removeprefix(_CLAUDE_CODE_GATEWAY_PREFIX)) or ())
+    call_types: Final = frozenset(get_call_types_for_route(route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)) or ())
     if call_types & _RESPONSES_CALL_TYPES:
         return "responses"
     if call_types & _ANTHROPIC_MESSAGES_CALL_TYPES:
