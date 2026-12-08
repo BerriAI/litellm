@@ -2,10 +2,10 @@ import re
 import secrets
 import ssl
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import socket
-from threading import BoundedSemaphore, Thread
+from socket import SHUT_RD, socket
+from threading import BoundedSemaphore, Thread, Timer
 from typing import Final
 
 import click
@@ -19,6 +19,7 @@ _GET_PATH: Final = re.compile(r"/v1internal/operations/[a-zA-Z0-9_-]{1,256}")
 _REQUEST_HEADERS: Final = ("accept", "authorization", "content-type", "user-agent", "x-goog-api-client")
 _RESPONSE_HEADERS: Final = ("content-type", "retry-after")
 _MAX_CONNECTIONS: Final = 8
+_HEADER_DEADLINE_SECONDS: Final = 5
 
 
 class _Forwarder(ThreadingHTTPServer):
@@ -65,6 +66,16 @@ class _RelayHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         self.request.settimeout(15)
         super().setup()
+        self.header_deadline: Final = Timer(_HEADER_DEADLINE_SECONDS, self._stop_reading_headers)
+        self.header_deadline.start()
+
+    def finish(self) -> None:
+        self.header_deadline.cancel()
+        super().finish()
+
+    def _stop_reading_headers(self) -> None:
+        with suppress(OSError):
+            self.request.shutdown(SHUT_RD)
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -88,6 +99,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
         if len(authorizations) != 1 or not authorizations[0].lower().startswith("bearer "):
             self.send_error(401)
             return
+        self.header_deadline.cancel()
         sizes: Final = self.headers.get_all("Content-Length") or ()
         missing_post_length: Final = self.command == "POST" and not sizes
         if self.headers.get("Transfer-Encoding") or len(sizes) > 1 or missing_post_length:

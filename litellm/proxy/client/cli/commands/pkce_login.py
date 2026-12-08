@@ -536,6 +536,9 @@ _CREDENTIAL_IDENTITY_FIELDS: Final = ("base_url", "token_endpoint", "resource", 
 
 
 def same_credential_scope(left: Mapping[str, object], right: Mapping[str, object]) -> bool:
+    client_id: Final = left.get("client_id")
+    if not isinstance(client_id, str) or not client_id or client_id != right.get("client_id"):
+        return False
     return all(left.get(field) == right.get(field) for field in _CREDENTIAL_IDENTITY_FIELDS)
 
 
@@ -543,7 +546,7 @@ def _key_rotated_by_a_sibling(
     record: Mapping[str, object] | None, token_data: Mapping[str, object], now: float
 ) -> str | None:
     """The key a sibling process saved, but only when it continues this very credential:
-    same proxy, same token endpoint, same resource, same user and team, and not yet expired.
+    same client registration, proxy, token endpoint, resource, user and team, and not yet expired.
     A concurrent ``lite login`` against a different proxy, or as someone else on this one,
     replaces the same file, and its key must never be sent as this credential."""
     if record is None or record.get("refresh_token") == token_data.get("refresh_token"):

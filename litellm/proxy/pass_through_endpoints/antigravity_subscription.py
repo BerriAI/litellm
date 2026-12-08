@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.antigravity import CODE_ASSIST_UPSTREAM_HEADER, CodeAssistHost
-from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.auth.user_api_key_auth import is_no_auth_dev_mode, user_api_key_auth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     pass_through_request,  # pyright: ignore[reportUnknownVariableType]  # Legacy optional query and guardrail parameters are not used here.
@@ -17,7 +17,7 @@ router: Final = APIRouter(prefix=CODE_ASSIST_PREFIX)
 
 
 async def _authenticate(request: Request) -> UserAPIKeyAuth:
-    from litellm.proxy.proxy_server import general_settings_view
+    from litellm.proxy.proxy_server import general_settings_view, master_key
 
     keys: Final = request.headers.getlist("x-litellm-api-key")
     if len(keys) != 1 or not keys[0].strip():
@@ -26,7 +26,9 @@ async def _authenticate(request: Request) -> UserAPIKeyAuth:
     if isinstance(override, str) and override.lower() != "x-litellm-api-key" and override in request.headers:
         raise HTTPException(400, "Conflicting LiteLLM authentication headers.")
     auth: Final = await user_api_key_auth(request, keys[0], None, None, None, None, keys[0])
-    if auth.api_key is None:
+    if auth.api_key is None or (
+        is_no_auth_dev_mode(master_key, general_settings_view()) and not auth.authenticated_by_custom_auth
+    ):
         raise HTTPException(401, "An authenticated LiteLLM key is required.")
     return auth
 
@@ -52,10 +54,12 @@ async def _relay(request: Request, auth: UserAPIKeyAuth, path: str) -> Response:
         host: Final = CodeAssistHost(upstreams[0]) if upstreams else CodeAssistHost.STANDARD
     except ValueError:
         raise HTTPException(400, "Invalid Google Code Assist upstream.") from None
+    upstream_headers: Final = {name: value for name, value in incoming.items() if name in _FORWARDED_HEADERS}
     return await pass_through_request(
         request=request,
         target=f"https://{host.value}{path}",
-        custom_headers={name: value for name, value in incoming.items() if name in _FORWARDED_HEADERS},
+        custom_headers=dict(upstream_headers),
+        upstream_headers_filter=lambda _: upstream_headers,
         user_api_key_dict=auth,
         stream=path == "/v1internal:streamGenerateContent" and request.query_params.get("alt") == "sse",
         custom_llm_provider="gemini",

@@ -4,12 +4,12 @@ from datetime import datetime
 from typing import Final
 from uuid import uuid4
 
+import httpx
 import pytest
 import respx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-import httpx
 import litellm
 from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -87,7 +87,11 @@ async def test_code_assist_relays_google_wire_format_and_logs_subscription_usage
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://test"
         ) as client:
-            result: Final = await client.post(_PROXY + suffix, headers=credentials, json=payload)
+            result: Final = await client.post(
+                _PROXY + suffix,
+                headers={**credentials, "X-Pass-X-Unapproved": "example"},
+                json=payload,
+            )
             await GLOBAL_LOGGING_WORKER.flush()
         assert result.status_code == 200, result.text
         assert result.content == wire
@@ -96,7 +100,38 @@ async def test_code_assist_relays_google_wire_format_and_logs_subscription_usage
         assert request.headers["authorization"] == credentials["Authorization"]
         assert "x-litellm-api-key" not in request.headers
         assert "x-litellm-code-assist-upstream" not in request.headers
+        assert "x-unapproved" not in request.headers
     assert logger.events == [("gemini-2.5-flash", 0.0, 7)]
+
+
+def test_code_assist_requires_authentication_even_in_no_auth_mode(
+    monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], httpx_transport: None
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    with respx.mock(assert_all_called=False) as upstream:
+        google: Final = upstream.post(_UPSTREAM + "loadCodeAssist").respond(200)
+        result: Final = TestClient(proxy_server.app).post(_PROXY + "loadCodeAssist", headers=credentials, json={})
+    assert result.status_code == 401, result.text
+    assert not google.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_length", [False, True])
+async def test_code_assist_limits_request_size_before_forwarding(with_length: bool) -> None:
+    chunk: Final = b" " * (1024 * 1024)
+
+    async def content():
+        for _ in range(17):
+            yield chunk
+
+    headers: Final = {
+        "x-litellm-api-key": uuid4().hex,
+        "Content-Type": "application/json",
+        **({"Content-Length": str(len(chunk) * 17)} if with_length else {}),
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://test") as client:
+        result: Final = await client.post(_PROXY + "loadCodeAssist", headers=headers, content=content())
+    assert result.status_code == 413, result.text
 
 
 def test_code_assist_requires_a_litellm_key_separate_from_google_authorization(

@@ -1,7 +1,8 @@
 from io import BytesIO
+from socket import SHUT_RD
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -12,12 +13,13 @@ from litellm.proxy.antigravity import CodeAssistHost
 from litellm.proxy.client.cli.commands import antigravity_forwarder as forwarder
 
 
-def _exchange(raw, client, key, *, key_provider=None):
+def _exchange(raw, client, key, *, key_provider=None, shutdown=None):
     output = BytesIO()
     relay_socket = SimpleNamespace(
         settimeout=Mock(),
         makefile=lambda mode, *args: BytesIO(raw) if mode == "rb" else output,
         sendall=output.write,
+        shutdown=shutdown,
     )
     server = SimpleNamespace(
         prefix="/local-route",
@@ -109,6 +111,17 @@ def test_forwarder_uses_rotated_key_and_stops_when_the_login_expires():
         assert _exchange(raw, client, initial_key, key_provider=current_key).startswith(b"HTTP/1.1 200 ")
         assert _exchange(raw, client, initial_key, key_provider=current_key).startswith(b"HTTP/1.1 401 ")
     assert received == [initial_key, renewed_key]
+
+
+def test_forwarder_header_deadline_stops_reading_the_connection():
+    shutdown = Mock()
+    with patch.object(forwarder, "Timer") as timer:
+        timer.return_value.start.side_effect = lambda: timer.call_args.args[1]()
+        _exchange(b"", Mock(spec=httpx.Client), uuid4().hex, shutdown=shutdown)
+
+    assert timer.call_args.args[0] == 5
+    shutdown.assert_called_once_with(SHUT_RD)
+    timer.return_value.cancel.assert_called_once()
 
 
 def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context():

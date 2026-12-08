@@ -2649,8 +2649,9 @@ class TestGetStoredApiKeyRefresh:
         save.assert_not_called()
 
 
+@pytest.mark.parametrize("replacement", [{"user_id": "another-user"}, {"client_id": "replacement-registration"}])
 @responses.activate
-def test_running_pkce_session_renews_its_key_without_switching_to_another_user(isolated_home, secret_vault_factory):
+def test_running_pkce_session_renews_its_key_without_switching_logins(isolated_home, secret_vault_factory, replacement):
     key = uuid4().hex
     rotated = uuid4().hex
     vault = secret_vault_factory()
@@ -2667,7 +2668,7 @@ def test_running_pkce_session_renews_its_key_without_switching_to_another_user(i
     assert current_key() == rotated
     assert len(responses.calls) == 1
 
-    save_cli_token(CliTokenRecord(**{**original, "key": uuid4().hex, "user_id": "another-user"}), vault=vault)
+    save_cli_token(CliTokenRecord(**{**original, "key": uuid4().hex, **replacement}), vault=vault)
     assert current_key() is None
 
 

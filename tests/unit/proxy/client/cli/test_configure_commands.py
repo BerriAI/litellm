@@ -158,6 +158,22 @@ def test_antigravity_gateway_prompts_for_key_without_echo_and_launches_with_nati
     }
 
 
+def test_antigravity_gateway_does_not_send_the_inherited_login_to_a_different_gateway(runner, monkeypatch):
+    gateway = "https://gateway.example.com"
+    stored_key = uuid4().hex
+    new_key = uuid4().hex
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+        result = runner.invoke(
+            configure_group,
+            ["antigravity", "--auth", "gateway", "--gateway-url", gateway, "--model", "gemini-team"],
+            obj={"base_url": "https://original.example.com", "api_key": stored_key, "api_key_from_token_file": True},
+            input=f"{new_key}\n",
+        )
+    assert result.exit_code == 0, result.output
+    assert run.call_args.kwargs["env"]["AGY_LLM_GATEWAY_API_KEY"] == new_key
+
+
 def test_antigravity_gateway_refuses_insecure_url_without_launching(runner):
     with patch("subprocess.run") as run:
         result = runner.invoke(
