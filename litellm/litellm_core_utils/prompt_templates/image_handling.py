@@ -5,6 +5,7 @@ Helper functions to handle images passed in messages
 import asyncio
 import base64
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, takewhile
@@ -108,7 +109,8 @@ def _base64_bytes(encoded: str) -> int:
 def _data_url_bytes(candidate: object) -> int:
     if not isinstance(candidate, str) or not candidate.startswith("data:"):
         return 0
-    return _base64_bytes(candidate.partition(",")[2])
+    header, _, encoded = candidate.partition(",")
+    return len(header.removeprefix("data:").removesuffix(";base64").encode()) + _base64_bytes(encoded)
 
 
 def _cached_image(url: str, max_bytes: int | None) -> str | None:
@@ -143,7 +145,7 @@ async def async_convert_url_to_base64(
                 await async_safe_get(client, url, timeout=attempt_timeout)
                 if max_bytes is None
                 else await async_safe_get(
-                    _AsyncBodyPrefixReader(client.client),
+                    _AsyncImageBodyReader(client.client),
                     url,
                     timeout=attempt_timeout,
                     max_response_bytes=max_bytes + 1,
@@ -261,6 +263,11 @@ def _with_body_prefix(response: Response, prefix: bytes) -> Response:
     )
 
 
+def _refuse_compressed_body(response: Response) -> None:
+    if (response.headers.get("content-encoding") or "identity").lower() != "identity":
+        raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
+
+
 @dataclass(frozen=True, slots=True)
 class _ImageBodyReader:
     client: httpx.Client
@@ -281,13 +288,12 @@ class _ImageBodyReader:
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
-            if (response.headers.get("content-encoding") or "identity").lower() != "identity":
-                raise litellm.ImageFetchError("Error: A download with a size limit needs an uncompressed response")
+            _refuse_compressed_body(response)
             return _with_body_prefix(response, next(response.iter_bytes(self.max_bytes), b""))
 
 
 @dataclass(frozen=True, slots=True)
-class _AsyncBodyPrefixReader:
+class _AsyncImageBodyReader:
     client: httpx.AsyncClient
 
     async def get(
@@ -302,10 +308,11 @@ class _AsyncBodyPrefixReader:
         async with self.client.stream(
             "GET",
             url,
-            headers=headers,
+            headers={**(headers or {}), "Accept-Encoding": "identity"},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
+            _refuse_compressed_body(response)
             return _with_body_prefix(response, await anext(response.aiter_bytes(max_response_bytes), b""))
 
 
@@ -445,12 +452,18 @@ async def async_fetch_urls_to_base64(
     return MappingProxyType(dict(zip(remote_urls[: len(outcomes)], outcomes, strict=True)))
 
 
-def _remote_urls_to_inline(
+def _remote_url_references(
     messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
 ) -> tuple[str, ...]:
     parts: Final = chain.from_iterable(_content_parts(message) for message in messages)
     remotes: Final = (remote for part in parts if (remote := _parse_remote_part(part)) is not None)
-    return tuple(dict.fromkeys(remote.url for remote in remotes if should_inline(_remote_media(remote))))
+    return tuple(remote.url for remote in remotes if should_inline(_remote_media(remote)))
+
+
+def _remote_urls_to_inline(
+    messages: Iterable[AllMessageValues], should_inline: Callable[[RemoteMedia], bool]
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(_remote_url_references(messages, should_inline)))
 
 
 def has_remote_media(messages: Sequence[AllMessageValues]) -> bool:
@@ -517,25 +530,32 @@ def content_bytes(content: object, depth: int = 0) -> int:
             return 0
 
 
+def _budget_left(available: int, copies: int, data_url: str) -> int:
+    left: Final = available - copies * _data_url_bytes(data_url)
+    if left < 0:
+        raise litellm.ImageFetchError(f"Image download exceeds the remaining request budget of {available} bytes")
+    return left
+
+
 def _data_urls_within(
-    remote_urls: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
+    references: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
 ) -> tuple[str, ...]:
     state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
-    for url in remote_urls:
+    for url, copies in Counter(references).items():
         available, data_urls = state
-        data_url = convert_url_to_base64(url, timeout, max_bytes=available)
-        state = (available - _data_url_bytes(data_url), (*data_urls, data_url))
+        data_url = convert_url_to_base64(url, timeout, max_bytes=available // copies)
+        state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
     return state[1]
 
 
 async def _async_data_urls_within(
-    remote_urls: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
+    references: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
 ) -> tuple[str, ...]:
     state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
-    for url in remote_urls:
+    for url, copies in Counter(references).items():
         available, data_urls = state
-        data_url = await async_convert_url_to_base64(url, timeout, max_bytes=available)
-        state = (available - _data_url_bytes(data_url), (*data_urls, data_url))
+        data_url = await async_convert_url_to_base64(url, timeout, max_bytes=available // copies)
+        state = (_budget_left(available, copies, data_url), (*data_urls, data_url))
     return state[1]
 
 
@@ -545,13 +565,14 @@ def inline_remote_media(
     max_total_bytes: int | None = None,
     timeout: float | httpx.Timeout | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
-    remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
+    references: Final = _remote_url_references(messages, should_inline)
+    remote_urls: Final = tuple(dict.fromkeys(references))
     if not remote_urls:
         return messages
     data_urls: Final = (
         tuple(convert_url_to_base64(url, timeout=timeout) for url in remote_urls)
         if max_total_bytes is None
-        else _data_urls_within(remote_urls, max_total_bytes, timeout)
+        else _data_urls_within(references, max_total_bytes, timeout)
     )
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]
@@ -593,13 +614,14 @@ async def async_inline_remote_media(
     max_total_bytes: int | None = None,
     timeout: float | httpx.Timeout | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
-    remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
+    references: Final = _remote_url_references(messages, should_inline)
+    remote_urls: Final = tuple(dict.fromkeys(references))
     if not remote_urls:
         return messages
     data_urls: Final = (
         await async_convert_urls_to_base64(remote_urls, timeout)
         if max_total_bytes is None
-        else await _async_data_urls_within(remote_urls, max_total_bytes, timeout)
+        else await _async_data_urls_within(references, max_total_bytes, timeout)
     )
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]
