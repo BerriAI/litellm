@@ -28,15 +28,11 @@ base_llm_http_handler = BaseLLMHTTPHandler()
 from .utils import BasePassthroughUtils
 
 _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSet()
-_ASGI_HEADER_ENCODING: Final = "latin-1"
+_ONE_CHAR_PER_BYTE: Final = "latin-1"
 
 
-def _utf8_wire_header_value(value: str) -> str:
-    try:
-        value.encode(_ASGI_HEADER_ENCODING).decode("utf-8")
-    except UnicodeError:
-        return value.encode("utf-8").decode(_ASGI_HEADER_ENCODING)
-    return value
+def _utf8_bytes_as_text(value: str) -> str:
+    return value.encode("utf-8").decode(_ONE_CHAR_PER_BYTE)
 
 
 def raise_for_provider_status(response: httpx.Response) -> None:
@@ -567,7 +563,7 @@ def llm_passthrough_route(
         data if isinstance(data, dict) else (json if isinstance(json, dict) else None)
     )
     headers, signed_json_body = provider_config.sign_request(
-        headers={name: _utf8_wire_header_value(value) for name, value in headers.items()},
+        headers={name: _utf8_bytes_as_text(value) for name, value in headers.items()},
         litellm_params={**litellm_params_dict, "guardrailConfig": guardrailConfig},
         request_data=_request_data,
         api_base=str(updated_url),
@@ -586,7 +582,9 @@ def llm_passthrough_route(
         files=files,
         json=json if (signed_json_body is None and content is None) else None,
         params=params,
-        headers=httpx.Headers(headers, encoding=_ASGI_HEADER_ENCODING),
+        headers=httpx.Headers(
+            [(name.encode("ascii"), value.encode(_ONE_CHAR_PER_BYTE)) for name, value in headers.items()]
+        ),
         cookies=cookies,
     )
 
