@@ -193,7 +193,6 @@ from litellm.router_utils.routing_groups import parse_routing_groups
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.utils import (
     PRICING_OVERRIDES_KEY,
-    CallTypes,
     CountContextManagement,
     ModelResponse,
     ModelResponseStream,
@@ -207,8 +206,8 @@ from litellm.types.utils import (
 )
 from litellm.utils import (
     cost_map_omits_token_price,
+    deployment_messages_without_foreign_thought_signatures,
     load_credentials_from_list,
-    messages_without_foreign_thought_signatures,
 )
 
 if TYPE_CHECKING:
@@ -14700,6 +14699,7 @@ async def _kimi_k3_count(
 
 
 class _TokenCountDeployment(TypedDict, total=False):
+    model_name: ReadOnly[str]
     litellm_params: ReadOnly[Mapping[str, object]]
     model_info: ReadOnly[Mapping[str, object]]
 
@@ -14771,32 +14771,17 @@ def _count_drops_params(deployment: Mapping[str, object] | None, sent_params: Ma
 _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 
 
-def _model_and_provider(deployment: _TokenCountDeployment) -> tuple[str | None, str | None]:
-    params: Final = deployment.get("litellm_params", {})
-    return _non_empty_str(params.get("model")), _non_empty_str(params.get("custom_llm_provider"))
-
-
-def _messages_unsigned_for_every_target(
-    messages: Sequence[Mapping[str, object]], targets: tuple[_TokenCountDeployment, ...]
-) -> Sequence[object] | None:
-    unsigned: Final = (
-        messages_without_foreign_thought_signatures(CallTypes.acompletion.value, model, messages, provider)
-        for model, provider in map(_model_and_provider, targets)
-    )
-    first: Final = next(unsigned, None)
-    return None if first is None or any(stripped is None for stripped in unsigned) else first
-
-
 def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     drops: bool,
-    targets: tuple[_TokenCountDeployment, ...],
+    deployment: Mapping[str, object] | None,
+    request_model: str,
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
     if messages_format != "anthropic":
-        unsigned: Final = _messages_unsigned_for_every_target(messages, targets)
+        unsigned: Final = deployment_messages_without_foreign_thought_signatures(messages, deployment, request_model)
         return list(messages) if unsigned is None else _COUNTED_MESSAGES.validate_python(unsigned)
     user_text_error: Final = None if drops else non_string_user_text_error(messages)
     if user_text_error is not None:
@@ -14987,7 +14972,7 @@ async def count_request_tokens(
     )
     count_drops: Final = _count_drops_params(deployment, {**router_defaults, **request_litellm_params})
     request_messages: Final = await asyncify(_counted_request_messages)(
-        messages, messages_format, count_drops, () if deployment is None else (deployment_view,)
+        messages, messages_format, count_drops, None if deployment is None else deployment_view, request.model
     )
     request_system: Final = _counted_request_system(system, messages_format, count_drops)
     bridged_system: Final = (

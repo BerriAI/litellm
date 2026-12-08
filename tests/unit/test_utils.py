@@ -106,6 +106,7 @@ from litellm.utils import (
     async_pre_call_deployment_hook,
     calculate_max_parallel_requests,
     client,
+    deployment_messages_without_foreign_thought_signatures,
     get_non_default_completion_params,
     get_optional_params_image_gen,
     get_prompt_cache_min_tokens,
@@ -10599,3 +10600,67 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
     assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+
+
+def _weather_tool_turn(call_id: str) -> list[dict[str, object]]:
+    tool_call: Final = {"id": call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+    return [
+        {"role": "user", "content": "What's the weather in Paris?"},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": call_id, "content": "18C and sunny"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("deployment", "fallback_model", "keeps_signature"),
+    [
+        ({"model_name": "gemini-chain", "litellm_params": {"model": "litellm_proxy/flash"}}, "unused", True),
+        ({"model_name": "proxy-o41", "litellm_params": {"model": "litellm_proxy/gpt-4.1"}}, "unused", False),
+        (
+            {
+                "model_name": "model_name_gemini-squad_1",
+                "litellm_params": {"model": "litellm_proxy/gpt-4.1"},
+                "model_info": {"team_id": "gemini-squad", "team_public_model_name": "gpt-team"},
+            },
+            "unused",
+            False,
+        ),
+        (
+            {
+                "model_name": "model_name_team-a_2",
+                "litellm_params": {"model": "litellm_proxy/flash"},
+                "model_info": {"team_id": "team-a", "team_public_model_name": "gemini-team"},
+            },
+            "unused",
+            True,
+        ),
+        (
+            {
+                "model_name": "tuned",
+                "litellm_params": {"model": "vertex_ai/claude-sonnet-4-5", "base_model": "vertex_ai/gemini-3.8-flash"},
+            },
+            "unused",
+            True,
+        ),
+        (
+            {
+                "model_name": "tuned",
+                "litellm_params": {"model": "vertex_ai/claude-sonnet-4-5"},
+                "model_info": {"base_model": "vertex_ai/gemini-3.8-flash"},
+            },
+            "unused",
+            True,
+        ),
+        ({"model_name": "tuned", "litellm_params": {"model": "vertex_ai/claude-sonnet-4-5"}}, "unused", False),
+        (None, "gemini/gemini-3.8-flash", True),
+        (None, "openai/gpt-5.6", False),
+    ],
+)
+def test_token_count_judges_thought_signatures_by_the_deployment_like_the_call_it_counts(
+    deployment: Mapping[str, object] | None, fallback_model: str, keeps_signature: bool
+) -> None:
+    signed: Final = _weather_tool_turn(f"call_1{THOUGHT_SIGNATURE_SEPARATOR}c2ln")
+
+    unsigned: Final = deployment_messages_without_foreign_thought_signatures(signed, deployment, fallback_model)
+
+    assert (signed if unsigned is None else list(unsigned)) == (signed if keeps_signature else _weather_tool_turn("call_1"))

@@ -984,6 +984,22 @@ def _signature_free_call_messages(call_type: str, model: object, call_kwargs: ob
     )
 
 
+def deployment_messages_without_foreign_thought_signatures(
+    messages: object, deployment: object, fallback_model: object
+) -> Sequence[object] | None:
+    fields: Final = _fields(deployment) or {}
+    litellm_params: Final = _fields(fields.get("litellm_params")) or {}
+    model_info: Final = fields.get("model_info")
+    return messages_without_foreign_thought_signatures(
+        CallTypes.acompletion.value,
+        litellm_params.get("model") or fallback_model,
+        messages,
+        litellm_params.get("custom_llm_provider"),
+        base_model=_deployment_base_model(litellm_params.get("base_model"), model_info),
+        model_group=_deployment_model_group(model_info, None, None) or fields.get("model_name"),
+    )
+
+
 _THOUGHT_SIGNED_RESPONSES_ITEM_KEYS: Final = frozenset({"id", "call_id"})
 _RESPONSES_ITEM_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _ResponsesInputT: Final = TypeVar("_ResponsesInputT")
