@@ -1675,6 +1675,92 @@ def test_reasoning_effort_with_a_matching_think_value_does_not_warn(
     assert _warnings_naming(caplog, "reasoning_effort") == ()
 
 
+@pytest.mark.parametrize(
+    ("effort", "think", "warns"),
+    [
+        ({"effort": "high"}, True, False),
+        ({"effort": "medium", "summary": "auto"}, True, False),
+        ({"effort": "none"}, False, False),
+        ({"effort": "minimal"}, False, True),
+        ({"effort": "xhigh"}, False, True),
+    ],
+)
+def test_dict_reasoning_effort_is_read_as_its_effort_level(
+    effort: dict[str, str], think: bool, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        result: Final = OllamaChatConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort}, optional_params={}, model="qwen3", drop_params=False
+        )
+
+    warnings: Final = _warnings_naming(caplog, "reasoning_effort")
+    assert result["think"] is think
+    if warns:
+        assert len(warnings) == 1
+        assert f"reasoning_effort={effort!r}" in warnings[0]
+        assert "qwen3" in warnings[0]
+        return
+    assert warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("effort", "think"),
+    [
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("max", "max"),
+        ({"effort": "high", "summary": "auto"}, "high"),
+    ],
+)
+def test_gpt_oss_accepted_reasoning_effort_is_sent_as_think(
+    effort: object, think: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        result: Final = OllamaChatConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model="gpt-oss:20b",
+            drop_params=False,
+        )
+
+    assert result["think"] == think
+    assert _warnings_naming(caplog, "reasoning_effort") == ()
+
+
+@pytest.mark.parametrize(
+    ("effort", "think", "warns"),
+    [
+        ("none", False, False),
+        ({"effort": "none"}, False, False),
+        ("minimal", "low", True),
+        ({"effort": "minimal"}, "low", True),
+        ("xhigh", "high", True),
+        ({"effort": "xhigh", "summary": "auto"}, "high", True),
+    ],
+)
+def test_gpt_oss_reasoning_effort_outside_ollama_levels_is_mapped(
+    effort: object, think: object, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        result: Final = OllamaChatConfig().map_openai_params(
+            non_default_params={"reasoning_effort": effort},
+            optional_params={},
+            model="gpt-oss:20b",
+            drop_params=False,
+        )
+
+    warnings: Final = _warnings_naming(caplog, "reasoning_effort")
+    assert result["think"] == think
+    if warns:
+        assert len(warnings) == 1
+        assert f"reasoning_effort={effort!r}" in warnings[0]
+        assert "gpt-oss:20b" in warnings[0]
+        assert repr(think) in warnings[0]
+        return
+    assert warnings == ()
+
+
 def _transform_json_format_function_call(content: object) -> ModelResponse:
     return OllamaChatConfig().transform_response(
         model="llama3.2",
