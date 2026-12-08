@@ -562,6 +562,27 @@ fn over_every_tpm_limit() -> AttemptError {
     failed
 }
 
+fn image_refusal() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 400);
+    failed.classes = [
+        "ImageRefusalError".into(),
+        "ContentPolicyViolationError".into(),
+        "BadRequestError".into(),
+    ]
+    .into();
+    failed
+}
+
+fn unserved_image() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 422);
+    failed.classes = [
+        "UnservedImageError".into(),
+        "UnprocessableEntityError".into(),
+    ]
+    .into();
+    failed
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_rate_limit_retries_in_the_same_group(config: RouterConfig) {
@@ -2627,6 +2648,8 @@ async fn a_num_retries_that_raises_leaves_a_context_window_error_standing(config
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
 #[case::follow_up_to_a_provider_held_response(follow_up_to_a_provider_held_response())]
+#[case::image_refusal(image_refusal())]
+#[case::unserved_image(unserved_image())]
 #[tokio::test]
 async fn a_failure_no_retry_clears_is_not_retried_but_still_falls_back(
     config: RouterConfig,
@@ -2774,6 +2797,8 @@ async fn a_provider_held_follow_up_falls_back_without_fallback_on_unsupported_pa
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::image_refusal(image_refusal())]
+#[case::unserved_image(unserved_image())]
 #[tokio::test]
 async fn a_failure_no_retry_clears_skips_the_retry_policy_lookup(
     config: RouterConfig,
