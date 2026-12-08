@@ -43,6 +43,7 @@ from litellm.llms.anthropic.pass_through.messages.agentic_streaming_iterator imp
     SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,
 )
 from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, ProxyException, UserAPIKeyAuth
 from litellm.router import (
@@ -63,6 +64,7 @@ from litellm.router import (
     Span,
 )
 from litellm.router_strategy import simple_shuffle
+from litellm.router_utils.common_utils import provider_for_generic_call
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 from litellm.router_utils.cooldown_handlers import (
     _async_get_cooldown_deployments,
@@ -7462,10 +7464,92 @@ def test_add_deployment_model_to_endpoint_rewrites_the_model_group_only_as_whole
     router = litellm.Router(model_list=[{"model_name": model, "litellm_params": litellm_params}])
 
     result = router._add_deployment_model_to_endpoint_for_llm_passthrough_route(
-        kwargs={"endpoint": endpoint}, model=model, model_name=litellm_params["model"]
+        kwargs={"endpoint": endpoint},
+        model=model,
+        model_name=litellm_params["model"],
+        deployment_provider=provider_for_generic_call(litellm_params),
     )
 
     assert result["endpoint"] == expected
+
+
+@pytest.mark.parametrize(
+    ("deployment_model", "action", "upstream_path"),
+    [
+        (
+            "bedrock/converse/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        ("bedrock/invoke/us.anthropic.claude-sonnet-5-5", "invoke", "/model/us.anthropic.claude-sonnet-5-5/invoke"),
+        (
+            "bedrock/us-west-2/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        (
+            "bedrock/converse/us-west-2/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            "converse",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile%2Fabc123/converse",
+        ),
+        (
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:custom-model/amazon.nova-micro-v1:0:128k/abc123",
+            "converse",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model%2Famazon.nova-micro-v1:0:128k%2Fabc123/converse",
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc123",
+            "converse-stream",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment%2Fabc123/converse-stream",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bedrock_passthrough_sends_the_model_id_without_route_marker_or_region_path(
+    deployment_model, action, upstream_path
+):
+    sent: Final[list[httpx.Request]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "stopReason": "end_turn",
+            },
+        )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bedrock-group",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "example-secret",
+                    "aws_region_name": "us-east-1",
+                },
+            }
+        ]
+    )
+
+    await router.allm_passthrough_route(
+        model="bedrock-group",
+        endpoint=f"/model/bedrock-group/{action}",
+        method="POST",
+        json={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+        custom_llm_provider="bedrock",
+        client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(bedrock))),
+    )
+
+    assert [request.url.raw_path.decode() for request in sent] == [upstream_path]
 
 
 def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
@@ -7492,6 +7576,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="special-bedrock-model",
         model_name="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"]
@@ -7507,6 +7592,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="special-bedrock-model",
         model_name="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"]
@@ -7522,6 +7608,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="bedrock-model",
         model_name="bedrock/us.meta.llama3-8b-instruct-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"] == "/model/us.meta.llama3-8b-instruct-v1:0/converse"
@@ -7535,6 +7622,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="router-model",
         model_name="bedrock/us.meta.llama3-8b-instruct-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"] == "/model/us.meta.llama3-8b-instruct-v1:0/invoke"
