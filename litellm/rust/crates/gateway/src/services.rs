@@ -24,7 +24,7 @@ pub(crate) fn is_prometheus_system(config: &Config) -> bool {
     )
 }
 
-fn record(services: &Services, call: &ServiceCall<'_>) {
+fn record(services: &Services, call: &ServiceCall) {
     if let Err(error) = services.record(call) {
         tracing::warn!(service = ?call.service, %error, "recording a service call failed");
     }
