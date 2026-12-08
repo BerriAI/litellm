@@ -163,6 +163,25 @@ def _card_http_kwargs(extra_headers: dict[str, str] | None) -> dict[str, object]
     return {"headers": extra_headers} if extra_headers else None
 
 
+def _agent_request_headers(
+    trace_id: str,
+    agent_id: str | None,
+    agent_extra_headers: Mapping[str, str] | None,
+    metadata: object,
+) -> dict[str, str]:
+    headers: Final = {
+        "X-LiteLLM-Trace-Id": trace_id,
+        **({"X-LiteLLM-Agent-Id": agent_id} if agent_id else {}),
+        **(agent_extra_headers or {}),
+    }
+    try:
+        from litellm.integrations.otel.plumbing.context import inject_trace_context
+    except ImportError:
+        return headers
+    parent_span: Final = metadata.get("litellm_parent_otel_span") if isinstance(metadata, Mapping) else None
+    return inject_trace_context(headers, parent_span=parent_span)
+
+
 def _agent_card_path(litellm_params: Mapping[str, object]) -> str | None:
     configured_path: Final = litellm_params.get(AGENT_CARD_PATH_PARAM)
     return configured_path if isinstance(configured_path, str) and configured_path else None
@@ -534,12 +553,7 @@ async def asend_message(
         if api_base is None:
             raise ValueError("Either a2a_client or api_base is required for standard A2A flow")
         trace_id = trace_id or str(uuid.uuid4())
-        extra_headers: Final[dict[str, str]] = {"X-LiteLLM-Trace-Id": trace_id}
-        if agent_id:
-            extra_headers["X-LiteLLM-Agent-Id"] = agent_id
-        # Overlay agent-level headers (agent headers take precedence over LiteLLM internal ones)
-        if agent_extra_headers:
-            extra_headers.update(agent_extra_headers)
+        extra_headers: Final = _agent_request_headers(trace_id, agent_id, agent_extra_headers, kwargs.get("metadata"))
         a2a_client = await create_a2a_client(
             base_url=api_base,
             extra_headers=extra_headers,
@@ -639,6 +653,7 @@ def _build_streaming_logging_obj(
     logging_obj.model_call_details["model"] = model
     logging_obj.model_call_details["custom_llm_provider"] = "a2a_agent"
     logging_obj.model_call_details["call_type"] = logging_obj.call_type
+    logging_obj.model_call_details["optional_params"] = {"stream": True}
     if agent_id:
         logging_obj.model_call_details["agent_id"] = agent_id
 
@@ -775,11 +790,7 @@ async def asend_message_streaming(
             raise ValueError("Either a2a_client or api_base is required for standard A2A flow")
         logging_trace_id: Final = getattr(logging_obj, "litellm_trace_id", None) if logging_obj else None
         trace_id: Final = logging_trace_id or (str(request.id) if request.id else str(uuid.uuid4()))
-        extra_headers: Final[dict[str, str]] = {"X-LiteLLM-Trace-Id": trace_id}
-        if agent_id:
-            extra_headers["X-LiteLLM-Agent-Id"] = agent_id
-        if agent_extra_headers:
-            extra_headers.update(agent_extra_headers)
+        extra_headers: Final = _agent_request_headers(trace_id, agent_id, agent_extra_headers, metadata)
         a2a_client = await create_a2a_client(
             base_url=api_base,
             extra_headers=extra_headers,
