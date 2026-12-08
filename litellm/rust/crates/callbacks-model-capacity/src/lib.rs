@@ -9,7 +9,7 @@ mod state;
 mod store;
 
 pub use callback::{ModelCapacity, NAME};
-pub use capacity::{Engine, Frame, PreCall, Request, SaturationFallback, Settlement};
+pub use capacity::{Engine, Frame, PreCall, Request, SaturationFallback, Settlement, SocketTurn};
 pub use error::{CapacityError, Raised, RaisedKind};
 pub use host::{
     CapacityHost, CounterStore, Estimate, Fact, Facts, HostTransport, JsonHost, Published,

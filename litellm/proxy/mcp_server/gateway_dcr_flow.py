@@ -807,6 +807,9 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
+_MOYAI_NOT_CONNECTED: Final = "the Moyai deployment this sign-in was issued to is not connected"
+
+
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
@@ -848,6 +851,9 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
+    base_url: Final = get_request_base_url(request)
+    if session_user_id is None:
+        return _login_redirect(base_url, request)
     hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
     connected: Final = await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) if hosted else None
     if hosted and connected is None:
@@ -856,9 +862,6 @@ async def native_client_authorize(
             "invalid_request",
             "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
         )
-    base_url: Final = get_request_base_url(request)
-    if session_user_id is None:
-        return _login_redirect(base_url, request)
     admin_approved: Final = (
         connected is not None
         and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
@@ -1773,6 +1776,7 @@ async def aggregate_token(
             resource=resource,
             now=signing.now,
             issue=issue,
+            lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
         )
     if grant_type == "refresh_token":
         return await _refresh_token_grant(
@@ -2008,6 +2012,7 @@ async def _authorization_code_grant(
     resource: str | None,
     now: datetime,
     issue: _GrantIssuer,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
 ) -> Response:
     if not code or not redirect_uri or not code_verifier:
         return _oauth_error(400, "invalid_request", "code, redirect_uri, and code_verifier are required")
@@ -2028,6 +2033,8 @@ async def _authorization_code_grant(
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
+    if hosted and await _connected_app_for((parsed.redirect_uri,), lookup_hosted_redirect_origin) is None:
+        return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
     return await issue(
@@ -2115,9 +2122,7 @@ async def _refresh_token_grant(
     if bound_key is not None:
         client: Final = open_gateway_dcr_client(client_id)
         if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
-            return _oauth_error(
-                400, "invalid_grant", "the Moyai deployment this sign-in was issued to is not connected"
-            )
+            return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

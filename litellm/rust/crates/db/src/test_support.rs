@@ -33,8 +33,33 @@ pub fn database_endpoint() -> Result<Endpoint, Box<dyn StdError>> {
         pool: PoolLimits {
             max_connections: 4,
             acquire_timeout_seconds: Some(10.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },
     })
+}
+
+pub fn local_endpoint(port: u16) -> Endpoint {
+    Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port,
+        socket: None,
+        username: "litellm".to_owned(),
+        password: None,
+        database: "proxy".to_owned(),
+        ssl_mode: SslMode::Disable,
+        ssl_root_cert: None,
+        ssl_client: None,
+        application_name: None,
+        options: Vec::new(),
+        statement_cache_capacity: 0,
+        pool: PoolLimits {
+            max_connections: 1,
+            acquire_timeout_seconds: Some(60.0),
+            connect_timeout_seconds: Some(5.0),
+            idle_timeout_seconds: None,
+            socket_timeout_seconds: None,
+        },
+    }
 }
