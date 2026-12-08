@@ -66,6 +66,7 @@ _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
 _MAX_CONNECTIONS: Final = 32
 _ServerRequest: TypeAlias = socket.socket | tuple[bytes, socket.socket]
 _REQUEST_HEADER_TIMEOUT: Final = 15
+_REQUEST_BODY_TIMEOUT: Final = 30
 _REQUEST_HEADERS: Final = (
     "accept",
     "anthropic-beta",
@@ -551,14 +552,14 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     connection: socket.socket
 
+    def _abort_request(self) -> None:
+        with suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+
     @override
     def handle(self) -> None:
-        def abort_headers() -> None:
-            with suppress(OSError):
-                self.connection.shutdown(socket.SHUT_RDWR)
-
         # A socket timeout alone resets on every read, including partial header lines.
-        self._header_deadline = threading.Timer(_REQUEST_HEADER_TIMEOUT, abort_headers)
+        self._header_deadline = threading.Timer(_REQUEST_HEADER_TIMEOUT, self._abort_request)
         self._header_deadline.daemon = True
         self._header_deadline.start()
         try:
@@ -608,6 +609,30 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
             return hmac.compare_digest(self.relay.local_key, value.encode("latin-1"))
         return hmac.compare_digest(self.relay.local_key, raw.encode("latin-1"))
 
+    def _read_body(self, length: int) -> bytes | None:
+        if length == 0:
+            return b""
+        expired: Final = threading.Event()
+
+        def abort_body() -> None:
+            expired.set()
+            self._abort_request()
+
+        deadline: Final = threading.Timer(_REQUEST_BODY_TIMEOUT, abort_body)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            body: Final = self.rfile.read(length)
+        except OSError:
+            return None
+        finally:
+            deadline.cancel()
+            # If the timer already fired, wait for shutdown before contacting the gateway.
+            deadline.join()
+        if expired.is_set() or len(body) != length:
+            return None
+        return body
+
     def _forward(self) -> None:
         self.close_connection = True
         port: Final = self.relay.server_port
@@ -634,8 +659,8 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         if int(length) > _MAX_BODY_BYTES:
             self._error(413, "Request body too large.")
             return
-        body: Final = self.rfile.read(int(length))
-        if len(body) != int(length):
+        body: Final = self._read_body(int(length))
+        if body is None:
             return
         try:
             key: Final = self.relay.gateway_key()

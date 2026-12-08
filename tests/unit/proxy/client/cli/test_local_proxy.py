@@ -306,6 +306,86 @@ def test_relay_applies_a_deadline_while_reading_headers(relay: _Relay, monkeypat
 
 
 @pytest.mark.parametrize(
+    ("expires", "expected_events", "expected_bodies", "expected_status"),
+    [
+        (False, ["body timer finished", "gateway contacted"], [b"{}"], b"HTTP/1.1 200 OK"),
+        (True, ["connection closed", "body timer finished"], [], b""),
+    ],
+)
+def test_relay_stops_the_body_deadline_before_forwarding(
+    relay: _Relay,
+    monkeypatch: pytest.MonkeyPatch,
+    expires: bool,
+    expected_events: list[str],
+    expected_bodies: list[bytes],
+    expected_status: bytes,
+) -> None:
+    timers: Final[list[Timer]] = []
+    events: Final[list[str]] = []
+
+    class Timer:
+        daemon = False
+
+        def __init__(self, delay: float, callback: Callable[[], None]) -> None:
+            self.delay = delay
+            self.callback = callback
+            self.cancelled = False
+            timers.append(self)
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def join(self) -> None:
+            assert self.cancelled
+            events.append("body timer finished")
+
+    class Body(io.BytesIO):
+        @override
+        def read(self, size: int | None = -1) -> bytes:
+            header_deadline, body_deadline = timers
+            assert header_deadline.cancelled
+            assert body_deadline.delay == local_proxy._REQUEST_BODY_TIMEOUT
+            assert not body_deadline.cancelled
+            if expires:
+                body_deadline.callback()
+            return super().read(size)
+
+    class Connection(_Connection):
+        def shutdown(self, mode: int) -> None:
+            assert mode == local_proxy.socket.SHUT_RDWR
+            events.append("connection closed")
+
+    transport: Final = relay.server.upstream_transport
+    assert isinstance(transport, httpx.MockTransport)
+    handle_request: Final = transport.handle_request
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        events.append("gateway contacted")
+        return handle_request(request)
+
+    connection: Final = Connection(b"")
+    connection.input = Body(
+        (
+            "POST /v1/messages HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8766\r\n"
+            f"x-api-key: {relay.key}\r\n"
+            "Content-Length: 2\r\n\r\n{}"
+        ).encode()
+    )
+    monkeypatch.setattr(threading, "Timer", Timer)
+    monkeypatch.setattr(transport, "handle_request", upstream)
+
+    local_proxy._LocalProxyHandler(connection, ("127.0.0.1", 12345), relay.server)
+
+    assert events == expected_events
+    assert [request.content for request in relay.state.requests] == expected_bodies
+    assert connection.output.getvalue().split(b"\r\n", 1)[0] == expected_status
+
+
+@pytest.mark.parametrize(
     ("method", "path", "options", "status"),
     [
         ("GET", "/v1/models", {"host": "example.com:8766"}, 403),
