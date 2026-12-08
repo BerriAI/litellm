@@ -84,8 +84,9 @@ def test_soniox_session_rejects_separately_billed_options(setup: str) -> None:
         SonioxPassthroughSession(setup, "<Soniox API key>", 0.001)
 
 
-def test_soniox_session_accepts_disabled_agent_text_input() -> None:
+@pytest.mark.parametrize("disabled", ("false", "null"))
+def test_soniox_session_accepts_disabled_agent_text_input(disabled: str) -> None:
     session: Final = SonioxPassthroughSession(
-        '{"model":"stt-rt-v5","enable_agent_text_input":false}', "<Soniox API key>", 0.001
+        f'{{"model":"stt-rt-v5","enable_agent_text_input":{disabled}}}', "<Soniox API key>", 0.001
     )
-    assert '"enable_agent_text_input": false' in session.initial_message.get_secret_value()
+    assert f'"enable_agent_text_input": {disabled}' in session.initial_message.get_secret_value()
