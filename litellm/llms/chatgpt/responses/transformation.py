@@ -321,6 +321,11 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         api_base = api_base or self.authenticator.get_api_base() or CHATGPT_API_BASE
         return join_api_base(api_base, "responses")
 
+    def should_fake_stream(
+        self, model: str | None, stream: bool | None, custom_llm_provider: str | None = None
+    ) -> bool:
+        return False
+
     def supports_native_websocket(self) -> bool:
         """ChatGPT does not support native WebSocket for Responses API"""
         return False
