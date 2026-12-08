@@ -2550,9 +2550,12 @@ def _add_missing_tool_results(
     if not tool_calls or len(cast(list, tool_calls)) == 0:
         return ([current_message], 0)
 
-    ids_and_names: Final = tuple(_tool_call_id_and_name(tool_call) for tool_call in parts_of(tool_calls))
     tool_names_by_id: Final = MappingProxyType(
-        {tool_call_id: tool_name for tool_call_id, tool_name in reversed(ids_and_names) if tool_call_id}
+        {
+            tool_call_id: tool_name
+            for tool_call_id, tool_name in map(_tool_call_id_and_name, parts_of(tool_calls))
+            if tool_call_id
+        }
     )
     expected_tool_call_ids: Final = tool_names_by_id.keys()
 
@@ -2577,7 +2580,9 @@ def _add_missing_tool_results(
         j += 1
 
     # Find missing tool results
-    missing_tool_call_ids: Final = expected_tool_call_ids - found_tool_call_ids
+    missing_tool_call_ids: Final = tuple(
+        tool_call_id for tool_call_id in tool_names_by_id if tool_call_id not in found_tool_call_ids
+    )
 
     if missing_tool_call_ids:
         verbose_logger.debug(

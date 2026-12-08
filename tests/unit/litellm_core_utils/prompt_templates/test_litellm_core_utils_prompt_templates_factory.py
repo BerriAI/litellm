@@ -5,7 +5,7 @@ import os
 import re
 import time
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Final, List, TypeAlias
 from unittest.mock import MagicMock, patch
@@ -5293,39 +5293,73 @@ def test_sanitize_messages_cost_grows_linearly_with_the_number_of_answered_tool_
     assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the tool answers"
 
 
-def _repair_seconds(unanswered: int) -> float:
-    tool_calls: Final = [
+class _ScanCountingToolCalls(list[object]):
+    scans: int = 0
+
+    def __iter__(self) -> Iterator[object]:
+        self.scans += 1
+        return super().__iter__()
+
+
+def _tool_call_scans(unanswered: int) -> int:
+    tool_calls: Final = _ScanCountingToolCalls(
         {"id": f"call_{index}", "type": "function", "function": {"name": f"tool_{index}", "arguments": "{}"}}
         for index in range(unanswered)
-    ]
-    messages: Final = (
-        {"role": "user", "content": "Weather everywhere?"},
-        {"role": "assistant", "content": None, "tool_calls": tool_calls},
-        {"role": "user", "content": "And now?"},
     )
-    expected_results: Final = [
-        missing_tool_result_message(f"call_{index}", f"tool_{index}") for index in range(unanswered)
-    ]
-
-    def once() -> float:
-        started: Final = time.perf_counter()
-        sanitized: Final = sanitize_messages_for_tool_calling(list(messages))
-        elapsed: Final = time.perf_counter() - started
-        assert (*sanitized[:2], sanitized[-1]) == messages
-        assert sorted(sanitized[2:-1], key=str) == sorted(expected_results, key=str)
-        return elapsed
-
-    return min(once() for _ in range(3))
+    sanitize_messages_for_tool_calling(
+        [
+            {"role": "user", "content": "Weather everywhere?"},
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {"role": "user", "content": "And now?"},
+        ]
+    )
+    return tool_calls.scans
 
 
-def test_sanitize_messages_cost_grows_linearly_with_the_number_of_unanswered_tool_calls(
+def test_sanitize_messages_scans_tool_calls_a_fixed_number_of_times_however_many_go_unanswered(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    growth: Final = _repair_seconds(4000) / _repair_seconds(500)
+    assert _tool_call_scans(400) == _tool_call_scans(4)
 
-    assert growth < 24.0, f"cost grew {growth:.1f}x for 8x the unanswered tool calls"
+
+def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_call_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    assistant: Final = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            ChatCompletionMessageToolCall(id="call_7", function=Function(name="get_time", arguments="{}")),
+            {"id": "call_6", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+            {"type": "function", "function": {"name": "get_moon", "arguments": "{}"}},
+            {"id": "call_5", "type": "function", "function": {"name": "get_news", "arguments": "{}"}},
+            ChatCompletionMessageToolCall(id="call_4", function=Function(name="get_stock", arguments="{}")),
+            {"id": "call_3", "type": "function", "function": {"name": "get_traffic", "arguments": "{}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "get_tide", "arguments": "{}"}},
+            {"id": "call_1", "type": "function", "function": {"name": "get_pollen", "arguments": "{}"}},
+        ],
+    }
+    question: Final = {"role": "user", "content": "Weather in Paris?"}
+    answer: Final = {"role": "tool", "tool_call_id": "call_6", "content": "18C"}
+    follow_up: Final = {"role": "user", "content": "And now?"}
+
+    sanitized: Final = sanitize_messages_for_tool_calling([question, assistant, answer, follow_up])
+
+    assert sanitized == [
+        question,
+        assistant,
+        answer,
+        missing_tool_result_message("call_7", "get_time"),
+        missing_tool_result_message("call_5", "get_news"),
+        missing_tool_result_message("call_4", "get_stock"),
+        missing_tool_result_message("call_3", "get_traffic"),
+        missing_tool_result_message("call_2", "get_tide"),
+        missing_tool_result_message("call_1", "get_pollen"),
+        follow_up,
+    ]
 
 
 def test_anthropic_messages_pt_file_block_preserves_cache_control():
