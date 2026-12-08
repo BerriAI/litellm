@@ -555,6 +555,7 @@ def _cache_control_count(message: object) -> int:
 
 
 _CacheControlRewrite: TypeAlias = Callable[[object], ChatCompletionCachedContent | None]
+_CallSignature: TypeAlias = tuple[object, str]
 
 
 def _fields_with_cache_control(fields: Mapping[str, object], rewrite: _CacheControlRewrite) -> Mapping[str, object]:
@@ -716,17 +717,9 @@ def _canonical_arguments(arguments: object) -> str:
         return arguments
 
 
-def _call_signature(call: object) -> tuple[object, str]:
+def _call_signature(call: object) -> _CallSignature:
     function: Final = message_field(call, "function")
     return message_field(function, "name"), _canonical_arguments(message_field(function, "arguments"))
-
-
-def _is_the_same_call(earlier: object | None, call: object) -> bool:
-    return (
-        earlier is not None
-        and _str_field(earlier, "id") == _str_field(call, "id")
-        and _call_signature(earlier) == _call_signature(call)
-    )
 
 
 def _calls_at_turn(indexed_message: tuple[int, object]) -> Iterator[tuple[int, object]]:
@@ -734,9 +727,17 @@ def _calls_at_turn(indexed_message: tuple[int, object]) -> Iterator[tuple[int, o
     return ((turn, call) for call in _assistant_tool_calls(message))
 
 
-def _calls_by_turn_and_id(indexed: Iterable[tuple[int, object]]) -> Mapping[tuple[int, str], object]:
+def _signatures_of_reused_call_ids(
+    indexed: Iterable[tuple[int, object]], call_turns: Mapping[str, tuple[int, ...]]
+) -> Mapping[tuple[int, str], _CallSignature]:
     calls: Final = chain.from_iterable(map(_calls_at_turn, indexed))
-    return MappingProxyType({(turn, call_id): call for turn, call in calls if (call_id := _str_field(call, "id"))})
+    return MappingProxyType(
+        {
+            (turn, call_id): _call_signature(call)
+            for turn, call in calls
+            if len(call_turns.get(call_id := _str_field(call, "id") or "", ())) > 1
+        }
+    )
 
 
 def _has_turn_between(turns: Sequence[int], start: int, end: int) -> bool:
@@ -753,7 +754,7 @@ class _KeptTurnScan:
 
 @dataclass(frozen=True, slots=True)
 class _ToolCallTurns:
-    calls: Mapping[tuple[int, str], object]
+    signatures: Mapping[tuple[int, str], _CallSignature]
     call_turns: Mapping[str, tuple[int, ...]]
     output_turns: Mapping[str, tuple[int, ...]]
     user_turns: tuple[int, ...]
@@ -765,7 +766,7 @@ class _ToolCallTurns:
         if earlier_calls == 0:
             return False
         earlier: Final = call_turns[earlier_calls - 1]
-        if not _is_the_same_call(self.calls.get((earlier, call_id)), call):
+        if self.signatures.get((earlier, call_id)) != _call_signature(call):
             return False
         output_turns: Final = self.output_turns.get(call_id, ())
         next_output: Final = bisect_right(output_turns, earlier)
@@ -801,42 +802,49 @@ def _is_a_user_turn(message: object) -> bool:
     return message_field(message, "role") == "user"
 
 
-def _calls_since_the_last_user_turn(history: Sequence[object]) -> Mapping[str, object]:
+def _signatures_since_the_last_user_turn(
+    history: Sequence[object], call_ids: frozenset[str]
+) -> Mapping[str, _CallSignature]:
     last_user_turn: Final = max(
         (index for index, message in enumerate(history) if _is_a_user_turn(message)), default=-1
     )
     calls: Final = chain.from_iterable(map(_assistant_tool_calls, history[last_user_turn + 1 :]))
-    return MappingProxyType({call_id: call for call in calls if (call_id := _str_field(call, "id"))})
+    return MappingProxyType(
+        {call_id: _call_signature(call) for call in calls if (call_id := _str_field(call, "id") or "") in call_ids}
+    )
 
 
-def _only_repeats_calls_from(message: object, earlier_calls: Mapping[str, object]) -> bool:
+def _only_repeats_calls_from(message: object, earlier_signatures: Mapping[str, _CallSignature]) -> bool:
     calls: Final = _assistant_tool_calls(message)
     return (
         bool(calls)
         and not message_field(message, "content")
-        and all(_is_the_same_call(earlier_calls.get(_str_field(call, "id") or ""), call) for call in calls)
+        and all(earlier_signatures.get(_str_field(call, "id") or "") == _call_signature(call) for call in calls)
     )
 
 
 def without_calls_the_history_made(
     request_messages: Sequence[_MessageT], history: Sequence[object]
 ) -> tuple[_MessageT, ...]:
-    earlier_calls: Final = _calls_since_the_last_user_turn(history)
     first_user_turn: Final = next(
         (index for index, message in enumerate(request_messages) if _is_a_user_turn(message)), len(request_messages)
+    )
+    earlier_signatures: Final = _signatures_since_the_last_user_turn(
+        history, _call_ids_made_in(request_messages[:first_user_turn])
     )
     return tuple(
         message
         for index, message in enumerate(request_messages)
-        if index > first_user_turn or not _only_repeats_calls_from(message, earlier_calls)
+        if index > first_user_turn or not _only_repeats_calls_from(message, earlier_signatures)
     )
 
 
 def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
     indexed: Final = tuple(enumerate(messages))
+    call_turns: Final = _turns_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed)))
     turns: Final = _ToolCallTurns(
-        calls=_calls_by_turn_and_id(indexed),
-        call_turns=_turns_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
+        signatures=_signatures_of_reused_call_ids(indexed, call_turns),
+        call_turns=call_turns,
         output_turns=_turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
         user_turns=tuple(index for index, message in indexed if _is_a_user_turn(message)),
     )
