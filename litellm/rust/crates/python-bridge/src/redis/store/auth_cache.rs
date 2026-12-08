@@ -45,6 +45,11 @@ impl PyAuthObject {
     }
 
     #[staticmethod]
+    fn user_budget_scopes(user_id: String) -> Self {
+        Self(AuthObject::UserBudgetScopes(user_id))
+    }
+
+    #[staticmethod]
     fn lens_user_privacy(user_id: String) -> Self {
         Self(AuthObject::LensUserPrivacy(user_id))
     }

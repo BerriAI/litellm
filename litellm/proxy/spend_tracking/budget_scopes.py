@@ -75,6 +75,12 @@ def scope_accounting_counters(kwargs: Mapping[str, object]) -> tuple["BudgetCoun
     return ()
 
 
+class UserBudgetScopes(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    scopes: tuple[ScopePolicy, ...]
+
+
 class ToolSpend(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -89,7 +95,7 @@ class ToolSpend(BaseModel):
 
 def scope_counters(
     scopes: Sequence[ScopePolicy],
-    team_id: str,
+    team_id: str | None,
     org_id: str | None,
     user_id: str | None,
     tool: str | None,

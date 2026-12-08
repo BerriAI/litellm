@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use litellm_budget_scopes::{GroupBy, ScopeMatch};
-use litellm_repositories::{BudgetScopeRepository, NewScope, ScopeLimit, SpendFilter};
+use litellm_repositories::{
+    BudgetScopeRepository, NewScope, PersonalSpendFilter, ScopeLimit, SpendFilter,
+};
 use pyo3::prelude::*;
 
 use crate::db::{RustDatabase, map_error};
@@ -53,6 +55,16 @@ impl RustBudgetScopeRepository {
                         .map_err(map_error)?
                         .as_ref(),
                 )
+            })?,
+        )
+    }
+
+    fn of_user<'py>(&self, py: Python<'py>, user_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                super::json_list(&repository.of_user(&user_id).await.map_err(map_error)?)
             })?,
         )
     }
@@ -224,6 +236,39 @@ impl RustBudgetScopeRepository {
             py,
             crate::db::for_caller(py, async move {
                 super::json_list(&repository.spend(&filter).await.map_err(map_error)?)
+            })?,
+        )
+    }
+
+    /// Spend per AI tool on `user_id`'s keys with no team and no project over the ISO dates
+    /// `[start, end)`, as JSON text rows.
+    #[pyo3(signature = (start, end, user_id, *, ai_tools=None, untagged=false))]
+    fn personal_spend<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        user_id: String,
+        ai_tools: Option<Vec<String>>,
+        untagged: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filter = PersonalSpendFilter {
+            start,
+            end,
+            user_id,
+            ai_tools,
+            untagged,
+        };
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                super::json_list(
+                    &repository
+                        .personal_spend(&filter)
+                        .await
+                        .map_err(map_error)?,
+                )
             })?,
         )
     }

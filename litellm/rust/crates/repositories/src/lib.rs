@@ -49,7 +49,9 @@ pub use access_group::{AccessGroup, AccessGroupRepository};
 pub use agent_identity::AgentIdentityRepository;
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use budget::{Budget, BudgetRepository};
-pub use budget_scope::{BudgetScopeRepository, NewScope, ScopeLimit, ScopeSpend, SpendFilter};
+pub use budget_scope::{
+    BudgetScopeRepository, NewScope, PersonalSpendFilter, ScopeLimit, ScopeSpend, SpendFilter,
+};
 pub use config::{ConfigParam, ConfigRepository};
 pub use credential::{Credential, CredentialRepository};
 pub use database::{Database, Side};
