@@ -424,6 +424,7 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
     return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
 
 
+# Assumption: response.metadata carries no user-visible output — it is a lifecycle event, like response.created, and is held until the first real output event, so retrying after it cannot replay delivered content. If a provider ever puts output-bearing fields (e.g. usage or partial output) into metadata, remove it from this set first.
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset(
     {"response.created", "response.in_progress", "response.queued", "response.metadata"}
 )
