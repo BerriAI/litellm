@@ -168,6 +168,15 @@ def _cli_inference_query_allowed(route: str, request: Request | None) -> bool:
     )
 
 
+def _includes_mcp_tool(tools: object) -> bool:
+    if not isinstance(tools, list):
+        return False
+    return any(
+        isinstance(tool, Mapping) and tool.get("type") == "mcp"
+        for tool in cast("list[object]", tools)  # cast-ok: the JSON value was checked to be a list
+    )
+
+
 class RouteChecks:
     @staticmethod
     def check_route_enabled(route: str) -> None:
@@ -185,6 +194,8 @@ class RouteChecks:
         route: str,
         valid_token: UserAPIKeyAuth,
         request: Request | None = None,
+        *,
+        request_data: Mapping[str, object] | None = None,
     ):
         """
         Check if management route is disabled and raise exception
@@ -192,6 +203,17 @@ class RouteChecks:
         RouteChecks.check_route_enabled(route)
         # Check if Virtual Key is allowed to call the route - Applies to all Roles
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token, request=request)
+        # Inference routes can dispatch gateway MCP tools without calling an MCP route.
+        if (
+            request_data is not None
+            and _is_cli_inference_session(valid_token)
+            and _includes_mcp_tool(request_data.get("tools"))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                headers={"x-litellm-error-code": "key_route_not_allowed"},
+                detail="This inference session does not allow MCP tools.",
+            )
         return True
 
     @staticmethod

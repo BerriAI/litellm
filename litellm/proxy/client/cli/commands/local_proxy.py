@@ -63,6 +63,7 @@ _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry t
 _SIGNED_OUT: Final = "signed-out"
 _RESTORE_KEYCHAIN: Final = "Unlock or restore the OS keychain used to sign in."
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
+_MAX_BUFFERED_BODY_BYTES: Final = 64 * 1024 * 1024
 _MAX_CONNECTIONS: Final = 32
 _ServerRequest: TypeAlias = socket.socket | tuple[bytes, socket.socket]
 _REQUEST_HEADER_TIMEOUT: Final = 15
@@ -460,7 +461,20 @@ class LocalProxyServer(ThreadingHTTPServer):
         self.now = now
         self.upstream_transport = upstream_transport
         self._workers = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        self._body_budget_lock = threading.Lock()
+        self._reserved_body_bytes = 0
         self._pending_login: CliTokenData | None = None
+
+    def reserve_body_bytes(self, length: int) -> bool:
+        with self._body_budget_lock:
+            if self._reserved_body_bytes + length > _MAX_BUFFERED_BODY_BYTES:
+                return False
+            self._reserved_body_bytes += length  # rebind-ok: the lock protects the shared buffer budget
+            return True
+
+    def release_body_bytes(self, length: int) -> None:
+        with self._body_budget_lock:
+            self._reserved_body_bytes -= length  # rebind-ok: the lock protects the shared buffer budget
 
     @override
     def get_request(self) -> tuple[socket.socket, object]:
@@ -586,6 +600,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -652,14 +667,25 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         if "Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers or len(lengths) > 1:
             self._error(400, "Unsupported request body.")
             return
-        length: Final = lengths[0] if lengths else "0"
-        if not length.isascii() or not length.isdecimal() or len(length) > 10:
+        content_length: Final = lengths[0] if lengths else "0"
+        if not content_length.isascii() or not content_length.isdecimal() or len(content_length) > 10:
             self._error(400, "Unsupported request body.")
             return
-        if int(length) > _MAX_BODY_BYTES:
+        length: Final = int(content_length)
+        if length > _MAX_BODY_BYTES:
             self._error(413, "Request body too large.")
             return
-        body: Final = self._read_body(int(length))
+        relay: Final = self.relay
+        if not relay.reserve_body_bytes(length):
+            self._error(503, "The local proxy request buffer is full. Retry the request.")
+            return
+        try:
+            self._forward_body(target, length)
+        finally:
+            relay.release_body_bytes(length)
+
+    def _forward_body(self, target: str, length: int) -> None:
+        body: Final = self._read_body(length)
         if body is None:
             return
         try:
@@ -703,6 +729,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
                 for name in _RESPONSE_HEADERS:
                     if name in response.headers:
                         self.send_header(name, response.headers[name])
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Connection", "close")
                 chunked: Final = response.status_code != 204 and self.request_version == "HTTP/1.1"
                 if chunked:

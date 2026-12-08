@@ -3502,7 +3502,9 @@ async def _authorize_authenticated_request(
     otherwise ``None``.
     """
     ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
-    RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+    RouteChecks.should_call_route(
+        route=route, valid_token=user_api_key_auth_obj, request=request, request_data=request_data
+    )
     key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata"))
     dpop_jkt: Final = key_metadata.get(DPOP_JKT_METADATA_KEY) if key_metadata is not None else None
     if dpop_jkt is not None:

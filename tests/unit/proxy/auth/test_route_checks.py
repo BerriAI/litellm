@@ -22,6 +22,7 @@ from litellm.proxy.auth.auth_checks import _is_api_route_allowed
 from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
 
 
@@ -51,6 +52,38 @@ def test_inference_session_allows_only_relay_methods_and_routes(method: str, rou
             RouteChecks.should_call_route(route=route, valid_token=token, request=request)
         assert denied.value.status_code == 403
         assert denied.value.headers == {"x-litellm-error-code": "key_route_not_allowed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(route: str) -> None:
+    identity: Final = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT])
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "query_string": b""})
+
+    with pytest.raises(HTTPException) as denied:
+        await _authorize_authenticated_request(
+            identity, request, {"model": "qa-model", "tools": [{"type": "mcp"}]}, route, "verified-test-key"
+        )
+
+    assert denied.value.status_code == 403
+    assert denied.value.detail == "This inference session does not allow MCP tools."
+
+
+@pytest.mark.parametrize(
+    ("is_inference_session", "tool_type"),
+    [(True, "function"), (False, "mcp")],
+)
+def test_tool_scope_keeps_client_functions_and_ordinary_keys_allowed(
+    is_inference_session: bool, tool_type: str
+) -> None:
+    identity: Final = UserAPIKeyAuth(
+        is_session_token=is_inference_session,
+        allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT] if is_inference_session else None,
+    )
+    route: Final = "/v1/chat/completions"
+    request: Final = Request({"type": "http", "method": "POST", "path": route, "query_string": b""})
+
+    assert RouteChecks.should_call_route(route, identity, request, request_data={"tools": [{"type": tool_type}]})
 
 
 @pytest.mark.parametrize(

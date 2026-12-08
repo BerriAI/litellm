@@ -463,9 +463,43 @@ def test_local_proxy_forwards_anthropic_json_and_streams_events_with_gateway_aut
 def test_local_proxy_forwards_model_list_presentation_options(relay: _Relay) -> None:
     path: Final = "/v1/models?include_metadata=true&fallback_type=general"
 
-    assert relay.send("GET", path).startswith(b"HTTP/1.1 200 ")
+    response: Final = relay.send("GET", path, auth="anthropic")
+    assert response.startswith(b"HTTP/1.1 200 ")
+    assert b"Cache-Control: no-store\r\n" in response
     assert relay.state.requests[0].url == f"{_BASE}{path}"
     assert relay.state.requests[0].headers["x-litellm-tags"] == "client=lite-local-proxy"
+
+
+def test_relay_holds_request_body_budget_until_upstream_stream_closes(
+    relay: _Relay, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(local_proxy, "_MAX_BUFFERED_BODY_BYTES", 8, raising=False)
+    transport: Final = relay.server.upstream_transport
+    assert isinstance(transport, httpx.MockTransport)
+    original: Final = transport.handle_request
+    overlapping_status: Final[list[bytes]] = []
+    path: Final = "/v1/messages"
+
+    class Stream(httpx.SyncByteStream):
+        @override
+        def __iter__(self) -> Iterator[bytes]:
+            for body in (b"abc", b"abcd"):
+                response: Final = relay.send("POST", path, body=body)
+                overlapping_status.append(response.split(b"\r\n", 1)[0])
+            yield b"data: first\n\n"
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        response: Final = original(request)
+        if request.content == b"first":
+            response.stream = Stream()
+        return response
+
+    monkeypatch.setattr(transport, "handle_request", upstream)
+
+    assert relay.send("POST", path, body=b"first").startswith(b"HTTP/1.1 200 ")
+    assert overlapping_status == [b"HTTP/1.1 200 OK", b"HTTP/1.1 503 Service Unavailable"]
+    assert relay.send("POST", path, body=b"abcd").startswith(b"HTTP/1.1 200 ")
+    assert [request.content for request in relay.state.requests] == [b"first", b"abc", b"abcd"]
 
 
 def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Relay) -> None:
@@ -475,6 +509,7 @@ def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Rel
     state.response_status = 307
     redirect: Final = send("GET", "/v1/models")
     assert redirect.startswith(b"HTTP/1.1 502 ")
+    assert b"Cache-Control: no-store\r\n" in redirect
     assert b"Location" not in redirect
     assert len(requests) == 1
     state.marker.unlink()
