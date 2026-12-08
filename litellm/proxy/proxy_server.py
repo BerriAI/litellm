@@ -126,6 +126,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     chat_template_tool_section,
     served_by_xai,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import messages_without_pdf_file_parts
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
     resolve_model_group_alias,
@@ -195,6 +196,13 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
+)
+from litellm.proxy.common_utils.token_count_capability_drops import (
+    TOOL_PARAMS,
+    DroppingCompletionTarget,
+    PdfOnlyRequest,
+    dropped_tool_params,
+    pdf_free_messages,
 )
 from litellm.proxy.common_utils.token_count_settings import (
     TOKENIZER_LOAD_MAX_RUNNING,
@@ -15564,6 +15572,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
     ChatCountBridgeError,
+    ChatCountRequest,
     chat_count_request,
     counted_chat_params,
     with_provider_file_ids,
@@ -16886,6 +16895,76 @@ def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, obj
     return {**litellm_params, "timeout": llm_router.settings().timeout_for(litellm_params)}
 
 
+def _reaches_completion(
+    deployment: _TokenCountDeployment,
+    request_model: str,
+    responses_request: Mapping[str, object] | None,
+    messages_format: TokenCountMessagesFormat,
+) -> bool:
+    match messages_format:
+        case "anthropic":
+            return _messages_route(deployment, request_model) == Target.CHAT_COMPLETIONS
+        case "openai":
+            return responses_request is None or not _serves_native_responses(
+                deployment, request_model, responses_request
+            )
+
+
+def _dropping_completion_target(
+    deployment: _TokenCountDeployment,
+    request_model: str,
+    responses_request: Mapping[str, object] | None,
+    messages_format: TokenCountMessagesFormat,
+    count_deployment: Mapping[str, object] | None,
+) -> DroppingCompletionTarget | None:
+    if not deployment_drops_params(count_deployment) or not _reaches_completion(
+        deployment, request_model, responses_request, messages_format
+    ):
+        return None
+    served_by: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    if served_by is None:
+        return None
+    model, custom_llm_provider = served_by
+    return DroppingCompletionTarget(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        model_info=deployment.get("model_info"),
+        base_model=_inference_base_model(deployment, responses_request or {}),
+        allowed_openai_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python(
+            (count_deployment or {}).get("litellm_params") or {}
+        ).get("allowed_openai_params"),
+    )
+
+
+_CountMessage = TypeVar("_CountMessage", bound=Mapping[str, object])
+
+
+def _refusing_pdf_only_requests(
+    readable_messages: tuple[_CountMessage, ...] | PdfOnlyRequest | None, responses_request: Mapping[str, object] | None
+) -> tuple[_CountMessage, ...] | None:
+    if isinstance(readable_messages, PdfOnlyRequest):
+        raise ProxyException(
+            message=readable_messages.message,
+            type="invalid_request_error",
+            param="messages" if responses_request is None else "input",
+            code=400,
+        )
+    return readable_messages
+
+
+def _chat_count_without_drops(
+    chat_count: ChatCountRequest, drops_pdfs: bool, dropped_tools: frozenset[str]
+) -> ChatCountRequest:
+    return replace(
+        chat_count,
+        messages=messages_without_pdf_file_parts(chat_count.messages) if drops_pdfs else chat_count.messages,
+        tools=None if "tools" in dropped_tools else chat_count.tools,
+        params=MappingProxyType(
+            {name: value for name, value in chat_count.params.items() if name not in dropped_tools}
+        ),
+    )
+
+
 async def _count_request_tokens(
     request: TokenCountRequest,
     count_route: CountRoute,
@@ -16971,7 +17050,28 @@ async def _count_request_tokens(
     prompt_as_message: Final = prompt_as_turn or (
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
-    request_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    completion_target: Final = _dropping_completion_target(
+        deployment_view, request.model, responses_request, messages_format, count_deployment
+    )
+    sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    readable_messages: Final = (
+        None
+        if sent_messages is None
+        else _refusing_pdf_only_requests(
+            pdf_free_messages(sent_messages, messages_format, completion_target), responses_request
+        )
+    )
+    request_messages: Final = sent_messages if readable_messages is None else list(readable_messages)
+    dropped_tools: Final = dropped_tool_params(
+        completion_target, request.model_dump(include=set(TOOL_PARAMS), exclude_none=True)
+    )
+    count_tools: Final = None if "tools" in dropped_tools else _COUNT_TOOLS.validate_python(tools)
+    capability_request: Final = request.model_copy(
+        update={
+            **({} if readable_messages is None else {"messages": request_messages}),
+            **({"tools": None} if "tools" in dropped_tools else {}),
+        }
+    )
     request_system: Final = _counted_request_system(system, messages_format, count_deployment)
     local_count_error: Final = malformed_text_count_error(request_messages, messages_format, count_deployment)
     malformed_messages: Final = (
@@ -16995,7 +17095,7 @@ async def _count_request_tokens(
             route,
             request_messages,
             request_system,
-            _COUNT_TOOLS.validate_python(tools),
+            count_tools,
             messages_format,
             context_edits,
             deployment_view,
@@ -17036,11 +17136,15 @@ async def _count_request_tokens(
     )
     if isinstance(chat_count, ChatCountBridgeError):
         raise ProxyException(message=chat_count.message, type="invalid_request_error", param=chat_count.param, code=400)
+    counted_chat: Final = (
+        None
+        if chat_count is None
+        else _chat_count_without_drops(chat_count, readable_messages is not None, dropped_tools)
+    )
     native_responses: Final = responses_request is not None and _serves_native_responses(
         deployment_view, request.model, responses_request
     )
-    count_tools: Final = _COUNT_TOOLS.validate_python(tools)
-    provider_carries_tools: Final = sends_function_tools(count_tools if chat_count is None else chat_count.tools)
+    provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
     template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
@@ -17056,7 +17160,11 @@ async def _count_request_tokens(
         else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
     )
     count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    host_tool_choice: Final = None if "tool_choice" in count_policy.additional_drop_params else request.tool_choice
+    host_tool_choice: Final = (
+        None
+        if "tool_choice" in count_policy.additional_drop_params or "tool_choice" in dropped_tools
+        else request.tool_choice
+    )
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))
@@ -17070,10 +17178,12 @@ async def _count_request_tokens(
     )
     counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
-        chat_count.params
-        if chat_count is not None
+        counted_chat.params
+        if counted_chat is not None
         else counted_chat_params(
-            request.model_dump(include=set(COUNTED_CHAT_PARAMS), exclude_none=True),
+            request.model_dump(
+                include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_tools}, exclude_none=True
+            ),
             deployment_defaults,
             (),
             drop_policy(count_litellm_params),
@@ -17100,8 +17210,8 @@ async def _count_request_tokens(
                 provider_counter,
                 custom_llm_provider,
                 messages=(
-                    [dict(message) for message in chat_count.messages]
-                    if chat_count is not None
+                    [dict(message) for message in counted_chat.messages]
+                    if counted_chat is not None
                     else [{"role": "user", "content": prompt}]
                     if prompt_as_message
                     else inference_messages
@@ -17113,8 +17223,8 @@ async def _count_request_tokens(
                     None
                     if host_omits_tools
                     else request_tools
-                    if chat_count is None
-                    else [dict(tool) for tool in chat_count.tools or ()] or None
+                    if counted_chat is None
+                    else [dict(tool) for tool in counted_chat.tools or ()] or None
                 ),
                 system=(
                     system_without_claude_code_billing_header(inference_system)
@@ -17165,7 +17275,7 @@ async def _count_request_tokens(
         else await _bridged_request_view(
             request_messages,
             request_system,
-            _COUNT_TOOLS.validate_python(tools),
+            count_tools,
             messages_format,
             replace(context_edits, drop_invalid_edits=False),
             deployment_view,
@@ -17193,7 +17303,7 @@ async def _count_request_tokens(
             _with_get(model_info).get("custom_tokenizer", None),
         )
     system_message: Final = _system_message(local_system)
-    prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
+    prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not count_tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes
         Sequence[AllMessageValues] | None,
         [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else local_messages),
@@ -17216,9 +17326,9 @@ async def _count_request_tokens(
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (
         await _kimi_k3_count(
-            request
+            capability_request
             if counted_view is None
-            else request.model_copy(update={"messages": local_messages, "system": local_system}),
+            else capability_request.model_copy(update={"messages": local_messages, "system": local_system}),
             messages_format,
             model_to_use,
             kimi_k3_messages,

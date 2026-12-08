@@ -555,7 +555,7 @@ def _declared_pdf_input_support(
             return _cost_map_pdf_input_support(model, custom_llm_provider)
 
 
-def _pdf_input_unreadable(
+def pdf_input_unreadable(
     model: str,
     custom_llm_provider: str,
     model_info: Mapping[str, object] | None,
@@ -571,6 +571,12 @@ def _pdf_input_unreadable(
             return False
 
 
+def pdf_only_request_error(model: str, custom_llm_provider: str) -> str:
+    return (
+        f"{custom_llm_provider}/{model} does not accept PDF input, and no user message is left once the PDF is dropped"
+    )
+
+
 def _messages_without_unreadable_pdfs(
     messages: Sequence[AllMessageValues],
     model: str,
@@ -579,7 +585,7 @@ def _messages_without_unreadable_pdfs(
     base_model: str | None,
     drop_params: bool,
 ) -> tuple[AllMessageValues, ...] | None:
-    if not messages_have_pdf_file_part(messages) or not _pdf_input_unreadable(
+    if not messages_have_pdf_file_part(messages) or not pdf_input_unreadable(
         model, custom_llm_provider, model_info, base_model, drop_params
     ):
         return None
@@ -595,10 +601,7 @@ def _messages_without_unreadable_pdfs(
     readable_messages: Final = messages_without_pdf_file_parts(messages)
     if not any(message["role"] == "user" for message in readable_messages):
         raise litellm.BadRequestError(
-            message=(
-                f"{custom_llm_provider}/{model} does not accept PDF input, "
-                "and no user message is left once the PDF is dropped"
-            ),
+            message=pdf_only_request_error(model, custom_llm_provider),
             model=model,
             llm_provider=custom_llm_provider,
         )
