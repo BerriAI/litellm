@@ -2137,7 +2137,9 @@ async def recorded_unmanaged_batch_cost(
         row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
     except ValidationError as e:
         verbose_proxy_logger.warning(
-            "Could not read the cost row metadata of batch %s, so its retrieve prices it: %s", batch_id, e
+            "Could not read the cost row metadata of batch %s, so its retrieve prices it (%d validation errors)",
+            batch_id,
+            e.error_count(),
         )
         return None
     surcharges: Final = row_metadata.model_extra or {}
