@@ -6,8 +6,10 @@
 //! access group, since `host/auth` and `admit` send any other to Python. So the caller's identity
 //! is already whole and its charge debits no budget window, customer, access group or committed
 //! counter. A lifetime counter's stored spend is read from its row (`Rows`), which a
-//! spend reader seeds and floors a counter from too. A counter with no row of its own, as a tag's
-//! is, starts from the spend the auth cache holds. The work Python does after a row is written
+//! spend reader seeds and floors a counter from too. A key's read also keeps its row's
+//! `budget_reset_at` as the period of this process's copy, so the copy the counter step seeds from
+//! it is not mistaken by the next budget read for one from an unknown period. A counter with no row
+//! of its own, as a tag's is, starts from the spend the auth cache holds. The work Python does after a row is written
 //! or charged, its alerts and the logging payload's cost have no counterpart here yet and are
 //! answered with nothing.
 
@@ -24,7 +26,7 @@ use litellm_python_compat::{Value as CachedValue, datetime::IsoDateTime};
 use litellm_redis_store::{
     Number,
     auth_cache::{AuthCache, AuthObject},
-    spend_counters::SpendCounter,
+    spend_counters::{SpendCounter, SpendCounters},
 };
 use litellm_repositories::{
     Database, EndUserRecord, EndUserRepository, KeyRepository, Organization,
@@ -209,15 +211,25 @@ impl RowSpend for Rows {
 }
 
 /// Answers the spend log callback's host calls from the gateway's database and auth cache, each
-/// `None` when no database is configured.
+/// `None` when no database is configured. `counters` are the spend counters the step seeds, whose
+/// budget periods a key's row read keeps.
 pub struct RustSpendLogHost {
     rows: Option<Arc<Rows>>,
     cache: Option<Arc<AuthCache>>,
+    counters: Option<Arc<SpendCounters>>,
 }
 
 impl RustSpendLogHost {
-    pub fn new(rows: Option<Arc<Rows>>, cache: Option<Arc<AuthCache>>) -> Self {
-        Self { rows, cache }
+    pub fn new(
+        rows: Option<Arc<Rows>>,
+        cache: Option<Arc<AuthCache>>,
+        counters: Option<Arc<SpendCounters>>,
+    ) -> Self {
+        Self {
+            rows,
+            cache,
+            counters,
+        }
     }
 
     /// `_get_source_cache_base_spend`: the spend on the first of `sources` the auth cache holds,
@@ -238,14 +250,24 @@ impl RustSpendLogHost {
         0.0
     }
 
+    /// The spend `counter`'s row holds. A key's row read keeps the `budget_reset_at` it found as
+    /// the period of the copy the step seeds from that spend.
     async fn find_stored_spend(&self, counter: StoredCounter) -> Option<f64> {
         let StoredCounter::Entity { counter_key } = counter else {
             return None;
         };
-        self.rows
-            .as_ref()?
-            .find_spend(&SpendCounter::parse(&counter_key).ok()?)
-            .await
+        let rows = self.rows.as_ref()?;
+        let counter = SpendCounter::parse(&counter_key).ok()?;
+        let SpendCounter::Key { window: None, .. } = counter else {
+            return rows.find_spend(&counter).await;
+        };
+        let row = rows.find_period(&counter).await?;
+        if let (Some(reset_at), Some(counters)) = (row.budget_reset_at, &self.counters)
+            && let Err(error) = counters.follow_period(&counter, reset_at)
+        {
+            tracing::debug!(%error, "keeping a spend counter's budget period in memory failed");
+        }
+        Some(row.spend)
     }
 
     async fn reply(&self, call: &'static str, request: Value) -> HostReply {
@@ -313,7 +335,7 @@ impl HostCallHandler for RustSpendLogHost {
 #[cfg(test)]
 mod tests {
     use litellm_callbacks::{ErasedCallback, Field, FieldSet, FieldValues, Hook, HookInput};
-    use litellm_callbacks_budgets::Budgets;
+    use litellm_callbacks_budgets::{Budgets, SpendReader};
     use litellm_callbacks_spend_log::{SpendLogCallback, SpendLogParts};
     use litellm_redaction::TokenRedactor;
     use litellm_redis_store::spend_counters::SpendCounters;
@@ -412,7 +434,12 @@ mod tests {
     /// One success through the spend log callback with this host answering it.
     async fn charge(cost: Option<f64>) -> Charged {
         let counters = Arc::new(SpendCounters::new(None));
-        let rows = charged_on(&counters, &RustSpendLogHost::new(None, None), input(cost)).await;
+        let rows = charged_on(
+            &counters,
+            &RustSpendLogHost::new(None, None, None),
+            input(cost),
+        )
+        .await;
         let counter = SpendCounter::Key {
             token: KEY.to_owned(),
             window: None,
@@ -502,7 +529,7 @@ mod tests {
         let mut served = served();
         served["row"]["row"]["metadata"]["tags"] = json!(["paid", "eu"]);
         let counters = Arc::new(SpendCounters::new(None));
-        let host = RustSpendLogHost::new(None, Some(cache));
+        let host = RustSpendLogHost::new(None, Some(cache), None);
 
         let rows = charged_on(&counters, &host, input_of(served, Some(0.25))).await;
 
@@ -538,7 +565,7 @@ mod tests {
         let held = Held::holding(TOKEN, json!({"spend": 1.5})).await;
         held.execute(ROWS).await;
         let rows = Arc::new(Rows::new(held.database()));
-        let host = RustSpendLogHost::new(Some(rows.clone()), None);
+        let host = RustSpendLogHost::new(Some(rows.clone()), None, None);
         let key = Token::new(TOKEN).hash().as_str().to_owned();
         let counters = [
             format!("spend:key:{key}"),
@@ -571,10 +598,49 @@ mod tests {
         );
     }
 
+    /// Without Redis, a key's copy that expired while a call was in flight is seeded again by the
+    /// call's charge from the key's row. That row read keeps the row's `budget_reset_at` with the
+    /// copy, so the next budget read naming the same period keeps the charge the row does not hold
+    /// yet instead of reseeding from the row.
+    #[rstest]
+    #[tokio::test]
+    async fn a_charge_seeding_an_expired_key_copy_is_kept_by_the_next_budget_read() {
+        let held = Held::holding(
+            TOKEN,
+            json!({"spend": 4.0, "budget_reset_at": "2000-01-01T00:00:00"}),
+        )
+        .await;
+        let rows = Arc::new(Rows::new(held.database()));
+        let counters = Arc::new(SpendCounters::new(None));
+        let host = RustSpendLogHost::new(Some(rows.clone()), None, Some(counters.clone()));
+        let key = Token::new(TOKEN).hash().as_str().to_owned();
+        let mut served = served();
+        served["identity"]["token"] = json!(key);
+        served["row"]["row"]["metadata"]["user_api_key"] = json!(key);
+        served["row"]["row"]["metadata"]["user_api_key_hash"] = json!(key);
+        charged_on(&counters, &host, input_of(served, Some(3.0))).await;
+        let reader = SpendReader::new(counters, rows);
+        let period_end = IsoDateTime::utc(946_684_800_000_000);
+
+        let read = reader
+            .current(
+                &SpendCounter::Key {
+                    token: key,
+                    window: None,
+                },
+                4.0,
+                Some(10.0),
+                Some(period_end),
+            )
+            .await;
+
+        assert_eq!(read, 7.0);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn a_host_call_the_gateway_does_not_know_is_refused() {
-        let host = RustSpendLogHost::new(None, None);
+        let host = RustSpendLogHost::new(None, None, None);
         assert!(matches!(
             host.reply("reseed_counter", json!({})).await,
             Err(HostFault::Malformed(_))

@@ -124,7 +124,11 @@ impl SpendLog {
         Self {
             logs,
             callback: Arc::new(callback),
-            host: Arc::new(RustSpendLogHost::new(Some(rows.clone()), Some(auth_cache))),
+            host: Arc::new(RustSpendLogHost::new(
+                Some(rows.clone()),
+                Some(auth_cache),
+                Some(budgets.store().clone()),
+            )),
             budgets,
             rows,
         }
