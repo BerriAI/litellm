@@ -102,6 +102,7 @@ pub(crate) async fn connect(
         logged: Arc::new(TracingEvents::new(environment)),
         services,
         hosts: hosts.clone(),
+        runtime: tokio::runtime::Handle::current(),
     });
     let events: Arc<dyn RedisEvents> = calls.clone();
     let http = resources
