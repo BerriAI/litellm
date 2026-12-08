@@ -10208,12 +10208,39 @@ def _advisor_call_cost(advisor_iteration: dict[str, object], inference_geo: str 
     [
         pytest.param({"type": "advisor_message"}, id="names no model"),
         pytest.param({"type": "advisor_message", "model": "claude-model-the-cost-map-lacks"}, id="unpriced model"),
+        pytest.param({"type": "advisor_message", "model": "claude-nope-9"}, id="model known only by a fallback rule"),
     ],
 )
 def test_advisor_iteration_without_a_priced_model_is_billed_at_the_executor_rates(
     unpriced_advisor_iteration: dict[str, object],
 ):
     assert _advisor_call_cost(unpriced_advisor_iteration) == pytest.approx(_advisor_call_cost({"type": "message"}))
+
+
+def test_advisor_iteration_is_billed_at_the_rates_a_deployment_sets_for_itself():
+    executor: Final = "claude-sonnet-5-5"
+
+    def cost(iteration_type: str, rate: float) -> float:
+        usage: Final = AnthropicConfig().calculate_usage(
+            usage_object={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "iterations": [
+                    {"type": "message", "input_tokens": 100, "output_tokens": 20},
+                    {"type": iteration_type, "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500},
+                ],
+            },
+            reasoning_content=None,
+        )
+        return litellm.completion_cost(
+            ModelResponse(model=executor, usage=usage),
+            model=executor,
+            custom_llm_provider="anthropic",
+            custom_cost_per_token={"input_cost_per_token": rate, "output_cost_per_token": rate},
+        )
+
+    assert cost("advisor_message", 0.0) == 0
+    assert cost("advisor_message", 1e-6) == pytest.approx(cost("message", 1e-6))
 
 
 def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_reporting_integers():

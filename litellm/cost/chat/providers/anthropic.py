@@ -3,7 +3,7 @@ Helper util for handling anthropic-specific cost calculation
 - e.g.: prompt caching
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final, Optional
 
 from pydantic import TypeAdapter, ValidationError
@@ -77,19 +77,34 @@ def advisor_iterations(usage: "Usage | None") -> tuple[tuple[str, "Usage"], ...]
     )
 
 
-def _advisor_iteration_cost(advisor: str, executor: str, usage: "Usage", custom_llm_provider: str | None) -> float:
+def is_priced(model: str, custom_llm_provider: str | None) -> bool:
+    """Whether the cost map gives ``model`` a rate of its own, which a model known only by a fallback rule lacks."""
     try:
-        return sum(litellm.cost_per_token(model=advisor, custom_llm_provider=custom_llm_provider, usage_object=usage))
+        model_info: Final = litellm.utils.get_model_info_helper(
+            model=model, custom_llm_provider=custom_llm_provider, preserve_unset_costs=True
+        )
     except ModelNotMappedError:
-        return sum(litellm.cost_per_token(model=executor, custom_llm_provider=custom_llm_provider, usage_object=usage))
+        return False
+    return model_info.get("input_cost_per_token") is not None
 
 
-def advisor_cost(usage: "Usage | None", model: str, custom_llm_provider: str | None) -> float:
+def advisor_cost(
+    usage: "Usage | None",
+    custom_llm_provider: str | None,
+    executor_cost: Callable[["Usage"], float],
+    *,
+    custom_pricing: bool,
+) -> float:
     """What the advisor sub-inferences of ``usage`` cost, each at the rates of the model that ran it.
 
-    An advisor model the cost map does not price bills at the rates of ``model``, the executor."""
+    ``executor_cost`` prices tokens the way the request's own tokens are priced. It bills an advisor model the cost
+    map does not price, and every advisor when ``custom_pricing`` says the deployment sets its own rates."""
     return sum(
-        _advisor_iteration_cost(advisor, model, advisor_usage, custom_llm_provider)
+        executor_cost(advisor_usage)
+        if custom_pricing or not is_priced(advisor, custom_llm_provider)
+        else sum(
+            litellm.cost_per_token(model=advisor, custom_llm_provider=custom_llm_provider, usage_object=advisor_usage)
+        )
         for advisor, advisor_usage in advisor_iterations(usage)
     )
 

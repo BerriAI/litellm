@@ -11,7 +11,6 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
-from litellm.cost.chat.providers.anthropic import advisor_cost as anthropic_advisor_cost
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
 from litellm.cost.shared.utils import (
     generic_cost_per_token,
@@ -138,11 +137,7 @@ class StandardBuiltInToolCostTracking:
         has_file_search: Final = StandardBuiltInToolCostTracking.response_object_includes_file_search_call(
             response_object=response_object
         )
-        base_cost: Final = (
-            google_maps_grounding_cost
-            + image_generation_cost
-            + anthropic_advisor_cost(usage, model, custom_llm_provider)
-        )
+        base_cost: Final = google_maps_grounding_cost + image_generation_cost
         if not has_web_search and not has_file_search:
             return base_cost + StandardBuiltInToolCostTracking._handle_azure_assistant_costs(
                 model=model,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Final, Literal
 
 from httpx import Response
@@ -10,6 +11,7 @@ from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm import verbose_logger
+from litellm.cost.chat.providers.anthropic import advisor_cost as anthropic_advisor_cost
 from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal,
 )
@@ -825,13 +827,9 @@ def completion_cost(
                 if litellm_logging_obj is not None:
                     request_model_for_cost = litellm_logging_obj.model
 
-                (
-                    prompt_tokens_cost_usd_dollar,
-                    completion_tokens_cost_usd_dollar,
-                ) = cost_per_token(
+                request_rates: Final = partial(
+                    cost_per_token,
                     model=model,
-                    prompt_tokens=prompt_tokens or 0,
-                    completion_tokens=completion_tokens or 0,
                     custom_llm_provider=pricing_provider_for_cost_candidate(
                         candidate_provider=candidate_pricing_provider,
                         request_provider=candidate_request_provider,
@@ -844,11 +842,6 @@ def completion_cost(
                     requested_model_info_override=model_info_override,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
-                    cache_creation_input_tokens=cache_creation_input_tokens,
-                    cache_read_input_tokens=cache_read_input_tokens,
-                    usage_object=cost_per_token_usage_object
-                    if completion_response is not None
-                    else _estimated_prompt_usage(candidate_model, messages, prompt_tokens or 0, completion_tokens or 0),
                     call_type=call_type,
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
@@ -860,6 +853,18 @@ def completion_cost(
                     bedrock_model_info=bedrock_model_info,
                     api_base=request_api_base(litellm_logging_obj, response_api_base),
                     api_key=request_api_key(litellm_logging_obj),
+                )
+                (
+                    prompt_tokens_cost_usd_dollar,
+                    completion_tokens_cost_usd_dollar,
+                ) = request_rates(
+                    prompt_tokens=prompt_tokens or 0,
+                    completion_tokens=completion_tokens or 0,
+                    cache_creation_input_tokens=cache_creation_input_tokens,
+                    cache_read_input_tokens=cache_read_input_tokens,
+                    usage_object=cost_per_token_usage_object
+                    if completion_response is not None
+                    else _estimated_prompt_usage(candidate_model, messages, prompt_tokens or 0, completion_tokens or 0),
                 )
 
                 # Get additional costs from provider (e.g., routing fees, infrastructure costs)
@@ -895,6 +900,21 @@ def completion_cost(
                     usage=cost_per_token_usage_object,
                     standard_built_in_tools_params=standard_built_in_tools_params,
                     custom_llm_provider=custom_llm_provider,
+                ) + anthropic_advisor_cost(
+                    cost_per_token_usage_object,
+                    custom_llm_provider,
+                    lambda advisor_usage: sum(
+                        request_rates(
+                            prompt_tokens=advisor_usage.prompt_tokens,
+                            completion_tokens=advisor_usage.completion_tokens,
+                            usage_object=advisor_usage,
+                        )
+                    ),
+                    custom_pricing=(
+                        custom_pricing is True
+                        or custom_cost_per_token is not None
+                        or custom_cost_per_second is not None
+                    ),
                 )
                 _final_cost += cost_for_built_in_tools
                 if additional_costs:
