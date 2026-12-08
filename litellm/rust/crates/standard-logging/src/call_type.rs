@@ -4,4 +4,8 @@
 pub enum CallType {
     AnthropicMessages,
     Aocr,
+    #[strum(serialize = "adecisions")]
+    Adecisions,
+    #[strum(serialize = "asystemone")]
+    Asystemone,
 }
