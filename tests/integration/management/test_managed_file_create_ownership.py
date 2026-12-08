@@ -257,10 +257,13 @@ def test_batch_create_from_another_teams_file_is_403_before_the_rate_limiter_rea
         assert _upstream_calls(gateway, handle, "GET", "/content") == 0
 
 
-def test_regenerated_key_without_user_or_team_keeps_its_managed_files(gateway: Gateway) -> None:
+@pytest.mark.parametrize("key_body", [{}, {"user_id": ""}], ids=["no_user_id", "empty_user_id"])
+def test_regenerated_key_without_user_or_team_keeps_its_managed_files(
+    gateway: Gateway, key_body: dict[str, JsonValue]
+) -> None:
     with gateway.scenario() as scenario:
         tenants: Final = _tenants(scenario, "batch")
-        original: Final = string_value(gateway.post("/key/generate", {})["key"])
+        original: Final = string_value(gateway.post("/key/generate", key_body)["key"])
         file_id: Final = _upload(scenario, original, tenants.model, "batch")
         regenerated: Final = string_value(gateway.post("/key/regenerate", {"key": original})["key"])
         scenario.cleanups.callback(scenario.delete_key, regenerated)
