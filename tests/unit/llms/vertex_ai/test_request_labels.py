@@ -537,7 +537,9 @@ def test_claude_drops_reserved_keys_from_requester_metadata_without_losing_a_lab
     monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
     legit: Final = {f"k{index:02d}": "v" for index in range(32)}
 
-    assert claude_labels(metadata(requester_metadata={"User_API_Key_User_ID": "forged", **legit}), {}) == legit
+    forged: Final = {"User_API_Key_User_ID": "forged", "User API Key Alias": "forged"}
+
+    assert claude_labels(metadata(requester_metadata={**forged, **legit}), {}) == legit
 
 
 @pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
