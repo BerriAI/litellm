@@ -175,6 +175,58 @@ async def test_mcp_server_tool_call_body_contains_request_data(_mcp_request_ctx)
 
 
 @pytest.mark.asyncio
+async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server import mcp_server_manager
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.proxy._prisma import prisma_with_empty_config
+
+    tag: Final = "litellm:budget:qa"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag, spend=11, litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa", max_budget=10)
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    manager: Final = mcp_server_manager.MCPServerManager()
+    manager.config_mcp_servers = {
+        "qa_tools": MCPServer(
+            server_id="qa_tools",
+            name="qa_tools",
+            url="https://example.invalid/mcp",
+            transport=MCPTransport.http,
+            mcp_info={"server_name": "qa_tools", "mcp_server_cost_info": {"default_cost_per_query": 0.5}},
+        )
+    }
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    prisma: Final = prisma_with_empty_config()
+    prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": "qa_*", "tag": tag}]},
+    )
+    result: Final = await mcp_operations.GatewayOperations().execute(
+        CallToolRequest(params=CallToolRequestParams(name="qa_paid")),
+        OperationContext(UserAPIKeyAuth(api_key="qa-key"), mcp_servers=("qa_tools",)),
+    )
+    assert isinstance(result, CallToolResult) and result.is_error
+    content: Final = result.content[0]
+    assert isinstance(content, TextContent) and f"Tag={tag}" in content.text
+
+
+@pytest.mark.asyncio
 async def test_mcp_server_tool_call_forwards_client_headers_to_logging(_mcp_request_ctx):
     """The MCP protocol path must hand the connection's client headers to the pre-call
     pipeline, so logging callbacks and guardrails see them the way the REST path does."""

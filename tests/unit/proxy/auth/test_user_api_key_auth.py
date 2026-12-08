@@ -3062,6 +3062,89 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
     assert error.value.code == "422"
 
 
+@pytest.mark.asyncio
+async def test_public_requests_reserve_only_the_matched_pattern_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.spend_tracking.budget_reservation import release_unbound_budget_reservation
+    from litellm.redis.stores.connection import connect
+    from litellm.redis.stores.spend_counters import SpendCounterStore
+
+    tag: Final = "litellm:budget:qa-public"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag, spend=0, litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa", max_budget=0.5)
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "qa-model",
+                "litellm_params": {
+                    "model": "openai/gpt-6.1-sol",
+                    "api_key": "qa-key",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.5,
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", None)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(proxy_server, "spend_counter_store", SpendCounterStore(connect(None).spend_counters()))
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "public_routes": ["/v1/chat/completions"],
+            "request_pattern_tag_mappings": [
+                {"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}
+            ],
+        },
+    )
+
+    async def admit() -> UserAPIKeyAuth:
+        async def receive() -> Message:
+            return {
+                "type": "http.request",
+                "body": b'{"model":"qa-model","messages":[{"role":"user","content":"Hi"}],"max_tokens":1}',
+            }
+
+        request: Final = StarletteRequest(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "headers": [(b"content-type", b"application/json"), (b"user-agent", b"qa/1")],
+            },
+            receive,
+        )
+        return await user_api_key_auth(request=request, api_key="")
+
+    results: Final = await asyncio.gather(admit(), admit(), return_exceptions=True)
+    accepted: Final = tuple(result for result in results if isinstance(result, UserAPIKeyAuth))
+    denied: Final = tuple(result for result in results if isinstance(result, ProxyException))
+    assert len(accepted) == len(denied) == 1, tuple(result.budget_reservation for result in accepted)
+    assert denied[0].code == "422"
+    assert str(denied[0]) == "Request budget exceeded"
+    reservation: Final = accepted[0].budget_reservation
+    assert reservation is not None
+    await release_unbound_budget_reservation(reservation)
+    next_request: Final = await admit()
+    assert next_request.budget_reservation is not None
+    await release_unbound_budget_reservation(next_request.budget_reservation)
+
+
 async def _auth_then_serve_chat(monkeypatch, general_settings, body, headers):
     import copy
 

@@ -282,6 +282,7 @@ async def reserve_budget_for_request(
     raw_body: bytes | None = None,
     path_params: Mapping[str, object] | None = None,
     request: Request | None = None,
+    only_pattern_tags: tuple[str, ...] | None = None,
 ) -> dict[str, object] | None:
     if valid_token is None or not RouteChecks.runs_inference_checks(route=route):
         return None
@@ -299,17 +300,27 @@ async def reserve_budget_for_request(
     ):
         return None
 
-    counters: Final = await _get_budget_counters(
-        request_body=request_body,
-        valid_token=valid_token,
-        team_object=team_object,
-        user_object=user_object,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        end_user_id=end_user_id,
-        end_user_object=end_user_object,
-        apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
+    counters: Final = (
+        await _get_budget_counters(
+            request_body=request_body,
+            valid_token=valid_token,
+            team_object=team_object,
+            user_object=user_object,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            end_user_id=end_user_id,
+            end_user_object=end_user_object,
+            apply_user_budget_to_team_keys=apply_user_budget_to_team_keys,
+        )
+        if only_pattern_tags is None
+        else await _get_tag_budget_counters(
+            request_body=request_body,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            only_pattern_tags=only_pattern_tags,
+        )
     )
     if not counters:
         return None
@@ -872,11 +883,16 @@ async def _get_tag_budget_counters(
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    only_pattern_tags: tuple[str, ...] | None = None,
 ) -> list[_BudgetCounter]:
     from litellm.proxy.auth.auth_checks import get_tag_objects_batch
     from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
 
-    tag_names: Final = _dedupe_tags(get_tags_from_request_body(request_body=request_body))
+    tag_names: Final = (
+        _dedupe_tags(get_tags_from_request_body(request_body=request_body))
+        if only_pattern_tags is None
+        else only_pattern_tags
+    )
     if not tag_names:
         return []
 

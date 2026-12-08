@@ -16,7 +16,7 @@ from typing import Final, NoReturn, Protocol, TypeAlias, overload
 from urllib.parse import urlsplit
 
 import anyio
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from mcp import MCPError, ReadResourceResult, Resource
 from mcp.types import (
     METHOD_NOT_FOUND,
@@ -436,6 +436,7 @@ async def _build_virtual_call_logging_obj(
     logging_auth: UserAPIKeyAuth | None = None,
     raw_headers: Mapping[str, str] | None = None,
     client_ip: str | None = None,
+    pattern_request: Request | None = None,
 ) -> LiteLLMLoggingObj | None:
     """Run the pre-call pipeline (guardrails + logging setup) for a virtual
     mcp_tool_call so the SSE path spend-logs like the REST path."""
@@ -448,7 +449,7 @@ async def _build_virtual_call_logging_obj(
         proxy_logging_obj,
     )
 
-    request: Final = build_synthetic_mcp_request(
+    request: Final = pattern_request or build_synthetic_mcp_request(
         path="/mcp/tools/call",
         raw_headers=raw_headers,
         client_ip=client_ip,
@@ -535,6 +536,7 @@ async def _dispatch_virtual_mcp_tool(
     raw_headers: dict[str, str] | None = None,
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    pattern_request: Request | None = None,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -614,6 +616,7 @@ async def _dispatch_virtual_mcp_tool(
                 logging_auth=proxy_guardrail_auth,
                 raw_headers=raw_headers,
                 client_ip=client_ip,
+                pattern_request=pattern_request,
             )
             if name == MCP_PROXY_CALL_TOOL_NAME
             else None
@@ -718,6 +721,7 @@ async def _dispatch_virtual_mcp_tool(
         logging_auth=tool_guardrail_auth,
         raw_headers=raw_headers,
         client_ip=client_ip,
+        pattern_request=pattern_request,
     )
     return await handle_mcp_tool_call(
         tool_name=tool_request.name,
@@ -3680,6 +3684,56 @@ async def _discover_tools_listing(
         return ListToolsResult(tools=[])
 
 
+async def _mcp_request_with_pattern_budget(
+    params: CallToolRequestParams,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    raw_headers: Mapping[str, str] | None,
+    client_ip: str | None,
+    http_headers: tuple[tuple[bytes, bytes], ...] | None,
+) -> Request:
+    from starlette.datastructures import Headers
+
+    from litellm.exceptions import BudgetExceededError
+    from litellm.proxy.auth.auth_checks import is_zero_cost_mcp_tool_call, tag_max_budget_check_for_tags
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_logging_obj, user_api_key_cache
+
+    request: Final = build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip)
+    settings: Final = general_settings_view()
+    if not settings.get("request_pattern_tag_mappings"):
+        return request
+    body: Final[dict[str, object]] = {
+        "method": "tools/call",
+        "params": params.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "mcp_servers": tuple(mcp_servers or ()),
+    }
+    if is_zero_cost_mcp_tool_call("/mcp", body):
+        return request
+    headers: Final = Headers(raw=list(http_headers)) if http_headers is not None else request.headers
+    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
+        request,
+        body,
+        settings,
+        prisma_client,
+        user_api_key_cache,
+        include_baggage=False,
+        pattern_headers=headers,
+    )
+    try:
+        await tag_max_budget_check_for_tags(
+            LiteLLMProxyRequestSetup.authenticated_mapped_tags(request),
+            prisma_client,
+            user_api_key_cache,
+            proxy_logging_obj,
+            user_api_key_auth,
+        )
+    except BudgetExceededError as error:
+        if user_api_key_auth is None or user_api_key_auth.api_key is None:
+            raise HTTPException(error.status_code, "Request budget exceeded") from None
+        raise HTTPException(error.status_code, error.message) from None
+    return request
+
+
 async def _execute_mcp_server_tool_call(
     context: OperationContext, params: CallToolRequestParams, host_progress_callback: ProgressCallback | None = None
 ) -> CallToolResult | InputRequiredResult:
@@ -3707,6 +3761,9 @@ async def _execute_mcp_server_tool_call(
     verbose_logger.debug("MCP mcp_server_tool_call - User API Key Auth from context: %s", user_api_key_auth)
 
     try:
+        request: Final = await _mcp_request_with_pattern_budget(
+            params, user_api_key_auth, mcp_servers, raw_headers, _client_ip, context.http_headers
+        )
         # Inside this try so virtual-tool errors convert to isError
         # CallToolResult instead of raising out of the protocol handler.
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
@@ -3721,6 +3778,7 @@ async def _execute_mcp_server_tool_call(
             raw_headers=raw_headers,
             mcp_proxy_mode=context.mcp_proxy_mode,
             incoming_bearer_token=context.incoming_bearer_token,
+            pattern_request=request,
         )
         if virtual_tool_result is not None:
             return virtual_tool_result
@@ -3733,11 +3791,6 @@ async def _execute_mcp_server_tool_call(
             body_data["litellm_trace_id"] = chain_id
             body_data["litellm_session_id"] = chain_id
 
-        request: Final = build_synthetic_mcp_request(
-            path="/mcp/tools/call",
-            raw_headers=raw_headers,
-            client_ip=_client_ip,
-        )
         guardrail_auth: Final = (
             await MCPRequestHandler.billing_auth_for_tool_call(
                 user_api_key_auth,
@@ -3747,7 +3800,7 @@ async def _execute_mcp_server_tool_call(
             if user_api_key_auth is not None
             else None
         )
-        if guardrail_auth is not None:
+        if guardrail_auth is not None or LiteLLMProxyRequestSetup.authenticated_mapped_tags(request):
             data = await add_litellm_data_to_request(
                 data=body_data,
                 request=request,
@@ -3759,7 +3812,7 @@ async def _execute_mcp_server_tool_call(
                 # half (an already-over-budget team stops granting) lives in the source gate.
                 # Authorization is unaffected: it ran before this, and the union is resolved
                 # from the untouched auth object passed to call_mcp_tool below.
-                user_api_key_dict=guardrail_auth,
+                user_api_key_dict=guardrail_auth or UserAPIKeyAuth(),
                 proxy_config=proxy_config,
             )
         else:
@@ -4033,6 +4086,7 @@ def prepare_context(
     wire_compat: WireCompat = WireCompat.LEGACY,
     protocol_version: str | None = None,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
+    http_headers: tuple[tuple[bytes, bytes], ...] | None = None,
 ) -> OperationContext:
     return OperationContext(
         _caller=user_api_key_auth,
@@ -4046,6 +4100,7 @@ def prepare_context(
         wire_compat=wire_compat,
         protocol_version=protocol_version,
         incoming_bearer_token=incoming_bearer_token,
+        http_headers=http_headers,
     )
 
 

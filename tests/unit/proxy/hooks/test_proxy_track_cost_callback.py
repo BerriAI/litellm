@@ -3820,8 +3820,11 @@ async def test_track_cost_callback_only_debits_trusted_pattern_budgets_without_i
     kwargs: Final = {
         "call_type": "acompletion",
         "model": "qa-model",
-        "litellm_params": {"metadata": {BAGGAGE_MAPPED_TAGS_METADATA_KEY: stamp, "tags": [tag]}},
-        "standard_logging_object": {"response_cost": 0.5, "request_tags": [tag]},
+        "litellm_params": {
+            "metadata": {BAGGAGE_MAPPED_TAGS_METADATA_KEY: stamp, "tags": [tag, "unrelated"]},
+            "litellm_metadata": {"guardrails": ["qa-guardrail"]},
+        },
+        "standard_logging_object": {"response_cost": 0.5, "request_tags": [tag, "unrelated"]},
     }
     charges: Final[list[tuple[str | None, list[str] | None, float]]] = []
 

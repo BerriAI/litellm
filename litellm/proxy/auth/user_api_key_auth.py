@@ -2881,6 +2881,22 @@ async def run_centralized_common_checks(
             await tag_max_budget_check_for_tags(
                 pattern_tags, prisma_client, user_api_key_cache, proxy_logging_obj, user_api_key_auth_obj
             )
+            if pattern_tags and not sub_call:
+                await _reserve_budget_after_common_checks(
+                    user_api_key_auth_obj=user_api_key_auth_obj,
+                    request_data=request_data,
+                    route=route,
+                    llm_router=llm_router,
+                    team_object=None,
+                    user_object=None,
+                    prisma_client=prisma_client,
+                    user_api_key_cache=user_api_key_cache,
+                    proxy_logging_obj=proxy_logging_obj,
+                    skip_budget_checks=False,
+                    general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
+                    request=request,
+                    only_pattern_tags=pattern_tags,
+                )
         except litellm.BudgetExceededError as error:
             if not unauthenticated_route:
                 raise
@@ -3404,6 +3420,7 @@ async def _reserve_budget_after_common_checks(
     end_user_id: str | None = None,
     end_user_object: LiteLLM_EndUserTable | None = None,
     request: Request | None = None,
+    only_pattern_tags: tuple[str, ...] | None = None,
 ) -> None:
     user_api_key_auth_obj.budget_reservation = None
     if not skip_budget_checks and general_settings.get("disable_budget_reservation") is not True:
@@ -3433,6 +3450,7 @@ async def _reserve_budget_after_common_checks(
             raw_body=await read_raw_json_body(request=request),
             path_params=reservation_path_params,
             request=request,
+            only_pattern_tags=only_pattern_tags,
         )
     if request is not None:
         reservation: Final = user_api_key_auth_obj.budget_reservation

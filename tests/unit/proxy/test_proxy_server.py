@@ -4366,8 +4366,12 @@ async def test_model_list_return_wildcard_routes_defaults_to_general_setting(
 
 
 @pytest.mark.asyncio
-async def test_queue_request_labels_an_upstream_failure_a_server_error_not_an_auth_error(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "encoding,media_type,expected_code",
+    [("utf-8", b"application/json", "500"), ("utf-16", b"application/protobuf", "400")],
+)
+async def test_queue_request_uses_the_admission_body_and_preserves_upstream_status(
+    monkeypatch: pytest.MonkeyPatch, encoding: str, media_type: bytes, expected_code: str
 ) -> None:
     from starlette.requests import Request
     from starlette.responses import Response
@@ -4378,7 +4382,7 @@ async def test_queue_request_labels_an_upstream_failure_a_server_error_not_an_au
 
     body: Final = json.dumps(
         {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "hi"}], "priority": 0}
-    ).encode()
+    ).encode(encoding)
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -4388,7 +4392,7 @@ async def test_queue_request_labels_an_upstream_failure_a_server_error_not_an_au
             "type": "http",
             "method": "POST",
             "path": "/queue/chat/completions",
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [(b"content-type", media_type)],
             "query_string": b"",
             "scheme": "http",
             "server": ("testserver", 80),
@@ -4418,7 +4422,9 @@ async def test_queue_request_labels_an_upstream_failure_a_server_error_not_an_au
             user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
         )
 
-    assert (exc_info.value.code, exc_info.value.type) == ("500", "internal_server_error")
+    assert exc_info.value.code == expected_code
+    if expected_code == "500":
+        assert exc_info.value.type == "internal_server_error"
 
 
 @pytest.mark.asyncio

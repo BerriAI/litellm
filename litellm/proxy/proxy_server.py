@@ -20380,11 +20380,12 @@ async def async_queue_request(
     litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
     request_body = {}
     try:
-        request_body = await request.json()
-        queued_body: Final = _UNTYPED_VALUE.validate_python(request_body)
-        require_attributes(queued_body, _SupportsPop, "pop").pop("_litellm_strip_stream_usage", None)
-        str_keyed_body: Final = as_str_mapping(queued_body)
-        data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
+        request_body = await read_request_body(request=request)
+        data: Final = dict(_GENERAL_SETTINGS_VIEW.validate_python(request_body))
+        requested_model: Final = data.get("model")
+        if not isinstance(requested_model, str) or not requested_model:
+            raise HTTPException(status_code=400, detail="A model is required for queued chat completions")
+        data.pop("_litellm_strip_stream_usage", None)
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
@@ -20467,10 +20468,10 @@ async def async_queue_request(
 
         data.update(
             router.health().priority_header_fields(
-                model=request_body["model"], kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
+                model=requested_model, kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
             )
         )
-        queued_priority, _ = router.health().split_priority(request_body["model"], data)
+        queued_priority, _ = router.health().split_priority(requested_model, data)
         queued_headers: Final = {"x-litellm-priority": str(queued_priority), LITELLM_CALL_ID_HEADER: litellm_call_id}
 
         async def schedule_queued_call() -> object:

@@ -697,7 +697,7 @@ class _ProxyDBLogger(CustomLogger):
         if (
             self.spend_event_producer is None
             or not is_offloadable_success(response_obj, kwargs)
-            or any(has_assigned_pattern_budget(params.get(slot)) for slot in ("metadata", "litellm_metadata"))
+            or any(_assigned_pattern_budget_tags(params.get(slot)) for slot in ("metadata", "litellm_metadata"))
         ):
             await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
             return
@@ -1159,6 +1159,10 @@ class _ProxyDBLogger(CustomLogger):
                     end_user_id,
                 )
                 call_type: str | None = kwargs.get("call_type")
+                callback_fields: Final = _BATCH_CALLBACK_FIELDS.validate_python(kwargs)
+                only_pattern_tags: Final = unattributed_pattern_budget_tags(
+                    callback_fields, call_metadata, end_user_id, call_type
+                )
                 if _should_track_cost_callback(
                     user_api_key=user_api_key,
                     user_id=user_id,
@@ -1169,9 +1173,11 @@ class _ProxyDBLogger(CustomLogger):
                     app_id=_tracked_app_id(
                         metadata,  # pyright: ignore[reportUnknownArgumentType]  # validated legacy callback metadata
                     ),
-                    has_pattern_budget=has_assigned_pattern_budget(call_metadata),
+                    has_pattern_budget=bool(only_pattern_tags),
                 ):
-                    ## UPDATE DATABASE
+                    spend_kwargs: Final = (
+                        pattern_budget_spend_kwargs(callback_fields, only_pattern_tags) if only_pattern_tags else kwargs
+                    )
                     charged_cost: Final = await _charge_request_cost(
                         partial(
                             _update_database_and_spend_counters,
@@ -1185,11 +1191,11 @@ class _ProxyDBLogger(CustomLogger):
                             completion_response=completion_response,
                             start_time=start_time,
                             end_time=end_time,
-                            request_tags=tags,
+                            request_tags=list(only_pattern_tags) if only_pattern_tags else tags,
                             model_access_groups=model_access_groups,
                             project_id=project_id,
                         ),
-                        kwargs=kwargs,
+                        kwargs=spend_kwargs,
                         response_cost=response_cost,
                         budget_reservation=budget_reservation,
                     )
@@ -1502,11 +1508,53 @@ def _tracked_app_id(metadata: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def has_assigned_pattern_budget(metadata: object) -> bool:
+def _assigned_pattern_budget_tags(metadata: object) -> tuple[str, ...]:
     stamp: Final = _str_keyed_fields(metadata).get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
-    return isinstance(stamp, BaggageMappedTagsStamp) and any(
-        tag.startswith(PATTERN_BUDGET_TAG_PREFIX) for tag in stamp.tags
+    if not isinstance(stamp, BaggageMappedTagsStamp):
+        return ()
+    return tuple(tag for tag in stamp.tags if tag.startswith(PATTERN_BUDGET_TAG_PREFIX))
+
+
+def unattributed_pattern_budget_tags(
+    kwargs: Mapping[str, object], metadata: Mapping[str, object], end_user_id: object, call_type: object
+) -> tuple[str, ...]:
+    if isinstance(call_type, str) and call_type in _UNATTRIBUTED_TRACKABLE_CALL_TYPES:
+        return ()
+    identity: Final = (
+        metadata.get("user_api_key"),
+        metadata.get("user_api_key_user_id"),
+        metadata.get("user_api_key_team_id"),
+        metadata.get("billing_agent_id") or metadata.get("agent_id"),
+        _tracked_app_id(metadata),
+        end_user_id,
     )
+    if any(value is not None for value in identity):
+        return ()
+    params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
+    return tuple(
+        dict.fromkeys(
+            (
+                *_assigned_pattern_budget_tags(params.get("metadata")),
+                *_assigned_pattern_budget_tags(params.get("litellm_metadata")),
+            )
+        )
+    )
+
+
+def pattern_budget_spend_kwargs(kwargs: Mapping[str, object], tags: tuple[str, ...]) -> dict[str, object]:
+    params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
+    tagged: Final = list(tags)
+    metadata: Final = {
+        key: {**_str_keyed_fields(params[key]), "tags": tagged}
+        for key in ("metadata", "litellm_metadata")
+        if key in params
+    }
+    payload: Final = _str_keyed_fields(kwargs.get("standard_logging_object"))
+    return {
+        **kwargs,
+        "litellm_params": {**params, **metadata},
+        **({"standard_logging_object": {**payload, "request_tags": tagged}} if payload else {}),
+    }
 
 
 def _should_track_cost_callback(

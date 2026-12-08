@@ -977,6 +977,7 @@ if MCP_AVAILABLE:
                 _mcp_proxy_mode.get(),
                 wire_compat_for(ctx.protocol_version),
                 ctx.protocol_version,
+                http_headers=tuple(request.headers.raw) if isinstance(request, StarletteRequest) else None,
                 incoming_bearer_token=(
                     MCPRequestHandler.get_guardrail_bearer_token(request.headers, auth)
                     if isinstance(request, StarletteRequest)

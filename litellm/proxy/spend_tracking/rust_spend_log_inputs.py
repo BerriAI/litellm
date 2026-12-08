@@ -26,8 +26,9 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _tracked_app_id,  # pyright: ignore[reportPrivateUsage]  # the cost callback's app attribution
     failure_spend_rows,
     failure_spend_start_time,
-    has_assigned_pattern_budget,
+    pattern_budget_spend_kwargs,
     tracks_failure_spend,
+    unattributed_pattern_budget_tags,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.customer_cost_margin import (
@@ -172,6 +173,9 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
     logged: Final = _mapping(payload)
     end_user_max_budget: Final = metadata.get("user_api_end_user_max_budget")
     unbilled_interaction: Final = _is_unbilled_interaction_response(response)
+    end_user_id: Final = _text(get_end_user_id_for_cost_tracking(dict(_mapping(kwargs.get("litellm_params")))))
+    only_pattern_tags: Final = unattributed_pattern_budget_tags(kwargs, metadata, end_user_id, kwargs.get("call_type"))
+    spend_kwargs: Final = pattern_budget_spend_kwargs(kwargs, only_pattern_tags) if only_pattern_tags else kwargs
     document: Final = {
         "kind": "success",
         "settings": _settings(),
@@ -181,13 +185,13 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
             "team_id": _text(metadata.get("user_api_key_team_id")),
             "org_id": _text(metadata.get("user_api_key_org_id")),
             "project_id": _text(metadata.get("user_api_key_project_id")),
-            "end_user_id": get_end_user_id_for_cost_tracking(dict(_mapping(kwargs.get("litellm_params")))),
+            "end_user_id": end_user_id,
             "key_alias": _text(metadata.get("user_api_key_alias")),
             "agent_id": _text(metadata.get("billing_agent_id") or metadata.get("agent_id")),
             "app_id": _tracked_app_id(metadata),
         },
         "call_type": _text(kwargs.get("call_type")),
-        "has_pattern_budget": has_assigned_pattern_budget(metadata),
+        "has_pattern_budget": bool(only_pattern_tags),
         "response": {
             "defers_batch_cost": defers_batch_cost(kwargs, response),
             "unbilled_interaction": unbilled_interaction,
@@ -201,7 +205,7 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
         "batch_accounting": _batch_accounting_for(kwargs.get("litellm_call_id")) is not None,
         "window_resets": _window_resets(budget_reservation_from_metadata(dict(metadata))),
         "row": _row(
-            kwargs,
+            spend_kwargs,
             response,
             args.start_time,
             args.end_time,
@@ -210,7 +214,7 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
             request_customer_cost_margin(metadata),
         ),
     }
-    return SpendLogCall(document=document, rows=(kwargs,), response=response)
+    return SpendLogCall(document=document, rows=(spend_kwargs,), response=response)
 
 
 def _failure_served_model_id(row: Mapping[str, object]) -> object:
