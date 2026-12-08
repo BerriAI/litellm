@@ -255,6 +255,14 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
         """
         return False
 
+    def supports_safeguards(self) -> bool:
+        """
+        Copilot's /v1/messages endpoint does not support Anthropic's server-side
+        ``safeguards`` field (returning 400 ``Extra inputs are not permitted``), so
+        the proxy must classify safeguards itself instead of forwarding the field.
+        """
+        return False
+
     def validate_anthropic_messages_environment(
         self,
         headers: dict,
@@ -315,7 +323,11 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
             headers["anthropic-version"] = "2023-06-01"
 
         headers = self._update_headers_with_anthropic_beta(
-            headers, optional_params, custom_llm_provider="github_copilot", messages=messages
+            headers,
+            optional_params,
+            custom_llm_provider="github_copilot",
+            messages=messages,
+            drop_params=drops_unsupported_params(litellm_params.get("drop_params")),
         )
 
         return headers, dynamic_api_base
