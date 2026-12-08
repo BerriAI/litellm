@@ -33637,7 +33637,7 @@
     "gemini/gemini-3.1-flash-image-preview": {
         "deprecation_date": "2026-06-25",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
-        "successor_model": "gemini/gemini-nano-banana-2.1",
+        "successor_model": "gemini/gemini-nano-banana-3",
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "litellm_provider": "gemini",
@@ -34096,7 +34096,7 @@
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
         "search_free_requests": {"count": 5000, "period": "month", "shared_group": "gemini-3"},
         "source": "https://ai.google.dev/gemini-api/docs/deprecations",
-        "successor_model": "gemini/gemini-nano-banana-2.1",
+        "successor_model": "gemini/gemini-nano-banana-3",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/images/generations",
@@ -78246,6 +78246,8 @@
         "output_cost_per_image": 0.08
     },
     "gemini/lyria-realtime-exp": {
+        "deprecation_date": "2026-12-15",
+        "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,
