@@ -2015,7 +2015,7 @@ if MCP_AVAILABLE:
             or user_api_key_auth.team_id
             or user_api_key_auth.agent_id
         )
-        if not is_authenticated:
+        if not in_scope or not is_authenticated:
             return types.MappingProxyType(dict(in_scope))
         registered_ids: Final = frozenset(manager.get_registry())
         authorized_ids: Final[Set[str]] = frozenset(await manager.get_allowed_mcp_servers(user_api_key_auth))
