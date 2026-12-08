@@ -3572,7 +3572,7 @@ async def test_google_count_tokens_sends_openai_the_call_id_without_its_gemini_t
                     "model_name": "gpt",
                     "litellm_params": {
                         "model": "openai/gpt-5.6",
-                        "api_key": "sk-count",
+                        "api_key": "test-key",
                         "api_base": "https://count.test/v1",
                     },
                 }
@@ -3605,7 +3605,7 @@ def _haiku_count_router() -> Router:
         model_list=[
             {
                 "model_name": "haiku",
-                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-ant-count"},
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-key"},
             }
         ]
     )
@@ -3699,7 +3699,7 @@ async def test_google_count_tokens_reads_secrets_for_the_signature_strip_only_of
                     "model_name": "gpt",
                     "litellm_params": {
                         "model": "openai/gpt-5.6",
-                        "api_key": "sk-count",
+                        "api_key": "test-key",
                         "api_base": "https://count.test/v1",
                     },
                 }

@@ -4,13 +4,14 @@ import importlib
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
 import traceback
 import types
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from datetime import datetime
 from itertools import chain
@@ -6443,15 +6444,19 @@ class _TraceEventCounter:
         return self
 
 
-def _traced_events_to_sanitize(tool_calls: int, answered: bool) -> int:
+def _unanswered(calls: range) -> tuple[int, ...]:
+    return ()
+
+
+def _shuffled(calls: range) -> list[int]:
+    return random.Random(0).sample(calls, len(calls))
+
+
+def _traced_events_to_sanitize(tool_calls: int, answer_order: Callable[[range], Iterable[int]]) -> int:
     counter: Final = _TraceEventCounter()
-    answers: Final = (
-        tuple(
-            {"role": "tool", "tool_call_id": _ToolCallIdWithTracedComparisons(f"call_{index}"), "content": "18C"}
-            for index in reversed(range(tool_calls))
-        )
-        if answered
-        else ()
+    answers: Final = tuple(
+        {"role": "tool", "tool_call_id": _ToolCallIdWithTracedComparisons(f"call_{index}"), "content": "18C"}
+        for index in answer_order(range(tool_calls))
     )
     messages: Final = [
         {"role": "user", "content": "Weather everywhere?"},
@@ -6479,13 +6484,15 @@ def _traced_events_to_sanitize(tool_calls: int, answered: bool) -> int:
     return counter.events
 
 
-@pytest.mark.parametrize("answered", [False, True], ids=["unanswered", "answered"])
+@pytest.mark.parametrize(
+    "answer_order", [_unanswered, reversed, _shuffled], ids=["unanswered", "answered_in_reverse", "answered_shuffled"]
+)
 def test_sanitize_messages_work_grows_linearly_with_the_number_of_tool_calls(
-    monkeypatch: pytest.MonkeyPatch, answered: bool
+    monkeypatch: pytest.MonkeyPatch, answer_order: Callable[[range], Iterable[int]]
 ):
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    assert _traced_events_to_sanitize(400, answered) < 5 * _traced_events_to_sanitize(100, answered)
+    assert _traced_events_to_sanitize(400, answer_order) < 5 * _traced_events_to_sanitize(100, answer_order)
 
 
 def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_call_name(

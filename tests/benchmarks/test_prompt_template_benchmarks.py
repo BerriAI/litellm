@@ -77,4 +77,6 @@ def test_sanitize_messages_for_tool_calling_one_turn_with_many_tool_calls(
 
     sanitized: Final = sanitize_messages_for_tool_calling(messages)
 
-    assert tuple(message.get("tool_call_id") for message in sanitized[2:-1]) == tool_call_ids
+    assert tuple(
+        (message.get("tool_call_id"), message.get("content") == "18C") for message in sanitized[2:-1]
+    ) == tuple((tool_call_id, answered) for tool_call_id in tool_call_ids)

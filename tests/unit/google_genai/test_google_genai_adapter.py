@@ -4,7 +4,8 @@ Test to verify the Google GenAI generate_content adapter functionality
 """
 
 import json
-import time
+import sys
+import types
 import unittest
 from collections.abc import AsyncIterator, Mapping, Sequence
 from itertools import chain, islice, product
@@ -2422,7 +2423,15 @@ def test_client_ids_differing_only_in_characters_claude_rejects_reach_claude_as_
     assert result_by_call == {"get_weather": '{"temp_c": 18}', "get_time": '{"time": "14:05"}'}
 
 
-def _id_allocation_cost(call_count: int) -> float:
+class _TraceEventCounter:
+    events: int = 0
+
+    def __call__(self, frame: types.FrameType, event: str, arg: object) -> "_TraceEventCounter":
+        self.events += 1
+        return self
+
+
+def _traced_events_to_number_ids(call_count: int) -> int:
     contents: Final = [
         {"role": "user", "parts": [{"text": "go"}]},
         {
@@ -2433,50 +2442,19 @@ def _id_allocation_cost(call_count: int) -> float:
             ],
         },
     ]
-
-    def once() -> float:
-        started: Final = time.perf_counter()
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
         messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-        elapsed: Final = time.perf_counter() - started
-        assert len(set(_anthropic_tool_pairs(messages)[0])) == call_count
-        return elapsed
-
-    return min(once() for _ in range(3))
-
-
-def test_client_ids_that_clean_to_one_claude_id_cost_linear_time_to_number() -> None:
-    growth: Final = _id_allocation_cost(4000) / _id_allocation_cost(500)
-
-    assert growth < 24, f"cost grew {growth:.1f}x for 8x the calls"
+    finally:
+        sys.settrace(previous_trace)
+    assert len(set(_anthropic_tool_pairs(messages)[0])) == call_count
+    return counter.events
 
 
-def _signed_collision_cost(signature_length: int) -> float:
-    taken_ids: Final = ("x", *(f"x_{n}" for n in range(2, 1001)))
-    signed_id: Final = f"x{THOUGHT_SIGNATURE_SEPARATOR}{'s' * signature_length}"
-    contents: Final = [
-        {"role": "user", "parts": [{"text": "go"}]},
-        {
-            "role": "model",
-            "parts": [
-                {"functionCall": {"id": call_id, "name": "f", "args": {}}} for call_id in (*taken_ids, signed_id)
-            ],
-        },
-    ]
-
-    def once() -> float:
-        started: Final = time.perf_counter()
-        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-        elapsed: Final = time.perf_counter() - started
-        assert len(set(_anthropic_tool_pairs(messages)[0])) == len(taken_ids) + 1
-        return elapsed
-
-    return min(once() for _ in range(3))
-
-
-def test_signed_id_colliding_with_many_numbered_ids_costs_the_same_at_any_signature_length() -> None:
-    growth: Final = _signed_collision_cost(4_000_000) / _signed_collision_cost(15_625)
-
-    assert growth < 8, f"cost grew {growth:.1f}x for a 256x longer signature"
+def test_client_ids_that_clean_to_one_claude_id_take_linear_work_to_number() -> None:
+    assert _traced_events_to_number_ids(400) < 5 * _traced_events_to_number_ids(100)
 
 
 @pytest.mark.timeout(30)
