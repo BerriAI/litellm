@@ -12516,7 +12516,8 @@ async def test_inherited_project_model_grant_lookups(
     assert len(rust_auth_stores.access_group.lookups) + find_groups.await_count == expected_batches
     if expected_batches:
         find_groups.assert_awaited_once_with(where={"access_group_id": {"in": ["group", "other"]}})
-        assert await cache.async_get_cache(AuthObject.access_group("group"), model_type=LiteLLM_AccessGroupTable) == group
+        assert await cache.async_get_cache(AuthObject.access_group("group"), model_type=LiteLLM_AccessGroupTable) is None
+        assert await cache.async_get_cache(AuthObject.access_group("other"), model_type=LiteLLM_AccessGroupTable) is None
 
 
 @pytest.mark.asyncio

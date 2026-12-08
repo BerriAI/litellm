@@ -6142,17 +6142,15 @@ async def _get_project_inherited_group_models(
         verbose_proxy_logger.debug("Could not fetch project parent access groups", exc_info=True)
         return cached_models
 
-    async def load_models(row: object) -> tuple[str, ...]:
+    def load_models(row: object) -> tuple[str, ...]:
         try:
             group: Final = LiteLLM_AccessGroupTable.model_validate(row, from_attributes=True)
         except ValidationError:
             verbose_proxy_logger.debug("Could not validate a project parent access group")
             return ()
-        await cache_access_object(group.access_group_id, group, user_api_key_cache)
         return tuple(group.access_model_names)
 
-    loaded: Final = [await load_models(row) for row in rows.values()]
-    return cached_models.union(chain.from_iterable(loaded))
+    return cached_models.union(chain.from_iterable(map(load_models, rows.values())))
 
 
 async def can_project_access_model(
