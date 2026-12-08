@@ -1,6 +1,6 @@
 import base64
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
 from pathlib import Path
@@ -286,6 +286,77 @@ def test_vertex_tool_result_images_get_their_own_user_turn_only_when_their_resol
     assert result[2:] == [*tool_turns, *follow_up_turns]
 
 
+_CALL_IMAGE_DATA: Final = {"call_a": "QUFB", "call_b": "QkJC"}
+
+
+def _tool_images_message(call_id: str, count: int) -> AllMessageValues:
+    image: Final = {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{_CALL_IMAGE_DATA[call_id]}", "detail": "original"},
+    }
+    return {"role": "tool", "tool_call_id": call_id, "content": [image] * count if count else "done"}
+
+
+def _ultra_high_image(call_id: str) -> PartType:
+    return {
+        "inline_data": {"data": _CALL_IMAGE_DATA[call_id], "mime_type": "image/png"},
+        "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("image_counts", "nested"),
+    [((2, 1), True), ((1, 0), True), ((1, 1), False), ((2,), False)],
+    ids=["uneven", "one-without-images", "one-each", "single-call"],
+)
+def test_vertex_tool_result_images_leave_the_tool_response_only_when_their_order_still_names_their_call(
+    monkeypatch: pytest.MonkeyPatch, image_counts: tuple[int, ...], nested: bool
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-3.5-flash"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "supports_part_media_resolution": True,
+            "supports_media_in_tool_response": True,
+            "supports_media_resolution_in_tool_response": False,
+        },
+    )
+    calls: Final = tuple(zip(_CALL_IMAGE_DATA, image_counts))
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open the screenshots"},
+        {"role": "assistant", "tool_calls": [{"id": call_id, **_VIEW_IMAGE_CALL} for call_id, _ in calls]},
+        *(_tool_images_message(call_id, count) for call_id, count in calls),
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    responses: Final = [
+        {"id": call_id, "name": "view_image", "response": {"content": "" if count else "done"}}
+        for call_id, count in calls
+    ]
+    images: Final = [[_ultra_high_image(call_id)] * count for call_id, count in calls]
+    tool_turns: Final = (
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {"function_response": response | ({"parts": call_images} if call_images else {})}
+                    for response, call_images in zip(responses, images)
+                ],
+            }
+        ]
+        if nested
+        else [
+            {"role": "user", "parts": [{"function_response": response} for response in responses]},
+            {"role": "user", "parts": list(chain.from_iterable(images))},
+        ]
+    )
+    assert result[2:] == tool_turns
+
+
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
 @pytest.mark.parametrize(
     ("mime_type", "selection", "expected_selection"),
@@ -557,16 +628,29 @@ def _image_request(detail: str | None) -> list[AllMessageValues]:
     return [{"role": "user", "content": [{"type": "image_url", "image_url": image}]}]
 
 
+def _assistant_image_request(detail: str | None) -> list[AllMessageValues]:
+    image: Final = {"url": "data:image/png;base64,aW1hZ2U="} | ({} if detail is None else {"detail": detail})
+    assistant: Final = {"role": "assistant", "content": "", "images": [{"type": "image_url", "image_url": image}]}
+    return [
+        {"role": "user", "content": "Draw a pelican"},
+        cast(AllMessageValues, assistant),
+        {"role": "user", "content": "Make it bigger"},
+    ]
+
+
+@pytest.mark.parametrize("request_messages", [_image_request, _assistant_image_request], ids=["content", "images"])
 @pytest.mark.parametrize("detail", ["low", "medium", "high", "ultra_high"])
 def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_params(
-    monkeypatch: pytest.MonkeyPatch, detail: str
+    monkeypatch: pytest.MonkeyPatch,
+    detail: str,
+    request_messages: Callable[[str | None], list[AllMessageValues]],
 ) -> None:
     model: Final = "gemini-4-argon-image"
     monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
 
     with pytest.raises(litellm.BadRequestError, match=f"detail='{detail}'"):
         transform_request_body(
-            messages=_image_request(detail),
+            messages=request_messages(detail),
             model=model,
             optional_params={},
             custom_llm_provider="gemini",
@@ -574,7 +658,7 @@ def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_param
             cached_content=None,
         )
     dropped: Final = transform_request_body(
-        messages=_image_request(detail),
+        messages=request_messages(detail),
         model=model,
         optional_params={},
         custom_llm_provider="gemini",
@@ -582,7 +666,11 @@ def test_explicit_detail_on_a_model_without_per_part_resolution_needs_drop_param
         cached_content=None,
     )
 
-    assert dropped["contents"][-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+    image_parts: Final = [
+        part for part in chain.from_iterable(content["parts"] for content in dropped["contents"]) if "inline_data" in part
+    ]
+    assert [part["inline_data"] for part in image_parts] == [{"data": "aW1hZ2U=", "mime_type": "image/png"}]
+    assert not any("media_resolution" in part for part in image_parts)
 
 
 @pytest.mark.parametrize(
