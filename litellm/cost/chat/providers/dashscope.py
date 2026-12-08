@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlparse
 
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.cost.shared.utils import (
     billed_cache_read_rate,
     calculate_cache_writing_cost,
@@ -22,6 +24,21 @@ from litellm.cost.shared.utils import (
 from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import CacheCreationTokenDetails, Usage
 from litellm.utils import get_model_info
+
+_PRICING_PROVIDER_BY_HOST: Final = MappingProxyType(
+    {
+        "dashscope.aliyuncs.com": "qwen_ai_platform",
+        "dashscope-intl.aliyuncs.com": "qwencloud",
+    }
+)
+
+
+def regional_pricing_provider(model: str, custom_llm_provider: str, api_base: str | None) -> str:
+    host: Final = urlparse(api_base).hostname if api_base else None
+    regional_provider: Final = _PRICING_PROVIDER_BY_HOST.get(host or "")
+    if regional_provider is None or raw_cost_map_entry(f"{regional_provider}/{model}") is None:
+        return custom_llm_provider
+    return regional_provider
 
 
 @dataclass(frozen=True, slots=True)
