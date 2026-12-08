@@ -4275,16 +4275,16 @@ class Logging(LiteLLMLoggingBaseClass):
     def _deduplicate_refusal_callbacks(
         callbacks: tuple[str | Callable[..., object] | CustomLogger, ...],
     ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        unique: Final[dict[object, str | Callable[..., object] | CustomLogger]] = {}  # mutable-ok: preserve first registration order
+        unique: Final[
+            dict[object, str | Callable[..., object] | CustomLogger]
+        ] = {}  # mutable-ok: preserve first registration order
         for callback in callbacks:
-            callback_type: Final = type(callback)
-            inline_meter: Final = (
-                isinstance(callback, CustomLogger) and callback.billed_stream_failure_delivery == "inline"
-            )
-            shared_destination: Final = callback_type in (LagoLogger, OpenMeterLogger) or (
+            callback_type = type(callback)
+            inline_meter = isinstance(callback, CustomLogger) and callback.billed_stream_failure_delivery == "inline"
+            shared_destination = callback_type in (LagoLogger, OpenMeterLogger) or (
                 inline_meter and callback_type is _get_cached_prometheus_logger()
             )
-            key: Final = callback_type if shared_destination else id(callback)
+            key = callback_type if shared_destination else id(callback)
             unique.setdefault(key, callback)
         return tuple(unique.values())
 
