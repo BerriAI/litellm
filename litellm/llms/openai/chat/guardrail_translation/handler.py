@@ -30,6 +30,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     replayed_tool_search_tool_names,
 )
+from litellm.litellm_core_utils.core_helpers import as_object_list
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -391,6 +393,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     if text_str is not None:
                         texts_to_check.append(text_str)
                         text_task_mappings.append((msg_idx, int(content_idx)))
+                    elif (reference_text := tool_reference_text(_content_part(message, content_idx))) is not None:
+                        texts_to_check.append(reference_text)
+                        text_task_mappings.append((msg_idx, int(content_idx), "tool_reference"))
 
                     # Extract images (image_url)
                     if content_item.get("type") == "image_url":
@@ -435,6 +440,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             if isinstance(content, str) and content_idx_optional is None:
                 # Replace string content with guardrail response
                 messages[msg_idx]["content"] = guardrail_response
+
+            elif isinstance(content, list) and len(mapping) == 3 and mapping[2] == "tool_reference":
+                if guardrail_response != tool_reference_text(_content_part(messages[msg_idx], mapping[1])):
+                    content[mapping[1]] = {"type": "text", "text": guardrail_response}
 
             elif isinstance(content, list) and len(mapping) == 3:
                 content[mapping[1]]["speech_metadata"] = with_speech_style(
@@ -1531,6 +1540,11 @@ class _BlockedChunk(TypedDict):
     model: ReadOnly[str]
     choices: ReadOnly[tuple[_BlockedChunkChoice, ...]]
     usage: NotRequired[ReadOnly[_BlockedChunkUsage]]
+
+
+def _content_part(message: Mapping[str, object], content_idx: int) -> object:
+    parts: Final = as_object_list(message.get("content"))
+    return parts[content_idx] if parts is not None and content_idx < len(parts) else None
 
 
 def _chat_sse_chunk(payload: _BlockedChunk) -> bytes:

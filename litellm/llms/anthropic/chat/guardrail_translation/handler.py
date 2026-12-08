@@ -30,11 +30,13 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
+    as_object_list,
     as_str_mapping,
     is_undecodable_json_object,
     iter_items,
     loads_json_object,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -140,6 +142,13 @@ class ToolResultBlockTextTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolResultReferenceTarget:
+    msg_idx: int
+    content_idx: int
+    block_idx: int
+
+
+@dataclass(frozen=True, slots=True)
 class SystemStringTarget:
     pass
 
@@ -155,7 +164,13 @@ class ToolUseInputTarget:
     content_idx: int
 
 
-MessageTextTarget = MessageContentTarget | ContentBlockTextTarget | ToolResultStringTarget | ToolResultBlockTextTarget
+MessageTextTarget = (
+    MessageContentTarget
+    | ContentBlockTextTarget
+    | ToolResultStringTarget
+    | ToolResultBlockTextTarget
+    | ToolResultReferenceTarget
+)
 InputWriteBackTarget = SystemStringTarget | SystemBlockTextTarget | MessageTextTarget
 
 
@@ -610,6 +625,20 @@ def _tools_after_guardrail(
     ]
 
 
+def _scanned_tool_result_block(
+    block: Mapping[str, object], msg_idx: int, content_idx: int, block_idx: int
+) -> ScannedText | None:
+    text: Final = block.get("text")
+    if isinstance(text, str):
+        return ScannedText(text, ToolResultBlockTextTarget(msg_idx, content_idx, block_idx))
+    reference: Final = tool_reference_text(block)
+    return (
+        None
+        if reference is None
+        else ScannedText(reference, ToolResultReferenceTarget(msg_idx, content_idx, block_idx))
+    )
+
+
 def _write_back_system_block(system: object, block_idx: int, response: str) -> None:
     if not isinstance(system, list):
         return
@@ -635,6 +664,11 @@ def _write_back_message_text(message: _WritableMessage, target: MessageTextTarge
         case ToolResultBlockTextTarget(content_idx=content_idx, block_idx=block_idx):
             if isinstance(content, list):
                 content[content_idx]["content"][block_idx]["text"] = response
+        case ToolResultReferenceTarget(content_idx=content_idx, block_idx=block_idx):
+            if isinstance(content, list) and response != tool_reference_text(
+                content[content_idx]["content"][block_idx]
+            ):
+                content[content_idx]["content"][block_idx] = {"type": "text", "text": response}
         case _:
             assert_never(target)
 
@@ -1712,18 +1746,19 @@ class AnthropicMessagesHandler(BaseTranslation):
                 scanned=(ScannedText(tool_result_content, ToolResultStringTarget(msg_idx, content_idx)),),
                 images=(),
             )
-        if not isinstance(tool_result_content, list):
+        tool_result_blocks: Final = as_object_list(tool_result_content)
+        if tool_result_blocks is None:
             return EMPTY_EXTRACTED_INPUT
 
-        blocks: Final = tuple(
-            (block_idx, block) for block_idx, block in enumerate(tool_result_content) if isinstance(block, dict)
+        mapped_blocks: Final = (
+            (block_idx, as_str_mapping(block)) for block_idx, block in enumerate(tool_result_blocks)
+        )
+        blocks: Final = tuple((block_idx, block) for block_idx, block in mapped_blocks if block is not None)
+        scanned: Final = (
+            _scanned_tool_result_block(block, msg_idx, content_idx, block_idx) for block_idx, block in blocks
         )
         return ExtractedInput(
-            scanned=tuple(
-                ScannedText(block["text"], ToolResultBlockTextTarget(msg_idx, content_idx, block_idx))
-                for block_idx, block in blocks
-                if isinstance(block.get("text"), str)
-            ),
+            scanned=tuple(item for item in scanned if item is not None),
             images=tuple(
                 image for _, block in blocks if block.get("type") == "image" for image in cls._image_sources(block)
             ),
@@ -1776,7 +1811,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                     MessageContentTarget()
                     | ContentBlockTextTarget()
                     | ToolResultStringTarget()
-                    | ToolResultBlockTextTarget() as message_target
+                    | ToolResultBlockTextTarget()
+                    | ToolResultReferenceTarget() as message_target
                 ):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:

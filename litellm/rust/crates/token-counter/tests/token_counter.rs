@@ -163,7 +163,7 @@ mod json {
         ($loader:path) => {
             #[rstest]
             #[case::text_only(super::SIMPLE, 14)]
-            #[case::content_blocks_name_and_system(super::BLOCKS_AND_SYSTEM, 45)]
+            #[case::content_blocks_name_and_system(super::BLOCKS_AND_SYSTEM, 48)]
             #[case::openai_tools_named_choice(super::TOOLS_OPENAI, 123)]
             #[case::anthropic_tools_system_discount_choice_none(super::TOOLS_ANTHROPIC_SYSTEM, 53)]
             #[case::completions_prompt(super::COMPLETIONS_PROMPT, 7)]

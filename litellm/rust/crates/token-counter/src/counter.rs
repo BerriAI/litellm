@@ -139,7 +139,7 @@ impl TokenCounter {
             }
             ContentItem::Block(CountableContentBlock::ToolReference { tool_name }) => {
                 match tool_name.as_deref().filter(|name| !name.is_empty()) {
-                    Some(name) => self.count_text(name),
+                    Some(name) => self.count_text(&format!("Loaded tool {name}.")),
                     None => Ok(0),
                 }
             }

@@ -163,7 +163,7 @@ def stream_item_field(item: object, field: str) -> object | None:
     return getattr(item, field, None)
 
 
-MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style"]]
+MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style", "tool_reference"]]
 
 
 def _content_items(message: object) -> Sequence[object]:

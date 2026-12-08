@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
+    tool_reference_text,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
@@ -2322,9 +2323,10 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
 
 
 def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
-    """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
-    tool_name: Final = str(c.get("tool_name") or "")
-    return count_function(tool_name) if tool_name else 0
+    """Anthropic tool-search pointer to a deferred tool, counted as the line a chat model gets for it. The ``tools``
+    param already counts the tool's definition."""
+    text: Final = tool_reference_text(c)
+    return count_function(text) if text else 0
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
