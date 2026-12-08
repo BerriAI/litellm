@@ -834,7 +834,7 @@ class RouteChecks:
         return auth_route_matches_denied(route, denied_route)
 
     @staticmethod
-    def forwarded_pass_through_routes(route: str) -> tuple[str, ...]:
+    def forwarded_pass_through_routes(route: str, *, endpoint_path_for_itself: bool = False) -> tuple[str, ...]:
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             InitPassThroughEndpointHelpers,
         )
@@ -843,7 +843,9 @@ class RouteChecks:
             dict.fromkeys(
                 chain.from_iterable(
                     RouteChecks._proxy_credential_forwarded_routes(forwarded)
-                    for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
+                    for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(
+                        route, endpoint_path_for_itself=endpoint_path_for_itself
+                    )
                 )
             )
         )
@@ -917,7 +919,7 @@ class RouteChecks:
         """
         return all(
             auth_jwt_team_routes_grant(forwarded, team_allowed_routes)
-            for forwarded in RouteChecks.forwarded_pass_through_routes(route)
+            for forwarded in RouteChecks.forwarded_pass_through_routes(route, endpoint_path_for_itself=True)
         )
 
     @staticmethod

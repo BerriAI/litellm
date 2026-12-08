@@ -1664,7 +1664,12 @@ _AUTH_ENFORCED_MODEL_HOST_ROUTES_WITH_SUBPATHS: Final = {
 
 
 def _jwt_team_check_on_endpoint_with_subpaths(
-    route: str, team_allowed_routes: list[str], *, endpoint: str = "/model-host/v1/extractor", root_path: str = "/"
+    route: str,
+    team_allowed_routes: list[str],
+    *,
+    endpoint: str = "/model-host/v1/extractor",
+    root_path: str = "/",
+    team_metadata: dict[str, object] | None = None,
 ) -> None:
     with (
         patch(
@@ -1689,6 +1694,7 @@ def _jwt_team_check_on_endpoint_with_subpaths(
                 user_id="test_user",
                 user_role=LitellmUserRoles.INTERNAL_USER.value,
                 team_id="team-a",
+                team_metadata=team_metadata,
                 jwt_claims={"sub": "test_user"},
             ),
             request_data={},
@@ -1719,6 +1725,18 @@ def test_jwt_team_grant_on_a_pass_through_endpoint_with_subpaths_stays_inside_wh
 
     assert exc_info.value.status_code == 403, exc_info.value.detail
     assert "allowed_passthrough_routes" in exc_info.value.detail
+
+
+def test_a_deny_entry_for_everything_under_the_endpoint_still_blocks_an_exact_jwt_team_grant():
+    with pytest.raises(HTTPException) as exc_info:
+        _jwt_team_check_on_endpoint_with_subpaths(
+            "/model-host/v1/extractor",
+            team_allowed_routes=["/model-host/v1/extractor"],
+            team_metadata={"denied_passthrough_routes": ["/model-host/v1/extractor/*"]},
+        )
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
+    assert "Matched `/model-host/v1/extractor/*` in `denied_passthrough_routes`" in exc_info.value.detail
 
 
 def test_jwt_team_exact_grant_does_not_reach_a_subpath_named_like_the_server_root_path():
