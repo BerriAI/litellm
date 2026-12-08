@@ -337,6 +337,44 @@ async def test_async_filter_deployments_narrows_for_group_whose_model_minimum_is
     assert filtered == [deployments[1]]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("total_tokens", "pinned"), [pytest.param(3100, True, id="billed"), pytest.param(0, False, id="unbilled")]
+)
+async def test_a_billed_failure_pins_the_deployment_that_served_its_prompt(total_tokens: int, pinned: bool) -> None:
+    cache: Final = DualCache()
+    check: Final = PromptCachingDeploymentCheck(cache=cache)
+    model: Final = "anthropic/claude-sonnet-5-5"
+    deployments: Final = _deployments(model, model, model)
+    messages: Final = _messages(word_count=3000)
+
+    await check.async_log_failure_event(
+        kwargs={
+            "litellm_params": {"metadata": {"deployment": model}},
+            "standard_logging_object": {
+                "status": "failure",
+                "call_type": "anthropic_messages",
+                "custom_llm_provider": "anthropic",
+                "model": model,
+                "messages": messages,
+                "model_id": "dep-2",
+                "total_tokens": total_tokens,
+                "model_map_information": {"model_map_key": model, "model_map_value": None},
+            },
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+    filtered: Final = await check.async_filter_deployments(
+        model=MODEL_GROUP_ALIAS,
+        healthy_deployments=deployments,
+        messages=messages,
+    )
+
+    assert filtered == ([deployments[1]] if pinned else deployments)
+
+
 AUTO_CACHING_MODEL = "anthropic/claude-sonnet-4-5"
 
 
