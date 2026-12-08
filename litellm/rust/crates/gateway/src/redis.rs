@@ -97,11 +97,11 @@ pub(crate) async fn connect(
     let plan = plan(config, &resources.secrets).await?;
     let environment: &dyn Lookup = resources.environment.as_ref();
     let breaker = breaker_config(environment)?;
-    let hosts = Arc::new(RedisHosts::default());
+    let hosts = RedisHosts::default();
     let calls = Arc::new(RedisCalls {
         logged: Arc::new(TracingEvents::new(environment)),
         services,
-        hosts: hosts.clone(),
+        breakers: hosts.breaker_registry(),
         runtime: tokio::runtime::Handle::current(),
     });
     let events: Arc<dyn RedisEvents> = calls.clone();
