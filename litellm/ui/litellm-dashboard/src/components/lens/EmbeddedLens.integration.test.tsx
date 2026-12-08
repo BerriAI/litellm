@@ -19,6 +19,8 @@ const connection = (configured = true, connected = true, browserUrl = "https://l
   Response.json({ configured, connected, browser_url: browserUrl });
 const ui = () => new Response("<html></html>", { headers: { "X-Lens-UI-Auth": "bearer-v1" } });
 const ready = () => network.mockResolvedValueOnce(ui()).mockResolvedValueOnce(connection());
+const messagesOtherThanTheme = (postMessage: { mock: { calls: unknown[][] } }) =>
+  postMessage.mock.calls.filter(([message]) => !JSON.stringify(message).includes('"type":"theme"'));
 
 beforeEach(() => {
   network.mockReset();
@@ -466,15 +468,13 @@ it.each([
       new MessageEvent("message", { source: previousChild, origin: window.location.origin, data: message }),
     );
   });
-  const credentialMessages = () =>
-    postMessage.mock.calls.filter(([message]) => JSON.stringify(message).includes(credentials.accessToken));
-  expect(credentialMessages()).toEqual([]);
+  expect(messagesOtherThanTheme(postMessage)).toEqual([]);
   act(() => {
     window.dispatchEvent(
       new MessageEvent("message", { source: currentChild, origin: window.location.origin, data: message }),
     );
   });
-  expect(credentialMessages()).toEqual([
+  expect(messagesOtherThanTheme(postMessage)).toEqual([
     [{ channel: "litellm-lens:v1", command: { type: "auth", ...credentials } }, window.location.origin],
   ]);
   const [input, init] = network.mock.calls[3];
@@ -554,7 +554,7 @@ it("keeps an older Lens UI embedded with its existing cookie auth and never send
       }),
     );
   });
-  expect(postMessage).not.toHaveBeenCalled();
+  expect(messagesOtherThanTheme(postMessage)).toEqual([]);
   expect(network).toHaveBeenCalledTimes(2);
 });
 
