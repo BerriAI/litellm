@@ -428,7 +428,7 @@ def failed_response_exception(
         headers=headers,
         logging_obj=logging_obj,
     )
-    mark_failed_response(failure, served_rounds)
+    mark_failed_response(failure, served_rounds, logging_obj.cost_breakdown)
     return failure
 
 

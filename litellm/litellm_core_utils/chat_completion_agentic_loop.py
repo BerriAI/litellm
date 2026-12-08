@@ -11,9 +11,12 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._internal_context import billed_separately, internal_sub_call, is_internal_call
 from litellm._logging import verbose_logger
+from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.agentic_followup_failure import (
+    ServedRound,
+    breakdown_of_rounds_served_before,
     later_round_failures_marked,
     mark_agentic_followup_failure,
     rounds_served_before,
@@ -36,11 +39,11 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_litellm_params import AGENTIC_LOOP_TOOL_CHOICE_KEY
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
-from litellm.litellm_core_utils.litellm_logging import UncachedPrice
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.responses.mcp.parked_stream_dispatch import SERVED_FROM_CACHE
-from litellm.responses.mcp.round_billing import billed_for_every_round, summed_cost_breakdown
+from litellm.responses.mcp.round_billing import billed_for_every_round, spend_of_both_rounds, summed_cost_breakdown
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     NON_CODE_INTERPRETER_INTERCEPTION_INTERNAL_PREFIXES,
@@ -56,6 +59,7 @@ from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    CostBreakdown,
     ModelResponse,
 )
 from litellm.utils import CustomStreamWrapper
@@ -98,14 +102,38 @@ async def bill_first_round_on_failure(
         with later_round_failures_marked():
             return await dispatch
     except Exception as error:
+        earlier_rounds: Final = rounds_served_before(error)
+        earlier_breakdown: Final = breakdown_of_rounds_served_before(error)
         if stream or not isinstance(logging_obj, LiteLLMLoggingObject):
-            mark_agentic_followup_failure(error, rounds_served_before(error))
+            mark_agentic_followup_failure(error, earlier_rounds, earlier_breakdown)
             raise
-        this_round: Final = None if _first_round_bills_itself(logging_obj) else logging_obj.served_round(response)
-        served_rounds: Final = (*rounds_served_before(error), *(() if this_round is None else (this_round,)))
-        mark_agentic_followup_failure(error, served_rounds)
-        logging_obj.record_served_rounds_for_failure(served_rounds)
+        this_round: Final = None if _first_round_bills_itself(logging_obj) else logging_obj.served_round_spend(response)
+        billed: Final = _spend_of_every_round(this_round, _spend_of_rounds(earlier_rounds, earlier_breakdown))
+        if billed is None:
+            mark_agentic_followup_failure(error, ())
+            raise
+        mark_agentic_followup_failure(error, ((billed.usage, billed.cost),), billed.cost_breakdown)
+        logging_obj.record_billed_rounds_for_failure(billed)
         raise
+
+
+def _spend_of_rounds(rounds: tuple[ServedRound, ...], cost_breakdown: CostBreakdown | None) -> BilledRoundsSpend | None:
+    if not rounds:
+        return None
+    usage: Final = (
+        rounds[0][0]
+        if len(rounds) == 1
+        else BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[usage for usage, _ in rounds])
+    )
+    return BilledRoundsSpend(usage, sum(cost for _, cost in rounds), cost_breakdown)
+
+
+def _spend_of_every_round(
+    this_round: BilledRoundsSpend | None, earlier: BilledRoundsSpend | None
+) -> BilledRoundsSpend | None:
+    if this_round is None or earlier is None:
+        return earlier if this_round is None else this_round
+    return spend_of_both_rounds(this_round, earlier)
 
 
 def _gate_overridden(callback: CustomLogger) -> bool:

@@ -3801,12 +3801,19 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._stream_success_log is not None:
             await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
 
-    def served_round(self, response: object) -> ServedRound | None:
+    def served_round_spend(self, response: object) -> BilledRoundsSpend | None:
         usage: Final = _billed_usage(response)
         if usage is None:
             return None
+        breakdown_before: Final = self.cost_breakdown
         price: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False)
-        return usage, price.cost or 0.0
+        return BilledRoundsSpend(
+            usage, price.cost or 0.0, None if price.cost_breakdown is breakdown_before else price.cost_breakdown
+        )
+
+    def served_round(self, response: object) -> ServedRound | None:
+        spend: Final = self.served_round_spend(response)
+        return None if spend is None else (spend.usage, spend.cost)
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
         return own_cost + sum(cost for _, cost in self._failed_attempts_owed_on_success)

@@ -1135,6 +1135,51 @@ async def test_a_follow_up_failing_with_a_builtin_error_reaches_the_caller_uncha
     assert raised.value is sandbox_error
 
 
+@pytest.mark.asyncio
+async def test_a_follow_up_answering_status_failed_after_a_cached_first_round_bills_its_own_fixed_margin():
+    from litellm.litellm_core_utils.agentic_followup_failure import mark_failed_response
+    from litellm.litellm_core_utils.chat_completion_agentic_loop import bill_first_round_on_failure
+
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-cached-first-round",
+        function_id="fn-cached-first-round",
+    )
+    logging_obj.model_call_details["cache_hit"] = True
+    logging_obj.set_cost_breakdown(
+        input_cost=0.002,
+        output_cost=0.0005,
+        total_cost=0.0035,
+        cost_for_built_in_tools_cost_usd_dollar=None,
+        margin_fixed_amount=0.001,
+        margin_total_amount=0.001,
+    )
+    failed_usage: Final = Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15)
+    follow_up_error: Final = litellm.InternalServerError(
+        message="The model stopped mid-answer", llm_provider="openai", model="gpt-4o-mini"
+    )
+    mark_failed_response(follow_up_error, ((failed_usage, 0.0035),), logging_obj.cost_breakdown)
+
+    async def failed_follow_up() -> ModelResponse:
+        raise follow_up_error
+
+    with pytest.raises(litellm.InternalServerError):
+        await bill_first_round_on_failure(
+            failed_follow_up(),
+            logging_obj=logging_obj,
+            response=_tool_call_turn("call_abc", Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8)),
+            stream=False,
+        )
+
+    billed_usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert (billed_usage.prompt_tokens, billed_usage.completion_tokens) == (5 + 11, 3 + 4)
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(0.0035)
+
+
 class _RunOnlyLoopLogger(CustomLogger):
     def __init__(self, result: ModelResponse) -> None:
         super().__init__()

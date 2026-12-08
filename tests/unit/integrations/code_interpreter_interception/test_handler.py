@@ -2034,10 +2034,14 @@ def _failed_responses_round(round_number: int, usage: tuple[int, int]) -> httpx.
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fixed_margin", [pytest.param(0.0, id="without a fixed margin"), pytest.param(0.001, id="with a fixed margin")]
+)
 async def test_a_native_responses_request_whose_code_interpreter_follow_up_answers_status_failed_bills_both_model_calls(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, fixed_margin: float
 ):
     recorder: Final = _intercepting_with_recorder(monkeypatch)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"hosted_vllm": {"fixed_amount": fixed_margin}})
     rounds: Final = _ROUND_USAGES[:2]
     provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
         side_effect=[_responses_round(0, False, rounds[0]), _failed_responses_round(1, rounds[1])]
@@ -2060,7 +2064,9 @@ async def test_a_native_responses_request_whose_code_interpreter_follow_up_answe
     ((failed_call_id, failed),) = recorder.failed
     assert failed_call_id == "ci-responses-follow-up-failed"
     assert (failed["prompt_tokens"], failed["completion_tokens"]) == _usage_of_every_round(rounds)
-    assert failed["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+    both_rounds: Final = _price_of_every_round(rounds) + fixed_margin
+    assert failed["response_cost"] == pytest.approx(both_rounds)
+    assert failed["cost_breakdown"]["total_cost"] == pytest.approx(both_rounds)
 
 
 @pytest.mark.asyncio

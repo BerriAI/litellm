@@ -220,7 +220,7 @@ def _spend_the_failed_round_recorded(recorded: _FailureSpend, before: _FailureSp
     )
 
 
-def _spend_of_both_rounds(first: BilledRoundsSpend, failed: BilledRoundsSpend) -> BilledRoundsSpend:
+def spend_of_both_rounds(first: BilledRoundsSpend, failed: BilledRoundsSpend) -> BilledRoundsSpend:
     usage: Final = merged_chat_usage(first.usage, failed.usage)
     if first.cost_breakdown is None or failed.cost_breakdown is None:
         return BilledRoundsSpend(usage, first.cost + failed.cost, None)
@@ -249,7 +249,7 @@ def _bill_every_round_on_failure(
         logging_obj.record_served_rounds_for_failure((first_round,))
         return
     logging_obj.record_billed_rounds_for_failure(
-        _spend_of_both_rounds(BilledRoundsSpend(first_usage, first_cost, before.cost_breakdown), failed)
+        spend_of_both_rounds(BilledRoundsSpend(first_usage, first_cost, before.cost_breakdown), failed)
     )
 
 
