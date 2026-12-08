@@ -156,6 +156,7 @@ class StreamAttempt:
     # attempt's failure blocks this one's report, the stream's own log of its failure does not.
     failure_logged_before: frozenset[str] = frozenset()
     counted_tokens: int = 0
+    counted_cached_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
     outcome_reported: bool = False
@@ -265,13 +266,20 @@ class StreamAttempt:
         self.outcome_reported = True
         return True
 
-    def report_success(self, total_tokens: int, last: object = None) -> None:
+    def report_success(self, total_tokens: int, last: object = None, cache_read: int | None = None) -> None:
         """The stream ended: count its success and the tokens the attempt did not count, and re-pin
         the session on ``last``, the stream's final item (``deployment_callback_on_success``), in the
         background."""
+        from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import cache_read_tokens
+
         if self._claim():
             logged: Final = {**self.logged(), "standard_logging_object": {"total_tokens": total_tokens}}
-            _record_in_background(self.core.report_stream_success(logged, last, self._callbacks(sync=False)))
+            cached: Final = max(
+                0, (cache_read_tokens({}, last) if cache_read is None else cache_read) - self.counted_cached_tokens
+            )
+            _record_in_background(
+                self.core.report_stream_success(logged, last, self._callbacks(sync=False), cached_tokens=cached)
+            )
 
     def report_failure(self, error: BaseException) -> None:
         """The stream failed after it opened: count the failure, cool down by the rules and count one
@@ -391,6 +399,7 @@ async def _areported(
     observe: Callable[[object], None] | None = None,
     *,
     fails_before_first_item: bool = True,
+    cache_read_tokens: Callable[[], int] | None = None,
 ) -> AsyncGenerator[_ItemT, None]:
     """``items``, reporting the attempt's stream once they end: a success with the tokens
     ``total_tokens`` reads off the last item, or the failure they raise, unless they raise it before
@@ -412,7 +421,7 @@ async def _areported(
         else:
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
         raise
-    attempt.report_success(total_tokens(last), last)
+    attempt.report_success(total_tokens(last), last, None if cache_read_tokens is None else cache_read_tokens())
 
 
 def _reported(attempt: StreamAttempt, items: Iterable[_ItemT]) -> Generator[_ItemT, None, None]:
@@ -491,6 +500,9 @@ class _AnthropicStreamUsage:
 
     def total_tokens(self, _last: object = None) -> int:
         return sum(self._prompt.values()) + self._output
+
+    def cache_read_tokens(self) -> int:
+        return self._prompt.get("cache_read_input_tokens", 0)
 
 
 # --- the first chunk ----------------------------------------------------------------------------
@@ -1759,7 +1771,9 @@ def wrap_anthropic_stream(
                 if deadline is not None and expired is not None
                 else reads
             )
-            async for chunk in _areported(attempt, items, usage.total_tokens, usage.observe):
+            async for chunk in _areported(
+                attempt, items, usage.total_tokens, usage.observe, cache_read_tokens=usage.cache_read_tokens
+            ):
                 if _goes_out_live_while_held(chunk, not has_generated_content, sends_message_start_live, not buffered):
                     message_start_sent = message_start_sent or _opens_message_start(chunk)
                     wrapper.note_client_message_start(chunk)

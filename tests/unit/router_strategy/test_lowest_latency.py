@@ -123,6 +123,56 @@ def _chat_response(completion_tokens: int) -> litellm.ModelResponse:
     )
 
 
+def _chat_response_reading_30_of_50_tokens_from_cache() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="gpt-4o-mini",
+        choices=[litellm.Choices(finish_reason="stop", index=0, message=litellm.Message(content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=45,
+            completion_tokens=5,
+            total_tokens=50,
+            prompt_tokens_details={"cached_tokens": 30},
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("deployment_setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_latency_routing_tpm(
+    deployment_setting: dict[str, bool], minute_tokens: int, use_async: bool
+):
+    cache = DualCache()
+    handler = LowestLatencyLoggingHandler(router_cache=cache)
+    call_args = {
+        "kwargs": {
+            "litellm_params": {
+                **KWARGS["litellm_params"],
+                "metadata": {**KWARGS["litellm_params"]["metadata"], **deployment_setting},
+            }
+        },
+        "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
+        "start_time": datetime(2026, 1, 1, 12, 0, 0),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2),
+    }
+
+    if use_async:
+        await handler.async_log_success_event(**call_args)
+    else:
+        handler.log_success_event(**call_args)
+
+    minutes = (cache.get_cache(key="gemini-embedding-001_map") or {})[DEPLOYMENT_ID]
+    counted = [minute for name, minute in minutes.items() if name not in ("latency_normalized", "latency")]
+    assert counted == [{"tpm": minute_tokens, "rpm": 1}], minutes
+
+
 @pytest.mark.asyncio
 async def test_async_chat_latency_normalized_per_token():
     """Chat responses go through the per-token normalization branch — with the

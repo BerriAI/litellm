@@ -289,7 +289,10 @@ from litellm.router_utils.kubernetes_pod_discovery import (
     resolve_pods_after_bound,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import release_io_token_reservation
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    cache_read_tokens,
+    release_io_token_reservation,
+)
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     find_deployment_metadata,
     get_deployment_failures_for_current_minute,
@@ -5520,15 +5523,18 @@ class _Driver:
             for _ in range(self._fallback_depth):
                 verbose_router_logger.info("Successful fallback b/w models.")
         tokens: Final = total_tokens(response)
+        cached: Final = cache_read_tokens({}, response)
         # A wrapped stream reports its success or failure when it ends; the attempt counts the
         # request and the tokens read so far, which the end's report leaves out.
         # A realtime attempt counts its session's success itself (`attempt`), when it ended cleanly.
         deferred: Final = (stream is not None and stream.reports_outcome) or reports_own_success(call)
         if stream is not None and deferred:
             stream.counted_tokens = tokens  # rebind-ok: what the end's report leaves out
+            stream.counted_cached_tokens = cached  # rebind-ok: what the end's report leaves out
         return {
             "ok": True,
             "total_tokens": tokens,
+            "cached_tokens": cached,
             "blocked": self._blocked(response, host_op),
             "deferred": deferred,
             "tracks_usage": self._tracks_usage(call, response, deferred),

@@ -55,6 +55,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     deployment_has_io_token_limits,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
+    stamp_tpm_counts_cached_tokens,
 )
 from litellm.router_utils.stream_usage_injection import router_config_requests_stream_usage
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
@@ -784,6 +785,7 @@ def update_kwargs_with_deployment(
     if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
         _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
+    kwargs.pop("tpm_counts_cached_tokens", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)
 
@@ -817,6 +819,7 @@ def update_kwargs_with_deployment(
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
     )
+    stamp_tpm_counts_cached_tokens(deployment_params, kwargs)
     other_bucket: Final = "metadata" if metadata_variable_name == "litellm_metadata" else "litellm_metadata"
     other_bucket_metadata: Final = kwargs.get(other_bucket)
     if isinstance(other_bucket_metadata, Mapping) and KUBERNETES_POD_ROUTING_KEY in other_bucket_metadata:

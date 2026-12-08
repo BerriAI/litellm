@@ -289,6 +289,9 @@ def _otpm_reservation(
     return default if from_deployment is None else min(from_deployment, default)
 
 
+TPM_COUNTS_CACHED_TOKENS_KEY: Final = "tpm_counts_cached_tokens"
+
+
 def _usage_field(container: object, name: str) -> object:
     if is_str_keyed_mapping(container):
         return container.get(name)
@@ -302,6 +305,35 @@ def _cached_prompt_tokens(usage: object) -> int:
         _usage_field(usage, "cache_read_input_tokens"),
     )
     return next((int(tokens) for tokens in reported if isinstance(tokens, int | float) and tokens), 0)
+
+
+def stamp_tpm_counts_cached_tokens(
+    deployment_params: Mapping[str, object],
+    kwargs: Mapping[str, object],
+) -> None:
+    excludes: Final = deployment_params.get(TPM_COUNTS_CACHED_TOKENS_KEY) is False
+    for bucket in (kwargs.get("metadata"), kwargs.get("litellm_metadata")):
+        if isinstance(bucket, dict):
+            if excludes:
+                bucket[TPM_COUNTS_CACHED_TOKENS_KEY] = False
+            else:
+                bucket.pop(TPM_COUNTS_CACHED_TOKENS_KEY, None)  # pyright: ignore[reportUnknownMemberType]  # the request's untyped metadata dict
+
+
+def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
+    logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
+    usage: Final = logged if logged is not None else _extract_response_usage(response_obj)
+    return _cached_prompt_tokens(_openai_shaped_usage(usage))
+
+
+def deployment_tpm_tokens(kwargs: Mapping[str, object], response_obj: object, total_tokens: int) -> int:
+    litellm_params: Final = kwargs.get("litellm_params")
+    if not any(
+        _usage_field(_usage_field(litellm_params, bucket), TPM_COUNTS_CACHED_TOKENS_KEY) is False
+        for bucket in ("metadata", "litellm_metadata")
+    ):
+        return total_tokens
+    return max(0, total_tokens - cache_read_tokens(kwargs, response_obj))
 
 
 def _get_usage_tokens(usage: object) -> tuple[int, int, int]:

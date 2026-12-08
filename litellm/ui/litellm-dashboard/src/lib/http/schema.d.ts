@@ -40252,6 +40252,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**
@@ -58105,6 +58107,8 @@ export interface components {
             tpd?: number | null;
             /** Tpm */
             tpm?: number | null;
+            /** Tpm Counts Cached Tokens */
+            tpm_counts_cached_tokens?: boolean | null;
             /** Use Chat Completions Api */
             use_chat_completions_api?: boolean | null;
             /**

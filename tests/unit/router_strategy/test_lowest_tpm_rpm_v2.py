@@ -116,6 +116,58 @@ def test_tpm_rpm_updated():
 # test_tpm_rpm_updated()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("deployment_setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_usage_based_routing_tpm(
+    deployment_setting: dict[str, bool], minute_tokens: int, use_async: bool
+) -> None:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+
+    usage: Final = _memory_usage()
+    handler: Final = LowestTPMLoggingHandler(usage=usage)
+    deployment: Final = "anthropic/claude-opus-5-5"
+    payload: Final = create_standard_logging_payload()
+    payload["model_group"] = "opus"
+    payload["model_id"] = "1234"
+    payload["total_tokens"] = 50
+    payload["hidden_params"]["litellm_model_name"] = deployment
+    payload["metadata"]["usage_object"] = {
+        "prompt_tokens": 45,
+        "completion_tokens": 5,
+        "total_tokens": 50,
+        "prompt_tokens_details": {"cached_tokens": 30},
+    }
+    call_args: Final = {
+        "kwargs": {
+            "litellm_params": {
+                "model": deployment,
+                "metadata": {"model_group": "opus", "deployment": deployment, **deployment_setting},
+                "model_info": {"id": "1234"},
+            },
+            "standard_logging_object": payload,
+        },
+        "response_obj": {},
+        "start_time": datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2, tzinfo=timezone.utc),
+    }
+
+    if use_async:
+        await handler.async_log_success_event(**call_args)
+    else:
+        handler.log_success_event(**call_args)
+
+    minute: Final = get_utc_datetime().strftime("%H-%M")
+    assert usage.get_local(UsageCounter.for_deployment("1234", deployment, "tpm", minute)) == minute_tokens
+
+
 @pytest.mark.usefixtures("restore_verbose_logger_level")
 def test_get_available_deployments():
     from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload

@@ -1134,3 +1134,144 @@ def test_a_sync_fallback_serving_a_refused_image_counts_only_its_own_tokens_towa
         router.discard()
 
     assert serving.call_count == 2
+
+
+_CACHE_READ_TOKENS: Final = 30
+_CACHED_RESPONSE_TOKENS: Final = 50
+_CACHED_USAGE: Final = {
+    "prompt_tokens": 45,
+    "completion_tokens": 5,
+    "total_tokens": _CACHED_RESPONSE_TOKENS,
+    "prompt_tokens_details": {"cached_tokens": _CACHE_READ_TOKENS},
+    "cache_read_input_tokens": _CACHE_READ_TOKENS,
+    "cache_creation_input_tokens": 10,
+}
+
+
+def _cached_success_kwargs(setting: bool | None, usage_object: dict[str, object] | None) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {} if setting is None else {"tpm_counts_cached_tokens": setting}},
+        "standard_logging_object": {
+            "model_id": "daily-test-id",
+            "total_tokens": _CACHED_RESPONSE_TOKENS,
+            "hidden_params": {"litellm_model_name": "gpt-4.1-mini"},
+            "metadata": {"usage_object": usage_object},
+        },
+    }
+
+
+def _minute_and_day_tokens(usage: RouterUsage) -> tuple[object, object]:
+    return (
+        usage.get_local(UsageCounter.for_deployment("daily-test-id", "gpt-4.1-mini", "tpm", "23-59")),
+        usage.get_local(UsageCounter.for_deployment("daily-test-id", "gpt-4.1-mini", "tpd", "2026-10-28")),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "minute_tokens"),
+    [
+        pytest.param(None, _CACHED_RESPONSE_TOKENS, id="unset-counts-cache-reads"),
+        pytest.param(True, _CACHED_RESPONSE_TOKENS, id="true-counts-cache-reads"),
+        pytest.param(False, _CACHED_RESPONSE_TOKENS - _CACHE_READ_TOKENS, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_spend_the_deployment_tpm_and_never_its_tpd(
+    setting: bool | None, minute_tokens: int, sync_mode: bool
+) -> None:
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    kwargs: Final = _cached_success_kwargs(setting, _CACHED_USAGE)
+
+    if sync_mode:
+        check.log_success_event(kwargs, None, None, None)
+    else:
+        await check.async_log_success_event(kwargs, None, None, None)
+
+    assert _minute_and_day_tokens(usage) == (minute_tokens, _CACHED_RESPONSE_TOKENS)
+
+
+@pytest.mark.asyncio
+async def test_cache_reads_of_an_anthropic_messages_response_stay_out_of_the_tpm_of_a_deployment_that_excludes_them():
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    anthropic_response: Final = {
+        "usage": {
+            "input_tokens": 5,
+            "cache_creation_input_tokens": 10,
+            "cache_read_input_tokens": _CACHE_READ_TOKENS,
+            "output_tokens": 5,
+        }
+    }
+
+    await check.async_log_success_event(_cached_success_kwargs(False, None), anthropic_response, None, None)
+
+    assert _minute_and_day_tokens(usage) == (_CACHED_RESPONSE_TOKENS - _CACHE_READ_TOKENS, _CACHED_RESPONSE_TOKENS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_setting", "request_setting", "minute_tokens"),
+    [
+        pytest.param({"tpm_counts_cached_tokens": False}, True, 20, id="deployment-excludes-request-cannot-include"),
+        pytest.param({}, False, 50, id="deployment-unset-request-cannot-exclude"),
+    ],
+)
+async def test_only_the_deployment_decides_whether_cache_reads_spend_its_tpm(
+    deployment_setting: dict[str, bool], request_setting: bool, minute_tokens: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "cached-group",
+                "litellm_params": {
+                    "model": "anthropic/claude-opus-5-5",
+                    "api_key": "k",
+                    "api_base": "https://cached.invalid",
+                    "tpm": 1000,
+                    **deployment_setting,
+                },
+                "model_info": {"id": "cached-deployment"},
+            }
+        ],
+        num_retries=0,
+    )
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    router.optional_callbacks = [check]
+    litellm.logging_callback_manager.add_litellm_callback(check)
+    answer: Final = {
+        "id": "msg_cached",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 15,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 30,
+            "output_tokens": 5,
+        },
+    }
+    try:
+        with respx.mock(assert_all_called=False) as upstream:
+            sent: Final = upstream.post(url__startswith="https://cached.invalid").mock(
+                return_value=httpx.Response(200, json=answer)
+            )
+            await router.acompletion(  # pyright: ignore[reportUnknownMemberType]  # Router.acompletion kwargs are untyped
+                model="cached-group",
+                messages=[{"role": "user", "content": "hi"}],
+                tpm_counts_cached_tokens=request_setting,
+                metadata={"tpm_counts_cached_tokens": request_setting},
+            )
+            logged: Final = await _tokens_once_logged(
+                usage, UsageCounter.for_deployment("cached-deployment", "anthropic/claude-opus-5-5", "tpm", "23-59")
+            )
+    finally:
+        router.discard()
+
+    assert logged == minute_tokens
+    assert b"tpm_counts_cached_tokens" not in sent.calls.last.request.content
