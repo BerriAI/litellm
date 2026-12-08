@@ -1,5 +1,6 @@
 import os
 import sys
+from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
@@ -388,6 +389,17 @@ MAX_TOKEN_TRIMMING_ATTEMPTS: Final = get_env_int(
 )  # Maximum number of attempts to trim the message
 
 RUNWAYML_DEFAULT_API_VERSION: Final = str(os.getenv("RUNWAYML_DEFAULT_API_VERSION", "2024-11-06"))
+RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
+RUNWAYML_IMAGE_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
+    {
+        "1024x1024": "1024:1024",
+        "1792x1024": "1792:1024",
+        "1024x1792": "1024:1792",
+        "1920x1080": "1920:1080",
+        "1080x1920": "1080:1920",
+    }
+)
+RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM: Final = "runwayml_rendered_ratio"
 RUNWAYML_POLLING_TIMEOUT = get_env_int("RUNWAYML_POLLING_TIMEOUT", 600)  # 10 minutes default for image generation
 
 ########## Networking constants ##############################################################
@@ -736,8 +748,10 @@ VLLM_FINISH_CHOICE_FIELDS: Final = ("stop_reason",)
 STREAM_FINISH_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, "provider_specific_fields")
 STREAM_CHUNK_CHOICE_FIELDS: Final = ("token_ids",)
 PROVIDER_FINISH_REASONS_HIDDEN_PARAM: Final = "provider_finish_reasons"
+LITELLM_MODEL_PREFIX_HIDDEN_PARAM: Final = "litellm_model_prefix"
 VLLM_CHOICE_FIELDS: Final = (*VLLM_FINISH_CHOICE_FIELDS, *STREAM_CHUNK_CHOICE_FIELDS)
 VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
+STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 ### SPEND TRACKING ###
@@ -1787,6 +1801,7 @@ ROUTE_CALL_TYPE_METADATA_KEY: Final = "route_call_type"
 RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: Final = "responses_websocket_call_id"
 BILLED_RETRY_ATTEMPT_METADATA_KEY: Final = "billed_retry_attempt"
 MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: Final = "_managed_background_response"
+UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: Final = "_unmanaged_batch_billed_by_cost_poller"
 SESSION_ID_GENERATED_METADATA_KEY: Final = "litellm_session_id_generated"
 SESSION_SPEND_TOTAL_TTL_SECONDS: Final = 3600
 SESSION_ID_OMITTED_METADATA_KEY: Final = "litellm_session_id_omitted"
@@ -2138,6 +2153,7 @@ LENGTH_OF_LITELLM_GENERATED_KEY: Final = get_env_int("LENGTH_OF_LITELLM_GENERATE
 MINIMUM_CUSTOM_KEY_LENGTH: Final = get_env_int("MINIMUM_CUSTOM_KEY_LENGTH", 16)
 SECRET_MANAGER_REFRESH_INTERVAL: Final = get_env_int("SECRET_MANAGER_REFRESH_INTERVAL", 86400)
 OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS: Final = frozenset({"openai", "azure"})
+GEMINI_FILE_INSPECTION_KEYS: Final = frozenset({"document_metadata", "spreadsheet_metadata", "audio_metadata"})
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [

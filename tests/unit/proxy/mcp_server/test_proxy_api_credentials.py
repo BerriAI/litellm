@@ -94,6 +94,7 @@ async def test_mint_carries_the_role_the_proxy_enforces_for_the_user(load_user, 
     minted = await mint_proxy_credential("u1", "team-a")
     assert isinstance(minted, MintedProxyCredential)
     assert _decoded(minted).user_role == minted_role
+    assert minted.user_role == minted_role.value
 
 
 @pytest.mark.asyncio
