@@ -16,6 +16,7 @@ from fastapi import Request
 from prometheus_client import CollectorRegistry, Counter
 
 from litellm.integrations.lens import exporter as exporter_module
+from litellm.integrations.lens.collection import CollectionMode
 from litellm.integrations.lens.exporter import (
     MAX_BUFFER_EVENTS,
     MAX_EVENT_BYTES,
@@ -24,7 +25,6 @@ from litellm.integrations.lens.exporter import (
     encode_record,
     lens_export_counters,
 )
-from litellm.integrations.lens.collection import CollectionMode
 from litellm.integrations.lens.policy import (
     LENS_LOGGING_POLICY_PARAM,
     CollectionSnapshot,
@@ -790,6 +790,42 @@ async def test_provider_error_text_reaches_lens_only_when_message_capture_allows
         await exporter.aclose()
     assert [(row["request_id"], row["status"], row["error_str"]) for row in received] == [
         ("failed-request", "failure", error_text)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("captured_at_start", (False, None), ids=("off-at-start", "off-when-sent"))
+async def test_error_text_is_removed_when_request_metadata_carries_an_empty_error_field_of_its_own(
+    captured_at_start: bool | None,
+    collection_database: Callable[..., CollectionDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+    collection_database("everyone").message_content = False
+    received: Final[list[dict[str, object]]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.extend(json.loads(request.content))
+        return httpx.Response(204)
+
+    caller: Final = UserAPIKeyAuth(user_id="owner", team_id="team")
+    if captured_at_start is not None:
+        caller.record_lens_admission(CollectionSnapshot(paused=False, message_content=captured_at_start))
+    failed: Final[dict[str, object]] = {"litellm_params": {"metadata": {"user_api_key_auth": caller}}}
+    failed["standard_logging_object"] = {
+        "id": "failed-request",
+        "status": "failure",
+        "error_str": "provider rejected: please summarize my medical history",
+        "metadata": {"team_alias": {"error_str": ""}},
+    }
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client, sleep=_no_wait, captures_messages=lambda stored: stored is True)
+        exporter.start()
+        await exporter.async_log_failure_event(failed, None, None, None)
+        await exporter.aclose()
+    assert [(row["request_id"], row["team_alias"], row["error_str"]) for row in received] == [
+        ("failed-request", {"error_str": ""}, "")
     ]
 
 
