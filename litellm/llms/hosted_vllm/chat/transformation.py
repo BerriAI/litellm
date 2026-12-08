@@ -79,15 +79,25 @@ def _tool_calls_update(
     return {"tool_calls": [*existing, *new_tool_calls]} if new_tool_calls else {}
 
 
+def _without_thinking_blocks(fields: Mapping[str, object]) -> Mapping[str, object]:
+    if "thinking_blocks" not in fields:
+        return fields
+    return {key: value for key, value in fields.items() if key != "thinking_blocks"}
+
+
 def _vllm_assistant_message(message: ChatCompletionAssistantMessage) -> AllMessageValues:
     stripped: Final = assistant_message_without_anthropic_reasoning(message)
-    fields: Final = as_str_mapping(stripped)
-    if fields is None:
+    raw_fields: Final = as_str_mapping(stripped)
+    if raw_fields is None:
         return stripped
-    content: Final = fields.get("content")
-    if not isinstance(content, list):
-        return stripped
+    fields: Final = _without_thinking_blocks(raw_fields)
     parts: Final[tuple[object, ...]] = tuple(content_parts(fields))
+    if not parts:
+        return (
+            stripped
+            if fields is raw_fields
+            else cast(AllMessageValues, fields)  # cast-ok: only thinking_blocks was removed
+        )
     mappings: Final = tuple(mapping for mapping in map(as_str_mapping, parts) if mapping is not None)
     texts: Final = tuple(
         cast(str, mapping.get("text", ""))  # cast-ok: a text part carries str text, and join rejects anything else

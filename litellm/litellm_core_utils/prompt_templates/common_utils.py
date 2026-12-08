@@ -1972,19 +1972,44 @@ def _content_without_anthropic_thinking(content: object) -> object:
     return list(kept) if kept else ""
 
 
+def _message_has_answer(content: object) -> bool:
+    if isinstance(content, str):
+        return content != ""
+    if not isinstance(content, list):
+        return False
+    listed: Final = cast(object, content)  # cast-ok: list narrowing types the elements Unknown
+    return bool(content_parts({"content": listed}))
+
+
+def _message_has_tool_call(fields: Mapping[str, object]) -> bool:
+    return bool(fields.get("tool_calls") or fields.get("function_call"))
+
+
 def assistant_message_without_anthropic_reasoning(message: AllMessageValues) -> AllMessageValues:
-    """Drop Anthropic thinking blocks. Keep a string reasoning_content and a list-shaped think chunk."""
+    """Drop replayed Anthropic thinking when the turn already has an answer or string reasoning.
+
+    A reasoning-only turn keeps ``thinking_blocks``, because that field is the reasoning some
+    OpenAI-compatible servers read. A string ``reasoning_content`` and a list-shaped think chunk stay.
+    """
     fields: Final = as_str_mapping(message)
     if fields is None or fields.get("role") != "assistant":
         return message
     reasoning: Final = fields.get("reasoning_content")
-    drops_structured_reasoning: Final = not isinstance(reasoning, str) and "reasoning_content" in fields
     content: Final = _content_without_anthropic_thinking(fields.get("content"))
     content_changed: Final = content is not fields.get("content")
-    if not content_changed and "thinking_blocks" not in fields and not drops_structured_reasoning:
+    drops_structured_reasoning: Final = not isinstance(reasoning, str) and "reasoning_content" in fields
+    drops_thinking_blocks: Final = "thinking_blocks" in fields and (
+        (isinstance(reasoning, str) and reasoning != "")
+        or _message_has_answer(content)
+        or _message_has_tool_call(fields)
+    )
+    if not content_changed and not drops_thinking_blocks and not drops_structured_reasoning:
         return message
-    dropped: Final = frozenset(
-        ("thinking_blocks", "reasoning_content") if drops_structured_reasoning else ("thinking_blocks",)
+    dropped: Final[frozenset[str]] = frozenset(
+        key
+        for key in ("thinking_blocks", "reasoning_content")
+        if (key == "thinking_blocks" and drops_thinking_blocks)
+        or (key == "reasoning_content" and drops_structured_reasoning)
     )
     kept: Final[Mapping[str, object]] = {key: value for key, value in fields.items() if key not in dropped}
     sent: Final[Mapping[str, object]] = kept if not content_changed else {**kept, "content": content}
