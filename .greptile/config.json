@@ -1,4 +1,7 @@
 {
+  "autoReview": [],
+  "effort": "base",
+  "strictness": 2,
   "rules": [
     {
       "id": "sql-work-budget",
@@ -18,7 +21,6 @@
   "autoApprove": {
     "enabled": true,
     "riskCeiling": "medium",
-    "instructions": "LiteLLM Validation Suite requirement for auto-approval. Keep all Critical rules below\n- Rate at least High if the PR description has no Validation Suite, all rows are Pending, or any of /live-pr-risk, /qa, and /caveats lacks exactly one checked PASSED row with a full 40-character SHA and nested proof\n- For both proof freshness and the line limit, exclude files under repository-root tests/ and docs/ and files ending in .md, .mdx, .rst, .test.ts, .test.tsx, .spec.tsx, or .spec.ts anywhere. Count all other files, including files under .github/. Each proof SHA must be on the PR's first-parent history, at or after the latest commit changing a production file. Count production additions plus deletions from the merge base to the PR head. Rate at least High at 1,000 or more production lines\n- Require the saved eligibility paragraph linking a clean Cursor Bugbot verdict for the exact PR head. Rate at least High if anything is missing, stale, contradictory, or unverifiable, or the PR includes a Severe caveat or breaking change\n- If all conditions pass, apply the existing risk tiers. Ignore the post-merge /audit and /gauntlet rows\n\nCritical (never auto-approve):\n- Authentication or authorization: who can access what, keys, teams, orgs, users, roles, admin checks, SSO, JWT, OAuth, including MCP auth.\n- Database schema, migrations, migration jobs, or migration locking.\n- How cost, spend, budgets, or rate limits are calculated, counted, reserved, reset, or written.\n\nHigh:\n- Anything that changes what existing users get by default without opting in: a new default value, input that used to be accepted now rejected, a different response or streaming format, or different routing, retry, caching, or billing results. This applies even when the change is confined to one provider or one feature.\n- Behavior changes in code that every request runs: the proxy request pipeline, middleware, pre- and post-call hooks, request parsing, response building, startup and config loading, and the shared SDK core.\n- Behavior changes in translation code shared across providers or API formats: chat, Messages and Responses bridges, prompt templates, streaming handlers, and base classes.\n- Performance or resource changes: connection, client or session lifecycle, pooling, batching, memory, async or threading.\n- Caching of any kind: response caches, Redis or in-memory caches, cache keys, prompt caching and cache_control handling.\n- New or changed database queries, especially in request paths or loops that run on every worker.\n- State shared across workers or pods: Redis counters, locks, background tasks.\n- Behavior changes to MCP: server registration, tool listing, tool calls, sessions, OAuth flows, including the dashboard's MCP pages.\n- Large dashboard rewrites: migrating or refactoring existing pages, forms, or tables, over about 800 changed lines.\n- Changes to existing logging, callbacks, metrics, or spend log delivery. A brand-new logging integration that is off unless a user configures it is Medium.\n- Removing or renaming anything users or other code rely on: params, config keys, env vars, endpoints, models, response fields.\n- Breaking changes (!) and PRs with more than about 2000 changed lines of shipped code.\n\nMedium:\n- Narrow bug fixes and new opt-in capabilities confined to one provider or one feature (a new provider, model, optional param, flag, or endpoint) that don't match anything above.\n\nLow:\n- Tests, docs, CI, and refactors or type changes with no runtime behavior change.\n- Other dashboard-only UI changes.\n- Adding or updating model rows in the cost map.",
     "filters": {
       "includeAuthors": [
         "yuneng-berri",
@@ -50,7 +52,9 @@
         ".github/workflows/**",
         "litellm/**/migrations/**",
         "litellm/**/schema.prisma",
-        "litellm/schema.prisma"
+        "litellm/schema.prisma",
+        "**/.greptile/**",
+        "**/greptile.json"
       ]
     }
   }
