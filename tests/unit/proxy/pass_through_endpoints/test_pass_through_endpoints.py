@@ -11672,6 +11672,32 @@ def test_passthrough_client_cannot_forge_an_inherited_session(client_metadata_ke
 
 
 @pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
+def test_passthrough_client_cannot_mark_its_own_session_as_minted_by_the_proxy(client_metadata_key: str):
+    from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+    from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.url = httpx.URL("http://0.0.0.0:4000/gemini/v1beta/models/gemini-2.5-flash:generateContent")
+    mock_request.headers = Headers({})
+    mock_request.scope = {}
+
+    kwargs = HttpPassThroughEndpointHelpers._init_kwargs_for_pass_through_endpoint(
+        request=mock_request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={
+            "litellm_session_id": "caller-session",
+            client_metadata_key: {"session_id": "caller-session", SESSION_ID_GENERATED_METADATA_KEY: True},
+        },
+        litellm_call_id="generated-marker-call-id",
+    )
+
+    assert caller_session_for_accounting(kwargs) == "caller-session"
+
+
+@pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
 @pytest.mark.parametrize(
     "counted_marker",
     ["_litellm_router_usage_counted_tokens", "_litellm_usage_based_routing_counted_tokens"],

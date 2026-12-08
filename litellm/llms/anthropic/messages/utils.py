@@ -20,7 +20,7 @@ from litellm.constants import (
 )
 from litellm.exceptions import MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
-from litellm.litellm_core_utils.internal_call_metadata import sanitize_user_api_key_auth
+from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD, ModelInfo, StandardCallbackDynamicParams
@@ -285,14 +285,9 @@ def proxy_sub_call_metadata(
     reservation, which belongs to the parent request."""
     if not parent_litellm_metadata:
         return {SESSION_ID_INHERITED_METADATA_KEY: True}
-    minted_session_id: Final = (
-        parent_litellm_metadata.get("session_id")
-        if parent_litellm_metadata.get(SESSION_ID_GENERATED_METADATA_KEY)
-        else None
-    )
     carried: Final = {
         **{key: parent_litellm_metadata[key] for key in PROXY_SUB_CALL_METADATA_KEYS if key in parent_litellm_metadata},
-        **({"session_id": minted_session_id} if minted_session_id else {}),
+        **minted_session_metadata(parent_litellm_metadata),
         SESSION_ID_INHERITED_METADATA_KEY: True,
     }
     caller: Final = parent_litellm_metadata.get(_USER_API_KEY_AUTH_METADATA_KEY)

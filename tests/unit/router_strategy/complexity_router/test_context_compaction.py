@@ -10,7 +10,9 @@ import pytest
 import respx
 
 import litellm
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.llms import compaction as native
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.router_api import RoutingContext
 from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
@@ -223,6 +225,45 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
         assert answer_body["input"][0] == original["input"][0]
         assert answer_body["instructions"] == original["instructions"] and answer_body["tools"] == original["tools"]
     assert payload == original
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("parent_metadata", "counted_session"),
+    [({"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True}, None), ({}, "parent-session")],
+    ids=["minted-by-the-proxy", "sent-by-the-caller"],
+)
+async def test_compaction_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
+    wire: tuple[respx.Route, respx.Route],
+    surface: Surface,
+    parent_metadata: Mapping[str, object],
+    counted_session: str | None,
+) -> None:
+    router: Final = make_router(
+        settings={"enable_context_window_escalation": True, "context_compaction": {"model": "large", "max_tokens": 512}}
+    )
+    children: Final = asyncio.Queue[tuple[native.CompactionProtocol, Mapping[str, object]]]()
+
+    async def execute(
+        protocol: native.CompactionProtocol, request: Mapping[str, object], parent_model: str | None = None
+    ) -> Mapping[str, object]:
+        children.put_nowait((protocol, request))
+        return await native.dispatch(RoutingContext(router), protocol, request)
+
+    metadata_key: Final = "metadata" if surface == "chat" else "litellm_metadata"
+    token: Final = compaction_executor.set(execute)
+    try:
+        await invoke(
+            router,
+            surface,
+            {**history(surface), "litellm_session_id": "parent-session", metadata_key: {**parent_metadata}},
+        )
+    finally:
+        compaction_executor.reset(token)
+    protocol, child = children.get_nowait()
+    child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
+    child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
+    assert caller_session_for_accounting({"litellm_params": child_params}) == counted_session
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
