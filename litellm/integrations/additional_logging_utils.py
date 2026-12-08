@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Final, Protocol
 
-from litellm.litellm_core_utils.core_helpers import has_attributes, require_get
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost, has_attributes, require_get
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
 from litellm.types.utils import EmbeddingResponse, ModelResponse, Usage
 
@@ -26,6 +26,11 @@ def billed_stream_failure_usage(kwargs: Mapping[str, object]) -> Usage | None:
     if not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
         return None
     return usage
+
+
+def billed_stream_failure_total_cost(kwargs: Mapping[str, object]) -> float | None:
+    payload: Final = as_str_mapping(kwargs.get("standard_logging_object"))
+    return finite_cost(payload.get("response_cost")) if payload is not None else None
 
 
 class _HasUsage(Protocol):

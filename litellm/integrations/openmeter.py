@@ -9,7 +9,11 @@ from typing import Final
 import httpx
 
 from litellm._uuid import uuid
-from litellm.integrations.additional_logging_utils import billed_stream_failure_usage, billing_event_usage
+from litellm.integrations.additional_logging_utils import (
+    billed_stream_failure_total_cost,
+    billed_stream_failure_usage,
+    billing_event_usage,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
@@ -54,10 +58,10 @@ class OpenMeterLogger(CustomLogger):
         if len(missing_keys) > 0:
             raise Exception(f"Missing keys={missing_keys} in environment.")
 
-    def _common_logic(self, kwargs: Mapping[str, object], response_obj: object):
+    def _common_logic(self, kwargs: Mapping[str, object], response_obj: object, *, refusal_cost: float | None = None):
         call_id: Final = require_get(response_obj).get("id", kwargs.get("litellm_call_id"))
         dt: Final = get_utc_datetime().isoformat()
-        cost: Final = kwargs.get("response_cost", None)
+        cost: Final = refusal_cost if refusal_cost is not None else kwargs.get("response_cost")
         model: Final = kwargs.get("model")
         usage: Final = billing_event_usage(kwargs, response_obj)
 
@@ -138,7 +142,10 @@ class OpenMeterLogger(CustomLogger):
         if billed_stream_failure_usage(kwargs) is None:
             return None
         event_kwargs: Final = {**kwargs, "user": None} if kwargs.get("user") == "" else kwargs
-        return self._post_event(json.dumps(self._common_logic(event_kwargs, {"id": str(uuid.uuid4())})))
+        event: Final = self._common_logic(
+            event_kwargs, {"id": str(uuid.uuid4())}, refusal_cost=billed_stream_failure_total_cost(kwargs)
+        )
+        return self._post_event(json.dumps(event))
 
     async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
         await self._post_event(json.dumps(self._common_logic(kwargs, response_obj)))

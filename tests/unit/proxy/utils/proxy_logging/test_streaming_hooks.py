@@ -13,7 +13,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import datetime
-from typing import Any, Dict, Final, List
+from typing import Any, Dict, Final, List, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -35,7 +35,7 @@ from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockG
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.guardrails import GuardrailEventHooks
-from litellm.types.utils import Usage
+from litellm.types.utils import GenericGuardrailAPIInputs, Usage
 from tests.unit.litellm_core_utils.weakly_parked_logger import weakly_parked_logger
 
 
@@ -1261,6 +1261,61 @@ class _StreamPasser(CustomGuardrail):
     ) -> AsyncGenerator[object, None]:
         async for chunk in response:
             yield chunk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [False, True], ids=["configured-block", "missing-guardrail"])
+async def test_native_messages_stream_meters_configured_pipeline_blocks_only(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch, removed: bool
+) -> None:
+    from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
+
+    class OutputStep(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: LiteLLMLoggingObj | None = None,
+        ) -> GenericGuardrailAPIInputs:
+            return inputs
+
+    guardrail: Final = OutputStep(
+        guardrail_name="output-step", event_hook=GuardrailEventHooks.post_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    pipeline: Final = GuardrailPipeline(
+        mode="post_call", steps=[PipelineStep(guardrail="output-step", on_pass="block", on_error="block")]
+    )
+    request_data: Final = {"metadata": {"_guardrail_pipelines": [("output-policy", pipeline)]}, "stream": True}
+    logging_obj, stream = _armed_native_messages_stream(
+        "pipeline-block",
+        request_data,
+        [],
+        upstream_events=(
+            *_NATIVE_MESSAGES_STREAM_EVENTS[:-1],
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+            _NATIVE_MESSAGES_STREAM_EVENTS[-1],
+        ),
+    )
+
+    async def upstream() -> AsyncGenerator[object, None]:
+        if removed:
+            monkeypatch.setattr(litellm, "callbacks", [])
+        async for chunk in stream:
+            yield chunk
+
+    with pytest.raises(HTTPException) as failure:
+        await _drain_stream_chain(
+            proxy_logging, make_user_api_key_auth(request_route="/v1/messages"), upstream(), request_data
+        )
+
+    assert failure.value.status_code == 400
+    assert failure.value.detail["error"]["pipeline_context"]["step_results"] == [
+        {"guardrail": "output-step", "outcome": "error" if removed else "pass", "action": "block"}
+    ]
+    assert logging_obj.model_call_details["response_cost"] > 0
+    assert (billed_stream_failure_usage(logging_obj.model_call_details) is not None) is (not removed)
 
 
 async def _drain_stream_chain(

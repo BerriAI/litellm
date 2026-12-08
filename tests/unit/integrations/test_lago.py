@@ -64,12 +64,22 @@ def test_lago_event_bills_the_response_token_usage_to_the_end_user(lago_env: Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("guardrail_refusal", "cost", "expected"),
-    ((True, 0.002, True), (True, 0.0, False), (False, 0.002, False)),
-    ids=("billed-refusal", "unbilled-refusal", "billed-non-guardrail-failure"),
+    ("guardrail_refusal", "cost", "guardrail_fee", "expected"),
+    (
+        pytest.param(True, 0.002, 0.0, True, id="billed-refusal"),
+        pytest.param(True, 0.002, 0.0003, True, id="billed-refusal-with-guardrail-fee"),
+        pytest.param(True, 0.0, 0.0, False, id="unbilled-refusal"),
+        pytest.param(True, 0.0, 0.0003, False, id="refusal-with-guardrail-fee-only"),
+        pytest.param(False, 0.002, 0.0, False, id="billed-non-guardrail-failure"),
+    ),
 )
 async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
-    lago_env: None, monkeypatch: pytest.MonkeyPatch, guardrail_refusal: bool, cost: float, expected: bool
+    lago_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail_refusal: bool,
+    cost: float,
+    guardrail_fee: float,
+    expected: bool,
 ) -> None:
     monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
     monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
@@ -99,7 +109,14 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     request.model_call_details.update(
         {
             "model": "claude-haiku-5-5",
-            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": {"user": "end-user-1"}}},
+            "litellm_params": {
+                "metadata": {
+                    "standard_logging_guardrail_information": [
+                        {"guardrail_name": "output-policy", "guardrail_cost": guardrail_fee}
+                    ],
+                },
+                "proxy_server_request": {"body": {"user": "end-user-1"}},
+            },
             "user": "end-user-1",
             "litellm_call_id": "call-refused",
         }
@@ -130,11 +147,12 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     usage: Final = {"model": "claude-haiku-5-5", "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
     lago_event: Final = bodies["lago.example"]["event"]
     assert lago_event["external_subscription_id"] == "end-user-1"
-    assert lago_event["properties"] == {**usage, "response_cost": cost}
+    assert lago_event["properties"] == {**usage, "response_cost": pytest.approx(cost + guardrail_fee)}
     openmeter_event: Final = bodies["openmeter.example"]
     assert UUID(openmeter_event["id"]).version == 4
     assert openmeter_event["subject"] == "end-user-1"
-    assert openmeter_event["data"] == {**usage, "cost": cost}
+    assert openmeter_event["data"] == {**usage, "cost": pytest.approx(cost + guardrail_fee)}
+    assert request.model_call_details["standard_logging_object"]["response_cost"] == pytest.approx(cost + guardrail_fee)
 
 
 @pytest.mark.asyncio
