@@ -18,7 +18,7 @@ const issuesFor = (input: DefaultUserSettingsFormValues) => {
 };
 
 describe("defaultUserSettingsSchema", () => {
-  it.each(["5", "0"])("accepts a whole-number max parallel requests of %s", (value) => {
+  it.each(["5", "0", "2147483647"])("accepts a whole-number max parallel requests of %s", (value) => {
     expect(defaultUserSettingsSchema.safeParse(values({ max_parallel_requests: value })).success).toBe(true);
   });
 
@@ -29,6 +29,13 @@ describe("defaultUserSettingsSchema", () => {
         message: "Enter a non-negative whole number, or leave empty for unlimited",
       },
     ]);
+  });
+
+  it("rejects a default above the user column limit", () => {
+    expect(issuesFor(values({ max_parallel_requests: "2147483648" }))).toContainEqual({
+      path: ["max_parallel_requests"],
+      message: "Enter 2147483647 or less",
+    });
   });
 
   it("accepts settings with no default teams", () => {

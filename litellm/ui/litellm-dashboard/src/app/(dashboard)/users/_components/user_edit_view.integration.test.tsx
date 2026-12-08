@@ -713,14 +713,17 @@ describe("UserEditView", () => {
         expect(await submitWithMaxParallelRequests(typed)).not.toHaveProperty("max_parallel_requests");
       });
 
-      it("rejects a fractional value", async () => {
+      it.each([
+        ["1.5", "Enter a non-negative whole number, or leave empty for unlimited"],
+        ["2147483648", "Enter 2147483647 or less"],
+      ])("rejects %s", async (typed, message) => {
         const onSubmit = vi.fn();
         renderWithProviders(
           <UserEditView {...defaultProps} userData={userDataWithMaxParallelRequests()} onSubmit={onSubmit} />,
         );
 
         fireEvent.change(await screen.findByRole("spinbutton", { name: /max parallel requests/i }), {
-          target: { value: "1.5" },
+          target: { value: typed },
         });
         const form = screen.getByRole<HTMLButtonElement>("button", { name: /save changes/i }).form;
         if (!form) {
@@ -728,9 +731,7 @@ describe("UserEditView", () => {
         }
         fireEvent.submit(form);
 
-        expect(
-          await screen.findByText("Enter a non-negative whole number, or leave empty for unlimited"),
-        ).toBeInTheDocument();
+        expect(await screen.findByText(message)).toBeInTheDocument();
         expect(onSubmit).not.toHaveBeenCalled();
       });
     });

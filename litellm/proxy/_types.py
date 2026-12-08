@@ -5665,7 +5665,7 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
         description="Default budget duration for new users (e.g. 'daily', 'weekly', 'monthly')",
     )
     max_parallel_requests: int | None = Field(
-        default=None, ge=0, description="Default maximum parallel requests for new users"
+        default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
     )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 

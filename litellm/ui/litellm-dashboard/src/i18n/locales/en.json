@@ -21746,6 +21746,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "Enter 2147483647 or less",
         "rateLimit": "Enter a non-negative whole number, or leave empty for unlimited",
         "budgetRequired": "Please enter a budget or select Unlimited Budget"
       },

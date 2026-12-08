@@ -3476,8 +3476,9 @@ def test_update_internal_user_settings_keeps_max_parallel_requests(mock_proxy_co
     assert client.get("/get/internal_user_settings").json()["values"]["max_parallel_requests"] == 5
 
 
-def test_update_internal_user_settings_rejects_negative_max_parallel_requests(mock_proxy_config, mock_auth):
-    resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": -1})
+@pytest.mark.parametrize("limit", [-1, 2_147_483_648])
+def test_update_internal_user_settings_rejects_out_of_range_parallel_limit(mock_proxy_config, mock_auth, limit: int):
+    resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": limit})
 
     assert resp.status_code == 422, resp.text
     assert mock_proxy_config["save_call_count"]() == 0

@@ -21600,6 +21600,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "请输入不大于 2147483647 的值",
         "rateLimit": "请输入非负整数，留空表示不限制",
         "budgetRequired": "请输入预算或选择不限预算"
       },

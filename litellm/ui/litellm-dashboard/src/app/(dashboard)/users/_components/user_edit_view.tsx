@@ -25,6 +25,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { CircleHelp } from "lucide-react";
 
+import { MAX_PARALLEL_REQUESTS } from "./default-user-settings/schema";
+
 const isBlank = (value: string | number | null | undefined): boolean =>
   value === null || value === undefined || String(value).trim() === "";
 const rateLimitField = (t: TFunction) => {
@@ -71,7 +73,9 @@ const userEditShape = (t: TFunction) => ({
   metadata: z.string().nullish(),
   tpm_limit: rateLimitField(t),
   rpm_limit: rateLimitField(t),
-  max_parallel_requests: rateLimitField(t),
+  max_parallel_requests: rateLimitField(t).refine((limit) => limit === null || limit <= MAX_PARALLEL_REQUESTS, {
+    error: t("users.editView.errors.maxParallelRequests"),
+  }),
   mcp_servers_and_groups: MCP_SELECTION_SHAPE.optional(),
   mcp_tool_permissions: z.record(z.string(), z.array(z.string())).optional(),
   skills: z.array(z.string()).optional(),
