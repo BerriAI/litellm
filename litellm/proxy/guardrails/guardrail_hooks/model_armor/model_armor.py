@@ -787,6 +787,20 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
+    @contextlib.contextmanager
+    def _request_scan_errors(self, hook: str) -> Generator[None]:
+        """Apply the fail-open or fail-closed setting to one request text scan, so one failed scan skips only itself."""
+        try:
+            yield
+        except ModelArmorAPIError as e:
+            self._raise_if_fail_closed(e)
+        except HTTPException:
+            raise
+        except Exception as e:
+            verbose_proxy_logger.error("Model Armor %s error: %s", hook, str(e), exc_info=True)
+            if self.optional_params.get("fail_on_error", True):
+                raise
+
     async def _scan_request_text(
         self,
         data: dict,  # mutable-ok: the verdict is recorded on the request's own metadata
@@ -854,24 +868,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if messages:
             await self._scan_request_files(messages=messages, data=data)
 
-        try:
+        with self._request_scan_errors("pre-call"):
             masked_prompt: Final = await self._scan_request_text(data, prompt) if scans_prompt and prompt else None
             if masked_prompt:
                 data["prompt"] = masked_prompt
+        with self._request_scan_errors("pre-call"):
             user_message: Final = get_last_user_message(messages) if messages else None
             masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
             if masked_message:
                 data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
-
-        except ModelArmorAPIError as e:
-            self._raise_if_fail_closed(e)
-        except HTTPException:
-            raise
-        except Exception as e:
-            verbose_proxy_logger.error("Model Armor pre-call error: %s", str(e), exc_info=True)
-            # Depending on configuration, either fail or continue
-            if self.optional_params.get("fail_on_error", True):
-                raise
 
         return data
 
@@ -906,23 +911,15 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if messages:
             await self._scan_request_files(messages=messages, data=data)
 
-        try:
+        with self._request_scan_errors("moderation"):
             masked_prompt: Final = await self._scan_request_text(data, prompt) if scans_prompt and prompt else None
             if masked_prompt:
                 data["prompt"] = masked_prompt
+        with self._request_scan_errors("moderation"):
             user_message: Final = get_last_user_message(messages) if messages else None
             masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
             if masked_message:
                 data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
-
-        except ModelArmorAPIError as e:
-            self._raise_if_fail_closed(e)
-        except HTTPException:
-            raise
-        except Exception as e:
-            verbose_proxy_logger.error("Model Armor moderation error: %s", str(e), exc_info=True)
-            if self.optional_params.get("fail_on_error", True):
-                raise
 
         return data
 
