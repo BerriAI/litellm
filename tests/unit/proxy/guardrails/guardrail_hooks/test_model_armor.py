@@ -6782,7 +6782,7 @@ def _media_guardrail(
     hook: str, *verdicts: dict[str, object], mask: bool = False, fail_on_error: bool = True
 ) -> tuple[ModelArmorGuardrail, list[str]]:
     """A guardrail whose Model Armor answers each scan with the next verdict, and the texts it was asked to scan."""
-    scanned: Final[list[str]] = []
+    scanned: Final[list[str]] = []  # mutable-ok: records the texts that reached Model Armor
     remaining: Final = iter(verdicts)
 
     def sanitize(request: httpx.Request) -> httpx.Response:
