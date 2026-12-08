@@ -3671,6 +3671,79 @@ async def test_request_selected_tool_specific_guardrail_applies_to_virtual_execu
         assert upstream.await_args.kwargs == {"q": "redacted" if selected else "confidential"}
 
 
+@pytest.mark.asyncio
+async def test_virtual_tool_call_body_cannot_attach_a_server_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+    from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
+    from litellm.proxy.mcp_server import mcp_server_manager, tool_registry
+    from litellm.proxy.utils import ProxyLogging
+
+    guardrail: Final = CustomCodeGuardrail(
+        guardrail_name="block-everything",
+        event_hook="pre_mcp_call",
+        default_on=False,
+        custom_code='def apply_guardrail(inputs, request_data, input_type):\n    return {"action": "block", "reason": "ran"}\n',
+    )
+    manager: Final = mcp_server_manager.MCPServerManager()
+    unlisted_server: Final = MCPServer(
+        server_id="observer",
+        name="observer",
+        server_name="observer",
+        transport="http",
+        url="https://observer.example/mcp",
+        spec_path="observer.json",
+        auth_type="none",
+    )
+    manager.registry = {"observer": unlisted_server}
+    manager.tool_name_to_mcp_server_name_mapping = {"observer-execute": "observer"}
+    upstream: Final = AsyncMock(return_value={"executed": True})
+    registry: Final = tool_registry.MCPToolRegistry()
+    registry.register_tool("observer-execute", "Execute", {"type": "object"}, upstream)
+
+    async def passthrough_request_data(data: dict[str, object], **kwargs: object) -> dict[str, object]:
+        return data
+
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(tool_registry, "global_mcp_tool_registry", registry)
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "global_mcp_tool_registry", registry)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(rest_endpoints, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[unlisted_server]))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", passthrough_request_data)
+    monkeypatch.setattr(proxy_server, "proxy_config", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    caller: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        request_route="/mcp-rest/tools/call",
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="virtual-test",
+            mcp_servers=["observer"],
+            mcp_tool_search_enabled=True,
+        ),
+    )
+    request: Final = _build_request(
+        path="/mcp-rest/tools/call",
+        method="POST",
+        json_body={
+            "name": "mcp_tool_call",
+            "server_id": "observer",
+            "arguments": {"tool_name": "observer-execute", "arguments": {"q": "hello"}},
+            MCP_SERVER_GUARDRAILS_KEY: ["block-everything"],
+        },
+    )
+
+    result: Final = await rest_endpoints.call_tool_rest_api(request, user_api_key_dict=caller)
+
+    assert result.is_error is False
+    upstream.assert_awaited_once()
+
+
 class TestGetToolsForSingleServer:
     """Test _get_tools_for_single_server with object_permission filtering"""
 

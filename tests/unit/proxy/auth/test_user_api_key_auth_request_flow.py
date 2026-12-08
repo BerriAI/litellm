@@ -76,6 +76,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
     TeamNotFoundError,
@@ -594,6 +595,29 @@ def _proxy_server_attrs_for_custom_auth(*, user_custom_auth):
         "user_custom_auth": user_custom_auth,
         "litellm_proxy_admin_name": "admin",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ("/v1/models", "/key/info", "/v1/traces"))
+async def test_authenticating_a_custom_owner_does_not_read_lens_privacy(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    owner: Final = UserAPIKeyAuth(user_id="custom-owner", user_role=LitellmUserRoles.INTERNAL_USER)
+    database: Final = prisma_with_empty_config()
+    query: Final = AsyncMock(side_effect=AssertionError("Unexpected writer read during authentication"))
+    database.writer_db.query_raw = query
+    server: Final = litellm.proxy.proxy_server
+    monkeypatch.setattr(server, "general_settings", {})
+    monkeypatch.setattr(server, "user_custom_auth", AsyncMock(return_value=owner))
+    monkeypatch.setattr(server, "prisma_client", database)
+    monkeypatch.setenv("LITELLM_LENS_URL", "https://lens.example.test")
+    request: Final = Request(
+        {"type": "http", "method": "GET", "path": path, "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request", "body": b"", "more_body": False}),
+    )
+    admitted: Final = await user_api_key_auth(request, api_key=" ".join(("Bearer", "example")))
+    assert admitted.user_id == owner.user_id
+    query.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -12615,12 +12639,24 @@ class _FailureCallbackRequestRecorder(CustomLogger):
         self.seen["async_log_failure_event"] = (
             litellm_params.get("proxy_server_request") if isinstance(litellm_params, Mapping) else None
         )
+        standard_logging_object: Final = kwargs.get("standard_logging_object")
+        self.seen["trace_id"] = (
+            standard_logging_object.get("trace_id") if isinstance(standard_logging_object, Mapping) else None
+        )
+        metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, Mapping) else None
+        self.seen["caller_trace_fields"] = (
+            {key: metadata.get(key) for key in ("trace_name", "trace_user_id", "tags")}
+            if isinstance(metadata, Mapping)
+            else None
+        )
+        self.seen["caller_session"] = caller_session_for_accounting(kwargs)
         self.failure_event_logged.set()
 
 
+@pytest.mark.parametrize("request_correlation_in_logs", [False, True])
 @pytest.mark.asyncio
 async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_headers_in_failure_callbacks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, request_correlation_in_logs: bool
 ) -> None:
     from litellm.proxy.utils import ProxyLogging, hash_token
 
@@ -12644,6 +12680,13 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
             "model": "requested-model",
             "messages": [{"role": "user", "content": "hi"}],
             "proxy_server_request": {"headers": {"x-request-source": "forged-in-body"}},
+            "litellm_metadata": {
+                "trace_name": "caller-trace-name",
+                "trace_user_id": "caller-trace-user",
+                "tags": ["caller-tag"],
+                "session_id": "caller-session",
+                "litellm_caller_session_id": "forged-session",
+            },
         }
     ).encode()
 
@@ -12663,12 +12706,14 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode()),
                 (b"x-request-source", b"nightly-batch"),
+                (b"x-litellm-trace-id", b"caller-trace"),
             ],
         },
         receive=receive,
     )
     recorder: Final = _FailureCallbackRequestRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", request_correlation_in_logs)
     proxy_logging: Final = ProxyLogging(user_api_key_cache=cache)
     proxy_logging.proxy_hook_mapping["parallel_request_limiter"] = limiter
     with (
@@ -12691,11 +12736,19 @@ async def test_rate_limited_key_refused_before_the_body_keeps_its_safe_request_h
             "content-type": "application/json",
             "content-length": str(len(body)),
             "x-request-source": "nightly-batch",
+            "x-litellm-trace-id": "caller-trace",
         },
     }
     assert recorder.seen == {
         "async_post_call_failure_hook": logged_request,
         "async_log_failure_event": logged_request,
+        "trace_id": "caller-trace",
+        "caller_trace_fields": {
+            "trace_name": "caller-trace-name",
+            "trace_user_id": "caller-trace-user",
+            "tags": ["caller-tag"],
+        },
+        "caller_session": "caller-session",
     }
 
 
