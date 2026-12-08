@@ -138,6 +138,7 @@ from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.dual_cache import LimitedSizeOrderedDict
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.cost_calculator import base_model_pricing_provider
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
@@ -1439,11 +1440,28 @@ def _estimated_token_input_cost(
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
     if deployment_pricing is not None:
         return _deployment_priced_input_cost(model, custom_llm_provider, prompt_tokens, deployment_pricing)
-    pricing_models_to_try: Final = pricing_models(base_model, model)
     candidate_costs: Final = (
-        _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
+        _priced_input_cost(pricing_model, pricing_provider, prompt_tokens)
+        for pricing_model, pricing_provider in _pricing_candidates(base_model, model, custom_llm_provider)
     )
     return next((cost for cost in candidate_costs if cost is not None), None)
+
+
+def _pricing_candidates(
+    base_model: str | None, model: str, custom_llm_provider: str | None
+) -> tuple[tuple[str, str | None], ...]:
+    return tuple(
+        (pricing_model, _candidate_pricing_provider(pricing_model, base_model, custom_llm_provider))
+        for pricing_model in pricing_models(base_model, model)
+    )
+
+
+def _candidate_pricing_provider(
+    pricing_model: str, base_model: str | None, custom_llm_provider: str | None
+) -> str | None:
+    if pricing_model != base_model:
+        return custom_llm_provider
+    return base_model_pricing_provider(pricing_model, custom_llm_provider) or custom_llm_provider
 
 
 def _routed_deployment_pricing_details(
