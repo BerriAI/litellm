@@ -915,6 +915,36 @@ def _assistant_tool_calls(message: object) -> tuple[object, ...]:
     return tuple(_OBJECT_LIST_ADAPTER.validate_python(_message_field(message, "tool_calls") or []))
 
 
+def _completed_tool_turn_results_first(turn: tuple[_MessageT, ...]) -> tuple[_MessageT, ...]:
+    assistant, *following = turn
+    calls: Final = _assistant_tool_calls(assistant)
+    if not calls:
+        return turn
+    follow_ups: Final = tuple(message for message in following if _message_field(message, "role") == "user")
+    if not follow_ups:
+        return turn
+    results: Final = tuple(message for message in following if _message_field(message, "role") == "tool")
+    call_ids: Final = frozenset(filter(None, (_str_field(call, "id") for call in calls)))
+    if (
+        len(calls) != len(call_ids)
+        or len(results) != len(calls)
+        or frozenset(map(_tool_output_call_id, results)) != call_ids
+    ):
+        return turn
+    return (assistant, *results, *follow_ups)
+
+
+def _completed_tool_results_first(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
+    """Keep a complete tool batch adjacent without moving results across turns."""
+    starts_turn: Final = (_message_field(message, "role") not in ("tool", "user") for message in messages)
+    turns: Final = groupby(zip(accumulate(starts_turn), messages, strict=True), key=lambda entry: entry[0])
+    return tuple(
+        chain.from_iterable(
+            _completed_tool_turn_results_first(tuple(message for _, message in turn)) for _, turn in turns
+        )
+    )
+
+
 def _answered_tool_call_ids(messages: Sequence[object]) -> frozenset[str]:
     called: Final = frozenset(
         _str_field(call, "id") for call in chain.from_iterable(map(_assistant_tool_calls, messages))
@@ -1734,10 +1764,11 @@ class LiteLLMCompletionResponsesConfig:
                 _resolved_chat_config(model, custom_llm_provider)
             ),
         )
+        ordered_messages: Final = _completed_tool_results_first(input_messages)
         converted_messages: Final = (
-            input_messages
+            ordered_messages
             if responses_api_request.get("previous_response_id")
-            else with_unpaired_tool_outputs_as_user_turns(input_messages)
+            else with_unpaired_tool_outputs_as_user_turns(ordered_messages)
         )
         malformed_field_error: Final = (
             _first_invalid_input_type(
