@@ -39,7 +39,7 @@ from litellm.proxy.mcp_server.faults.list_outcomes import (
     ServerListOk,
 )
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var, mcp_gateway_server_name
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.mcp_server.scope_challenge import SCOPE_RESPONSE_KEY, OAuthScopeResponse
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -78,20 +78,19 @@ async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
     monkeypatch.setattr(proxy_server, "general_settings", {"store_model_in_db": True})
     manager: Final = MCPServerManager()
-    await manager.load_servers_from_config(
-        {
-            "yaml": {
-                "server_id": "yaml",
-                "url": "https://upstream.example/mcp",
-                "transport": MCPTransport.http,
-                "auth_type": MCPAuth.oauth2,
-                "oauth2_flow": "authorization_code",
-                "authorization_url": "https://issuer.example/authorize",
-                "token_url": "https://issuer.example/token",
-                **({"client_id": "explicit-client", "client_secret": "explicit-value"} if change == "yaml" else {}),
-            }
-        }
+    config: Final = MCPServerConfig(
+        server_id="yaml",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        oauth2_flow="authorization_code",
+        authorization_url="https://issuer.example/authorize",
+        token_url="https://issuer.example/token",
     )
+    if change == "yaml":
+        config["client_id"] = "explicit-client"
+        config["client_secret"] = "explicit-value"
+    await manager.load_servers_from_config({"yaml": config})
     before: Final = await manager.catalog.resolve("yaml")
     assert before is not None
     assert before.client_id == ("explicit-client" if change == "yaml" else "original-client")
