@@ -131228,5 +131228,48 @@
         "supports_web_search": true,
         "tpm": 500000.0,
         "web_search_billing_unit": "per_query"
+    },
+    "meta/muse-ember-1.1": {
+        "cache_read_input_token_cost": 0.0,
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "meta",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 524288,
+        "metadata": {"notes":"Muse Ember 1.1 is free on Meta Model API from December 8 until 11:59pm Pacific Time on December 15, 2026, so the token costs are 0 until then. From December 16, 2026 the regular rates apply: input $0.07, cached input $0.002, and output $0.35 per 1M tokens, at any context length."},
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "scheduled_pricing": [
+            {"cache_read_input_token_cost":2e-9,"effective_at":"2026-12-16T08:00:00Z","input_cost_per_token":7e-8,"output_cost_per_token":3.5e-7,"source":"https://dev.meta.ai/docs/pricing-rate-limits"}
+        ],
+        "search_context_cost_per_query": {"search_context_size_high":0.0025,"search_context_size_low":0.0025,"search_context_size_medium":0.0025},
+        "source": "https://dev.meta.ai/docs/pricing-rate-limits",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "video",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": true,
+        "supports_none_reasoning_effort": false,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     }
 }
