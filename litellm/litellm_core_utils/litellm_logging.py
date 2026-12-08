@@ -471,7 +471,7 @@ _METADATA_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _REQUEST_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _RESPONSE_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _MODEL_INFO_CUSTOM_PRICING_KEYS: Final[frozenset[str]] = _CUSTOM_PRICING_KEYS | DEPLOYMENT_SCOPED_PRICING_FIELDS
-_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success"})
+_LOGGING_OWNED_BILLING_FIELDS: Final = frozenset({"failed_attempts_billed_on_success", "stream_guardrail_refused"})
 
 
 def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) -> Mapping[str, object]:
@@ -6286,19 +6286,20 @@ class Logging(LiteLLMLoggingBaseClass):
                     ),
                     custom_logger=callback,
                 )
-                delivery: Final = callback.async_log_failure_event(
-                    kwargs=details,
-                    response_obj=result,
-                    start_time=start_time,
-                    end_time=end_time,
-                )
-                if callback.billed_stream_failure_delivery == "background" and billed_stream_failure_usage(details):
+                if (
+                    callback.billed_stream_failure_delivery == "background"
+                    and (event := callback.prepare_billed_stream_failure_event(details)) is not None
+                ):
                     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
-                    # Slow billing sinks must not hold up the proxy's own spend settlement.
-                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(delivery)
+                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(event)
                 else:
-                    await delivery
+                    await callback.async_log_failure_event(
+                        kwargs=details,
+                        response_obj=result,
+                        start_time=start_time,
+                        end_time=end_time,
+                    )
             if callable(callback):  # custom logger functions
                 global customLogger
                 if customLogger is None:

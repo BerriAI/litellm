@@ -881,6 +881,17 @@ def test_a_request_param_named_call_type_does_not_change_the_call_type_callbacks
     assert logging_obj.model_call_details["call_type"] == "completion"
 
 
+@pytest.mark.parametrize(
+    "params", [{"optional_params": {"stream_guardrail_refused": True}}, {"stream_guardrail_refused": True}]
+)
+def test_request_parameters_cannot_mark_a_stream_as_guardrail_refused(
+    logging_obj: LitellmLogging, params: dict
+) -> None:
+    logging_obj.update_environment_variables(**{"litellm_params": {}, "optional_params": {}, **params})
+
+    assert "stream_guardrail_refused" not in logging_obj.model_call_details
+
+
 def test_get_masked_api_base(logging_obj):
     api_base = "https://api.openai.com/v1"
     masked_api_base = logging_obj._get_masked_api_base(api_base)

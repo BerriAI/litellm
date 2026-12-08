@@ -2,7 +2,7 @@
 #    On success, logs events to Promptlayer
 import re
 import traceback
-from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from functools import cache
 from itertools import takewhile
@@ -224,6 +224,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         pass
+
+    def prepare_billed_stream_failure_event(self, kwargs: Mapping[str, object]) -> Coroutine[object, None, None] | None:
+        return None
 
     async def async_log_failure_event(self, kwargs, response_obj: object, start_time, end_time):
         pass

@@ -135,3 +135,42 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     assert UUID(openmeter_event["id"]).version == 4
     assert openmeter_event["subject"] == "end-user-1"
     assert openmeter_event["data"] == {**usage, "cost": cost}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logger_cls", [LagoLogger, OpenMeterLogger])
+async def test_billed_refusal_delivery_uses_usage_at_enqueue_time(
+    lago_env: None, monkeypatch: pytest.MonkeyPatch, logger_cls: type[LagoLogger] | type[OpenMeterLogger]
+) -> None:
+    monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
+    monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
+    requests: Final[list[httpx.Request]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    logger: Final = logger_cls()
+    usage: Final = Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17)
+    event: Final = logger.prepare_billed_stream_failure_event(
+        {
+            "model": "claude-haiku-5-5",
+            "stream_guardrail_refused": True,
+            "response_cost": 0.002,
+            "combined_usage_object": usage,
+            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": {"user": "end-user-1"}}},
+            "user": "end-user-1",
+        }
+    )
+    assert event is not None
+    usage.total_tokens = 30
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        logger.async_http_handler = AsyncHTTPHandler(client=client)
+        await event
+
+    (request,) = requests
+    body: Final = json.loads(request.content)
+    tokens: Final = (
+        body["event"]["properties"]["total_tokens"] if logger_cls is LagoLogger else body["data"]["total_tokens"]
+    )
+    assert tokens == 17
