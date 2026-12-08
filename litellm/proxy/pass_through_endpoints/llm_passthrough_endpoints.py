@@ -4718,6 +4718,16 @@ def _soniox_deployment_matches_upstream(
     return False
 
 
+def _soniox_deployment_rate(
+    backend: str, params: Mapping[str, object], model_info: Mapping[str, object]
+) -> float | None:
+    explicit_rate: Final = params.get("input_cost_per_second")
+    return soniox_realtime_second_rate(
+        backend,
+        explicit_rate if explicit_rate is not None else model_info.get("input_cost_per_second"),
+    )
+
+
 async def _soniox_deployment_price(
     llm_router: Router,
     admission: _SonioxAdmission,
@@ -4776,13 +4786,7 @@ async def _soniox_deployment_price(
             return None
         params = deployment["litellm_params"]
         backend = params.get("model", "")
-        explicit_rate = params.get("input_cost_per_second")
-        rate = soniox_realtime_second_rate(
-            backend,
-            explicit_rate
-            if explicit_rate is not None
-            else _soniox_deployment_model_info(deployment).get("input_cost_per_second"),
-        )
+        rate = _soniox_deployment_rate(backend, params, _soniox_deployment_model_info(deployment))
         if rate is None:
             return _soniox_refuse("deployment has no supported Soniox realtime per-second price")
         priced_models.add((backend, rate))
