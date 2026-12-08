@@ -48,6 +48,7 @@ pub struct ClientIdentity {
 pub struct PoolLimits {
     pub max_connections: u32,
     pub acquire_timeout_seconds: Option<f64>,
+    pub connect_timeout_seconds: Option<f64>,
     pub idle_timeout_seconds: Option<f64>,
     pub socket_timeout_seconds: Option<f64>,
 }
@@ -131,6 +132,10 @@ impl Endpoint {
     pub fn socket_timeout(&self) -> Result<Option<Duration>, Error> {
         seconds(self.pool.socket_timeout_seconds)
     }
+
+    pub fn connect_timeout(&self) -> Result<Option<Duration>, Error> {
+        seconds(self.pool.connect_timeout_seconds)
+    }
 }
 
 fn seconds(value: Option<f64>) -> Result<Option<Duration>, Error> {
@@ -155,6 +160,7 @@ mod tests {
     const LIMITS: PoolLimits = PoolLimits {
         max_connections: 7,
         acquire_timeout_seconds: Some(2.5),
+        connect_timeout_seconds: Some(5.0),
         idle_timeout_seconds: Some(60.0),
         socket_timeout_seconds: None,
     };

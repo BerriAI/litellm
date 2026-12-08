@@ -14,6 +14,10 @@ const NATIVE_APPLICATION_NAME: &str = "litellm-native";
 const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
 const STRICT: &str = "strict";
+/// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
+/// timeout: `0` (no timeout) vs v6's `5s`", https://www.prisma.io/docs/orm/overview/databases/postgresql
+/// (read 2026-12-05).
+pub const PRISMA_CONNECT_TIMEOUT_SECONDS: f64 = 5.0;
 const ENABLED: &str = "true";
 
 /// How a host's value meets what the url pins.
@@ -29,6 +33,7 @@ pub enum Rule<T> {
 pub struct Limits {
     pub max_connections: Rule<u32>,
     pub acquire_timeout: Rule<Option<f64>>,
+    pub connect_timeout: Rule<Option<f64>>,
     pub idle_timeout: Rule<Option<f64>>,
     pub socket_timeout: Rule<Option<f64>>,
 }
@@ -172,6 +177,11 @@ pub(crate) fn endpoint(
                 location,
                 pinned!(params, pool_timeout),
                 limits.acquire_timeout,
+            )?,
+            connect_timeout_seconds: seconds(
+                location,
+                pinned!(params, connect_timeout),
+                limits.connect_timeout,
             )?,
             idle_timeout_seconds: seconds(
                 location,
