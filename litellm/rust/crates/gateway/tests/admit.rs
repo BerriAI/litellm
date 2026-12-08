@@ -398,7 +398,6 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
         .await;
 }
 
-/// The prefixes in `_POINTER_REF_PREFIXES` of `litellm/llms/base_llm/auth/identity_source.py`.
 fn python_secret_reference_prefixes() -> Vec<&'static str> {
     let source = include_str!("../../../../llms/base_llm/auth/identity_source.py");
     let (_, after) = source
