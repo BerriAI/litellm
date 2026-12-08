@@ -93,6 +93,7 @@ from litellm.types.utils import (
 from litellm.utils import (
     ProviderConfigManager,
     client,
+    responses_input_without_foreign_thought_signatures,
 )
 
 if TYPE_CHECKING:
@@ -736,6 +737,35 @@ def _will_bridge_to_chat_completions(
         ),
         use_chat_completions_api or normalized_model[1],
     )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeResponsesDispatch:
+    provider_config: BaseResponsesAPIConfig
+    model: str
+    custom_llm_provider: str
+    api_base: str | None
+
+    def fakes_stream(self) -> bool:
+        return self.provider_config.should_fake_stream(
+            model=self.model, stream=True, custom_llm_provider=self.custom_llm_provider
+        )
+
+    def starts_background_runs(self) -> bool:
+        return self.provider_config.starts_background_runs(self.model, self.api_base)
+
+
+def native_responses_dispatch(
+    model: str, custom_llm_provider: str, model_info: object, api_base: str | None
+) -> NativeResponsesDispatch | None:
+    normalized_model, use_chat_completions_api = _normalize_openai_chat_completions_responses_model(model)
+    dispatched_model: Final = _dispatched_model_name(normalized_model, custom_llm_provider, api_base)
+    provider_config: Final = _resolve_responses_api_provider_config(
+        dispatched_model, custom_llm_provider, model_info, api_base
+    )
+    if provider_config is None or _bridges_to_chat_completions(provider_config, use_chat_completions_api):
+        return None
+    return NativeResponsesDispatch(provider_config, dispatched_model, custom_llm_provider, api_base)
 
 
 def provider_stores_the_conversation(model: str, custom_llm_provider: str | None, kwargs: Mapping[str, object]) -> bool:
@@ -1690,10 +1720,12 @@ def responses(
                 _is_async=_is_async,
                 stream=stream,
                 extra_headers=effective_extra_headers,
-                extra_body=extra_body,
-                timeout=timeout if timeout is not None else request_timeout,
-                allowed_openai_params=allowed_openai_params,
-                **chat_kwargs,
+                request_kwargs={
+                    **chat_kwargs,
+                    "extra_body": extra_body,
+                    "timeout": timeout if timeout is not None else request_timeout,
+                    "allowed_openai_params": allowed_openai_params,
+                },
             )
 
         # Get optional parameters for the responses API
@@ -1728,7 +1760,9 @@ def responses(
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
-        input = ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input)
+        input = responses_input_without_foreign_thought_signatures(
+            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input), model, custom_llm_provider
+        )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
         if custom_llm_provider is None:
@@ -2566,7 +2600,9 @@ def compact_responses(
 
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         # before forwarding to the upstream provider.
-        input = ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input)
+        input = responses_input_without_foreign_thought_signatures(
+            ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(input), model, custom_llm_provider
+        )
 
         # Call the handler with _is_async flag instead of directly calling the async handler
         response = base_llm_http_handler.compact_response_api_handler(
