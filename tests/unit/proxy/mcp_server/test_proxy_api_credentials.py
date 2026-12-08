@@ -304,6 +304,12 @@ async def test_mint_narrows_the_credential_to_the_allowed_routes_the_route_check
         ("GET", "/skill-hub/skills/release-notes", 200),
         ("GET", "/skill-hub/skills/release-notes/archive", 200),
         ("POST", "/skill-hub/skills/upload", 200),
+        ("PUT", "/skill-hub/skills/release-notes", 403),
+        ("DELETE", "/skill-hub/skills/release-notes", 403),
+        ("POST", "/skill-hub/skills/import", 403),
+        ("PUT", "/skill-hub/skills/upload", 403),
+        ("DELETE", "/skill-hub/skills/upload", 403),
+        ("PUT", "/skill-hub/skills/release-notes/upload", 403),
         ("POST", "/skill-hub/skills/release-notes/publish", 403),
         ("POST", "/skill-hub/skills/release-notes/unpublish", 403),
         ("POST", "/skill-hub/skills/release-notes/versions/v1/restore", 403),
@@ -314,13 +320,17 @@ async def test_mint_narrows_the_credential_to_the_allowed_routes_the_route_check
         ("POST", "/user/new", 403),
     ],
 )
+@pytest.mark.parametrize("role", ["internal_user", "proxy_admin"])
 @pytest.mark.asyncio
 async def test_a_hosted_sign_in_reaches_what_a_user_works_with_and_no_management_route(
-    load_user, fetch_teams, method, route, status
+    load_user, fetch_teams, method, route, status, role
 ):
     """Someone who signs in to a hosted app through the gateway uses their models, MCP tools and A2A agents
     from it and lists, downloads and uploads Skills Hub skills, while the credential that app's server holds
-    cannot manage keys, teams or users, nor publish, restore, export or review skills."""
+    cannot manage keys, teams or users, nor edit, delete, import, publish, restore, export or review skills,
+    including the writes that share a path with a read it may make. A proxy admin's sign-in is held to
+    the same routes."""
+    load_user.return_value = _user(user_role=role)
     minted = await mint_proxy_credential("u1", "team-a", allowed_routes=HOSTED_CLIENT_ROUTES)
     assert isinstance(minted, MintedProxyCredential)
     assert _route_status(minted, route, method) == status
