@@ -331,7 +331,7 @@ def test_svg_author_tokens_use_the_author_deployments_own_prices(
         "provider_model": "gpt-5-nano",
         "image_deployment_ids": [SERVING_IMAGE_DEPLOYMENT],
     }
-    stamped: Final = _svg_logging_obj(call_type, {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: stamp}, metadata_key)
+    stamped: Final = _svg_logging_obj(call_type, {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp]}, metadata_key)
     unstamped: Final = _svg_logging_obj(call_type, {})
     rendering: Final = _rendering_cost(response, call_type)
     assert stamped.response_cost_calculator(result=response) == pytest.approx(rendering + deployment_authoring)
@@ -349,7 +349,7 @@ def test_svg_author_deployment_price_is_not_applied_to_a_different_reported_mode
         "provider_model": "gpt-5-nano",
         "image_deployment_ids": [SERVING_IMAGE_DEPLOYMENT],
     }
-    logging_obj: Final = _svg_logging_obj("aimage_edit", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: stamp})
+    logging_obj: Final = _svg_logging_obj("aimage_edit", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp]})
     assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
         _rendering_cost(response, "aimage_edit") + _list_authoring_cost("gpt-5.5")
     )
@@ -367,7 +367,7 @@ def test_svg_author_deployment_price_is_not_applied_when_another_image_deploymen
         "image_deployment_ids": [SERVING_IMAGE_DEPLOYMENT],
     }
     logging_obj: Final = _svg_logging_obj(
-        "aimage_generation", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: stamp}, served_by="image-on-another-account"
+        "aimage_generation", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp]}, served_by="image-on-another-account"
     )
     assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
         _rendering_cost(response, "aimage_generation") + _list_authoring_cost("gpt-5-nano")
@@ -385,10 +385,34 @@ def test_svg_author_price_applies_to_a_request_scoped_copy_of_the_image_deployme
     }
     logging_obj: Final = _svg_logging_obj(
         "aimage_generation",
-        {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: stamp},
+        {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp]},
         served_by="request-scoped-copy",
         copied_from=SERVING_IMAGE_DEPLOYMENT,
     )
+    assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+        _rendering_cost(response, "aimage_generation") + 30 * SVG_AUTHOR_INPUT_PRICE + 100 * SVG_AUTHOR_OUTPUT_PRICE
+    )
+
+
+def test_svg_author_price_comes_from_the_author_deployment_on_the_serving_image_deployments_account(
+    svg_author_deployment: str,
+) -> None:
+    from litellm.constants import SVG_AUTHOR_DEPLOYMENT_METADATA_KEY
+
+    response: Final = _svg_response("gpt-5-nano")
+    stamps: Final = [
+        {
+            "deployment_id": "author-on-another-account",
+            "provider_model": "gpt-5-nano",
+            "image_deployment_ids": ["image-on-another-account"],
+        },
+        {
+            "deployment_id": svg_author_deployment,
+            "provider_model": "gpt-5-nano",
+            "image_deployment_ids": [SERVING_IMAGE_DEPLOYMENT],
+        },
+    ]
+    logging_obj: Final = _svg_logging_obj("aimage_generation", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: stamps})
     assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
         _rendering_cost(response, "aimage_generation") + 30 * SVG_AUTHOR_INPUT_PRICE + 100 * SVG_AUTHOR_OUTPUT_PRICE
     )

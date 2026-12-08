@@ -16,8 +16,11 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.llms.openai.common_utils import get_openai_credentials
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import (
+    _unpriced_models_block_message,  # pyright: ignore[reportPrivateUsage]  # the svg author shares chat's unpriced-model rule
+    _unpriced_models_in_request,  # pyright: ignore[reportPrivateUsage]  # the svg author shares chat's unpriced-model rule
     can_agent_call_model,
     can_key_call_resolved_model,
     can_user_call_model,
@@ -182,14 +185,30 @@ def _upstream_endpoint(api_base: str | None, provider: str | None, model: str) -
     return parts.netloc.lower(), parts.path.rstrip("/").removesuffix("/v1")
 
 
+def _with_provider_defaults(params: _DeploymentParams, provider: str | None) -> _DeploymentParams:
+    if provider != "openai":
+        return params
+    credentials: Final = get_openai_credentials(
+        api_base=params.api_base, api_key=params.api_key, organization=params.organization
+    )
+    return params.model_copy(
+        update={
+            "api_base": credentials.api_base,
+            "api_key": credentials.api_key,
+            "organization": credentials.organization,
+        }
+    )
+
+
 def _upstream_account(params: _DeploymentParams) -> tuple[object, ...]:
     provider, model = _provider_and_model(params)
+    resolved: Final = _with_provider_defaults(params, provider)
     return (
         provider,
-        _upstream_endpoint(params.api_base, provider, model),
-        params.api_key,
-        params.organization,
-        params.litellm_credential_name,
+        _upstream_endpoint(resolved.api_base, provider, model),
+        resolved.api_key,
+        resolved.organization,
+        resolved.litellm_credential_name,
     )
 
 
@@ -219,6 +238,25 @@ def _image_deployments_billed_like(
         if deployment.model_info.id is not None
         and (serving := _params_for_request(deployment.litellm_params, body)) is not None
         and _upstream_account(serving) == author_account
+    )
+
+
+def _author_price_stamps(
+    authors: tuple[_Deployment, ...],
+    provider_model: str,
+    body: Mapping[str, object],
+    team_id: str | None,
+    llm_router: "Router | None",
+) -> tuple[ImageSVGAuthorDeployment, ...]:
+    """One stamp per author deployment that serves ``provider_model``, naming the image deployments on its account."""
+    return tuple(
+        ImageSVGAuthorDeployment(
+            deployment_id=author.model_info.id, provider_model=provider_model, image_deployment_ids=billed_like
+        )
+        for author in authors
+        if author.model_info.id is not None
+        and _provider_and_model(author.litellm_params)[1] == provider_model
+        and (billed_like := _image_deployments_billed_like(author, body, team_id, llm_router))
     )
 
 
@@ -264,6 +302,19 @@ async def _refuse_an_author_over_its_budget(budget_models: tuple[str, ...], call
             type=ProxyErrorTypes.budget_exceeded,
             param="svg.model",
             code=400,
+        )
+
+
+def _refuse_an_unpriced_author(served_author: str, llm_router: "Router | None") -> None:
+    if not litellm.block_requests_for_models_without_pricing:
+        return
+    unpriced: Final = _unpriced_models_in_request(model=served_author, llm_router=llm_router)
+    if unpriced:
+        raise ProxyException(
+            message=_unpriced_models_block_message(unpriced),
+            type=ProxyErrorTypes.model_cost_map_missing,
+            param="svg.model",
+            code=status.HTTP_403_FORBIDDEN,
         )
 
 
@@ -322,7 +373,8 @@ async def _authorized_author_updates(
     )
     auth: Final[UserAPIKeyAuth] = customer_request_auth(body) or user_api_key_dict
     without_key_aliases: Final = auth.model_copy(update={"aliases": {}})
-    deployment: Final = next(iter(_deployments(served_author, user_api_key_dict.team_id, llm_router)), None)
+    author_deployments: Final = _deployments(served_author, user_api_key_dict.team_id, llm_router)
+    deployment: Final = next(iter(author_deployments), None)
     key_aliased_author: Final = (
         ((served_author, without_key_aliases),) if served_author != served_without_key_aliases else ()
     )
@@ -336,13 +388,16 @@ async def _authorized_author_updates(
             llm_router=llm_router,
         )
         await _check_key_owner_access(name, valid_token, llm_router)
+    _refuse_an_unpriced_author(served_author, llm_router)
     budget_models: Final = tuple(dict.fromkeys((*(name for name, _ in checks), served_author)))
     await _refuse_an_author_over_its_budget(budget_models, user_api_key_dict)
     budget_stamp: Final = {SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY: list(budget_models)}
     if deployment is None:
         return {metadata_variable_name: {**(_as_object(body.get(metadata_variable_name)) or {}), **budget_stamp}}
     provider_model: Final = _provider_and_model(deployment.litellm_params)[1]
-    billed_like_author: Final = _image_deployments_billed_like(deployment, body, user_api_key_dict.team_id, llm_router)
+    price_stamps: Final = _author_price_stamps(
+        author_deployments, provider_model, body, user_api_key_dict.team_id, llm_router
+    )
     guarded_metadata: Final = _metadata_with_author_guardrails(body, served_author, llm_router)
     metadata: Final = (
         guarded_metadata
@@ -350,15 +405,7 @@ async def _authorized_author_updates(
         else _as_object(body.get(metadata_variable_name)) or {}
     )
     price_stamp: Final = (
-        {
-            SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: ImageSVGAuthorDeployment(
-                deployment_id=deployment.model_info.id,
-                provider_model=provider_model,
-                image_deployment_ids=billed_like_author,
-            ).model_dump()
-        }
-        if deployment.model_info.id is not None and billed_like_author
-        else {}
+        {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: [stamp.model_dump() for stamp in price_stamps]} if price_stamps else {}
     )
     return {
         **_rewritten_body_fields(body, provider_model),

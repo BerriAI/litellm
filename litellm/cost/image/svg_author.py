@@ -8,7 +8,7 @@ from litellm.types.images.main import ImageSVGAuthorDeployment
 from litellm.types.utils import ImageResponse
 
 _LOGGED_PARAMS: Final = TypeAdapter(Mapping[str, object])
-_SVG_AUTHOR_DEPLOYMENT: Final = TypeAdapter(ImageSVGAuthorDeployment)
+_SVG_AUTHOR_DEPLOYMENTS: Final = TypeAdapter(tuple[ImageSVGAuthorDeployment, ...])
 
 
 def svg_author_deployment_of(logging_obj: object) -> ImageSVGAuthorDeployment | None:
@@ -35,16 +35,16 @@ def svg_authoring_model_cost(
 
 
 def svg_author_deployment_in(logged_params: object) -> ImageSVGAuthorDeployment | None:
-    """The svg author deployment stamped on a request, when the image deployment that served it bills like it."""
+    """The svg author deployment stamped on a request whose account the image deployment that served it bills to."""
     params: Final = _metadata_bucket(logged_params)
     buckets: Final = tuple(_metadata_bucket(params.get(key)) for key in ("metadata", "litellm_metadata"))
-    stamp: Final = next(
+    stamps: Final = next(
         (
-            _SVG_AUTHOR_DEPLOYMENT.validate_python(bucket[SVG_AUTHOR_DEPLOYMENT_METADATA_KEY])
+            _SVG_AUTHOR_DEPLOYMENTS.validate_python(bucket[SVG_AUTHOR_DEPLOYMENT_METADATA_KEY])
             for bucket in buckets
             if bucket.get(SVG_AUTHOR_DEPLOYMENT_METADATA_KEY) is not None
         ),
-        None,
+        (),
     )
     served_by: Final = next(
         (served for bucket in buckets if (served := _metadata_bucket(bucket.get("model_info"))).get("id")), None
@@ -52,7 +52,7 @@ def svg_author_deployment_in(logged_params: object) -> ImageSVGAuthorDeployment 
     served_ids: Final[tuple[object, ...]] = (
         () if served_by is None else (served_by.get("id"), served_by.get("original_model_id"))
     )
-    return stamp if stamp is not None and any(i in stamp.image_deployment_ids for i in served_ids) else None
+    return next((stamp for stamp in stamps if any(i in stamp.image_deployment_ids for i in served_ids)), None)
 
 
 def _metadata_bucket(value: object) -> Mapping[str, object]:

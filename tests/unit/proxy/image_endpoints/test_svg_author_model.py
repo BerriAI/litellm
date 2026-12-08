@@ -12,11 +12,13 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.image_endpoints.svg_author_model import svg_author_model_updates
 
 AUTHOR_DEPLOYMENT_ID: Final = "my-nano-deployment"
-AUTHOR_STAMP: Final = {
-    "deployment_id": AUTHOR_DEPLOYMENT_ID,
-    "provider_model": "gpt-5-nano",
-    "image_deployment_ids": ("image-deployment",),
-}
+AUTHOR_STAMP: Final = [
+    {
+        "deployment_id": AUTHOR_DEPLOYMENT_ID,
+        "provider_model": "gpt-5-nano",
+        "image_deployment_ids": ("image-deployment",),
+    }
+]
 
 
 @pytest.fixture
@@ -268,11 +270,13 @@ async def test_team_alias_for_the_author_is_sent_as_its_team_deployment_model() 
     )
     authorized: Final = await _authorize(_request(_svg_top_level, "team-nano"), key, team_router)
     assert _author_sent(authorized) == "gpt-5-nano"
-    assert _price_stamp(authorized) == {
-        "deployment_id": "team-nano-deployment",
-        "provider_model": "gpt-5-nano",
-        "image_deployment_ids": ("image-deployment",),
-    }
+    assert _price_stamp(authorized) == [
+        {
+            "deployment_id": "team-nano-deployment",
+            "provider_model": "gpt-5-nano",
+            "image_deployment_ids": ("image-deployment",),
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -375,8 +379,113 @@ async def test_author_price_covers_only_image_deployments_on_the_authors_account
         ]
     )
     authorized: Final = await _authorize(_request(_svg_top_level, "my-nano"), UserAPIKeyAuth(), two_accounts)
-    stamp: Final = authorized["metadata"][SVG_AUTHOR_DEPLOYMENT_METADATA_KEY]
-    assert stamp["image_deployment_ids"] == ("image-same-account",)
+    stamps: Final = authorized["metadata"][SVG_AUTHOR_DEPLOYMENT_METADATA_KEY]
+    assert [stamp["image_deployment_ids"] for stamp in stamps] == [("image-same-account",)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_key", [None, "os.environ/OPENAI_API_KEY", "key-env-account"])
+async def test_author_price_treats_the_default_openai_key_as_the_account_it_resolves_to(
+    image_key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "key-env-account")
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+    image_params: Final = {"model": "openai/gpt-image-2.6-flare", **({"api_key": image_key} if image_key else {})}
+    env_account: Final = Router(
+        model_list=[
+            {"model_name": "gpt-image-2.6", "litellm_params": image_params, "model_info": {"id": "image-deployment"}},
+            {
+                "model_name": "my-nano",
+                "litellm_params": {"model": "openai/gpt-5-nano"},
+                "model_info": {"id": AUTHOR_DEPLOYMENT_ID},
+            },
+        ]
+    )
+    authorized: Final = await _authorize(_request(_svg_top_level, "my-nano"), UserAPIKeyAuth(), env_account)
+    assert _price_stamp(authorized) == AUTHOR_STAMP
+
+
+def _image_and_author_router(image_keys: tuple[str, ...], author_keys: tuple[str, ...]) -> Router:
+    return Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "gpt-image-2.6",
+                    "litellm_params": {"model": "openai/gpt-image-2.6-flare", "api_key": key},
+                    "model_info": {"id": f"image-{key}"},
+                }
+                for key in image_keys
+            ),
+            *(
+                {
+                    "model_name": "my-nano",
+                    "litellm_params": {"model": "openai/gpt-5-nano", "api_key": key},
+                    "model_info": {"id": f"nano-{key}"},
+                }
+                for key in author_keys
+            ),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_keys", "expected"),
+    [
+        (("key-b",), [("nano-key-b", ("image-key-b",))]),
+        (("key-a", "key-b"), [("nano-key-a", ("image-key-a",)), ("nano-key-b", ("image-key-b",))]),
+        (("key-c",), None),
+    ],
+)
+async def test_author_group_across_accounts_is_priced_by_the_deployment_on_each_image_deployments_account(
+    image_keys: tuple[str, ...], expected: list[tuple[str, tuple[str, ...]]] | None
+) -> None:
+    router: Final = _image_and_author_router(image_keys, ("key-a", "key-b"))
+    authorized: Final = await _authorize(_request(_svg_top_level, "my-nano"), UserAPIKeyAuth(), router)
+    stamps: Final = _price_stamp(authorized)
+    assert _author_sent(authorized) == "gpt-5-nano"
+    assert (
+        None if stamps is None else [(stamp["deployment_id"], stamp["image_deployment_ids"]) for stamp in stamps]
+    ) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("blocking", "author_price", "refused"),
+    [
+        (True, {}, True),
+        (True, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, False),
+        (False, {}, False),
+    ],
+    ids=["unpriced-blocked", "priced-allowed", "setting-off"],
+)
+async def test_unpriced_svg_author_is_refused_while_unpriced_models_are_blocked(
+    blocking: bool, author_price: Mapping[str, float], refused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", blocking)
+    unpriced: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-image-2.6",
+                "litellm_params": {"model": "openai/gpt-image-2.6-flare", "api_key": "key-a"},
+                "model_info": {"id": "image-deployment"},
+            },
+            {
+                "model_name": "house-model",
+                "litellm_params": {"model": "openai/house-model-unmapped", "api_key": "key-a", **author_price},
+                "model_info": {"id": "house-model-deployment"},
+            },
+        ]
+    )
+    request: Final = _request(_svg_top_level, "house-model")
+    if not refused:
+        assert _author_sent(await _authorize(request, UserAPIKeyAuth(), unpriced)) == "house-model-unmapped"
+        return
+    with pytest.raises(ProxyException) as refusal:
+        await _authorize(request, UserAPIKeyAuth(), unpriced)
+    assert refusal.value.type == "model_cost_map_missing"
+    assert refusal.value.param == "svg.model"
 
 
 @pytest.mark.asyncio
