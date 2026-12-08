@@ -9,8 +9,10 @@
   },
   "dependencies": {
     "@ai-sdk/react": "2.0.300",
+    "@radix-ui/react-collapsible": "1.1.12",
     "@tanstack/react-virtual": "3.14.32",
     "ai": "5.0.297",
+    "class-variance-authority": "0.7.1",
     "lucide-react": "1.89.0",
     "react": "19.2.4",
     "react-dom": "19.2.4",
@@ -18,8 +20,10 @@
     "remark-gfm": "4.0.1"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.0",
+    "tailwindcss": "4.3.5",
     "typescript": "5.9.3",
     "vite": "7.3.8"
   }

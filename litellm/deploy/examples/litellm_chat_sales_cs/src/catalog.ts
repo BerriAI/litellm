@@ -7,9 +7,9 @@ export const tiers = [
 ];
 
 export const agents = [
-  { id: "account", name: "Account review", description: "Review adoption, milestones, and open risks" },
-  { id: "renewal", name: "Renewal coach", description: "Plan renewals and executive check-ins" },
-  { id: "follow-up", name: "Follow-up writer", description: "Draft clear follow-ups and next steps" },
+  { id: "account", initials: "AR", name: "Account review", description: "Review adoption, milestones, and open risks" },
+  { id: "renewal", initials: "RC", name: "Renewal coach", description: "Plan renewals and executive check-ins" },
+  { id: "follow-up", initials: "FW", name: "Follow-up writer", description: "Draft clear follow-ups and next steps" },
 ] as const;
 export type Agent = typeof agents[number];
 

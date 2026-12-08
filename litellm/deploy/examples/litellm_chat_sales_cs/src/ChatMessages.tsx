@@ -1,11 +1,12 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Bot, ArrowDown, Check, Copy, Pencil, Plug, RotateCcw } from "lucide-react";
+import { ArrowDown, Check, Copy, Pencil, RotateCcw } from "lucide-react";
 import { isToolUIPart, type UIMessage } from "ai";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Logo } from "./Composer";
-import { titleForTool } from "./catalog";
+import { AgentAvatar, Logo } from "./Composer";
+import { Conversation, Message, Reasoning, Sources, Tool } from "./chat-elements";
+import { titleForTool, type Agent } from "./catalog";
 
 export type SalesMessage = UIMessage<{ requestedModel?: string; resolvedModel?: string; status?: string; agentName?: string }>;
 export const textOf = (message: SalesMessage) => message.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("");
@@ -22,7 +23,7 @@ const AssistantMarkdown = memo(function AssistantMarkdown({ text }: { text: stri
 });
 
 function MessageRow({ message, busy, agent, edit, regenerate }: {
-  message: SalesMessage; busy: boolean; agent?: string;
+  message: SalesMessage; busy: boolean; agent?: Agent;
   edit: (message: SalesMessage, text: string) => void; regenerate?: () => void;
 }) {
   const [draft, setDraft] = useState<string>();
@@ -39,17 +40,19 @@ function MessageRow({ message, busy, agent, edit, regenerate }: {
     ? [titleForTool(tool.type === "dynamic-tool" ? tool.toolName : tool.type.slice(5))] : []))];
   const model = message.metadata?.resolvedModel || message.metadata?.requestedModel;
   const assistant = message.role === "assistant";
-  return <article className={assistant ? "assistant-message" : "user-message"} aria-label={assistant ? "Assistant reply" : "Your message"}>
-    {assistant && agent && <div className="reply-agent">{model ? <Logo model={model} /> : <Bot size={17} />} {agent}</div>}
-    {pending && busy && <div role="status" className="tool-running"><Plug size={17} /> Consulting {titleForTool(pending.type === "dynamic-tool" ? pending.toolName : pending.type.slice(5))}
-      <span className="dots"><i /><i /><i /></span></div>}
+  return <Message from={assistant ? "assistant" : "user"} aria-label={assistant ? "Assistant reply" : "Your message"}>
+    {assistant && (text || pending) && <div className="reply-agent">
+      {agent ? <AgentAvatar agent={agent} /> : <img className="assistant-avatar" src="/litellm.svg" alt="" />}
+      {agent?.name ?? "LiteLLM"} {model && <Logo model={model} />}
+    </div>}
+    {pending && busy && <Tool>Consulting {titleForTool(pending.type === "dynamic-tool" ? pending.toolName : pending.type.slice(5))}</Tool>}
     {message.parts.filter(part => part.type === "reasoning" && part.text).map((part, index) =>
-      part.type === "reasoning" && <details className="reasoning" key={index}><summary>{part.state === "streaming" ? "Thinking…" : "Reasoning"}</summary><p>{part.text}</p></details>)}
+      part.type === "reasoning" && <Reasoning key={index} streaming={part.state === "streaming"}>{part.text}</Reasoning>)}
     {draft !== undefined ? <form className="edit" onSubmit={event => {
       event.preventDefault(); if (draft.trim()) { edit(message, draft.trim()); setDraft(undefined); }
     }}><textarea aria-label="Edit message" autoFocus value={draft} onChange={event => setDraft(event.target.value)} /><div><button type="button" onClick={() => setDraft(undefined)}>Cancel</button><button disabled={!draft.trim()}>Send edit</button></div></form>
       : !!text && (assistant ? <AssistantMarkdown text={text} /> : <div className="message-text">{text}</div>)}
-    {!!sources.length && <div className="sources"><span>Sources consulted</span>{sources.map(source => <span className="source-pill" key={source}><Plug size={13} /> {source}</span>)}</div>}
+    {!!sources.length && <Sources sources={sources} />}
     {message.metadata?.status === "aborted" && <small>Response stopped</small>}
     {message.metadata?.status === "failed" && <small>Response failed</small>}
     {draft === undefined && !!text && <div className="message-actions">
@@ -59,10 +62,10 @@ function MessageRow({ message, busy, agent, edit, regenerate }: {
       {!assistant && !busy && <button className="icon" aria-label="Edit message" onClick={() => setDraft(text)}><Pencil size={16} /></button>}
       {regenerate && !busy && <button className="icon" aria-label="Regenerate reply" onClick={regenerate}><RotateCcw size={16} /></button>}
     </div>}
-  </article>;
+  </Message>;
 }
 
-export function ChatMessages({ messages, busy, agent, fork }: { messages: SalesMessage[]; busy: boolean; agent?: string; fork: (message: SalesMessage, text: string) => void }) {
+export function ChatMessages({ messages, busy, agent, fork }: { messages: SalesMessage[]; busy: boolean; agent?: Agent; fork: (message: SalesMessage, text: string) => void }) {
   const scroll = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -85,7 +88,7 @@ export function ChatMessages({ messages, busy, agent, fork }: { messages: SalesM
   }, []);
   useLayoutEffect(() => { if (follow.current) jump(); }, [messages, busy]);
   const lastUser = messages.findLast(message => message.role === "user");
-  return <div className="transcript-wrap">
+  return <Conversation>
     <div className="transcript" ref={scroll} onScroll={() => {
       if (!scroll.current) return;
       const { scrollHeight, clientHeight, scrollTop } = scroll.current;
@@ -100,5 +103,5 @@ export function ChatMessages({ messages, busy, agent, fork }: { messages: SalesM
       </div>
     </div>
     {showJump && <button className="jump icon" aria-label="Jump to bottom" onClick={jump}><ArrowDown size={19} /></button>}
-  </div>;
+  </Conversation>;
 }

@@ -1,11 +1,13 @@
 import { useState } from "react";
-import { Archive, Bot, ChevronRight, Ellipsis, Folder, ListFilter, PanelLeftClose, Pencil, Pin, Search, SquarePen, Trash2 } from "lucide-react";
+import { Archive, ChevronRight, Ellipsis, Folder, ListFilter, PanelLeftClose, Pencil, Pin, Search, SquarePen, Trash2 } from "lucide-react";
 import { agents, type Agent } from "./catalog";
+import { AgentAvatar } from "./Composer";
 
 export type Conversation = { id: string; title: string; default_model: string; pinned: boolean; archived: boolean; project?: string | null; created?: number };
 type Props = {
   items: Conversation[]; active?: string; close: () => void; fresh: () => void; select: (id: string) => void;
   update: (id: string, change: Partial<Conversation>) => void; remove: (id: string) => void; selectAgent: (agent: Agent) => void;
+  search: () => void;
 };
 
 function dateGroup(created?: number) {
@@ -19,9 +21,7 @@ function dateGroup(created?: number) {
   return day >= now ? "Previous 7 days" : "Earlier";
 }
 
-export function ConversationList({ items, active, close, fresh, select, update, remove, selectAgent }: Props) {
-  const [search, setSearch] = useState(false);
-  const [query, setQuery] = useState("");
+export function ConversationList({ items, active, close, fresh, select, update, remove, selectAgent, search }: Props) {
   const [archived, setArchived] = useState(false);
   const [menu, setMenu] = useState<string>();
   const [edit, setEdit] = useState<{ id: string; title: string }>();
@@ -39,23 +39,24 @@ export function ConversationList({ items, active, close, fresh, select, update, 
         <button className="icon" aria-label="Chat options" aria-expanded={menu === item.id} onClick={() => setMenu(menu === item.id ? undefined : item.id)}><Ellipsis size={17} /></button>
       </div>
       {menu === item.id && <div className="popover history-popover" onKeyDown={event => { if (event.key === "Escape") setMenu(undefined); }}>
-        <button className="option" onClick={() => { setEdit({ id: item.id, title: item.title }); setMenu(undefined); }}><Pencil size={15} /> Rename</button>
+        <button className="option" onClick={() => { setEdit({ id: item.id, title: item.title }); setMenu(undefined); }}><Pencil size={15} /><span>Rename<small>Change the chat title</small></span></button>
         <button className="option" onClick={() => {
           const project = window.prompt("Project name (leave blank to remove)", item.project ?? "");
           if (project !== null) update(item.id, { project: project.trim().slice(0, 120) || null });
           setMenu(undefined);
-        }}><Folder size={15} /> Move to project</button>
-        <button className="option" onClick={() => { update(item.id, { archived: !item.archived }); setMenu(undefined); }}><Archive size={15} /> {item.archived ? "Unarchive" : "Archive"}</button>
-        <button className="option" onClick={() => { if (window.confirm(`Delete “${item.title}”?`)) remove(item.id); setMenu(undefined); }}><Trash2 size={15} /> Delete</button>
+        }}><Folder size={15} /><span>Move to project<small>Group this chat in a folder</small></span></button>
+        <button className="option" onClick={() => { update(item.id, { archived: !item.archived }); setMenu(undefined); }}><Archive size={15} /><span>{item.archived ? "Unarchive" : "Archive"}<small>{item.archived ? "Bring back to history" : "Hide from history"}</small></span></button>
+        <button className="option danger" onClick={() => { if (window.confirm(`Delete “${item.title}”?`)) remove(item.id); setMenu(undefined); }}><Trash2 size={15} /><span>Delete<small>Permanently remove this chat</small></span></button>
       </div>}
     </div>;
   }
   return <aside className="sidebar" aria-label="Chat navigation">
-    <header className="sidebar-head"><img src="/litellm.svg" alt="LiteLLM" /><button aria-label="Collapse sidebar" className="icon" onClick={close}><PanelLeftClose size={19} /></button></header>
+    <header className="sidebar-head"><img src="/litellm.svg" alt="" /> LiteLLM Chat<button aria-label="Collapse sidebar" className="icon" onClick={close}><PanelLeftClose size={19} /></button></header>
+    <div className="workspace-card"><Folder size={16} /><span>Sales workspace<small>Local demo account</small></span></div>
     <nav>
       <button onClick={fresh}><SquarePen size={17} /> New chat</button>
-      <button onClick={() => setSearch(true)}><Search size={17} /> Search chats</button>
-      <section><h2>Agents</h2>{agents.map(agent => <button key={agent.id} title={agent.description} onClick={() => selectAgent(agent)}><Bot size={16} /> {agent.name}</button>)}</section>
+      <button onClick={search}><Search size={17} /> Search chats</button>
+      <section><h2>Agents</h2>{agents.map(agent => <button key={agent.id} title={agent.description} onClick={() => selectAgent(agent)}><AgentAvatar agent={agent} /> {agent.name}</button>)}</section>
       <section><h2>Projects</h2>{projects.length ? projects.map(project => <details key={project}><summary><Folder size={15} /> {project}<ChevronRight size={14} /></summary>{visible.filter(item => item.project === project).map(row)}</details>) : <p>Move a chat to a project from its menu.</p>}</section>
       {visible.some(item => item.pinned) && <section><h2>Pinned</h2>{visible.filter(item => item.pinned).map(row)}</section>}
       {["Today", "Yesterday", "Previous 7 days", "Earlier"].map(group => {
@@ -65,9 +66,16 @@ export function ConversationList({ items, active, close, fresh, select, update, 
       <button onClick={() => setArchived(!archived)}><ListFilter size={16} /> {archived ? "Hide archived" : "Archived chats"}</button>
       {archived && items.filter(item => item.archived).map(row)}
     </nav>
-    {search && <div className="shade" onClick={() => setSearch(false)}><section role="dialog" aria-label="Search chats" className="search-dialog" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") setSearch(false); }}>
-      <input autoFocus placeholder="Search chats" aria-label="Search chats" value={query} onChange={event => setQuery(event.target.value)} />
-      {items.filter(item => item.title.toLowerCase().includes(query.toLowerCase())).map(item => <button key={item.id} onClick={() => { select(item.id); setSearch(false); }}>{item.title}</button>)}
-    </section></div>}
   </aside>;
+}
+
+export function ChatSearch({ items, close, select }: { items: Conversation[]; close: () => void; select: (id: string) => void }) {
+  const [query, setQuery] = useState("");
+  const results = items.filter(item => query ? item.title.toLowerCase().includes(query.toLowerCase()) : !item.archived).slice(0, query ? undefined : 8);
+  return <div className="shade" onClick={close}><section role="dialog" aria-modal="true" aria-label="Search chats" className="search-dialog" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") close(); }}>
+    <input autoFocus placeholder="Find a conversation" aria-label="Search chats" value={query} onChange={event => setQuery(event.target.value)} />
+    {!query && <div className="group-title">Recent results</div>}
+    {!results.length && <p>No chats found.</p>}
+    {results.map(item => <button key={item.id} onClick={() => { select(item.id); close(); }}>{item.title}</button>)}
+  </section></div>;
 }
