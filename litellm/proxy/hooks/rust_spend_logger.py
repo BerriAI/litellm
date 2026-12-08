@@ -214,6 +214,12 @@ class SpendLogHost:
             if charges
             else ()
         )
+        call: Final = _SPEND_LOG_CALL.get()
+        scope_counters: Final = (
+            call.admitted_scope_counters
+            if call is not None and call.admitted_scope_counters is not None
+            else scope_accounting_counters(kwargs)
+        )
         windows: Final = (
             await accounting_window_keys(
                 token, _text(request.get("team_id")), customer_counters, user_id=_text(request.get("user_id"))
@@ -233,7 +239,7 @@ class SpendLogHost:
                     "window_duration": counter.window_duration,
                     "window_start": None if counter.window_start is None else counter.window_start.isoformat(),
                 }
-                for counter in (*customer_counters, *scope_accounting_counters(kwargs))
+                for counter in (*customer_counters, *scope_counters)
             ],
             "committed_tracked": await _committed_tracked(request),
             "savings": None if row is None else _savings(row),

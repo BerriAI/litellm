@@ -2,7 +2,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm._internal_context import reporting_nested_tool_call_failure
@@ -45,6 +45,9 @@ from litellm.utils import (
     get_end_user_id_for_cost_tracking,  # pyright: ignore[reportUnknownVariableType]  # the helper's dict parameter is untyped upstream
 )
 
+if TYPE_CHECKING:
+    from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
+
 _UNCHARGED_OUTCOMES: Final = frozenset({Outcome.failure, Outcome.fallback_failure})
 
 
@@ -53,6 +56,7 @@ class SpendLogCall:
     document: Mapping[str, object]
     rows: tuple[Mapping[str, object], ...]
     response: object
+    admitted_scope_counters: "tuple[BudgetCounter, ...] | None" = None
 
 
 def _local_now() -> datetime:
@@ -259,7 +263,12 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
             for row in rows
         ],
     }
-    return SpendLogCall(document=document, rows=rows, response=exception)
+    return SpendLogCall(
+        document=document,
+        rows=rows,
+        response=exception,
+        admitted_scope_counters=tuple(counter.for_accounting() for counter in auth.budget_scope_counters),
+    )
 
 
 def spend_log_document(call: object) -> object:

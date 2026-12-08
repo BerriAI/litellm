@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
@@ -27,6 +27,7 @@ from litellm.proxy.hooks.rust_spend_logger import (
     spend_logger,
 )
 from litellm.proxy.spend_tracking.budget_reservation import BudgetCounter
+from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, read_scope_counter
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin,
     snapshotless_cost_with_customer_margin,
@@ -547,6 +548,35 @@ async def test_a_billed_failure_row_raises_the_spend_counters_through_the_proxy(
 
     assert len(await proxy.rows()) == 1
     assert ps.spend_counter_store.handle.get_local("spend:user:user-1") == 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finalized", (False, True), ids=("recovered", "finalized"))
+async def test_a_billed_failure_debits_the_admitted_scope_in_the_rust_ledger(proxy: Proxy, finalized: bool) -> None:
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    scope: Final = ScopeCounter(
+        counter_key="spend:scope:billing::1d@2026-01-01",
+        entity_id="billing:",
+        max_budget=0.5,
+        window_duration="1d",
+        window_start=start,
+        reset_at=start + timedelta(days=1),
+    )
+    _ = await ps.spend_counter_store.seed(scope.counter_key, 0.375, increment_if_lost=False)
+    failure: Final = (
+        {"standard_logging_object": {"cost_finalized": True, "response_cost": 0.125}}
+        if finalized
+        else {"response_cost": 0.125, "combined_usage_object": litellm.Usage()}
+    )
+
+    await bill_failure_in_rust(
+        UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,)),
+        ValueError("the stream broke"),
+        {"model": "soniox/stt-rt-v5", **failure},
+    )
+
+    assert len(proxy.writer) == 1
+    assert await read_scope_counter(scope) == scope.max_budget
 
 
 def _attempt(outcome: Outcome, metadata: Mapping[str, object]) -> HookArgs:
