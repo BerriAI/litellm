@@ -1584,6 +1584,7 @@ class GeminiMediaSource:
     audio_metadata: Mapping[str, object] | None = None
     max_download_bytes: int | None = None
     malformed_slices: tuple[str, ...] = ()
+    sent_as_image: bool = False
 
 
 def _malformed_slices(fields: Mapping[str, object], keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -1687,9 +1688,12 @@ def gemini_media_source(content: Mapping[str, object], *, prefer_file_id: bool =
         if image is None:
             return None
         image_url: Final = image["image_url"]
-        return _gemini_url_media_source(
-            image_url if isinstance(image_url, str) else image_url["url"],
-            {**content, **(as_str_mapping(content.get("image_url")) or {})},
+        return replace(
+            _gemini_url_media_source(
+                image_url if isinstance(image_url, str) else image_url["url"],
+                {**content, **(as_str_mapping(content.get("image_url")) or {})},
+            ),
+            sent_as_image=True,
         )
     if content_type == "video_url":
         return _gemini_video_url_source(content)
@@ -1817,6 +1821,7 @@ def _gemini_tool_media_part(
             checked_source.detail,
             model,
             custom_llm_provider,
+            sent_as_image=checked_source.sent_as_image,
         )
         if vertex_nested and "file_data" in part and not part["file_data"].get("mime_type"):
             raise litellm.BadRequestError(

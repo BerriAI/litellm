@@ -27,7 +27,6 @@ from litellm.responses.litellm_completion_transformation.transformation import L
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionFileObject,
-    ChatCompletionImageObject,
     ChatCompletionToolMessage,
     ChatCompletionVideoObject,
 )
@@ -390,24 +389,76 @@ def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str
     } in image_parts
 
 
-_UNTYPED_FILES_API_IMAGE: Final = "https://generativelanguage.googleapis.com/v1beta/files/screenshot"
+_UNTYPED_FILES_API_FILE: Final = "https://generativelanguage.googleapis.com/v1beta/files/upload"
+_UNTYPED_IMAGE_URL: Final = {"url": _UNTYPED_FILES_API_FILE, "detail": "original"}
 
 
 @pytest.mark.parametrize(
-    "image",
+    "messages",
     [
-        {"type": "image_url", "image_url": {"url": _UNTYPED_FILES_API_IMAGE, "detail": "original"}},
-        {"type": "file", "file": {"file_id": _UNTYPED_FILES_API_IMAGE, "detail": "original"}},
+        [{"role": "user", "content": [{"type": "image_url", "image_url": _UNTYPED_IMAGE_URL}]}],
+        [
+            {"role": "user", "content": "Draw it"},
+            {
+                "role": "assistant",
+                "content": "Here it is",
+                "images": [{"type": "image_url", "image_url": _UNTYPED_IMAGE_URL, "index": 0}],
+            },
+        ],
     ],
 )
-def test_original_detail_on_a_files_api_reference_without_a_type_requests_ultra_high_resolution(
-    image: ChatCompletionImageObject | ChatCompletionFileObject,
+def test_original_detail_on_an_untyped_files_api_image_requests_ultra_high_resolution(
+    messages: list[AllMessageValues],
 ) -> None:
-    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [image]}]
+    result: Final = gemini_convert_messages_with_history(messages, model="gemini-4-argon", custom_llm_provider="gemini")
+
+    assert {
+        "file_data": {"file_uri": _UNTYPED_FILES_API_FILE},
+        "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+    } in result[-1]["parts"]
+
+
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"type": "file", "file": {"file_id": _UNTYPED_FILES_API_FILE, "detail": "original"}},
+        {"type": "video_url", "video_url": {"url": _UNTYPED_FILES_API_FILE, "detail": "original"}},
+    ],
+)
+def test_original_detail_leaves_untyped_files_api_media_unset(
+    media: ChatCompletionFileObject | ChatCompletionVideoObject,
+) -> None:
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [media]}]
 
     result: Final = gemini_convert_messages_with_history(messages, model="gemini-4-argon", custom_llm_provider="gemini")
 
-    assert result[-1]["parts"][0]["media_resolution"] == {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
+    assert "media_resolution" not in result[-1]["parts"][0]
+
+
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    [
+        (
+            {"type": "image_url", "image_url": _UNTYPED_IMAGE_URL},
+            {
+                "file_data": {"file_uri": _UNTYPED_FILES_API_FILE},
+                "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
+            },
+        ),
+        (
+            {"type": "file", "file": {"file_id": _UNTYPED_FILES_API_FILE, "detail": "original"}},
+            {"file_data": {"file_uri": _UNTYPED_FILES_API_FILE}},
+        ),
+    ],
+)
+def test_original_detail_sizes_an_untyped_files_api_tool_result_only_when_sent_as_an_image(
+    media: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    result: Final = gemini_convert_messages_with_history(
+        _responses_tool_media_history(media), model="gemini-4-argon", custom_llm_provider="gemini"
+    )
+
+    assert result[-1]["parts"][0]["function_response"]["parts"] == [expected]
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
