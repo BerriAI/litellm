@@ -50,6 +50,64 @@ OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rotate", "delete", "yaml"])
+async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
+    monkeypatch: pytest.MonkeyPatch, change: Literal["rotate", "delete", "yaml"]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    previous: Final = {
+        "client_id": "original-client",
+        "client_secret": "original-value",
+        "token_endpoint_auth_method": "client_secret_basic",
+        "dcr_server_url": "https://upstream.example/mcp",
+    }
+    rotated: Final = {
+        **previous,
+        "client_id": "rotated-client",
+        "client_secret": "rotated-value",
+        "token_endpoint_auth_method": "client_secret_post",
+    }
+    revisions: Final = AsyncMock(return_value=SimpleNamespace(reload_revision=1))
+    oauth_clients: Final = AsyncMock(return_value=[SimpleNamespace(server_id="yaml", credentials=previous)])
+    database: Final = SimpleNamespace(
+        litellm_config=SimpleNamespace(find_unique=revisions),
+        litellm_mcpservertable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_mcpserveroauthclient=SimpleNamespace(find_many=oauth_clients),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_model_in_db": True})
+    manager: Final = MCPServerManager()
+    await manager.load_servers_from_config(
+        {
+            "yaml": {
+                "server_id": "yaml",
+                "url": "https://upstream.example/mcp",
+                "transport": MCPTransport.http,
+                "auth_type": "oauth2",
+                "oauth2_flow": "authorization_code",
+                "authorization_url": "https://issuer.example/authorize",
+                "token_url": "https://issuer.example/token",
+                **({"client_id": "explicit-client", "client_secret": "explicit-value"} if change == "yaml" else {}),
+            }
+        }
+    )
+    before: Final = await manager.catalog.resolve("yaml")
+    assert before is not None
+    assert before.client_id == ("explicit-client" if change == "yaml" else "original-client")
+
+    revisions.return_value = SimpleNamespace(reload_revision=2)
+    oauth_clients.return_value = [SimpleNamespace(server_id="yaml", credentials=rotated)] if change == "rotate" else []
+    after: Final = await manager.catalog.resolve("yaml")
+    assert after is not None
+    assert (after.client_id, after.client_secret, after.token_endpoint_auth_method, after.dcr_server_url) == {
+        "rotate": ("rotated-client", "rotated-value", "client_secret_post", "https://upstream.example/mcp"),
+        "delete": (None, None, None, None),
+        "yaml": ("explicit-client", "explicit-value", None, None),
+    }[change]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selected,revoked,expected",
     [

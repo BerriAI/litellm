@@ -376,6 +376,9 @@ def _requires_oauth_discovery(
     return _has_oauth_discovery_source(server_url, use_issuer_anchor) and oauth_endpoints_unresolved(server)
 
 
+CONFIG_OAUTH_CLIENT_FIELDS: Final = frozenset(
+    ("client_id", "client_secret", "token_endpoint_auth_method", "dcr_issuer", "dcr_server_url")
+)
 _StringList: TypeAlias = list[str]
 _StringMap: TypeAlias = dict[str, str]
 _ToolParamMap: TypeAlias = dict[str, list[str]]
@@ -2259,6 +2262,7 @@ class MCPServerManager:
         self._live_gateway_sessions: frozenset[str] = frozenset()
         self._openapi_health_probes: Callable[[str], _OpenAPIHealthProbe] = lru_cache(maxsize=128)(_OpenAPIHealthProbe)
         self.config_mcp_servers: dict[str, MCPServer] = {}
+        self._config_oauth_clients: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._lens_fallback: BuiltinLensServer | None = None
         """
         eg.
@@ -3119,6 +3123,12 @@ class MCPServerManager:
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
             _warn_config_id_jag_server_outruns_sso(new_server)
             self.invalidate_server_definition_caches(server_id)
+            self._config_oauth_clients = MappingProxyType(
+                {
+                    **self._config_oauth_clients,
+                    server_id: MappingProxyType(new_server.model_dump(include=CONFIG_OAUTH_CLIENT_FIELDS)),
+                }
+            )
             self.config_mcp_servers[server_id] = new_server
             self._set_oauth_discovery_deferred(
                 server_id,
@@ -3144,6 +3154,9 @@ class MCPServerManager:
         self.prime_oauth_metadata_discovery_for_servers(tuple(self.config_mcp_servers.values()))
 
         self.initialize_tool_name_to_mcp_server_name_mapping()
+
+    def stage_config_server_for_dcr_hydration(self, server: MCPServer) -> MCPServer:
+        return server.model_copy(deep=True, update=self._config_oauth_clients.get(server.server_id))
 
     async def hydrate_config_servers_dcr_clients(self, servers: Sequence[MCPServer] | None = None) -> bool:
         """Overlay each config-declared server's persisted DCR client (from the server-scoped

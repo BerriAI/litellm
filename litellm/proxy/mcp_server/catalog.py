@@ -336,6 +336,7 @@ class CatalogSnapshots:
             self._operation.reset(token)
 
     async def _reload_and_publish(self, *, reuse_unchanged: bool) -> bool:
+        from litellm.proxy.mcp_server.mcp_server_manager import CONFIG_OAUTH_CLIENT_FIELDS
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
         from litellm.proxy.mcp_server.utils import normalize_server_name
 
@@ -350,7 +351,7 @@ class CatalogSnapshots:
             {key: _configuration_identity(value) for key, value in previous_config.items()}
         )
         staged_config: Final = MappingProxyType(
-            {key: value.model_copy(deep=True) for key, value in previous_config.items()}
+            {key: self.manager.stage_config_server_for_dcr_hydration(value) for key, value in previous_config.items()}
         )
         hydrated: Final = await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values()))
         initial_routing: Final = MappingProxyType(dict(self.manager.published_tool_routes))
@@ -414,11 +415,7 @@ class CatalogSnapshots:
                     }
                 )
                 self.manager.config_mcp_servers = {
-                    key: value.model_copy(
-                        update=staged_config[key].model_dump(
-                            include=frozenset(("client_id", "client_secret", "token_endpoint_auth_method"))
-                        )
-                    )
+                    key: value.model_copy(update=staged_config[key].model_dump(include=CONFIG_OAUTH_CLIENT_FIELDS))
                     if config_identities.get(key) == _configuration_identity(value)
                     else value
                     for key, value in self.manager.config_mcp_servers.items()
