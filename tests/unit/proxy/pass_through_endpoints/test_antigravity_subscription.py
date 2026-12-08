@@ -6,13 +6,17 @@ from urllib.parse import parse_qs
 from uuid import uuid4
 
 import httpx
+import litellm
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy import proxy_server
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.pass_through_endpoints import antigravity_subscription as relay
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 
 
@@ -218,6 +222,105 @@ def test_code_assist_returns_redacted_quota_error_with_retry_guidance(monkeypatc
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "30"
     assert response.json() == {"error": {"code": 429, "message": "Quota exhausted for [REDACTED]"}}
+
+
+@pytest.mark.parametrize("method", ["generateContent", "streamGenerateContent"])
+@pytest.mark.parametrize("default_on", [True, False])
+def test_code_assist_pre_call_guardrail_blocks_before_google(monkeypatch, relay_key, method, default_on):
+    class BlockPrompt(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            assert data["request"]["contents"] == [{"role": "user", "parts": [{"text": "blocked prompt"}]}]
+            raise HTTPException(400, "Blocked by the configured guardrail.")
+
+    def mock_google(request):
+        assert request.url.host == "oauth2.googleapis.com", "Blocked inference reached Google Code Assist"
+        return httpx.Response(
+            200, json={"aud": "client-id", "email": "tester@example.test", "email_verified": True, "expires_in": 60}
+        )
+
+    guardrail = BlockPrompt(
+        guardrail_name="block-prompt", default_on=default_on, event_hook=GuardrailEventHooks.pre_call
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    if not default_on:
+        standard_auth = relay.user_api_key_auth
+
+        async def auth_with_guardrail(*args):
+            auth = await standard_auth(*args)
+            return auth.model_copy(update={"team_metadata": {"guardrails": ["block-prompt"]}})
+
+        monkeypatch.setattr(relay, "user_api_key_auth", auth_with_guardrail)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+    lookup = AsyncMock(return_value=[SimpleNamespace(user_id="test-user")])
+    monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_google_client_ids": ["client-id"]})
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_many=lookup))),
+    )
+    monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_google)))
+
+    body = {
+        "model": "gemini-2.5-flash",
+        "request": {"contents": [{"role": "user", "parts": [{"text": "blocked prompt"}]}]},
+    }
+    headers = {"Authorization": f"Bearer {uuid4().hex}", "x-litellm-api-key": relay_key}
+    response = TestClient(proxy_server.app).post(
+        f"/antigravity/code-assist/v1internal:{method}", json=body, headers=headers
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Blocked by the configured guardrail."}
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "detail"),
+    [
+        ("generateContent", 400, "Blocked response."),
+        ("streamGenerateContent", 403, "This Code Assist method cannot enforce the configured guardrails."),
+    ],
+)
+def test_code_assist_does_not_release_output_unchecked(monkeypatch, relay_key, method, status, detail):
+    provider_reply = {"response": {"candidates": [{"content": {"parts": [{"text": "blocked output"}]}}]}}
+
+    class BlockOutput(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            assert input_type == "response"
+            assert json.loads(inputs["texts"][0]) == provider_reply
+            raise HTTPException(400, "Blocked response.")
+
+    def mock_google(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(
+                200, json={"aud": "client-id", "email": "tester@example.test", "email_verified": True, "expires_in": 60}
+            )
+        assert method == "generateContent", "Unsupported stream reached Google Code Assist"
+        return httpx.Response(200, json=provider_reply)
+
+    guardrail = BlockOutput(guardrail_name="block-output", default_on=True, event_hook=GuardrailEventHooks.post_call)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_google_client_ids": ["client-id"]})
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(
+            db=SimpleNamespace(
+                litellm_usertable=SimpleNamespace(
+                    find_many=AsyncMock(return_value=[SimpleNamespace(user_id="test-user")])
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(relay, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_google)))
+
+    response = TestClient(proxy_server.app).post(
+        f"/antigravity/code-assist/v1internal:{method}",
+        json={"model": "gemini-2.5-flash", "request": {"contents": []}},
+        headers={"Authorization": f"Bearer {uuid4().hex}", "x-litellm-api-key": relay_key},
+    )
+
+    assert response.status_code == status
+    assert response.json() == {"detail": detail}
 
 
 @pytest.mark.asyncio

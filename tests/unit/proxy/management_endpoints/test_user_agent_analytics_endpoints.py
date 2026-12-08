@@ -80,6 +80,8 @@ async def test_client_usage_binds_the_date_range_and_subscription_call_type(monk
     sql, *params = prisma.db.query_raw.await_args.args
     assert params == ["2026-12-03", "2026-12-04", "antigravity_subscription_list_price_estimate"]
     assert 'FROM "LiteLLM_SpendLogs"' in sql
+    assert sql.index("metadata->>'user_agent'") < sql.index("request_tags,")
+    assert '@ starts with "User-Agent: "' in sql
 
 
 @pytest.mark.asyncio

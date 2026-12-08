@@ -589,7 +589,13 @@ async def get_client_usage(
     sql: Final = """
         SELECT
             CASE WHEN call_type = $3 THEN 'antigravity'
-                 ELSE COALESCE(LEFT(LOWER(BTRIM(SPLIT_PART(metadata->>'user_agent', '/', 1))), 128), '')
+                 ELSE LEFT(LOWER(BTRIM(SPLIT_PART(COALESCE(
+                     NULLIF(BTRIM(metadata->>'user_agent'), ''),
+                     SUBSTRING(jsonb_path_query_first(
+                         request_tags, '$[*] ? (@.type() == "string" && @ starts with "User-Agent: ")'
+                     ) #>> '{}' FROM 13),
+                     ''
+                 ), '/', 1))), 128)
             END AS product,
             call_type = $3 AS subscription,
             COALESCE(metadata->'authenticated_with_virtual_key' = 'true'::jsonb, FALSE) AS authenticated_with_virtual_key,

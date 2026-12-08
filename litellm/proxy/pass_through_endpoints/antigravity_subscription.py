@@ -1,5 +1,6 @@
 import hashlib
 import inspect
+import json
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
 from enum import Enum
@@ -16,13 +17,16 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.cost_calculator import cost_per_token
 from litellm.exceptions import ModelNotMappedError
+from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_request_data_with_streaming
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.secret_redaction import redact_string, redact_tokens
 from litellm.llms.custom_httpx.http_handler import create_direct_async_httpx_client
 from litellm.proxy.auth.auth_checks import escape_ilike
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_guardrails_from_auth_metadata
 from litellm.proxy.spend_tracking.subscription_estimates import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
@@ -350,7 +354,88 @@ async def _bounded_response_chunks(reply: httpx.Response) -> AsyncIterator[bytes
         yield chunk
 
 
-async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference: bool = False) -> Response:
+async def _guarded_inference_body(
+    body: bytes, auth: UserAPIKeyAuth, method: _CodeAssistMethod, started: datetime
+) -> tuple[bytes, dict[str, object] | None]:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.utils import ProxyLogging
+
+    envelope: Final = _fields(body)
+    is_streaming: Final = method is _CodeAssistMethod.STREAM_GENERATE_CONTENT
+    model: Final = envelope.get("model")
+    hook_data: Final = guardrail_request_data_with_streaming(
+        {"request": envelope.get("request"), "model": model, "metadata": {}},
+        is_streaming=is_streaming,
+    )
+    add_guardrails_from_auth_metadata(auth, hook_data, "metadata")
+    has_pre_call: Final = proxy_logging_obj.request_has_pre_call_guardrails(hook_data)
+    callbacks: Final = ProxyLogging.callback_capabilities().resolved_callbacks
+    has_post_call: Final = any(
+        isinstance(callback, CustomGuardrail)
+        and callback.should_run_guardrail(data=hook_data, event_type=GuardrailEventHooks.post_call)
+        for callback in callbacks
+    )
+    if (is_streaming and has_post_call) or any(
+        isinstance(callback, CustomGuardrail)
+        and callback.should_run_guardrail(data=hook_data, event_type=GuardrailEventHooks.during_call)
+        for callback in callbacks
+    ):
+        raise HTTPException(403, "This Code Assist method cannot enforce the configured guardrails.")
+    if not (has_pre_call or has_post_call):
+        return body, None
+    if not isinstance(envelope.get("request"), dict):
+        raise HTTPException(400, "A Code Assist inference request object is required.")
+    checked: Final = (
+        _OBJECT.validate_python(
+            await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=auth,
+                data=hook_data,
+                call_type="pass_through_endpoint",
+                guardrails_only=True,
+            )
+        )
+        if has_pre_call
+        else hook_data
+    )
+    provider_request: Final = _OBJECT.validate_python(checked.get("request"))
+    post_call_data: Final = (
+        {
+            **checked,
+            "metadata": hook_data["metadata"],
+            "litellm_logging_obj": Logging(
+                model=model if isinstance(model, str) else "",
+                messages=[],
+                stream=False,
+                call_type="pass_through_endpoint",
+                start_time=started,
+                litellm_call_id=str(uuid4()),
+                function_id="antigravity_subscription",
+            ),
+        }
+        if has_post_call
+        else None
+    )
+    return json.dumps({**envelope, "request": provider_request}).encode() if has_pre_call else body, post_call_data
+
+
+async def _guarded_inference_response(content: bytes, data: dict[str, object], auth: UserAPIKeyAuth) -> bytes:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    try:
+        response: Final = _OBJECT.validate_json(content)
+    except ValidationError:
+        raise HTTPException(502, "Code Assist returned a response that could not be inspected.") from None
+    guarded: Final[object] = await proxy_logging_obj.post_call_success_hook(
+        data=data,
+        user_api_key_dict=auth,
+        response=response,  # pyright: ignore[reportArgumentType]  # same provider JSON as the generic passthrough hook
+    )
+    return json.dumps(_OBJECT.validate_python(guarded)).encode()
+
+
+async def _relay(
+    request: Request, path: str, auth: UserAPIKeyAuth, *, method: _CodeAssistMethod | None = None
+) -> Response:
     client_ids: Final = _settings()
     if not client_ids:
         raise HTTPException(404, "Antigravity subscription routing is disabled.")
@@ -363,7 +448,13 @@ async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference
     if auth.user_id != await _registered_user(google_email):
         raise HTTPException(403, "The LiteLLM key and Google account must belong to the same user.")
     body: Final = await request.body()
+    inference: Final = method is not None and method.is_inference
     requested_model: Final = _fields(body).get("model") if inference else None
+    provider_body, post_call_data = (
+        await _guarded_inference_body(body, auth, method, started)
+        if method is not None and method.is_inference
+        else (body, None)
+    )
     model: Final = requested_model.removeprefix("models/") if isinstance(requested_model, str) else ""
     upstream_url: Final = _upstream_url()
     headers: Final = {
@@ -378,13 +469,16 @@ async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference
             upstream_url + path,
             params={"alt": "sse"} if request.query_params.get("alt") == "sse" else None,
             headers=headers,
-            content=body,
+            content=provider_body,
         )
         reply: Final = await client.send(upstream, stream=True)
     except httpx.HTTPError:
         raise HTTPException(502, "Code Assist is unavailable.") from None
     content_type: Final = reply.headers.get("content-type", "application/json")
     if reply.is_success and content_type.startswith("text/event-stream"):
+        if post_call_data is not None:
+            await reply.aclose()
+            raise HTTPException(502, "Code Assist returned a stream that could not be inspected.")
         return StreamingResponse(
             _stream(reply, auth, google_email, model, started, upstream_url), media_type=content_type
         )
@@ -396,9 +490,12 @@ async def _relay(request: Request, path: str, auth: UserAPIKeyAuth, *, inference
         await reply.aclose()
     if not reply.is_success:
         return _upstream_error(reply, content, authorization)
+    response_body: Final = (
+        await _guarded_inference_response(content, post_call_data, auth) if post_call_data is not None else content
+    )
     if inference:
         await _record_usage(auth, google_email, model, _usage(content), started, upstream_url)
-    return Response(content, status_code=reply.status_code, media_type=content_type)
+    return Response(response_body, status_code=reply.status_code, media_type=content_type)
 
 
 @router.post(
@@ -418,7 +515,7 @@ async def code_assist_method(method: str, request: Request, auth: Annotated[User
         selected_method: Final = _CodeAssistMethod(method)
     except ValueError:
         raise HTTPException(404, "Unknown Code Assist method.") from None
-    return await _relay(request, f"/v1internal:{selected_method.value}", auth, inference=selected_method.is_inference)
+    return await _relay(request, f"/v1internal:{selected_method.value}", auth, method=selected_method)
 
 
 @router.get("/v1internal/operations/{operation}")

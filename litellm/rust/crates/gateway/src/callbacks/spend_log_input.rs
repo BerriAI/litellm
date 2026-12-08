@@ -100,6 +100,7 @@ impl Moment {
 #[derive(Serialize)]
 struct Metadata<'a> {
     authenticated_with_virtual_key: bool,
+    user_agent: Option<&'a str>,
     user_api_key: Option<&'a str>,
     user_api_key_hash: Option<&'a str>,
     user_api_key_alias: Option<&'a str>,
@@ -209,6 +210,7 @@ pub(super) fn success(served: &Served<'_>) -> Option<serde_json::Value> {
                 charged.key_hash.as_deref(),
                 Some(key) if key != super::parallel_request_limiter::MASTER_KEY_ALIAS
             ),
+            user_agent: served.user_agent,
             user_api_key: charged.key_hash.as_deref(),
             user_api_key_hash: charged.key_hash.as_deref(),
             user_api_key_alias: charged.key_alias.as_deref(),
@@ -515,6 +517,8 @@ mod tests {
     ) {
         let row = row(&sent_by(user_agent, &key(), &call(None), false));
         assert_eq!(row.request_tags, logged);
+        let metadata: Value = serde_json::from_str(&row.metadata).unwrap();
+        assert_eq!(metadata["user_agent"], json!(user_agent));
     }
 
     #[rstest]
