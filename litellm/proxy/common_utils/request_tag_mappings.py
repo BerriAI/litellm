@@ -1,15 +1,16 @@
 from collections.abc import Mapping, Sequence
 from fnmatch import fnmatchcase
-from types import MappingProxyType
-from typing import Final, TypeGuard
+from typing import Final
 from urllib.parse import unquote_plus
 
-from fastapi import status
+from fastapi import HTTPException, status
 from opentelemetry import baggage
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.context import Context
 from pydantic import TypeAdapter
+from starlette.datastructures import Headers
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import LiteLLMRoutes, ProxyErrorTypes, ProxyException
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.types.proxy.request_tag_mappings import RequestPatternTagMapping, RequestTagMapping
@@ -18,16 +19,11 @@ REQUEST_TAG_MAPPINGS_ADAPTER: Final = TypeAdapter(tuple[RequestTagMapping, ...])
 REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER: Final = TypeAdapter(tuple[RequestPatternTagMapping, ...])
 
 
-def _is_object_mapping(value: object) -> TypeGuard[Mapping[str, object]]:
-    return isinstance(value, Mapping)
-
-
 def _dotted_string(current: object, parts: tuple[str, ...]) -> str | None:
     if not parts:
         return current if isinstance(current, str) else None
-    if not _is_object_mapping(current):
-        return None
-    return _dotted_string(current.get(parts[0]), parts[1:])
+    fields: Final = as_str_mapping(current)
+    return None if fields is None else _dotted_string(fields.get(parts[0]), parts[1:])
 
 
 def _body_string(body: Mapping[str, object], field: str) -> str | None:
@@ -37,13 +33,13 @@ def _body_string(body: Mapping[str, object], field: str) -> str | None:
 def resolve_pattern_tag_mappings(
     headers: Mapping[str, str], body: Mapping[str, object], rules: Sequence[RequestPatternTagMapping]
 ) -> tuple[tuple[str, bool], ...]:
-    normalized_headers: Final = MappingProxyType({key.lower(): value for key, value in headers.items()})
+    request_headers: Final = headers if isinstance(headers, Headers) else Headers(headers=headers)
 
     def matches(rule: RequestPatternTagMapping) -> bool:
-        value: Final = (
-            normalized_headers.get(rule.field.lower()) if rule.source == "header" else _body_string(body, rule.field)
-        )
-        return isinstance(value, str) and fnmatchcase(value, rule.pattern)
+        if rule.source == "header":
+            return any(fnmatchcase(value, rule.pattern) for value in request_headers.getlist(rule.field))
+        value: Final = _body_string(body, rule.field)
+        return value is not None and fnmatchcase(value, rule.pattern)
 
     return tuple((tag, True) for tag in dict.fromkeys(rule.tag for rule in rules if matches(rule)))
 
@@ -59,6 +55,11 @@ def is_baggage_mapped_route(route: str) -> bool:
         and not RouteChecks.is_unbilled_route(route)
         and not RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.mcp_inference_routes.value)
     )
+
+
+def reject_realtime_pattern_budgets(patterns: object) -> None:
+    if patterns:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Pattern budget assignments require HTTP inference")
 
 
 def mapping_rejection(message: str) -> ProxyException:

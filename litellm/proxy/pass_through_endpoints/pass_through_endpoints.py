@@ -174,6 +174,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
     redact_credential_headers,
     resolve_customer_request_usage,
+    strip_caller_system_tags,
     strip_client_guardrail_information,
 )
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
@@ -2723,6 +2724,7 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
     request_data: Final[dict[str, object]] = {  # mutable-ok: legacy enrichment writes this wrapper
         "metadata": restored_metadata
     }
+    strip_caller_system_tags(request_data)
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     return restored_metadata
 

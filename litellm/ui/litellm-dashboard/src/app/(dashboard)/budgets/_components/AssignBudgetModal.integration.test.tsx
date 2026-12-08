@@ -28,12 +28,12 @@ function TeamBudget() {
   return <output aria-label="Engineering spend limit">{data?.teams[0]?.max_budget}</output>;
 }
 
-function renderDialog(children?: ReactNode) {
+function renderDialog(children?: ReactNode, selectedBudget = budget) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const onClose = vi.fn();
   render(
     <QueryClientProvider client={client}>
-      <AssignBudgetModal budget={budget} accessToken="qa-token" onClose={onClose} />
+      <AssignBudgetModal budget={selectedBudget} accessToken="qa-token" onClose={onClose} />
       {children}
     </QueryClientProvider>,
   );
@@ -103,6 +103,15 @@ describe("budget assignment form", () => {
     ]);
   });
 
+  it("only offers teams for a budget with spend windows", async () => {
+    const user = userEvent.setup();
+    renderDialog(undefined, { ...budget, budget_limits: [{ budget_duration: "1mo", max_budget: 20 }] });
+    expect(screen.getByText("Only teams support budgets with multiple spend windows")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Team" })).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "Assign to" }));
+    expect(screen.getByRole("option", { name: "Customer / end user" })).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("saves the chosen user-agent pattern rather than treating it as an end user", async () => {
     const user = userEvent.setup();
     const { onClose } = renderDialog();
@@ -111,13 +120,16 @@ describe("budget assignment form", () => {
     await user.click(screen.getByRole("button", { name: "Assign budget" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(writes()).toEqual([
-      { path: "/tag/new", body: { name: "budget:qa-budget", budget_id: budget.budget_id } },
+      { path: "/tag/new", body: { name: "litellm:budget:qa-budget", budget_id: budget.budget_id } },
       {
         path: "/config/field/update",
         body: {
           config_type: "general_settings",
           field_name: "request_pattern_tag_mappings",
-          field_value: [{ source: "header", field: "user-agent", pattern: "claude-code/*", tag: "budget:qa-budget" }],
+          expected_pattern_mappings: [],
+          field_value: [
+            { source: "header", field: "user-agent", pattern: "claude-code/*", tag: "litellm:budget:qa-budget" },
+          ],
         },
       },
     ]);
@@ -138,6 +150,7 @@ describe("budget assignment form", () => {
         body: {
           team_id: "qa-team",
           max_budget: budget.max_budget,
+          budget_limits: [],
           budget_duration: budget.budget_duration,
           soft_budget: null,
           tpm_limit: null,

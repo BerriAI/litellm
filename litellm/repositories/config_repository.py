@@ -59,7 +59,8 @@ CONFIG_PARAM_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock(ha
 ROUTER_SETTINGS_PARAM: Final = "router_settings"
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_RULES: Final = TypeAdapter(list[JsonValue])
-_ROUTER_SETTINGS: Final = TypeAdapter(dict[str, JsonValue])
+_CONFIG_FIELDS: Final = TypeAdapter(dict[str, JsonValue])
+_CONFIG_WRITES: Final = TypeAdapter(tuple[dict[str, JsonValue], ...])
 _BOOL: Final = TypeAdapter(bool)
 
 
@@ -70,7 +71,7 @@ def _stored_router_settings(param_value: object) -> Mapping[str, JsonValue]:
         return {}
     if not isinstance(decoded, Mapping):
         return {}
-    return _ROUTER_SETTINGS.validate_python(decoded)
+    return _CONFIG_FIELDS.validate_python(decoded)
 
 
 def _edited_router_settings(
@@ -138,6 +139,38 @@ class ConfigRepository:
             },
         )
         return ConfigParam(param_name=param_name, param_value=param_value)
+
+    async def replace_list_field_if_expected(
+        self,
+        param_name: str,
+        field_name: str,
+        expected_json: str,
+        replacement_json: str,
+    ) -> Mapping[str, JsonValue] | None:
+        raw: Final = await self._writer.query_raw(
+            """WITH changed AS (
+                 UPDATE "LiteLLM_Config"
+                 SET param_value = jsonb_set(COALESCE(NULLIF(param_value, 'null'::jsonb), '{}'::jsonb), ARRAY[$2::text], $4::text::jsonb)
+                 WHERE param_name = $1 AND COALESCE(NULLIF(param_value -> $2::text, 'null'::jsonb), '[]'::jsonb)
+                     = $3::text::jsonb
+                 RETURNING param_value
+               ), inserted AS (
+                 INSERT INTO "LiteLLM_Config" (param_name, param_value)
+                 SELECT $1, jsonb_build_object($2::text, $4::text::jsonb)
+                 WHERE $3::text::jsonb = '[]'::jsonb AND NOT EXISTS (SELECT 1 FROM changed)
+                 ON CONFLICT (param_name) DO NOTHING
+                 RETURNING param_value
+               )
+               SELECT param_value FROM changed UNION ALL SELECT param_value FROM inserted""",
+            param_name,
+            field_name,
+            expected_json,
+            replacement_json,
+        )
+        rows: Final = _CONFIG_WRITES.validate_python(raw)
+        if not rows:
+            return None
+        return _CONFIG_FIELDS.validate_python(rows[0]["param_value"])
 
     async def model_deprecations_enabled(self) -> bool:
         record: Final = await self.get_param("model_deprecation_alerts_enabled")

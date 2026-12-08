@@ -12486,6 +12486,29 @@ async def test_string_metadata_tags_get_the_same_outcome_with_or_without_mapped_
     assert with_baggage == without_baggage
 
 
+@pytest.mark.asyncio
+async def test_request_enrichment_only_accepts_pattern_budget_tags_from_the_proxy() -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import get_tags_from_request_body
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [
+            (b"x-litellm-tags", b"from-header,litellm:budget:header")
+        ]}
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data={
+            "model": "qa-model",
+            "metadata": {"tags": ["from-metadata", "litellm:budget:metadata"]},
+        },
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="qa-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+    assert get_tags_from_request_body(enriched) == ["from-metadata", "from-header"]
+
+
 def test_applying_mapped_baggage_tags_again_leaves_the_metadata_unchanged():
     request: Final = Request({"type": "http", "headers": []})
     request.state.litellm_baggage_mapped_tags = ("tenant:a",)

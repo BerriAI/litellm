@@ -1,7 +1,10 @@
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
+
+
+PATTERN_BUDGET_TAG_PREFIX: Final = "litellm:budget:"
 
 
 class RequestTagMapping(BaseModel):
@@ -33,4 +36,4 @@ class RequestPatternTagMapping(BaseModel):
     source: Literal["header", "body"]
     field: str = Field(min_length=1, max_length=256)
     pattern: str = Field(min_length=1, max_length=512)
-    tag: str = Field(min_length=1, max_length=256)
+    tag: str = Field(pattern=rf"^{PATTERN_BUDGET_TAG_PREFIX}.+$", max_length=256)

@@ -3,7 +3,8 @@ import os
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -1836,3 +1837,49 @@ def test_a_stored_general_setting_no_settings_api_manages_stays_off_and_the_rest
     )
     assert (stored_prompts["field_value"], stored_prompts["source"]) == (True, "db")
     assert "general_settings.enforce_user_param is stored in the database, but the proxy does not apply" in log
+
+
+
+def test_pattern_edits_do_not_overwrite_a_concurrent_assignment(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with scratch_database() as database_url:
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}) as proxy:
+            settings: Final = "/config/field/info"
+            field: Final = "request_pattern_tag_mappings"
+            edit_url: Final = "/config/field/update"
+            rules: Final[tuple[JsonValue, ...]] = tuple(
+                {"source": "header", "field": "user-agent", "pattern": f"qa/{name}", "tag": f"litellm:budget:{name}"}
+                for name in ("alpha", "beta")
+            )
+
+            def write(expected: Sequence[JsonValue], replacement: Sequence[JsonValue]) -> httpx.Response:
+                return proxy.request(
+                    "POST",
+                    edit_url,
+                    {
+                        "config_type": "general_settings",
+                        "field_name": field,
+                        "field_value": replacement,
+                        "expected_pattern_mappings": expected,
+                    },
+                )
+
+            def stored_rules() -> list[JsonValue]:
+                response: Final = proxy.request("GET", settings, params={"field_name": field})
+                assert response.status_code == 200, response.text
+                return TypeAdapter(list[JsonValue]).validate_python(response.json()["field_value"])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = (pool.submit(write, [], [rule]) for rule in rules)
+                responses: Final = (first.result(), second.result())
+            assert sorted(response.status_code for response in responses) == [200, 409]
+            winner: Final = [rule for rule, response in zip(rules, responses, strict=True) if response.status_code == 200]
+            assert stored_rules() == winner
+
+            appended: Final = write(winner, list(rules))
+            assert appended.status_code == 200, appended.text
+            stale_removal: Final = write(winner, [])
+            assert stale_removal.status_code == 409, stale_removal.text
+            assert stored_rules() == list(rules)

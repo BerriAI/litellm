@@ -2911,7 +2911,9 @@ async def update_team(
         )
 
         if data.soft_budget is not None:
-            max_budget_to_check = data.max_budget if data.max_budget is not None else existing_team_row.max_budget
+            max_budget_to_check: Final = (
+                data.max_budget if "max_budget" in data.model_fields_set else existing_team_row.max_budget
+            )
             if max_budget_to_check is not None:
                 if data.soft_budget >= max_budget_to_check:
                     raise HTTPException(
@@ -2923,7 +2925,9 @@ async def update_team(
 
         if data.max_budget is not None:
             existing_soft_budget: Final[object] = _as_object(getattr(existing_team_row, "soft_budget", None))
-            soft_budget_to_check: Final = data.soft_budget if data.soft_budget is not None else existing_soft_budget
+            soft_budget_to_check: Final = (
+                data.soft_budget if "soft_budget" in data.model_fields_set else existing_soft_budget
+            )
             if soft_budget_to_check is not None and isinstance(soft_budget_to_check, (int, float)):
                 if data.max_budget <= soft_budget_to_check:
                     raise HTTPException(
@@ -3331,7 +3335,7 @@ def _set_budget_reset_at(
     elif "budget_duration" in updated_kv and updated_kv["budget_duration"] is None:
         updated_kv["budget_reset_at"] = None
 
-    if data.budget_limits is not None and len(data.budget_limits) > 0:
+    if "budget_limits" in updated_kv:
         updated_kv["budget_limits"] = budget_windows_json(data.budget_limits, existing_team.budget_limits)
 
 

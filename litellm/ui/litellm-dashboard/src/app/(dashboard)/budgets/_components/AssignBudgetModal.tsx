@@ -118,7 +118,8 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
   const id = useId();
   const formId = `${id}-form`;
   const targets = TARGETS.map(({ value, labelKey }) => ({ value, label: t(labelKey) }));
-  const [target, setTarget] = useState<Target>("customer");
+  const needsTeam = Boolean(budget.budget_limits?.length);
+  const [target, setTarget] = useState<Target>(needsTeam ? "team" : "customer");
   const [customer, setCustomer] = useState("");
   const [teamId, setTeamId] = useState<string | null>(null);
   const [field, setField] = useState("");
@@ -160,6 +161,7 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
       await savePatternMappings(
         apiClient,
         accessToken,
+        current.rules,
         current.rules.filter((entry) => !samePatternRule(entry, rule)),
       );
     },
@@ -220,12 +222,13 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
                 </SelectTrigger>
                 <SelectContent>
                   {targets.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
+                    <SelectItem key={option.value} value={option.value} disabled={needsTeam && option.value !== "team"}>
                       {option.label}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {needsTeam && <FieldDescription>{t("budgets.assignModal.windowedBudget")}</FieldDescription>}
             </Field>
             {target === "customer" && (
               <CustomerField

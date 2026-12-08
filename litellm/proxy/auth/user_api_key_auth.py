@@ -2870,11 +2870,24 @@ async def run_centralized_common_checks(
     # common_checks on the empty token would reject the request as
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
-    pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if not force_virtual_key_checks and pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
-                return
+    pass_through_endpoints: Final[object] = general_settings.get("pass_through_endpoints")
+    if (
+        not force_virtual_key_checks
+        and isinstance(pass_through_endpoints, (tuple, list))
+        and pass_through_auth_off(route, pass_through_endpoints)
+    ):
+        from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
+        from litellm.types.proxy.request_tag_mappings import PATTERN_BUDGET_TAG_PREFIX
+
+        pattern_tags: Final = tuple(
+            tag
+            for tag in LiteLLMProxyRequestSetup.authenticated_mapped_tags(request)
+            if tag.startswith(PATTERN_BUDGET_TAG_PREFIX)
+        )
+        await tag_max_budget_check_for_tags(
+            pattern_tags, prisma_client, user_api_key_cache, proxy_logging_obj, user_api_key_auth_obj
+        )
+        return
 
     # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
     # configured. The builder returns an INTERNAL_USER token for any
@@ -3677,9 +3690,9 @@ async def _authorize_authenticated_request_checks(
                 billable=request_data.get("method")
                 in (None, "message/send", "message/stream", "SendMessage", "SendStreamingMessage"),
             )
-        if (
-            "request_tag_mappings" in general_settings or "request_pattern_tag_mappings" in general_settings
-        ) and request.method == "POST":
+        if "request_pattern_tag_mappings" in general_settings or (
+            "request_tag_mappings" in general_settings and request.scope.get("method") == "POST"
+        ):
             from litellm.proxy.common_utils.request_tag_mappings import is_baggage_mapped_route
             from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
@@ -3911,8 +3924,10 @@ async def user_api_key_auth(
         )
 
         settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
-        if request.scope.get("litellm.websocket_inference") is True and settings.get("request_pattern_tag_mappings"):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "Pattern budget assignments require HTTP inference")
+        if request.scope.get("litellm.websocket_inference") is True:
+            from litellm.proxy.common_utils.request_tag_mappings import reject_realtime_pattern_budgets
+
+            reject_realtime_pattern_budgets(settings.get("request_pattern_tag_mappings"))
         request_auth: Final = authenticated.model_copy() if settings.get("access_group_rules") else authenticated
         request_auth.budget_reservation = None
         request_auth.agent_caller = agent_caller_from_headers(safe_get_request_headers(request), request_auth)

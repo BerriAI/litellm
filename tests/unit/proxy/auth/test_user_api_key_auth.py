@@ -2931,7 +2931,7 @@ async def test_pattern_budgets_require_http_inference(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "general_settings",
-        {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": "*", "tag": "budget:qa"}]},
+        {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": "*", "tag": "litellm:budget:qa"}]},
     )
     with pytest.raises(HTTPException, match="Pattern budget assignments require HTTP inference") as error:
         await user_api_key_auth_websocket(_websocket_with_authorization(sent, f"Bearer {MASTER_KEY}"))

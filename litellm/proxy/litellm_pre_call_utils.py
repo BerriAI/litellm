@@ -2496,12 +2496,16 @@ class LiteLLMProxyRequestSetup:
             if isinstance(body_tags, list)
             else tuple(tag.strip() for tag in header.split(",") if tag.strip())
         )
+        candidates: Final = (
+            *_metadata_string_tags(metadata_buckets),
+            *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
+            *caller_tags,
+        )
         return tuple(
             dict.fromkeys(
                 (
-                    *_metadata_string_tags(metadata_buckets),
-                    *LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict),
-                    *caller_tags,
+                    *(tag for tag in candidates if not is_system_tag(tag)),
+                    *LiteLLMProxyRequestSetup.authenticated_mapped_tags(request),
                 )
             )
         )
@@ -2807,7 +2811,7 @@ class LiteLLMProxyRequestSetup:
                 _tags: Final = headers["x-litellm-tags"].split(",")
                 tags = [tag.strip() for tag in _tags if not is_system_tag(tag.strip())]
             elif isinstance(headers["x-litellm-tags"], list):
-                tags = headers["x-litellm-tags"]
+                tags = [tag for tag in headers["x-litellm-tags"] if not is_system_tag(tag)]
         # Check request body for tags
         if "tags" in data and isinstance(data["tags"], list):
             tags = data["tags"]
@@ -2864,7 +2868,9 @@ class LiteLLMProxyRequestSetup:
             resolve_pattern_tag_mappings,
         )
 
-        raw_rules: Final = general_settings.get("request_tag_mappings")
+        raw_rules: Final = (
+            general_settings.get("request_tag_mappings") if request.scope.get("method", "POST") == "POST" else None
+        )
         raw_patterns: Final = general_settings.get("request_pattern_tag_mappings")
         if not raw_rules and not raw_patterns:
             return
@@ -2872,11 +2878,12 @@ class LiteLLMProxyRequestSetup:
         patterns: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.validate_python(raw_patterns or ())
         header: Final = ",".join(request.headers.getlist("baggage"))
         try:
-            candidates: Final = (
-                *resolve_baggage_tag_mappings(header, rules),
-                *resolve_pattern_tag_mappings(request.headers, request_data, patterns),
+            baggage_tags: Final = tuple(
+                (tag, needs_budget)
+                for tag, needs_budget in resolve_baggage_tag_mappings(header, rules)
+                if not is_system_tag(tag)
             )
-            mapped: Final = tuple((tag, needs_budget) for tag, needs_budget in candidates if not is_system_tag(tag))
+            mapped: Final = (*baggage_tags, *resolve_pattern_tag_mappings(request.headers, request_data, patterns))
         except ProxyException:
             _detach_auth_metadata_from_client_body(request, request_data)
             raise
@@ -2903,24 +2910,25 @@ class LiteLLMProxyRequestSetup:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
 
     @staticmethod
+    def authenticated_mapped_tags(request: Request) -> tuple[str, ...]:
+        request_state: Final[object] = getattr(request, "state", None)
+        raw_tags: Final[object] = getattr(request_state, "litellm_baggage_mapped_tags", None)
+        return _STRING_TAGS_ADAPTER.validate_python(raw_tags) if isinstance(raw_tags, tuple) else ()
+
+    @staticmethod
     def apply_authenticated_baggage_tags(
         request: Request,
         request_data: MutableMapping[str, object],  # mutable-ok: restore authenticated tags in downstream metadata
         metadata_key: str | None = None,
     ) -> None:
-        request_state: Final[object] = getattr(request, "state", None)
-        raw_tags: Final[object] = getattr(request_state, "litellm_baggage_mapped_tags", None)
-        if not isinstance(raw_tags, tuple) or not raw_tags:
+        tags: Final = LiteLLMProxyRequestSetup.authenticated_mapped_tags(request)
+        if not tags:
             return
-        tags: Final = _STRING_TAGS_ADAPTER.validate_python(raw_tags)
+        budgeted: Final[object] = getattr(request.state, "litellm_has_budgeted_mapped_tags", None)
         slot: Final = metadata_key if metadata_key is not None else get_metadata_variable_name_from_kwargs(request_data)
         metadata: Final = normalized_metadata_slot(request_data, slot)
         existing: Final = metadata.get("tags")
-        if (
-            existing
-            and not isinstance(existing, list)
-            and not getattr(request_state, "litellm_has_budgeted_mapped_tags", False)
-        ):
+        if existing and not isinstance(existing, list) and budgeted is not True:
             return
         existing_tags: Final = _CLIENT_TAGS_ADAPTER.validate_python(existing) if isinstance(existing, list) else ()
         prior_stamp: Final = metadata.get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
@@ -3640,13 +3648,10 @@ async def add_litellm_data_to_request(
     data[_metadata_variable_name]["caller_tags"] = tuple(  # rebind-ok: matches file idiom
         dict.fromkeys((*(tags or ()), *_client_sent_metadata_tags))
     )
+    strip_caller_system_tags(data)
     LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(
         request=request, request_data=data, metadata_key=_metadata_variable_name
     )
-    trusted_metadata: Final = cast(  # cast-ok: the metadata slot was normalized to a dict above
-        "dict[str, object]", data[_metadata_variable_name]
-    )
-    _strip_system_tags(trusted_metadata)
 
     data.update(
         {

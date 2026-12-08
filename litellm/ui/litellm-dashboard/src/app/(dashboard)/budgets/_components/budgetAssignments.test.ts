@@ -74,6 +74,7 @@ describe("budget assignment", () => {
         body: {
           team_id: "qa-team",
           max_budget: budget.max_budget,
+          budget_limits: [],
           budget_duration: null,
           soft_budget: budget.soft_budget,
           tpm_limit: budget.tpm_limit,
@@ -84,20 +85,55 @@ describe("budget assignment", () => {
     ]);
   });
 
+  it("assigns every spend window without copying the template's reset timestamps", async () => {
+    const api = server();
+    const windows = [
+      { budget_duration: "1mo", max_budget: 20 },
+      { budget_duration: "12mo", max_budget: 100 },
+    ];
+    await assignBudget(
+      api.client,
+      "qa-token",
+      {
+        ...budget,
+        max_budget: null,
+        budget_duration: null,
+        budget_limits: windows.map((window) => ({ ...window, reset_at: "2026-10-01T00:00:00Z" })),
+      },
+      { kind: "team", teamId: "qa-team" },
+    );
+    expect(api.writes()).toEqual([
+      {
+        path: "/team/update",
+        body: {
+          team_id: "qa-team",
+          max_budget: null,
+          budget_duration: null,
+          tpm_limit: budget.tpm_limit,
+          rpm_limit: budget.rpm_limit,
+          tpd_limit: budget.tpd_limit,
+          soft_budget: budget.soft_budget,
+          budget_limits: windows,
+        },
+      },
+    ]);
+  });
+
   it("creates a budgeted tag and preserves other rules when assigning a user-agent pattern", async () => {
     const other: PatternMapping = { source: "body", field: "user", pattern: "qa-*", tag: "other" };
     const api = server([other]);
     await assignBudget(api.client, "qa-token", budget, agentAssignment);
     expect(api.writes()).toEqual([
-      { path: "/tag/new", body: { name: "budget:qa-budget", budget_id: budget.budget_id } },
+      { path: "/tag/new", body: { name: "litellm:budget:qa-budget", budget_id: budget.budget_id } },
       {
         path: "/config/field/update",
         body: {
           config_type: "general_settings",
           field_name: "request_pattern_tag_mappings",
+          expected_pattern_mappings: [other],
           field_value: [
             other,
-            { source: "header", field: "user-agent", pattern: "claude-code/*", tag: "budget:qa-budget" },
+            { source: "header", field: "user-agent", pattern: "claude-code/*", tag: "litellm:budget:qa-budget" },
           ],
         },
       },
@@ -105,16 +141,19 @@ describe("budget assignment", () => {
   });
 
   it("creates a stored budgeted tag when the name only exists in spend history", async () => {
-    const api = server([], true, [{ name: "budget:qa-budget", models: null }]);
+    const api = server([], true, [{ name: "litellm:budget:qa-budget", models: null }]);
     await assignBudget(api.client, "qa-token", budget, agentAssignment);
     expect(api.writes()).toEqual([
-      { path: "/tag/new", body: { name: "budget:qa-budget", budget_id: budget.budget_id } },
+      { path: "/tag/new", body: { name: "litellm:budget:qa-budget", budget_id: budget.budget_id } },
       {
         path: "/config/field/update",
         body: {
           config_type: "general_settings",
           field_name: "request_pattern_tag_mappings",
-          field_value: [{ source: "header", field: "user-agent", pattern: "claude-code/*", tag: "budget:qa-budget" }],
+          expected_pattern_mappings: [],
+          field_value: [
+            { source: "header", field: "user-agent", pattern: "claude-code/*", tag: "litellm:budget:qa-budget" },
+          ],
         },
       },
     ]);
@@ -122,7 +161,7 @@ describe("budget assignment", () => {
 
   it("adds another pattern to the same tag without resetting its spend", async () => {
     const api = server([], true, [
-      { name: "budget:qa-budget", models: [], litellm_budget_table: { budget_id: budget.budget_id } },
+      { name: "litellm:budget:qa-budget", models: [], litellm_budget_table: { budget_id: budget.budget_id } },
     ]);
     const assignment: BudgetAssignment = {
       kind: "pattern",
@@ -137,7 +176,10 @@ describe("budget assignment", () => {
         body: {
           config_type: "general_settings",
           field_name: "request_pattern_tag_mappings",
-          field_value: [{ source: "body", field: "metadata.group", pattern: "engineering-*", tag: "budget:qa-budget" }],
+          expected_pattern_mappings: [],
+          field_value: [
+            { source: "body", field: "metadata.group", pattern: "engineering-*", tag: "litellm:budget:qa-budget" },
+          ],
         },
       },
     ]);
@@ -148,7 +190,7 @@ describe("budget assignment", () => {
       source: "header",
       field: "user-agent",
       pattern: "claude-code/*",
-      tag: "budget:qa-budget",
+      tag: "litellm:budget:qa-budget",
     };
     const api = server([rule], true, [
       { name: rule.tag, models: [], litellm_budget_table: { budget_id: budget.budget_id } },

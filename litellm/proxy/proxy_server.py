@@ -8557,8 +8557,8 @@ class ProxyConfig:
         except ValidationError as pattern_error:
             self.settings.pop("request_pattern_tag_mappings", None)
             verbose_proxy_logger.error(
-                "Ignoring invalid general_settings.request_pattern_tag_mappings from the DB, so no pattern maps to a tag: %s",
-                pattern_error,
+                "Ignoring general_settings.request_pattern_tag_mappings from the DB because validation found %d errors",
+                pattern_error.error_count(),
             )
 
     async def _apply_alerting_settings(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
@@ -21949,6 +21949,46 @@ def _requested_field_value(update: _FieldValueUpdate) -> object:
     return update.field_value
 
 
+async def _replace_pattern_mappings(
+    data: ConfigFieldUpdate,
+    prisma_client: PrismaClient,
+    replacement: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Mapping[str, JsonValue]:
+    from litellm.proxy.common_utils.request_tag_mappings import REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER
+
+    field_name: Final = "request_pattern_tag_mappings"
+    expected_rules: Final = data.expected_pattern_mappings
+    if expected_rules is None:
+        raise HTTPException(400, "Send the pattern mappings you loaded before editing them")
+    rules: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.validate_python(replacement or ())
+    expected_json: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.dump_json(expected_rules)
+    replacement_json: Final = REQUEST_PATTERN_TAG_MAPPINGS_ADAPTER.dump_json(rules)
+    json_value: Final = TypeAdapter(JsonValue)
+    proxy_config.reject_config_owned_writes(
+        section_name="general_settings", changed_keys={field_name: json_value.validate_json(replacement_json)}
+    )
+    current: Final = await ConfigRepository(prisma_client).replace_list_field_if_expected(
+        "general_settings",
+        field_name,
+        expected_json.decode(),
+        replacement_json.decode(),
+    )
+    if current is None:
+        raise HTTPException(409, "Pattern assignments changed. Load the latest assignments and try again.")
+    await invalidate_config_param("general_settings")
+    proxy_config.settings.apply_db_row("general_settings", current)
+    _bind_general_settings_store(proxy_config.settings)
+    await create_config_audit_log(
+        "general_settings",
+        "updated",
+        {field_name: json_value.validate_json(expected_json)},
+        {field_name: current[field_name]},
+        user_api_key_dict,
+    )
+    return {"param_name": "general_settings", "param_value": dict(current)}
+
+
 @router.post(
     "/config/field/update",
     tags=["config.yaml"],
@@ -22003,6 +22043,8 @@ async def update_config_general_settings(
         )
     parsed_value: Final[object] = _UNTYPED_VALUE.validate_python(getattr(validated, data.field_name))
     stored_value: Final = parsed_value if isinstance(parsed_value, bool) else requested_value
+    if data.field_name == "request_pattern_tag_mappings":
+        return await _replace_pattern_mappings(data, prisma_client, stored_value, user_api_key_dict)
 
     if data.field_name == "alerting_args":
         try:
@@ -22098,8 +22140,13 @@ def _redact_secret_values_in_obj(value: object, depth: int = 0) -> object:
         return "REDACTED"
     fields: Final = as_str_mapping(value)
     if isinstance(fields, dict):
+        pattern_rule: Final = fields.get("source") in ("header", "body") and "field" in fields and "tag" in fields
         return {
-            key: ("REDACTED" if _is_secret_general_setting_field(key) else _redact_secret_values_in_obj(sub, depth + 1))
+            key: (
+                "REDACTED"
+                if _is_secret_general_setting_field(key) or (key == "pattern" and pattern_rule)
+                else _redact_secret_values_in_obj(sub, depth + 1)
+            )
             for key, sub in fields.items()
         }
     items: Final = as_object_list(value)

@@ -33535,6 +33535,8 @@ export interface components {
              * @constant
              */
             config_type: "general_settings";
+            /** Expected Pattern Mappings */
+            expected_pattern_mappings?: components["schemas"]["RequestPatternTagMapping"][] | null;
             /** Field Name */
             field_name: string;
             /** Field Value */
@@ -34181,7 +34183,7 @@ export interface components {
             reject_unregistered_guardrails: boolean;
             /**
              * Request Pattern Tag Mappings
-             * @description Map matching request headers or string body fields to existing budgeted tags. Patterns are case-sensitive shell wildcards (*, ? and character classes). Header names are case-insensitive. Body fields use dot notation. All matching tags apply, sharing each tag's budget. When configured, new WebSocket inference connections are refused.
+             * @description Map matching request headers or string body fields to existing budgeted tags. Patterns are case-sensitive shell wildcards (*, ? and character classes). Header names are case-insensitive. Body fields use dot notation. All matching tags apply, sharing each tag's budget. When configured, new WebSocket and WebRTC inference sessions are refused. Use tags with the server-reserved litellm:budget: prefix.
              */
             request_pattern_tag_mappings?: components["schemas"]["RequestPatternTagMapping"][] | null;
             /**

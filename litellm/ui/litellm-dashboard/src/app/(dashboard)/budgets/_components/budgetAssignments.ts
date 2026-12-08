@@ -20,7 +20,7 @@ export type BudgetAssignment =
   | { kind: "pattern"; source: PatternMapping["source"]; field: string; pattern: string };
 
 const PATTERN_FIELD = "request_pattern_tag_mappings";
-export const budgetTagName = (budgetId: string) => `budget:${budgetId}`;
+export const budgetTagName = (budgetId: string) => `litellm:budget:${budgetId}`;
 
 export const samePatternRule = (left: PatternMapping, right: PatternMapping): boolean => {
   const sameTarget = left.source === right.source && left.field === right.field;
@@ -42,10 +42,20 @@ export async function loadPatternMappings(client: ApiClient, accessToken: string
   return { rules: z.array(patternMappingSchema).parse(setting.field_value ?? []), editable: setting.editable };
 }
 
-export async function savePatternMappings(client: ApiClient, accessToken: string, rules: readonly PatternMapping[]) {
+export async function savePatternMappings(
+  client: ApiClient,
+  accessToken: string,
+  expected: readonly PatternMapping[],
+  rules: readonly PatternMapping[],
+) {
   return client.post<unknown>("/config/field/update", {
     accessToken,
-    body: { config_type: "general_settings", field_name: PATTERN_FIELD, field_value: rules },
+    body: {
+      config_type: "general_settings",
+      field_name: PATTERN_FIELD,
+      field_value: rules,
+      expected_pattern_mappings: expected,
+    },
   });
 }
 
@@ -95,6 +105,10 @@ export async function assignBudget(
       body: {
         team_id: assignment.teamId,
         max_budget: budget.max_budget,
+        budget_limits: (budget.budget_limits ?? []).map(({ budget_duration, max_budget }) => ({
+          budget_duration,
+          max_budget,
+        })),
         budget_duration: budget.budget_duration ?? null,
         tpm_limit: budget.tpm_limit,
         rpm_limit: budget.rpm_limit,
@@ -127,5 +141,5 @@ export async function assignBudget(
     await client.post<unknown>("/tag/new", { accessToken, body: { name: tag, budget_id: budget.budget_id } });
   }
   if (settings.rules.some((existing) => samePatternRule(existing, rule))) return;
-  await savePatternMappings(client, accessToken, [...settings.rules, rule]);
+  await savePatternMappings(client, accessToken, settings.rules, [...settings.rules, rule]);
 }

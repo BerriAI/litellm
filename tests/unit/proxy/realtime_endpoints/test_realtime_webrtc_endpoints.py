@@ -415,6 +415,32 @@ def test_realtime_calls_without_a_bearer_credential_returns_401(proxy_app: FastA
     assert response.json() == {"error": "Missing or invalid Authorization header"}
 
 
+def test_pattern_budgets_refuse_new_webrtc_calls(proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(
+        proxy_server.general_settings,
+        "request_pattern_tag_mappings",
+        [{"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": "litellm:budget:qa"}],
+    )
+    token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="qa-ephemeral",
+            model_id="qa-model",
+            user_id=None,
+            team_id=None,
+            expires_at=None,
+        )
+    )
+    response: Final = TestClient(proxy_app).post(
+        "/v1/realtime/calls",
+        headers={"Authorization": f"Bearer {token}"},
+        content=b"v=0\r\n",
+    )
+    assert response.status_code == 403, response.text
+    assert "Pattern budget assignments require HTTP inference" in response.text
+
+
 def test_realtime_calls_invalid_token_returns_401(proxy_app):
     """POST /v1/realtime/calls returns 401 with invalid Bearer token."""
     client = TestClient(proxy_app)

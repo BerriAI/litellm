@@ -22,6 +22,7 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
+from litellm.proxy.common_utils.request_tag_mappings import reject_realtime_pattern_budgets
 from litellm.proxy.realtime_endpoints.live_delegation import (
     authorize_live_delegation,
     deployment_delegation,
@@ -182,6 +183,8 @@ async def create_live_session(
         proxy_config,
         version,
     )
+
+    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
 
     requested: Final = await _requested_session(request)
     if requested is None:

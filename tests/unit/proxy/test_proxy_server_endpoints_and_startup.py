@@ -8942,7 +8942,7 @@ async def test_update_general_settings_drops_an_invalid_pattern_tag_mapping_and_
     invalid: Final = {"request_pattern_tag_mappings": [{"source": "header", "field": "user-agent"}]}
     valid: Final = {
         "request_pattern_tag_mappings": [
-            {"source": "header", "field": "user-agent", "pattern": "claude-code/*", "tag": "coding"}
+            {"source": "header", "field": "user-agent", "pattern": "claude-code/*", "tag": "litellm:budget:qa"}
         ]
     }
 
@@ -12991,6 +12991,9 @@ def _config_field_info_client(monkeypatch, user_role):
                 }
             ],
             "max_parallel_requests": 100,
+            "request_pattern_tag_mappings": [
+                {"source": "header", "field": "authorization", "pattern": "fixture-credential", "tag": "litellm:budget:qa"}
+            ],
         }
     )
     mock_config_table = MagicMock()
@@ -13029,6 +13032,12 @@ def test_config_field_info_redacts_secrets_for_view_only_admin(monkeypatch):
         resp = client.get("/config/field/info", params={"field_name": "max_parallel_requests"})
         assert resp.status_code == 200, resp.text
         assert resp.json()["field_value"] == 100
+
+        resp = client.get("/config/field/info", params={"field_name": "request_pattern_tag_mappings"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["field_value"] == [
+            {"source": "header", "field": "authorization", "pattern": "REDACTED", "tag": "litellm:budget:qa"}
+        ]
     finally:
         app.dependency_overrides.clear()
 

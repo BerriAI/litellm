@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import Request
 from pydantic import ValidationError
+from starlette.datastructures import Headers
 
 from litellm.constants import BAGGAGE_MAPPED_TAGS_METADATA_KEY
 from litellm.models.budget import LiteLLM_BudgetTable
@@ -25,13 +26,13 @@ from litellm.types.proxy.request_tag_mappings import RequestPatternTagMapping, R
 
 @pytest.mark.parametrize(
     "agent,expected",
-    [("claude-code/1.0", (("coding", True),)), ("claude-code/2.0", (("coding", True),)), ("other/1.0", ())],
+    [("claude-code/1.0", (("litellm:budget:coding", True),)), ("claude-code/2.0", (("litellm:budget:coding", True),)), ("other/1.0", ())],
 )
 def test_user_agent_pattern_shares_one_budget_across_versions(
     agent: str, expected: tuple[tuple[str, bool], ...]
 ) -> None:
     rules: Final = (
-        RequestPatternTagMapping(source="header", field="User-Agent", pattern="claude-code/*", tag="coding"),
+        RequestPatternTagMapping(source="header", field="User-Agent", pattern="claude-code/*", tag="litellm:budget:coding"),
     )
     assert resolve_pattern_tag_mappings({"user-agent": agent}, {}, rules) == expected
 
@@ -39,47 +40,55 @@ def test_user_agent_pattern_shares_one_budget_across_versions(
 def test_body_patterns_match_nested_string_fields_without_changing_the_request() -> None:
     body: Final = {"user": "external-42", "metadata": {"group": "engineering"}, "count": 42}
     rules: Final = (
-        RequestPatternTagMapping(source="body", field="user", pattern="external-*", tag="external"),
-        RequestPatternTagMapping(source="body", field="metadata.group", pattern="eng*", tag="engineering"),
-        RequestPatternTagMapping(source="body", field="count", pattern="*", tag="numbers"),
-        RequestPatternTagMapping(source="body", field="missing", pattern="*", tag="missing"),
+        RequestPatternTagMapping(source="body", field="user", pattern="external-*", tag="litellm:budget:external"),
+        RequestPatternTagMapping(source="body", field="metadata.group", pattern="eng*", tag="litellm:budget:engineering"),
+        RequestPatternTagMapping(source="body", field="count", pattern="*", tag="litellm:budget:numbers"),
+        RequestPatternTagMapping(source="body", field="missing", pattern="*", tag="litellm:budget:missing"),
     )
-    assert resolve_pattern_tag_mappings({}, body, rules) == (("external", True), ("engineering", True))
+    assert resolve_pattern_tag_mappings({}, body, rules) == (("litellm:budget:external", True), ("litellm:budget:engineering", True))
     assert body == {"user": "external-42", "metadata": {"group": "engineering"}, "count": 42}
 
 
 def test_overlapping_patterns_apply_every_budget_once() -> None:
     rules: Final = (
-        RequestPatternTagMapping(source="header", field="user-agent", pattern="tool/*", tag="tools"),
-        RequestPatternTagMapping(source="body", field="user", pattern="qa-*", tag="qa"),
-        RequestPatternTagMapping(source="body", field="user", pattern="*", tag="tools"),
+        RequestPatternTagMapping(source="header", field="user-agent", pattern="tool/*", tag="litellm:budget:tools"),
+        RequestPatternTagMapping(source="body", field="user", pattern="qa-*", tag="litellm:budget:qa"),
+        RequestPatternTagMapping(source="body", field="user", pattern="*", tag="litellm:budget:tools"),
     )
     assert resolve_pattern_tag_mappings({"user-agent": "tool/2"}, {"user": "qa-user"}, rules) == (
-        ("tools", True),
-        ("qa", True),
+        ("litellm:budget:tools", True),
+        ("litellm:budget:qa", True),
     )
+
+
+def test_repeated_header_values_share_the_same_pattern_budget() -> None:
+    rules: Final = (
+        RequestPatternTagMapping(source="header", field="X-Client", pattern="qa/*", tag="litellm:budget:qa"),
+    )
+    headers: Final = Headers(raw=[(b"x-client", b"qa/1"), (b"x-client", b"other")])
+    assert resolve_pattern_tag_mappings(headers, {}, rules) == (("litellm:budget:qa", True),)
 
 
 @pytest.mark.parametrize("source,field,pattern", [("query", "user", "*"), ("header", "", "*"), ("body", "user", "")])
 def test_invalid_patterns_are_rejected_at_config_validation(source: str, field: str, pattern: str) -> None:
     with pytest.raises(ValidationError):
         ConfigGeneralSettings.model_validate(
-            {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": pattern, "tag": "qa"}]}
+            {"request_pattern_tag_mappings": [{"source": source, "field": field, "pattern": pattern, "tag": "litellm:budget:qa"}]}
         )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_baggage", [False, True])
 @pytest.mark.parametrize(
-    "client_tags,expected_tags",
-    [(["client"], ["client", "coding"]), ({"group": "tools"}, ["coding"])],
+    "client_tags,expected_client_tags",
+    [(["client"], ("client",)), ({"group": "tools"}, ())],
 )
 @pytest.mark.parametrize(
     "route,slot",
     [("/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata"), ("/v1/responses", "litellm_metadata")],
 )
 async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budget(
-    route: str, slot: str, include_baggage: bool, client_tags: object, expected_tags: list[str]
+    route: str, slot: str, include_baggage: bool, client_tags: object, expected_client_tags: tuple[str, ...]
 ) -> None:
     from litellm import BudgetExceededError
     from litellm.proxy._types import UserAPIKeyAuth
@@ -112,7 +121,7 @@ async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budg
     assert parse_error is None
     cache: Final = await _cache_with_tag(
         LiteLLM_TagTable(
-            tag_name="coding",
+            tag_name="litellm:budget:coding",
             spend=11,
             litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa-budget", max_budget=10),
         )
@@ -122,9 +131,9 @@ async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budg
         request,
         data,
         {
-            **({"request_tag_mappings": [{"key": "app", "value": "cli", "tag": "coding"}]} if include_baggage else {}),
+            **({"request_tag_mappings": [{"key": "app", "value": "cli", "tag": "app:cli"}]} if include_baggage else {}),
             "request_pattern_tag_mappings": [
-                {"source": "header", "field": "user-agent", "pattern": "claude-code/*", "tag": "coding"}
+                {"source": "header", "field": "user-agent", "pattern": "claude-code/*", "tag": "litellm:budget:coding"}
             ],
         },
         MagicMock(),
@@ -137,8 +146,9 @@ async def test_pattern_config_survives_body_reparse_and_enforces_the_shared_budg
         proxy_config=ProxyConfig(),
         general_settings={},
     )
-    assert enriched[slot]["tags"] == expected_tags
-    with pytest.raises(BudgetExceededError, match="Tag=coding"):
+    baggage: Final = ("app:cli",) if include_baggage else ()
+    assert tuple(enriched[slot]["tags"]) == (*expected_client_tags, *baggage, "litellm:budget:coding")
+    with pytest.raises(BudgetExceededError, match="Tag=litellm:budget:coding"):
         await tag_max_budget_check_for_tags(
             get_tags_from_request_body(data), MagicMock(), cache, proxy_logging_obj, None
         )

@@ -10994,6 +10994,7 @@ async def test_new_team_soft_budget_validation(
         ),
         # Test 6: Update both soft_budget and max_budget - success if soft < max
         (30.0, 100.0, 40.0, 80.0, True, 40.0, 80.0, None),
+        (80.0, 100.0, "clear", 50.0, True, None, 50.0, None),
         # Test 7: Update both soft_budget and max_budget - fail if soft >= max
         (
             30.0,
@@ -11045,10 +11046,12 @@ async def test_update_team_soft_budget_validation(
     )
 
     # Create update request
-    update_request = UpdateTeamRequest(
-        team_id="test-team-123",
-        soft_budget=update_soft_budget,
-        max_budget=update_max_budget,
+    update_request = UpdateTeamRequest.model_validate(
+        {
+            "team_id": "test-team-123",
+            **({"soft_budget": None if update_soft_budget == "clear" else update_soft_budget} if update_soft_budget is not None else {}),
+            **({"max_budget": update_max_budget} if update_max_budget is not None else {}),
+        }
     )
 
     dummy_request = MagicMock(spec=Request)
@@ -11086,9 +11089,7 @@ async def test_update_team_soft_budget_validation(
 
         # Mock updated team - preserve existing values if not being updated
         final_soft_budget = (
-            update_soft_budget
-            if update_soft_budget is not None
-            else existing_soft_budget
+            update_request.soft_budget if "soft_budget" in update_request.model_fields_set else existing_soft_budget
         )
         final_max_budget = (
             update_max_budget if update_max_budget is not None else existing_max_budget
@@ -11124,6 +11125,8 @@ async def test_update_team_soft_budget_validation(
             # Verify the team was updated successfully with correct values
             assert result is not None
             assert result["data"].team_id == "test-team-123"
+            if update_soft_budget == "clear":
+                assert mock_prisma.db.litellm_teamtable.update.await_args.kwargs["data"]["soft_budget"] is None
             # Verify soft_budget matches expected value (or final computed value if expected is None)
             if expected_soft_budget is not None:
                 assert result["data"].soft_budget == expected_soft_budget

@@ -41,6 +41,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     relayable_raised_headers,
 )
+from litellm.proxy.common_utils.request_tag_mappings import reject_realtime_pattern_budgets
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
@@ -521,6 +522,8 @@ async def create_realtime_client_secret(
         version,
     )
 
+    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
+
     data: dict[str, object] = {}
     try:
         body: Final = await read_request_body(request=request)
@@ -768,6 +771,7 @@ async def proxy_realtime_calls(
         return Response(
             content=_REVOKED_KEY_REFUSAL, status_code=http_status.HTTP_401_UNAUTHORIZED, media_type="application/json"
         )
+    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
     raw_deployment_id: Final = None if decoded_payload is None else decoded_payload.get("deployment_id")
     token_deployment_id: Final = raw_deployment_id if isinstance(raw_deployment_id, str) else None
 
@@ -910,6 +914,8 @@ async def create_realtime_transcription_session(
         user_model,
         version,
     )
+
+    reject_realtime_pattern_budgets(general_settings.get("request_pattern_tag_mappings"))
 
     data: dict[str, object] = {}
     try:

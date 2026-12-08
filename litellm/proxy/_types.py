@@ -2470,6 +2470,7 @@ class ConfigFieldUpdate(LiteLLMPydanticObjectBase):
     field_name: str
     field_value: Any
     config_type: Literal["general_settings"]
+    expected_pattern_mappings: tuple[RequestPatternTagMapping, ...] | None = None
 
 
 class ConfigFieldDelete(LiteLLMPydanticObjectBase):
@@ -2713,7 +2714,8 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "Map matching request headers or string body fields to existing budgeted tags. "
             "Patterns are case-sensitive shell wildcards (*, ? and character classes). Header names are "
             "case-insensitive. Body fields use dot notation. All matching tags apply, sharing each tag's budget. "
-            "When configured, new WebSocket inference connections are refused."
+            "When configured, new WebSocket and WebRTC inference sessions are refused. "
+            "Use tags with the server-reserved litellm:budget: prefix."
         ),
     )
 
