@@ -430,6 +430,8 @@ async def _forwards_subscription_oauth(
 ) -> bool:
     if request is None or not request.scope.get("headers"):
         return False
+    if route.startswith("/antigravity/code-assist/v1internal:"):
+        return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.proxy.litellm_pre_call_utils import (
         caller_alias_target,
