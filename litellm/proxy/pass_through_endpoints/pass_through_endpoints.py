@@ -1107,6 +1107,7 @@ def _build_passthrough_failure_request_payload(
     url: httpx.URL | None = None,
     upstream_model: str | None = None,
     builtin_provider_route: bool = False,
+    websocket_session_id: str | None = None,
 ) -> dict[str, object]:
     """Build the ``request_data`` dict passed to ``post_call_failure_hook``.
 
@@ -1126,6 +1127,12 @@ def _build_passthrough_failure_request_payload(
     request_payload: Final = dict(cast(Mapping[str, object], parsed_body or {}))  # cast-ok: json body
     if kwargs:
         request_payload.update(_json_object(_DECODED_JSON.validate_python(kwargs)))
+    if websocket_session_id is not None:
+        request_payload["metadata"] = {
+            **_json_object(request_payload.get("metadata")),
+            "session_id": websocket_session_id,
+        }
+        request_payload["litellm_trace_id"] = websocket_session_id
     if logging_obj is not None:
         request_payload["litellm_logging_obj"] = logging_obj
         logging_litellm_params: Final = _json_object(logging_obj.model_call_details.get("litellm_params"))
@@ -4264,6 +4271,7 @@ async def websocket_passthrough_request(
                 custom_llm_provider=None,
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
+                websocket_session_id=session_id,
             ),
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
@@ -4308,6 +4316,7 @@ async def websocket_passthrough_request(
                 ),
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
+                websocket_session_id=session_id,
             ),
             traceback_str=traceback.format_exc(
                 limit=MAXIMUM_TRACEBACK_LINES_TO_LOG,
