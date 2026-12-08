@@ -3256,46 +3256,20 @@ async def test_an_async_gemini_cache_types_an_extensionless_gs_image_off_the_eve
     assert lookups_on_the_loop == [False]
 
 
-@pytest.mark.parametrize(
-    ("model", "opening"),
-    [
-        ("gemini-2.5-flash", _button_link_opening("https://images.example.com/button.png")),
-        (
-            "gemini-2.5-flash",
-            (
-                _button_question({"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "format": "video/mp4"}),
-                {"role": "assistant", "content": "Deploy."},
-            ),
-        ),
-        (
-            "gemini-2.5-flash",
-            (
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Summarize this spec."},
-                        {"type": "file", "file": {"file_id": "https://docs.example.com/spec.pdf"}},
-                    ],
-                },
-                {"role": "assistant", "content": "Deploy."},
-            ),
-        ),
-        ("house-style-tuned-model", _system_link_opening("https://images.example.com/house-style.png")),
-    ],
-    ids=["image-link", "typed-video-link", "pdf-file-link", "system-image-link-sent-as-a-turn"],
+_YOUTUBE_LINK_OPENING: Final[tuple[AllMessageValues, ...]] = (
+    _button_question({"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "format": "video/mp4"}),
+    {"role": "assistant", "content": "Deploy."},
 )
+
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_a_web_link_vertex_fetches_itself_leaves_the_request_uncached_with_its_tools(
-    local_model_cost_map: None,
-    served_images: list[str],
-    model: str,
-    opening: tuple[AllMessageValues, ...],
-    use_async: bool,
+async def test_a_youtube_link_before_the_mark_leaves_the_vertex_request_uncached_with_its_tools(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
 ) -> None:
-    messages: Final = _conversation_cached_through_notes(*opening)
+    messages: Final = _conversation_cached_through_notes(*_YOUTUBE_LINK_OPENING)
     tools: Final = [{"function_declarations": [{"name": "get_weather", "parameters": {"type": "object"}}]}]
 
-    result, calls = await _vertex_cache_check(messages, {"tools": tools}, model, use_async)
+    result, calls = await _vertex_cache_check(messages, {"tools": tools}, "gemini-2.5-flash", use_async)
 
     assert result == (messages, {"tools": tools}, None)
     assert served_images == []
@@ -3303,11 +3277,11 @@ async def test_a_web_link_vertex_fetches_itself_leaves_the_request_uncached_with
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_a_web_link_vertex_fetches_itself_leaves_the_turns_uncached_and_caches_the_system_prompt_alone(
+async def test_a_youtube_link_before_the_mark_leaves_the_turns_uncached_and_caches_the_system_prompt_alone(
     local_model_cost_map: None, served_images: list[str], use_async: bool
 ) -> None:
     system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
-    turns: Final = _conversation_cached_through_notes(*_button_link_opening("https://images.example.com/button.png"))
+    turns: Final = _conversation_cached_through_notes(*_YOUTUBE_LINK_OPENING)
 
     (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
 
@@ -3315,23 +3289,102 @@ async def test_a_web_link_vertex_fetches_itself_leaves_the_turns_uncached_and_ca
     assert cache_name == "cachedContents/created"
     assert uncached == turns
     assert [cache["system_instruction"] for cache in created] == [{"parts": [{"text": "house rules " * 3000}]}]
-    assert "images.example.com" not in json.dumps(created)
+    assert "youtube.com" not in json.dumps(created)
     assert served_images == []
 
 
+def _video_link_opening(url: str) -> tuple[AllMessageValues, ...]:
+    return (
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this video in one sentence."},
+                {"type": "file", "file": {"file_id": url, "format": "video/mp4"}},
+            ],
+        },
+        {"role": "assistant", "content": "A phone takes photos at night."},
+    )
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_vertex_fetches_itself_reaches_the_vertex_cache_inlined_with_the_turns_after_it(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/night-mode-{use_async}.mp4"
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    messages: Final = [system, *_conversation_cached_through_notes(*_video_link_opening(video_url))]
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check(messages, {}, "gemini-2.5-flash", use_async)
+
+    created: Final = next(json.loads(call.content) for call in calls if call.method == "POST")
+    assert served_images == [video_url]
+    assert cache_name == "cachedContents/created"
+    assert uncached == messages[-2:]
+    assert [content["role"] for content in created["contents"]] == ["user", "model", "user"]
+    assert created["contents"][0]["parts"][1] == {
+        "inline_data": {"data": base64.b64encode(_SERVED_IMAGE).decode(), "mime_type": "video/mp4"}
+    }
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_the_proxy_cannot_fetch_leaves_the_link_to_vertex_and_caches_the_system_prompt_with_its_tools(
+    local_model_cost_map: None, missing_images: list[str], use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/private-{use_async}.mp4"
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(*_video_link_opening(video_url))
+    tools: Final = [{"function_declarations": [{"name": "get_weather", "parameters": {"type": "object"}}]}]
+
+    (uncached, optional_params, cache_name), calls = await _vertex_cache_check(
+        [system, *turns], {"tools": tools}, "gemini-2.5-flash", use_async
+    )
+
+    created: Final = [json.loads(call.content) for call in calls if call.method == "POST"]
+    assert missing_images == [video_url]
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
+    assert optional_params == {}
+    assert [(cache["system_instruction"], cache["tools"]) for cache in created] == [
+        ({"parts": [{"text": "house rules " * 3000}]}, tools)
+    ]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_image_vertex_needs_downloaded_fails_the_cache_check_after_one_fetch(
+    local_model_cost_map: None, missing_images: list[str], use_async: bool
+) -> None:
+    image_url: Final = f"https://images.example.com/untyped-missing-{use_async}"
+
+    with pytest.raises(litellm.ImageFetchError):
+        await _vertex_cache_check(
+            _conversation_cached_through_notes(*_button_link_opening(image_url)), {}, "gemini-2.5-flash", use_async
+        )
+
+    assert missing_images == [image_url]
+
+
 @pytest.mark.parametrize(
-    ("opening_for", "url_template", "downloads"),
+    ("model", "opening_for", "url_template", "downloads"),
     [
-        (_system_link_opening, "https://images.example.com/vertex-house-style-{}.png", 0),
-        (_button_link_opening, "http://images.example.com/plain-button-{}.png", 1),
-        (_button_link_opening, "https://images.example.com/untyped-button-{}", 1),
+        ("gemini-2.5-flash", _system_link_opening, "https://images.example.com/vertex-house-style-{}.png", 0),
+        ("gemini-2.5-flash", _button_link_opening, "http://images.example.com/plain-button-{}.png", 1),
+        ("gemini-2.5-flash", _button_link_opening, "https://images.example.com/untyped-button-{}", 1),
+        ("gemini-2.5-flash", _button_link_opening, "https://images.example.com/typed-button-{}.png", 1),
+        ("house-style-tuned-model", _system_link_opening, "https://images.example.com/house-style-{}.png", 1),
     ],
-    ids=["system-image-link", "plain-http-image-link", "untyped-image-link"],
+    ids=[
+        "system-image-link",
+        "plain-http-image-link",
+        "untyped-image-link",
+        "typed-image-link",
+        "system-image-link-sent-as-a-turn",
+    ],
 )
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_vertex_caches_a_prefix_whose_web_media_it_downloads_or_reads_as_instruction(
     local_model_cost_map: None,
     served_images: list[str],
+    model: str,
     opening_for: Callable[[str], tuple[AllMessageValues, ...]],
     url_template: str,
     downloads: int,
@@ -3339,9 +3392,7 @@ async def test_vertex_caches_a_prefix_whose_web_media_it_downloads_or_reads_as_i
 ) -> None:
     url: Final = url_template.format(use_async)
 
-    result, _ = await _vertex_cache_check(
-        _conversation_cached_through_notes(*opening_for(url)), {}, "gemini-2.5-flash", use_async
-    )
+    result, _ = await _vertex_cache_check(_conversation_cached_through_notes(*opening_for(url)), {}, model, use_async)
 
     assert result[2] == "cachedContents/created"
     assert served_images == [url] * downloads
