@@ -33,7 +33,6 @@ export const AI_TOOLS = [
 ] as const;
 
 export type AIToolId = (typeof AI_TOOLS)[number]["id"];
-export const AI_TOOL_OPTIONS = AI_TOOLS.map(({ id, label }) => ({ value: id, label }));
 export const aiToolById = (id: string) => AI_TOOLS.find((tool) => tool.id === id);
 
 export const aiToolForUserAgent = (userAgent: string) => AI_TOOLS.find((tool) => tool.match.test(userAgent.trim()));

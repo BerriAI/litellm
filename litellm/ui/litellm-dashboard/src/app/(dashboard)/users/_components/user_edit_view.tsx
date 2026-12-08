@@ -13,7 +13,7 @@ import MCPToolPermissions from "@/components/mcp_server_management/MCPToolPermis
 import type { ObjectPermission } from "@/components/object_permission_types";
 import SkillSelector from "@/components/skills/SkillSelector";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
+import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
 import { FieldGroup } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { SemanticCacheJsonControls } from "@/components/shared/SemanticCacheControls";
@@ -459,7 +459,7 @@ export function UserEditView({
                 {({ id, value, onChange }) => (
                   <MultiSelect
                     id={id}
-                    options={AI_TOOL_OPTIONS}
+                    {...AI_TOOL_SELECT}
                     value={value}
                     onValueChange={onChange}
                     placeholder={t("shared.allAiTools")}

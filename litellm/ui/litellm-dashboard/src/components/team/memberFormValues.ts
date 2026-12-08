@@ -1,4 +1,5 @@
 import type { ParseKeys } from "i18next";
+import type { MultiSelectOption } from "../shared/MultiSelect";
 import {
   entriesToModelMaxBudget,
   modelMaxBudgetToEntries,
@@ -23,7 +24,8 @@ export interface MemberAdditionalField {
   label: string | React.ReactNode;
   description?: React.ReactNode;
   type: MemberFieldType;
-  options?: Array<{ label: string; value: string }>;
+  options?: MultiSelectOption[];
+  unknownValueIcon?: React.ReactNode;
   step?: number;
   min?: number;
   placeholder?: string;

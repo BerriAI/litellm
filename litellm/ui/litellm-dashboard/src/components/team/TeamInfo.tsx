@@ -47,7 +47,7 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { FormField } from "@/components/shared/form/FormField";
 import { labelWithDocsHint, labelWithHint } from "@/components/shared/form/LabelWithHint";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
+import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
@@ -2110,7 +2110,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                       {({ id, value, onChange }) => (
                         <MultiSelect
                           id={id}
-                          options={AI_TOOL_OPTIONS}
+                          {...AI_TOOL_SELECT}
                           value={value}
                           onValueChange={onChange}
                           placeholder={t("shared.allAiTools")}
@@ -3171,7 +3171,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                     name: "allowed_ai_tools",
                     label: t("shared.allowedAiTools"),
                     type: "multi-select" as const,
-                    options: AI_TOOL_OPTIONS,
+                    ...AI_TOOL_SELECT,
                     placeholder: t("shared.allAiTools"),
                   },
                 ]

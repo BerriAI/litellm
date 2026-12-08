@@ -171,6 +171,7 @@ const MemberModal = <T extends BaseMember>({
                 id={id}
                 aria-describedby={rest["aria-describedby"]}
                 options={field.options ?? []}
+                unknownValueIcon={field.unknownValueIcon}
                 value={Array.isArray(value) ? value : []}
                 onValueChange={onChange}
                 placeholder={field.placeholder || t("teams.editMembership.multiSelectPlaceholder")}

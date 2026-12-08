@@ -7,7 +7,7 @@ import AvailableTeamsPanel from "@/components/team/AvailableTeamsPanel";
 import TeamInfoView from "@/components/team/TeamInfo";
 import TeamSSOSettings from "@/components/TeamSSOSettings";
 import { isProxyAdminRole } from "@/utils/roles";
-import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
+import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input as UIInput } from "@/components/ui/input";
@@ -603,7 +603,11 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
       ...(searchToolSettingsOpen ? [] : SEARCH_TOOL_SETTINGS_FIELDS),
       ...(skillSettingsOpen ? [] : SKILL_SETTINGS_FIELDS),
     ]);
-    return Object.fromEntries(Object.entries(values).filter(([key]) => !unmounted.has(key)));
+    return Object.fromEntries(
+      Object.entries(values).filter(
+        ([key, value]) => !unmounted.has(key) && (key !== "allowed_ai_tools" || value !== undefined),
+      ),
+    );
   };
 
   const onCreateSubmit = (values: TeamCreateFormValues) => handleCreate(mountedCreateValues(values));
@@ -772,7 +776,7 @@ const Teams: React.FC<TeamProps> = ({ accessToken, userID, userRole, isViewOnly 
                       {({ id, value, onChange }) => (
                         <MultiSelect
                           id={id}
-                          options={AI_TOOL_OPTIONS}
+                          {...AI_TOOL_SELECT}
                           value={value}
                           onValueChange={onChange}
                           placeholder={t("shared.allAiTools")}

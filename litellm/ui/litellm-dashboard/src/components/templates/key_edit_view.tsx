@@ -15,7 +15,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { hasCapability } from "../../utils/capabilities";
 import { isProxyAdminRole, rolesWithWriteAccess } from "../../utils/roles";
-import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
+import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown from "../common_components/budget_duration_dropdown";
 import { mapInternalToDisplayNames } from "../callback_info_helpers";
@@ -422,7 +422,7 @@ function KeyEditSession({
                 <MultiSelect
                   id={id}
                   value={value}
-                  options={AI_TOOL_OPTIONS}
+                  {...AI_TOOL_SELECT}
                   onValueChange={onChange}
                   placeholder={t("shared.allAiTools")}
                 />

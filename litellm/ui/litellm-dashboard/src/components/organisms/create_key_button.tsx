@@ -24,7 +24,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { MultiSelect, type MultiSelectOption } from "@/components/shared/MultiSelect";
-import { AI_TOOL_OPTIONS } from "@/components/shared/aiTools";
+import { AI_TOOL_SELECT } from "@/components/shared/aiToolSelect";
 import { PaginatedSearchSelect } from "@/components/shared/PaginatedSearchSelect";
 import { SearchSelect, type SearchSelectOption } from "@/components/shared/SearchSelect";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
@@ -1065,7 +1065,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         <MultiSelect
                           id={id}
                           value={value as string[] | undefined}
-                          options={AI_TOOL_OPTIONS}
+                          {...AI_TOOL_SELECT}
                           onValueChange={onChange}
                           placeholder={t("shared.allAiTools")}
                         />
