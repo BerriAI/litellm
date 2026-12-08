@@ -122,17 +122,22 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         params: Final = _NON_DEFAULT_PARAMS.validate_python(optional_params)
         outbound_headers: Final = _NON_DEFAULT_PARAMS.validate_python(headers)
         typed_litellm_params: Final = _NON_DEFAULT_PARAMS.validate_python(litellm_params)
-        caller_labels: Final = dict(string_labels(params.get("labels"))) or vertex_partner_metadata_labels(
-            vertex_request_labels_from_litellm_params(typed_litellm_params) or {}
+        explicit_labels: Final = dict(string_labels(params.get("labels")))
+        metadata_labels: Final[Mapping[str, str]] = (
+            {}
+            if explicit_labels
+            else vertex_partner_metadata_labels(vertex_request_labels_from_litellm_params(typed_litellm_params) or {})
         )
         allowed_fields: Final = vertex_request_label_fields()
         labels_header, replaced_headers = (
             (
-                vertex_partner_labels_header(allowed_fields, caller_labels, outbound_headers, typed_litellm_params),
+                vertex_partner_labels_header(
+                    allowed_fields, explicit_labels, outbound_headers, typed_litellm_params, metadata_labels
+                ),
                 tuple(filter(is_vertex_labels_header, outbound_headers)),
             )
             if allowed_fields
-            else (_vertex_labels_header(caller_labels, outbound_headers), ())
+            else (_vertex_labels_header(explicit_labels or metadata_labels, outbound_headers), ())
         )
         if "labels" in params:
             del optional_params["labels"]  # rebind-ok: labels travel in the X-Vertex-AI-Labels header, not the body

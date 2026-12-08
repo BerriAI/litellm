@@ -1,5 +1,6 @@
 import base64
 import json
+from collections.abc import Mapping
 from typing import Final
 
 import pytest
@@ -73,7 +74,7 @@ def _chat(
     wire: Wire,
     scenario: Scenario,
     stream: bool,
-    headers: dict[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
     **extra: JsonValue,
 ) -> Request:
     model: Final = _deployment(scenario, wire.url)
