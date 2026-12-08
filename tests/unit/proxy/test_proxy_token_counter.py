@@ -4729,6 +4729,7 @@ _THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "together-allows-thinking": {"model": _TOGETHER_DEEPSEEK_V4_1, "allowed_openai_params": ["thinking"]},
     "empiriolabs": {"model": "empiriolabs/deepseek-v4-1-flash-1017"},
     "sail": {"model": "sail/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "aiand": {"model": "aiand/deepseek-ai/deepseek-v4.1-flash-1017"},
     "inferenceapis": {"model": "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash"},
 }
 
@@ -4823,7 +4824,8 @@ async def _responses_route_thinking_count(
 # cache_read_input_tokens. A host that thinks by default bills its hidden prompt unless the request it is sent turns
 # thinking off, and DeepInfra bills it only when the request turns thinking on. Fireworks ignores the reasoning object
 # and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05). InferenceAPIs serves /v1/messages
-# natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07)
+# natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07). Sail and aiand serve
+# /v1/responses natively and turned thinking off there for chat_template_kwargs in extra_body (2026-12-07)
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4912,6 +4914,15 @@ async def _responses_route_thinking_count(
         (_responses_route_thinking_count, "baseten", _REASONING_DISABLED_IN_EXTRA_BODY, (), 12),
         (_responses_route_thinking_count, "fireworks-effort-none", {}, (), 11),
         (_responses_route_thinking_count, "fireworks-effort-none", {"reasoning": {"effort": "high"}}, (_GET_WEATHER,), 304),
+        (_responses_route_thinking_count, "sail", {"extra_body": _TEMPLATE_THINKING_OFF}, (), 11),
+        (
+            _responses_route_thinking_count,
+            "aiand",
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
+            (_GET_WEATHER,),
+            280,
+        ),
+        (_responses_route_thinking_count, "aiand", {}, (), 37),
     ],
 )
 async def test_estimate_adds_the_thinking_prompt_only_when_the_request_the_host_gets_leaves_thinking_on(

@@ -26777,6 +26777,11 @@
         "output_cost_per_token_flex": 1.5e-07,
         "cache_read_input_token_cost_flex": 4e-09,
         "litellm_provider": "sail",
+        "token_count_responses_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning.effort"
+        ],
         "token_count_thinking_framing": 23,
         "token_count_thinking_on_by_default": true,
         "token_count_thinking_switches": [
@@ -81624,6 +81629,11 @@
         "cache_read_input_token_cost": 2e-08,
         "input_cost_per_token": 3e-07,
         "litellm_provider": "aiand",
+        "token_count_responses_thinking_switches": [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.thinking",
+            "reasoning.effort"
+        ],
         "token_count_thinking_framing": 23,
         "token_count_thinking_on_by_default": true,
         "token_count_thinking_switches": [
