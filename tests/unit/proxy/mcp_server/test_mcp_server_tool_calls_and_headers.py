@@ -12713,8 +12713,8 @@ def test_legacy_sse_post_without_auth_does_not_crash(headers: tuple[tuple[bytes,
         "headers": list(headers),
         "client": ("127.0.0.1", 12345),
     }
-    expected: Final = None if headers else gateway._USE_SSE_CONNECTION_TEAM
-    assert gateway._sse_message_team_id(None, scope, path="/sse/messages/") is expected
+    expected: Final = gateway._UnscopedSseTeamHeader("network-team") if headers else gateway._USE_SSE_CONNECTION_TEAM
+    assert gateway._sse_message_team_id(None, scope, path="/sse/messages/") == expected
     assert gateway._sse_message_team_id(None, scope, path="/mcp/non-passthrough") is None
 
 
@@ -12724,6 +12724,7 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
 
     stream_auth: Final = UserAPIKeyAuth().model_copy(update={"mcp_passthrough_team_id": "stream-team"})
     connection: Final = MCPAuthenticatedUser(user_api_key_auth=stream_auth)
+    untrusted_connection: Final = MCPAuthenticatedUser(user_api_key_auth=UserAPIKeyAuth())
     base_auth: Final = UserAPIKeyAuth()
 
     inherited: Final = gateway._legacy_message_billing_auth(
@@ -12739,6 +12740,20 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert overridden is not None and overridden.mcp_passthrough_team_id == "post-team"
+
+    unscoped_post: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._UnscopedSseTeamHeader("sdk-team")},
+        connection,
+    )
+    assert unscoped_post is not None and unscoped_post.mcp_passthrough_team_id == "sdk-team"
+
+    untrusted_post: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._UnscopedSseTeamHeader("spoofed-team")},
+        untrusted_connection,
+    )
+    assert untrusted_post is not None and untrusted_post.mcp_passthrough_team_id is None
 
     cleared: Final = gateway._legacy_message_billing_auth(
         stream_auth,

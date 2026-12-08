@@ -16,6 +16,7 @@ import types
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
 from copy import copy
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
@@ -43,7 +44,7 @@ from litellm.proxy._types import (
     SpecialMCPServerNames,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.core import TEAM_HEADER
+from litellm.proxy.auth.core import TEAM_HEADER, team_header
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401  # legacy module exports
     MCPRequestHandler,
@@ -141,6 +142,13 @@ _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
 _MCP_REQUEST_AUTH_SNAPSHOT: Final = "litellm_mcp_request_auth_snapshot"
 _MCP_SSE_MESSAGE_TEAM_ID: Final = "litellm_mcp_sse_message_team_id"
 _USE_SSE_CONNECTION_TEAM: Final = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _UnscopedSseTeamHeader:
+    team_id: str
+
+
 _MCP_PROTOCOL_VERSION_HEADER: Final = b"mcp-protocol-version"
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -996,15 +1004,20 @@ if MCP_AVAILABLE:
         path: str = "",
         mcp_servers: list[str] | None = None,
         client_ip: str | None = None,
-    ) -> str | object | None:
-        if TEAM_HEADER in StarletteRequest(scope).headers or (
-            user_api_key_auth is not None and user_api_key_auth.team_id
-        ):
-            return user_api_key_auth.mcp_passthrough_team_id if user_api_key_auth is not None else None
+    ) -> str | _UnscopedSseTeamHeader | object | None:
+        if user_api_key_auth is not None and user_api_key_auth.team_id:
+            return None
+        if user_api_key_auth is not None and user_api_key_auth.mcp_passthrough_team_id:
+            return user_api_key_auth.mcp_passthrough_team_id
         if not MCPRequestHandler.can_inherit_passthrough_team_id(
             path=path, mcp_servers=mcp_servers, client_ip=client_ip
         ):
             return None
+        headers: Final = StarletteRequest(scope).headers
+        if TEAM_HEADER in headers:
+            raw_team_id: Final = team_header(headers)
+            trimmed: Final = raw_team_id.strip() if raw_team_id else ""
+            return _UnscopedSseTeamHeader(trimmed) if trimmed else None
         return _USE_SSE_CONNECTION_TEAM
 
     def _legacy_message_billing_auth(
@@ -1016,6 +1029,16 @@ if MCP_AVAILABLE:
         if isinstance(marker, str):
             return auth.model_copy(update={"mcp_passthrough_team_id": marker})
         stream_auth: Final = connection.user_api_key_auth if connection is not None else None
+        if isinstance(marker, _UnscopedSseTeamHeader):
+            connection_eligible: Final = connection is not None and (
+                (stream_auth is not None and bool(stream_auth.mcp_passthrough_team_id))
+                or MCPRequestHandler.is_passthrough_team_header_trusted_for_servers(
+                    mcp_servers=connection.mcp_servers,
+                    client_ip=connection.client_ip,
+                )
+            )
+            if connection_eligible:
+                return auth.model_copy(update={"mcp_passthrough_team_id": marker.team_id})
         if marker is _USE_SSE_CONNECTION_TEAM and stream_auth is not None and stream_auth.mcp_passthrough_team_id:
             return auth.model_copy(update={"mcp_passthrough_team_id": stream_auth.mcp_passthrough_team_id})
         if auth.mcp_passthrough_team_id is None:
