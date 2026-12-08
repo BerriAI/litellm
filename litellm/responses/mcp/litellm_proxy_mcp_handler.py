@@ -25,7 +25,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     parse_allowed_tools_tool_choice,
     tool_calls_the_choice_excludes,
 )
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
@@ -1331,32 +1331,33 @@ class LiteLLM_Proxy_MCP_Handler:
             if not isinstance(output_item, dict) and hasattr(output_item, "model_dump"):
                 output_item = output_item.model_dump(exclude_none=True)
 
-            if isinstance(output_item, dict):
-                if output_item.get("type") == "function_call":
-                    call_id = output_item.get("call_id") or output_item.get("id")
-                    name = output_item.get("name")
-                    arguments = output_item.get("arguments")
+            item_fields = as_str_mapping(output_item) if isinstance(output_item, dict) else None
+            item_type = item_fields.get("type") if item_fields is not None else None
+            if item_fields is not None and item_type == "function_call":
+                call_id = item_fields.get("call_id") or item_fields.get("id")
+                name = item_fields.get("name")
+                arguments = item_fields.get("arguments")
 
-                    # Only add if we have required fields
-                    if call_id and name:
-                        turn_items.append(
-                            {
-                                "type": "function_call",
-                                "call_id": call_id,
-                                "name": name,
-                                "arguments": arguments,
-                                **({"id": output_item["id"]} if signed_tool_call_id(output_item) is not None else {}),
-                            }
-                        )
-                elif output_item.get("type") == "reasoning" and preserve_reasoning:
-                    turn_items.append(output_item)
-                elif output_item.get("type") == "message":
-                    # Extract content from message
-                    content = output_item.get("content", [])
-                    if isinstance(content, list):
-                        assistant_message_content.extend(content)
-                    else:
-                        assistant_message_content.append(content)
+                # Only add if we have required fields
+                if call_id and name:
+                    turn_items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments,
+                            **({"id": item_fields["id"]} if signed_tool_call_id(item_fields) is not None else {}),
+                        }
+                    )
+            elif item_fields is not None and item_type == "reasoning" and preserve_reasoning:
+                turn_items.append(item_fields)
+            elif item_fields is not None and item_type == "message":
+                # Extract content from message
+                content = item_fields.get("content", [])
+                if isinstance(content, list):
+                    assistant_message_content.extend(content)
+                else:
+                    assistant_message_content.append(content)
 
         # Add assistant message only if there's actual content (not empty)
         # For example, gemini requires that function call turns come immediately after user turns,
