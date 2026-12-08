@@ -3,6 +3,7 @@ use litellm_python_compat::{Value, datetime::IsoDateTime};
 use super::{
     bag::Bag,
     budget_limit::BudgetLimitEntry,
+    budget_scope::BudgetScopeEntry,
     member::MemberEntry,
     object_permission::ObjectPermissionEntry,
     record::{Field, record, required},
@@ -81,6 +82,7 @@ record! {
         updated_at: Option<IsoDateTime>,
         created_at: Option<IsoDateTime>,
         last_refreshed_at: Option<f64>,
+        budget_scopes: Option<Vec<BudgetScopeEntry>>,
     }
 }
 

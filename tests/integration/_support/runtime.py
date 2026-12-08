@@ -70,13 +70,16 @@ def configure_readiness() -> None:
 async def worker_redis_recovery(sentinel: str) -> JSONResponse:
     import litellm
     from litellm.proxy.proxy_server import user_api_key_cache
+    from litellm.redis.stores.auth_cache import AuthObject
 
-    assert user_api_key_cache.shared is not None
+    assert user_api_key_cache.has_redis
     assert litellm.cache is not None
-    value: Final = await user_api_key_cache.async_get_cache(key=sentinel + ":input")
+    value: Final = await user_api_key_cache.async_get_cache(key=AuthObject.user(sentinel + ":input"))
     if value != sentinel:
         return JSONResponse(content={"native": False})
-    await user_api_key_cache.async_set_cache(key=sentinel + ":native", value=value, ttl=30)
+    batched: Final = user_api_key_cache.store.declare_set(AuthObject.user(sentinel + ":native"), value, 30)
+    assert batched is not None
+    await batched
     await litellm.cache.async_add_cache(result=value, cache_key=sentinel + ":response", ttl=30)
     return JSONResponse(content={"native": True})
 
