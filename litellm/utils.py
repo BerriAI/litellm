@@ -12701,6 +12701,10 @@ class ProviderConfigManager:
             )
 
             return ElevenLabsTextToSpeechConfig()
+        elif litellm.LlmProviders.SARVAM == provider:
+            from litellm.llms.sarvam.text_to_speech.transformation import SarvamTextToSpeechConfig
+
+            return SarvamTextToSpeechConfig()
         elif litellm.LlmProviders.GNANI == provider:
             from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
 

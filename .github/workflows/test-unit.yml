@@ -397,6 +397,7 @@ jobs:
               tests/unit/llms/sambanova
               tests/unit/llms/scaledown
               tests/unit/llms/sap
+              tests/unit/llms/sarvam
               tests/unit/llms/scaleway
               tests/unit/llms/searchapi
               tests/unit/llms/searxng
