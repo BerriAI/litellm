@@ -1,4 +1,3 @@
-from dataclasses import dataclass, field, replace
 import asyncio
 import contextlib
 import importlib
@@ -6,6 +5,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, List
@@ -16,25 +16,22 @@ import pytest
 from prisma.errors import TableNotFoundError, UniqueViolationError
 from pydantic import BaseModel, ConfigDict
 
-
 import litellm
-from litellm.proxy import proxy_server
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import EnterpriseCallbackControls
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.token_counter import high_detail_image_token_upper_bound
-from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
-    OpenAIPassthroughLoggingHandler,
-    count_relayed_prompt_tokens,
-)
+from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
-from litellm.redis.stores.auth_cache import AuthObject
-from litellm.interactions.background_cost_polling import PollSchedule
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.pass_through_endpoints.background_response_creator import (
-    BackgroundResponseCreator,
     BackgroundResponseCreateContext,
+    BackgroundResponseCreator,
     PrismaBackgroundResponseCreatorStore,
 )
 from litellm.proxy.pass_through_endpoints.background_response_polling import (
@@ -48,24 +45,26 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 from litellm.proxy.pass_through_endpoints.background_response_settlement import (
     PrismaBackgroundResponseSettlementStore,
 )
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
+    OpenAIPassthroughLoggingHandler,
+    count_relayed_prompt_tokens,
+)
 from litellm.proxy.pass_through_endpoints.managed_id_codec import new_managed_id
-from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import TeamCallbackWiring
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamContext, PassThroughStreamingHandler
 from litellm.proxy.pass_through_endpoints.success_handler import (
     CreatorLoggingWiring,
     PassThroughEndpointLogging,
     proxy_creator_logging_wiring,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.caching.caching import DualCache
-from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.utils import InternalUsageCache
-from litellm.types.utils import ModelResponse, Usage
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     EndpointType,
     PassthroughStandardLoggingPayload,
 )
+from litellm.types.utils import ModelResponse, Usage
 
 
 class TestOpenAIPassthroughLoggingHandler:
@@ -1638,7 +1637,7 @@ class TestOpenAIPassthroughIntegration:
         # Assert - Should call the base handler, not our OpenAI handler
         self.handler.handle_logging.assert_called_once()
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_generation_cost(self, mock_image_cost_calculator):
         """Test image generation cost calculation"""
         # Arrange
@@ -1679,7 +1678,7 @@ class TestOpenAIPassthroughIntegration:
             model_info=None,
         )
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_calculate_image_editing_cost(self, mock_image_cost_calculator):
         """Test image editing cost calculation"""
         # Arrange
@@ -1752,7 +1751,7 @@ class TestOpenAIPassthroughIntegration:
 
         assert calculated_cost == test_cost, f"Expected {test_cost}, got {calculated_cost}"
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_generation(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image generation"""
         # Arrange
@@ -1815,7 +1814,7 @@ class TestOpenAIPassthroughIntegration:
         assert mock_logging_obj.model_call_details["model"] == "dall-e-3"
         assert mock_logging_obj.model_call_details["custom_llm_provider"] == "openai"
 
-    @patch("litellm.cost_calculator.default_image_cost_calculator")
+    @patch("litellm.cost.shared.image_pricing.default_image_cost_calculator")
     def test_openai_passthrough_handler_image_editing(self, mock_image_cost_calculator):
         """Test successful cost tracking for OpenAI image editing"""
         # Arrange

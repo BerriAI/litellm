@@ -4,12 +4,9 @@
 // Shared across test targets; each target uses a different subset.
 #![allow(dead_code)]
 
-use std::{
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use litellm_db::{Endpoint, Observer, PoolLimits, Pools, QueryEvent, SslMode};
@@ -19,7 +16,7 @@ use litellm_redis_store::auth_cache::{AuthCache, Settings};
 use litellm_repositories::Database;
 use litellm_secret_value::SecretValue;
 use serde_json::{Value, json};
-use sqlx::postgres::PgConnectOptions;
+use url::Url;
 
 /// The table columns of a key generated with no parameters, as `/key/generate` stores it.
 const PLAIN: &str = include_str!("plain.json");
@@ -186,19 +183,19 @@ pub fn memory_cache() -> Arc<AuthCache> {
 /// A database nothing listens on, whose every read fails.
 pub fn unreachable() -> Database {
     connected(
-        "postgres://postgres:postgres@127.0.0.1:1/postgres",
+        "postgres://postgres@127.0.0.1:1/postgres",
         Arc::<KeyReads>::default(),
     )
 }
 
 fn connected(url: &str, events: Arc<KeyReads>) -> Database {
-    let options = PgConnectOptions::from_str(url).unwrap();
+    let options = Url::parse(url).unwrap();
     let endpoint = Endpoint {
-        host: options.get_host().to_owned(),
-        port: options.get_port(),
+        host: options.host_str().unwrap().to_owned(),
+        port: options.port().unwrap(),
         socket: None,
         username: "postgres".to_owned(),
-        password: Some(SecretValue::new("postgres")),
+        password: options.password().map(SecretValue::new),
         database: "postgres".to_owned(),
         ssl_mode: SslMode::Disable,
         ssl_root_cert: None,
@@ -209,6 +206,7 @@ fn connected(url: &str, events: Arc<KeyReads>) -> Database {
         pool: PoolLimits {
             max_connections: 2,
             acquire_timeout_seconds: Some(2.0),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },

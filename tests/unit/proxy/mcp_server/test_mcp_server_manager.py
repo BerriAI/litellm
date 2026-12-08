@@ -70,6 +70,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import discoverable_endpoints
+from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.exceptions import (
     MCPServerListError,
     MCPUpstreamAuthError,
@@ -87,6 +88,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import (
     _mcp_oauth_discovery_on_startup_enabled,
     _normalize_mcp_server_cost_info,
     _obo_retry_applies,
+    _redacted_registry_dump,
     _server_key_occupies_authorization,
     global_mcp_server_manager,
     listed_tools_caller_for,
@@ -104,6 +106,7 @@ from litellm.types.integrations.slack_alerting import AlertType
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPAuth, MCPAuthType, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import (
+    MCPOAuthIdentityBinding,
     MCPOAuthMetadata,
     MCPServer,
     MCPServerEventsConfig,
@@ -16408,6 +16411,7 @@ async def test_call_tool_passes_attributed_auth_to_guardrail_hooks(monkeypatch: 
         original_auth=original_auth,
         guardrail_auth=post_guardrail_auth,
         request_data=inherited_request_data,
+        server_guardrails=(),
     )
     post_kwargs: Final = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs
     assert post_kwargs["user_api_key_dict"] is post_guardrail_auth
@@ -16419,6 +16423,7 @@ async def test_call_tool_passes_attributed_auth_to_guardrail_hooks(monkeypatch: 
         original_auth=non_inherited_auth,
         guardrail_auth=non_inherited_auth,
         request_data={"metadata": {}},
+        server_guardrails=(),
     )
     non_inherited_post_kwargs: Final = proxy_logging_obj.post_mcp_call_hook.await_args.kwargs
     assert non_inherited_post_kwargs["user_api_key_dict"] is non_inherited_auth
@@ -23632,3 +23637,93 @@ def test_a_yaml_server_with_an_unreadable_events_block_loads_with_events_off() -
     from litellm.proxy.mcp_server.mcp_server_manager import _stored_events_config
 
     assert _stored_events_config({"enabled": True, "allowed_events": []}) is None
+
+
+@pytest.mark.asyncio
+async def test_registry_preserves_the_saved_identity_binding_for_oauth_and_management_reads() -> None:
+    policy: Final = MCPOAuthIdentityBinding(
+        mode="enforce",
+        issuer="https://issuer.example",
+        audiences=["gateway"],
+        principal_claim="sub",
+        caller_field="user_id",
+    )
+    manager: Final = MCPServerManager()
+    row: Final = LiteLLM_MCPServerTable.model_validate(
+        {
+            "server_id": "bound",
+            "transport": "http",
+            "auth_type": "oauth2",
+            "authorization_url": "https://issuer.example/authorize",
+            "token_url": "https://issuer.example/token",
+            "oauth_identity_binding": policy.model_dump(),
+        }
+    )
+    server: Final = await manager.build_mcp_server_from_table(row)
+    assert server.oauth_identity_binding == policy
+    assert manager.build_mcp_server_table(server).oauth_identity_binding == policy
+
+
+@pytest.mark.parametrize("secret", ("static-profile-secret", "oauth-profile-id", "oauth-profile-secret"))
+def test_the_debug_registry_dump_hides_the_credentials_of_a_servers_profiles(secret: str) -> None:
+    profiles: Final = parse_auth_profiles(
+        "tickets",
+        [
+            {"id": "build", "auth_type": "bearer_token", "authentication_token": "static-profile-secret"},
+            {
+                "id": "ops",
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "client_id": "oauth-profile-id",
+                "client_secret": "oauth-profile-secret",
+                "token_url": "https://issuer.example/token",
+            },
+        ],
+    )
+    assert isinstance(profiles, tuple)
+    server: Final = MCPServer(
+        server_id="tickets", name="tickets", transport=MCPTransport.http, additional_auth=profiles
+    )
+
+    assert secret not in json.dumps(_redacted_registry_dump({"tickets": server}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        pytest.param("ok", None, id="token-minted"),
+        pytest.param("misconfigured", "misconfigured", id="token-rejected"),
+        pytest.param("upstream_unavailable", "upstream_unavailable", id="token-endpoint-down"),
+    ],
+)
+async def test_a_profile_token_failure_reports_none_or_the_cred_error_tag(
+    outcome: str, expected: str | None
+) -> None:
+    from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import StaticHeaderAuth
+    from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
+    from litellm.proxy.mcp_server.outbound_credentials.types import CredError
+
+    class _Provider:
+        async def resolve_credentials(self, subject: object, server: object) -> object:
+            if outcome == "ok":
+                return Ok(StaticHeaderAuth("Bearer minted"))
+            if outcome == "upstream_unavailable":
+                return Error(CredError.of_upstream_unavailable("down"))
+            return Error(CredError.of_misconfigured("no"))
+
+    server: Final = MCPServer(
+        server_id="ops",
+        name="ops",
+        url="https://upstream.example/mcp",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth2,
+        oauth2_flow="client_credentials",
+        client_id="client",
+        client_secret="secret",
+        token_url="https://issuer.example/token",
+    )
+
+    failure: Final = await MCPServerManager(cred_provider=_Provider()).profile_token_failure(server, None)
+
+    assert failure == expected

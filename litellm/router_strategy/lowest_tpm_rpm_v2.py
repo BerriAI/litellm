@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, Any, Final, TypeAlias
 
 import httpx
@@ -25,8 +24,7 @@ from litellm.exceptions import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
-from litellm.litellm_core_utils.token_counter import embedding_aware_token_count
+from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.llms.gemini.empty_image_response import (
     billed_deployment_tokens,
     is_answer_without_an_image,
@@ -94,7 +92,21 @@ def _tpm_number(value: object) -> float | None:
             return None
 
 
-def _deployment_tpm_limit(deployment: object) -> float:
+def _largest_when_none_fit(
+    healthy: Sequence[object], routable_group: RoutableGroup, input_tokens: Callable[[object], int]
+) -> object | None:
+    def fits(deployment: object) -> bool:
+        return input_tokens(deployment) <= deployment_tpm_limit(deployment)
+
+    if not healthy or any(map(fits, healthy)):
+        return None
+    routable: Final = tuple(routable_group())
+    if any(map(fits, routable)):
+        return None
+    return max((*healthy, *routable), key=deployment_tpm_limit)
+
+
+def deployment_tpm_limit(deployment: object) -> float:
     fields: Final = as_str_mapping(deployment) or {}
     candidates: Final = (
         fields.get("tpm"),
@@ -435,7 +447,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         self,
         healthy_deployments: list[dict],
         all_deployments: dict[str, float | None],
-        input_tokens: int,
+        input_tokens: Callable[[object], int],
         rpm_dict: dict,
     ):
         lowest_tpm = float("inf")
@@ -452,7 +464,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             elif item_tpm is None:
                 continue  # skip if unhealthy deployment
 
-            _deployment_tpm = _deployment_tpm_limit(_deployment)
+            _deployment_tpm = deployment_tpm_limit(_deployment)
 
             _deployment_rpm = None
             if _deployment_rpm is None:
@@ -463,7 +475,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
                 _deployment_rpm = _deployment.get("model_info", {}).get("rpm")
             if _deployment_rpm is None:
                 _deployment_rpm = float("inf")
-            if item_tpm + input_tokens > _deployment_tpm or (
+            if item_tpm + input_tokens(_deployment) > _deployment_tpm or (
                 (rpm_dict is not None and item in rpm_dict)
                 and rpm_dict[item] is not None
                 and (rpm_dict[item] + 1 >= _deployment_rpm)
@@ -484,8 +496,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         tpm_values: Sequence[float | None] | None,
         rpm_counters: Sequence[UsageCounter],
         rpm_values: Sequence[float | None] | None,
-        messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input_tokens: Callable[[object], int],
         routable_group: RoutableGroup = no_routable_group,
         refusal: type[RequestOverDeploymentTpmError] = RequestOverDeploymentTpmError,
     ) -> dict[str, object] | None:
@@ -502,17 +513,6 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         rpm_dict: Final = {
             counter.deployment_id.split(":")[0]: value for counter, value in zip(rpm_counters, rpm_values)
         }  # {model_id: 1, ..}
-
-        try:
-            input_tokens = embedding_aware_token_count(
-                messages, input, partial(deployment_backend_models, healthy_deployments)
-            )
-        except Exception:
-            input_tokens = 0
-        verbose_router_logger.debug("input_tokens=%s", input_tokens)
-        # -----------------------
-        # Find lowest used model
-        # ----------------------
 
         if tpm_dict is None:  # base case - none of the deployments have been used
             # initialize a tpm dict with {model_id: 0}
@@ -538,17 +538,14 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         if len(potential_deployments) > 0:
             return random.choice(potential_deployments)
 
-        largest_healthy_tpm_limit: Final = max(map(_deployment_tpm_limit, healthy_deployments), default=float("inf"))
-        if input_tokens <= largest_healthy_tpm_limit:
-            return None
-        largest_tpm_limit: Final = max((largest_healthy_tpm_limit, *map(_deployment_tpm_limit, routable_group())))
-        if input_tokens <= largest_tpm_limit:
+        largest: Final = _largest_when_none_fit(healthy_deployments, routable_group, input_tokens)
+        if largest is None:
             return None
         raise refusal(
             message=(
                 f"{RouterErrors.no_deployments_available.value}. Passed model={model_group}. "
-                f"This request alone is estimated at {input_tokens} input tokens, over the largest tpm limit "
-                f"of {largest_tpm_limit} in this model group, so retrying cannot help. "
+                f"This request alone is estimated at {input_tokens(largest)} input tokens, over the largest tpm "
+                f"limit of {deployment_tpm_limit(largest)} in this model group, so retrying cannot help. "
                 "Send a smaller request or raise the deployment's tpm"
             ),
             llm_provider="",
@@ -584,7 +581,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         model_group: str,
         healthy_deployments: list,
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input: str | list[str] | None = None,
         routable_group: RoutableGroup = no_routable_group,
     ):
         """
@@ -624,8 +621,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             tpm_values=tpm_values,
             rpm_counters=rpm_counters,
             rpm_values=rpm_values,
-            messages=messages,
-            input=input,
+            input_tokens=await deployment_input_tokens_async(messages, input, healthy_deployments),
             routable_group=routable_group,
         )
 
@@ -693,7 +689,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         model_group: str,
         healthy_deployments: list,
         messages: list[dict[str, str]] | None = None,
-        input: str | list | None = None,
+        input: str | list[str] | None = None,
         parent_otel_span: Span | None = None,
         routable_group: RoutableGroup = no_routable_group,
     ):
@@ -718,8 +714,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             tpm_values=tpm_values,
             rpm_counters=rpm_counters,
             rpm_values=rpm_values,
-            messages=messages,
-            input=input,
+            input_tokens=deployment_input_tokens(messages, input, healthy_deployments),
             routable_group=routable_group,
             refusal=SyncRequestOverDeploymentTpmError,
         )

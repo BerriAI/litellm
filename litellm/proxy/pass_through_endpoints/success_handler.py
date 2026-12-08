@@ -116,6 +116,7 @@ from .llm_provider_handlers.transcribe_passthrough_logging_handler import (
     TranscribePassthroughLoggingHandler,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import (
+    DISCOVERY_RANK_URL,
     VertexPassthroughLoggingHandler,
 )
 from .managed_id_codec import decode as decode_managed_id
@@ -1294,7 +1295,9 @@ class PassThroughEndpointLogging:
             return True
         if any(resource in url_route for resource in self.TRACKED_VERTEX_RESOURCE_ROUTES):
             return True
-        return VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
+        return bool(
+            DISCOVERY_RANK_URL.match(url_route)
+        ) or VertexPassthroughLoggingHandler.is_vertex_interactions_route(url_route)
 
     def is_anthropic_route(self, url_route: str):
         for route in self.TRACKED_ANTHROPIC_ROUTES:

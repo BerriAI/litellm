@@ -26,6 +26,7 @@ from pydantic import JsonValue
 
 OPERATION: Final = "gen_ai.operation.name"
 TAGS: Final = ["agent:orders", "run:r1"]
+EXPECTED_TRACE_TAGS: Final = [*TAGS, "litellm:ai-tool:user-agent:python-httpx"]
 CONFIG_TEAM: Final = f"lf-config-team-{uuid.uuid4().hex[:8]}"
 FAIL: Final = "please-fail"
 
@@ -128,7 +129,7 @@ def _chat_status(proxy: Gateway, model: str, key: str, trace_id: str, content: s
         "/v1/chat/completions",
         body,
         key=key,
-        headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
+        headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01", "User-Agent": "python-httpx/1"},
     ).status_code
 
 
@@ -182,10 +183,11 @@ def _send(
 def test_a_tenant_langfuse_project_without_a_destination_still_gets_the_trace(
     setup: Literal["failure", "config_team"], proxy: Gateway, provider: Wire, audit_sinks: SpanSinks
 ) -> None:
-    status, tenant = _send(proxy, provider, audit_sinks, setup, _carries_the_trace_fields_once)
+    expected: Final = [("user-42", EXPECTED_TRACE_TAGS)]
+    status, tenant = _send(proxy, provider, audit_sinks, setup, lambda spans: _trace_fields(spans) == expected)
 
     assert status == (500 if setup == "failure" else 200)
-    assert _trace_fields(tenant) == [("user-42", TAGS)], [span["name"] for span in tenant]
+    assert _trace_fields(tenant) == expected, [span["name"] for span in tenant]
 
 
 def test_a_key_destinations_call_rejected_before_any_provider_still_gets_the_trace_fields(

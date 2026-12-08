@@ -1455,6 +1455,42 @@ async def test_new_user_only_proxy_admin_sets_batch_limits_on_the_created_key(mo
 
 
 @pytest.mark.asyncio
+async def test_only_proxy_admin_can_enable_budget_throttle_on_auto_created_key(mocker) -> None:
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.count = mocker.AsyncMock(return_value=0)
+    prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=None)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    create_user: Final = mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new_callable=mocker.AsyncMock,
+        return_value={"user_id": "alice", "token": "hashed-token"},
+    )
+    org_admin: Final = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
+    admin: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+    def request(throttle: bool, auto_create_key: bool = True) -> NewUserRequest:
+        return NewUserRequest(
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            metadata={"throttle_on_budget_exceeded": throttle},
+            auto_create_key=auto_create_key,
+        )
+
+    with pytest.raises(ProxyException, match="Only proxy admins can enable throttle_on_budget_exceeded") as exc_info:
+        await new_user(data=request(throttle=True), user_api_key_dict=org_admin)
+    assert str(exc_info.value.code) == "403"
+    create_user.assert_not_awaited()
+
+    await new_user(data=request(throttle=False), user_api_key_dict=org_admin)
+    await new_user(data=request(throttle=True, auto_create_key=False), user_api_key_dict=org_admin)
+    await new_user(data=request(throttle=True), user_api_key_dict=admin)
+    assert [call.kwargs["metadata"] for call in create_user.await_args_list] == [
+        {"throttle_on_budget_exceeded": False},
+        {"throttle_on_budget_exceeded": True},
+        {"throttle_on_budget_exceeded": True},
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auto_create_key", [False, True])
 async def test_org_admin_cannot_set_semantic_cache_policy_on_user_creation(mocker, auto_create_key: bool) -> None:
     prisma_client: Final = mocker.MagicMock()

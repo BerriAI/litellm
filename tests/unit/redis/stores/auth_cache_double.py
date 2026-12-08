@@ -8,8 +8,9 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Final, TypeVar
+from weakref import WeakValueDictionary
 
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.common_utils.user_api_key_cache import CacheLease, UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject, WriteBack
 from litellm.rust_bridge._rust import LocalSizes, RedisClient
 
@@ -57,6 +58,7 @@ class FakeAuthCache:
     redis: dict[str, object] = field(default_factory=dict)
     generations: dict[str, str] = field(default_factory=dict)
     memory: dict[str, tuple[object, float | None]] = field(default_factory=dict)
+    local_reads: WeakValueDictionary[str, CacheLease] = field(default_factory=WeakValueDictionary)
     commands: list[tuple[object, ...]] = field(default_factory=list)
     settings: list[AuthCacheSettings] = field(default_factory=list)
     requests: list[tuple[str, object]] = field(default_factory=list)
@@ -171,16 +173,36 @@ class FakeAuthCache:
         for key in keys:
             self.redis.pop(key, None)
 
-    def get_many(self, keys: Sequence[AuthObject], send: object) -> DeclaredOp:
+    def get_many(
+        self, keys: Sequence[AuthObject], send: object, *, bool_ttl_seconds: float | None = None
+    ) -> DeclaredOp:
         on_request: Final = _on_request(send)
         wire: Final = tuple(key.key for key in keys)
         self._declare(send, f"declare auth_cache {','.join(wire)}")
 
-        def answer() -> list[object]:
+        slots: Final = (
+            {key: self.local_reads.setdefault(key.key, CacheLease(key, None)) for key in keys}
+            if bool_ttl_seconds is not None
+            else {}
+        )
+
+        def promote(key: AuthObject) -> object:
+            hit: Final = self.redis.get(key.key)
+            current: Final = self.get_local(key)
+            if isinstance(current, bool):
+                return current
+            if isinstance(hit, bool) and self.local_reads.get(key.key) is slots[key]:
+                self.set_local(key, hit, bool_ttl_seconds)
+                return hit
+            return None
+
+        def answer() -> Sequence[object]:
             if on_request and self.fail is not None:
                 raise self.fail
             if not on_request:
                 self._round_trip("MGET", wire)
+            if bool_ttl_seconds is not None:
+                return [promote(key) for key in keys]
             return [self.redis.get(key) for key in wire]
 
         return DeclaredOp(send, answer)
@@ -247,9 +269,11 @@ class FakeAuthCache:
             self.expires_at[key.key] = self.clock() + ttl_seconds
 
     def delete_local(self, key: str) -> None:
+        self.local_reads.pop(key, None)
         self.memory.pop(key, None)
 
     def flush_local(self) -> None:
+        self.local_reads.clear()
         self.memory.clear()
 
     def len_local(self) -> LocalSizes:

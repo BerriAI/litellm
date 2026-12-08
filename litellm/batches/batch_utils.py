@@ -11,11 +11,11 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm._logging import verbose_logger
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
+from litellm.cost.shared.utils import parse_prompt_tokens_details
 from litellm.litellm_core_utils import batch_utils as core_batch_utils
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.llm_cost_calc.utils import parse_prompt_tokens_details
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
 from litellm.llms.bedrock.batches.transformation import titan_embedding_usage_from_batch_output
 from litellm.llms.vertex_ai.batches.transformation import (
@@ -342,7 +342,7 @@ def _output_line_cost_or_pending(
 
 
 def _combined_reported_batch_usage(usages: tuple[Usage | None, ...]) -> Mapping[str, object] | None:
-    from litellm.cost_calculator import BaseTokenUsageProcessor
+    from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 
     reported: Final = [usage for usage in usages if usage is not None]
     if not reported:
@@ -381,7 +381,8 @@ def _output_line_cost(
     vertex_location: str | None = None,
 ) -> tuple[float, float]:
     """(prompt_cost, completion_cost) for one output line, priced at batch rates."""
-    from litellm.cost_calculator import batch_cost_calculator, ocr_batch_cost
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.cost.ocr.calculator import ocr_batch_cost
 
     cost_model: Final = (
         model_name if custom_llm_provider == "bedrock" and model_name else response_model or model_name or ""
@@ -479,7 +480,7 @@ def calculate_vertex_ai_batch_cost_and_usage(
     embedding row per line. `model_name` (the deployment model) prices every row, else each row's own
     `modelVersion` does; a row without a usable response counts as failed.
     """
-    from litellm.cost_calculator import batch_cost_calculator
+    from litellm.cost.batch.calculator import batch_cost_calculator
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     observations: Final = tuple(

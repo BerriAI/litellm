@@ -2,8 +2,8 @@ import base64
 import datetime
 import json
 from collections.abc import Mapping
-from unittest.mock import MagicMock, patch
 from typing import Final
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -11,6 +11,7 @@ from google.oauth2.credentials import Credentials
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.cost.image.providers.vertex_ai import cost_calculator
 from litellm.exceptions import UnprocessableEntityError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -18,7 +19,6 @@ from litellm.llms.gemini.image_generation.transformation import GoogleImageGenCo
 from litellm.llms.vertex_ai.image_generation import (
     get_vertex_ai_image_generation_config,
 )
-from litellm.llms.vertex_ai.image_generation.cost_calculator import cost_calculator
 from litellm.llms.vertex_ai.image_generation.vertex_gemini_transformation import (
     VertexAIGeminiImageGenerationConfig,
 )

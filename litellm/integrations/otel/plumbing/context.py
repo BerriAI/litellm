@@ -103,6 +103,19 @@ def request_root_http_route() -> str | None:
     return route if isinstance(route, str) and route else None
 
 
+_litellm_server_span: Final["ContextVar[Span | None]"] = ContextVar(
+    "litellm_otel_traceresponse_server_span", default=None
+)
+
+
+def claim_server_span(span: Span) -> None:
+    _litellm_server_span.set(span)
+
+
+def claimed_server_span() -> "Span | None":
+    return _litellm_server_span.get()
+
+
 # The W3C trace-context carrier (``traceparent``/``tracestate``/``baggage``) the
 # MCP client propagated in the current request's ``params._meta``. The MCP gateway
 # sets it per message so the MCP span can record the client's span as a span
@@ -552,6 +565,26 @@ def set_request_metadata(metadata: Mapping[str, str]) -> None:
 def request_metadata() -> Mapping[str, str]:
     """The flattened metadata seeded for this request, empty before seeding or outside one."""
     return _request_metadata.get()
+
+
+_ending_span_masked_observations: Final["ContextVar[frozenset[str]]"] = ContextVar(
+    "litellm_otel_ending_span_masked_observations", default=frozenset()
+)
+
+
+@contextmanager
+def ending_with_masked_observations(observations: frozenset[str]) -> Generator[None]:
+    """Hand the span ending inside this block's masked Langfuse observations to each ``SpanProcessor.on_end`` it
+    fires, without the attribute slots a span at its limit cannot spare."""
+    token: Final = _ending_span_masked_observations.set(observations)
+    try:
+        yield
+    finally:
+        _ending_span_masked_observations.reset(token)
+
+
+def ending_span_masked_observations() -> frozenset[str]:
+    return _ending_span_masked_observations.get()
 
 
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.

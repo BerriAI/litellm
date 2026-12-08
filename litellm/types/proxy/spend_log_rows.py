@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Literal
 
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 
 class NativeSpendLogRow(TypedDict):
@@ -31,6 +31,7 @@ class NativeSpendLogRow(TypedDict):
     prompt_tokens: ReadOnly[int]
     completion_tokens: ReadOnly[int]
     request_tags: ReadOnly[str]
+    ai_tool: NotRequired[ReadOnly[str]]
     end_user: ReadOnly[str]
     api_base: ReadOnly[str]
     model_group: ReadOnly[str]

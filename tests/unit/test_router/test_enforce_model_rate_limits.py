@@ -875,6 +875,13 @@ class TestDailyResetTime:
         assert day_before is None
 
 
+def _pin_rate_limit_minute(router: Router) -> None:
+    # usage is counted per wall-clock minute, so every call of one test has to land in the same minute
+    for callback in router.optional_callbacks or []:
+        if isinstance(callback, ModelRateLimitingCheck):
+            callback.clock = Clock(DAY_ONE)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "limit,answer",
@@ -913,6 +920,7 @@ async def test_an_image_answer_without_an_image_counts_its_answered_tokens_towar
         optional_pre_call_checks=["enforce_model_rate_limits"],
         num_retries=0,
     )
+    _pin_rate_limit_minute(router)
     billed: Final = {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110}
 
     try:
@@ -1050,10 +1058,7 @@ def _refuser_with_a_backup() -> Router:
         optional_pre_call_checks=["enforce_model_rate_limits"],
         num_retries=0,
     )
-    # usage is counted per wall-clock minute, so every call of one test has to land in the same minute
-    for callback in router.optional_callbacks or []:
-        if isinstance(callback, ModelRateLimitingCheck):
-            callback.clock = Clock(DAY_ONE)
+    _pin_rate_limit_minute(router)
     return router
 
 
