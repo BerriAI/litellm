@@ -40,9 +40,4 @@ def get_voyage_api_base(api_base: str | None = None, api_key: str | None = None)
 
 
 def to_voyage_encoding_format(encoding_format: object) -> object:
-    """
-    Voyage returns float vectors when ``encoding_format`` is null and rejects OpenAI's ``"float"``.
-
-    https://docs.voyageai.com/reference/embeddings-api
-    """
     return None if encoding_format == "float" else encoding_format

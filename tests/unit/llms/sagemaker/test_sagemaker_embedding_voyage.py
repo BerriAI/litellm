@@ -248,7 +248,7 @@ class TestVoyageEmbeddingConfig:
 
     def test_map_openai_params_encoding_format(self):
         """Voyage only accepts base64, so OpenAI's "float" is left out and base64 is forwarded"""
-        mapped = {
+        mapped: Final = {
             encoding_format: self.config.map_openai_params(
                 non_default_params={"encoding_format": encoding_format},
                 optional_params={},

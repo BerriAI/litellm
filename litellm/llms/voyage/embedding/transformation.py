@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import ClassVar, Final
+from typing import Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -41,10 +41,8 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
     Reference: https://docs.voyageai.com/reference/embeddings-api
     """
 
-    forwards_float_encoding_format: ClassVar[bool] = False
-
-    def __init__(self) -> None:
-        pass
+    def __init__(self, forwards_float_encoding_format: bool = False) -> None:
+        self.forwards_float_encoding_format: Final = forwards_float_encoding_format
 
     def get_complete_url(
         self,

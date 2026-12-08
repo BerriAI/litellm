@@ -1,4 +1,5 @@
 import datetime
+from typing import Final
 
 import httpx
 import pytest
@@ -126,6 +127,6 @@ def test_voyage_embedding_request_only_carries_encoding_formats_voyage_accepts(
     Voyage rejects OpenAI's "float" and returns floats when encoding_format is left out.
     https://docs.voyageai.com/reference/embeddings-api (read 2026-12-07)
     """
-    optional_params = get_optional_params_embeddings(model=model, custom_llm_provider="voyage", **openai_params)
+    optional_params: Final = get_optional_params_embeddings(model=model, custom_llm_provider="voyage", **openai_params)
 
     assert optional_params == expected
