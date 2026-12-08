@@ -80,6 +80,7 @@ if TYPE_CHECKING:
 
 # The live registry dicts: model_name -> the strategies registered under it, one per tag set.
 StrategyRegistry: TypeAlias = "dict[str, list[TaggedPreRoutingStrategy[Any]]]"
+RegistrationKey: TypeAlias = tuple[str, tuple[str, ...], str | None]
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset(
     {"model", "api_base", "api_key", "api_version", "responses_api_version"}
@@ -140,6 +141,23 @@ def _routing_definition_fingerprint(deployment: Deployment) -> str | None:
     except (TypeError, ValueError):
         return None
     return deployment_id(deployment.model_name, {"routing_definition": definition})
+
+
+def _registration_key(deployment: Deployment) -> RegistrationKey:
+    return (deployment.model_name, _deployment_tags(deployment), _routing_definition_fingerprint(deployment))
+
+
+def _registrations_in(registry: StrategyRegistry, keys: frozenset[RegistrationKey]) -> StrategyRegistry:
+    kept: Final = (
+        (name, [tagged for tagged in registered if (name, tagged.tags, tagged.definition_fingerprint) in keys])
+        for name, registered in registry.items()
+    )
+    return {name: registered for name, registered in kept if registered}
+
+
+def _is_adaptive_marker(entry: Mapping[str, object]) -> bool:
+    model: Final = as_dict(entry.get("litellm_params")).get("model")
+    return bool(entry.get("model_name")) and isinstance(model, str) and model.startswith("auto_router/adaptive_router")
 
 
 def _unregister(
@@ -229,7 +247,7 @@ class PreRoutingStrategies:
     # -- registry hooks (HostRegistry calls these) -----------------------------------------------
 
     def reset(self) -> None:
-        """``set_model_list`` drops the auto, complexity and quality routers (never the adaptive ones)."""
+        """``set_model_list`` drops the auto, complexity and quality routers, and ``finalize`` the stale adaptive ones."""
         self._hosted._core_quality_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_complexity_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
         self._hosted._core_auto_routers = {}  # pyright: ignore[reportPrivateUsage]  # see above
@@ -282,19 +300,18 @@ class PreRoutingStrategies:
 
     def finalize(self) -> None:
         """``_finalize_adaptive_router_if_configured``: an adaptive router for every adaptive marker,
-        and the adaptive companion of every complexity router configured with ``adaptive``."""
-        for entry in self._hosted._core_model_list or []:  # pyright: ignore[reportPrivateUsage]  # the host registry's live list
-            params = entry.get("litellm_params")
-            lp_model = params.get("model") if isinstance(params, dict) else None
-            if not (isinstance(lp_model, str) and lp_model.startswith("auto_router/adaptive_router")):
-                continue
-            model_name = entry.get("model_name")
-            if not model_name or not params:
-                continue
-            deployment = Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry, read as _core_get_deployment reads it
-            if _has_registered_strategy(self.adaptive, str(model_name), _deployment_tags(deployment)):
-                continue
-            self._init_adaptive_router(deployment)
+        and the adaptive companion of every complexity router configured with ``adaptive``. Only an
+        unchanged marker keeps its router, and each companion is taken again from its complexity router."""
+        markers: Final = tuple(
+            Deployment(**entry)  # pyright: ignore[reportArgumentType]  # a stored entry, read as _core_get_deployment reads it
+            for entry in self._hosted._core_model_list or []  # pyright: ignore[reportPrivateUsage]  # the host registry's live list
+            if _is_adaptive_marker(entry)
+        )
+        unchanged_markers: Final = frozenset(map(_registration_key, markers))
+        self._hosted._core_adaptive_routers = _registrations_in(self.adaptive, unchanged_markers)  # pyright: ignore[reportPrivateUsage]  # see above
+        for marker in markers:
+            if not _has_registered_strategy(self.adaptive, marker.model_name, _deployment_tags(marker)):
+                self._init_adaptive_router(marker)
         for model_name, tagged_complexity_routers in self.complexity.items():
             for tagged in tagged_complexity_routers:
                 complexity_router = tagged.strategy
