@@ -6458,6 +6458,74 @@ class TestCancelOnDisconnect:
         assert exc_info.value.status_code == 499
         assert upstream_cancelled.is_set()
 
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true"))
+    async def test_cancel_mode_closes_a_cut_responses_stream_instead_of_reading_it_on(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
+    ) -> None:
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            settle_responses_stream_after_consumer_left,
+        )
+
+        class UpstreamStillGenerating:
+            headers: dict[str, str] = {}
+            closed = False
+
+            async def aiter_bytes(self) -> AsyncGenerator[bytes, None]:
+                created: Final = {
+                    "type": "response.created",
+                    "sequence_number": 0,
+                    "response": {
+                        "id": "resp_cut_in_cancel_mode",
+                        "object": "response",
+                        "created_at": 1700000000.0,
+                        "model": "gpt-5.4-nano",
+                        "status": "in_progress",
+                        "output": [],
+                        "parallel_tool_calls": True,
+                        "tool_choice": "auto",
+                        "tools": [],
+                    },
+                }
+                yield f"data: {json.dumps(created)}\n\n".encode()
+                await asyncio.Event().wait()
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        upstream: Final = UpstreamStillGenerating()
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=upstream,
+            model="gpt-5.4-nano",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=MagicMock(),
+            request_data={"model": "gpt-5.4-nano", "input": "write a long story"},
+            custom_llm_provider="openai",
+        )
+
+        async def llm_call() -> ResponsesAPIStreamingIterator:
+            return stream
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings={"cancel_on_disconnect": cancel_on_disconnect},
+            llm_call=llm_call,
+            request=self._request([]),
+        )
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+
+        drained: Final = await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
+
+        assert drained is False
+        assert upstream.closed is True
+
     async def test_499_still_fires_post_call_failure_hook(self):
         """Regression guard: the 499 path must NOT bypass post_call_failure_hook,
         which releases max_parallel_requests slots and fires spend/alerting
