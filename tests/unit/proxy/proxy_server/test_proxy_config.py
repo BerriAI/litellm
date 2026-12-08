@@ -5530,7 +5530,7 @@ async def test_ProxyConfig__update_config_from_db_resolves_through_settings_stor
     monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", get_config_param)
     pc._load_yaml_settings_stores(config)
 
-    resolved = await pc._update_config_from_db(MagicMock(), config, store_model_in_db=True)
+    resolved = await pc._update_config_from_db(_rows_database(None, None), config, store_model_in_db=True)
 
     assert "proxy does not apply" in caplog.text
     assert resolved["general_settings"] == {
@@ -5585,7 +5585,7 @@ async def test_ProxyConfig__update_config_from_db_keeps_keys_the_config_file_omi
     monkeypatch.setattr("litellm.proxy.proxy_server.get_config_param", get_config_param)
     pc._load_yaml_settings_stores(config)
 
-    resolved = await pc._update_config_from_db(MagicMock(), config, store_model_in_db=True)
+    resolved = await pc._update_config_from_db(_rows_database(None, None), config, store_model_in_db=True)
 
     assert resolved["general_settings"] == {"max_file_size_mb": 7, "max_parallel_requests": 11}
     assert resolved["router_settings"] == {"num_retries": 1, "fallbacks": ["db"]}
@@ -6026,6 +6026,17 @@ async def test_environment_variables_row_read_before_an_overlapping_newer_sync_i
 
     assert (os.environ.get("REVISION_TEST_KEPT"), os.environ.get("REVISION_TEST_DB_ONLY")) == ("newer", None)
     assert dict(pc.environment_variables) == {"REVISION_TEST_KEPT": "newer"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("revision_test_environment")
+async def test_missing_cached_environment_row_uses_the_writer_row() -> None:
+    pc: Final = ProxyConfig()
+    current_row: Final = _environment_variables_row({"REVISION_TEST_KEPT": "current"}, revision=1)
+
+    await _sync_cached_and_stored_environment_variables_rows(pc, cached=None, stored=current_row)
+
+    assert dict(pc.environment_variables) == {"REVISION_TEST_KEPT": "current"}
 
 
 @pytest.mark.asyncio

@@ -8739,23 +8739,11 @@ class ProxyConfig:
     ) -> None:
         if read < self._latest_applied_environment_read:
             return
-        if getattr(row, "param_value", None) is None:
-            self._latest_applied_environment_read = read
-            self.environment_variables.apply_db_row("environment_variables", _EMPTY_SETTINGS_MAPPING)
+        value: Final[object] = getattr(row, "param_value", None)
+        if value is not None and not self._is_behind_applied_environment_revision(row):
+            self._apply_db_environment_variables(value, _config_row_revision(row), environment_before_db, read)
             return
-        current: Final = await self._environment_row_not_behind_the_applied_one(prisma_client, row)
-        if current is None:
-            return
-        param_value: Final[object] = getattr(current, "param_value", None)
-        if param_value is None:
-            return
-        self._apply_db_environment_variables(param_value, _config_row_revision(current), environment_before_db, read)
 
-    async def _environment_row_not_behind_the_applied_one(
-        self, prisma_client: PrismaClient, row: object
-    ) -> object | None:
-        if not self._is_behind_applied_environment_revision(row):
-            return row
         applied_revision: Final = self._db_environment_revision
         try:
             writer_row: Final = await call_with_db_reconnect_retry(
@@ -8776,8 +8764,17 @@ class ProxyConfig:
                 "variables until the next config sync: %s",
                 e,
             )
-            return None
-        return writer_row if self._db_environment_revision == applied_revision else None
+            return
+        if self._db_environment_revision != applied_revision or read < self._latest_applied_environment_read:
+            return
+        writer_value: Final[object] = getattr(writer_row, "param_value", None)
+        if writer_value is not None:
+            self._apply_db_environment_variables(
+                writer_value, _config_row_revision(writer_row), environment_before_db, read
+            )
+        elif value is None:
+            self._latest_applied_environment_read = read
+            self.environment_variables.apply_db_row("environment_variables", _EMPTY_SETTINGS_MAPPING)
 
     def _is_behind_applied_environment_revision(self, row: object) -> bool:
         applied_revision: Final = self._db_environment_revision
