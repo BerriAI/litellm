@@ -7,7 +7,7 @@ from datetime import datetime
 from functools import cache
 from itertools import takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional
 
 from pydantic import BaseModel
 from typing_extensions import ReadOnly, TypedDict
@@ -74,7 +74,7 @@ class _TruncatedPayloadFields(TypedDict, total=False):
 
 
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
-    logs_billed_stream_failures: ClassVar[bool] = False
+    billed_stream_failure_delivery: ClassVar[Literal["inline", "background"] | None] = None
     logs_every_failed_attempt: ClassVar[bool] = False
     reads_original_response: ClassVar[bool] = False
     # Class variables or attributes

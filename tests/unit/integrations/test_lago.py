@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from typing import Final
@@ -11,6 +12,7 @@ from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.lago import LagoLogger
 from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.utils import ModelResponse, Usage
 
@@ -73,8 +75,10 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
     monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
     sent: Final[list[httpx.Request]] = []
+    release_sinks: Final = asyncio.Event()
 
-    def receive(request: httpx.Request) -> httpx.Response:
+    async def receive(request: httpx.Request) -> httpx.Response:
+        await release_sinks.wait()
         sent.append(request)
         return httpx.Response(200, json={})
 
@@ -108,7 +112,11 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
         lago.async_http_handler = AsyncHTTPHandler(client=client)
         openmeter.async_http_handler = AsyncHTTPHandler(client=client)
-        await request.async_failure_handler(error, "", CALL_TIME, CALL_TIME)
+        try:
+            await asyncio.wait_for(request.async_failure_handler(error, "", CALL_TIME, CALL_TIME), timeout=3)
+        finally:
+            release_sinks.set()
+            await GLOBAL_LOGGING_WORKER.flush()
 
     if not expected:
         assert sent == []

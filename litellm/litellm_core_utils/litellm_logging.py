@@ -6282,17 +6282,25 @@ class Logging(LiteLLMLoggingBaseClass):
             if not should_run:
                 return
             if isinstance(callback, CustomLogger):  # custom logger class
-                await callback.async_log_failure_event(
-                    kwargs=redacted_model_call_details_for_custom_logger(
-                        model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
-                            model_call_details=self.model_call_details
-                        ),
-                        custom_logger=callback,
+                details: Final = redacted_model_call_details_for_custom_logger(
+                    model_call_details=callback.redact_standard_logging_payload_from_model_call_details(
+                        model_call_details=self.model_call_details
                     ),
+                    custom_logger=callback,
+                )
+                delivery: Final = callback.async_log_failure_event(
+                    kwargs=details,
                     response_obj=result,
                     start_time=start_time,
                     end_time=end_time,
                 )
+                if callback.billed_stream_failure_delivery == "background" and billed_stream_failure_usage(details):
+                    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+                    # Slow billing sinks must not hold up the proxy's own spend settlement.
+                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(delivery)
+                else:
+                    await delivery
             if callable(callback):  # custom logger functions
                 global customLogger
                 if customLogger is None:
@@ -6501,7 +6509,7 @@ class Logging(LiteLLMLoggingBaseClass):
             dict.fromkeys(
                 logger
                 for logger in billing_loggers
-                if isinstance(logger, CustomLogger) and logger.logs_billed_stream_failures
+                if isinstance(logger, CustomLogger) and logger.billed_stream_failure_delivery is not None
             )
         )
         return (*callbacks, *(logger for logger in billed_failure_callbacks if logger not in callbacks))

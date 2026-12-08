@@ -688,7 +688,7 @@ def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj
 
 
 class PrometheusLogger(CustomLogger):
-    logs_billed_stream_failures = True
+    billed_stream_failure_delivery = "inline"
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
