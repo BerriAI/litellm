@@ -43,10 +43,12 @@ class NscaleConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         return [
             "max_tokens",
+            "max_completion_tokens",
             "n",
             "temperature",
             "top_p",
             "stream",
+            "stream_options",
             "logprobs",
             "top_logprobs",
             "frequency_penalty",
@@ -54,4 +56,10 @@ class NscaleConfig(OpenAIGPTConfig):
             "response_format",
             "stop",
             "logit_bias",
+            "seed",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning_effort",
+            "user",
         ]

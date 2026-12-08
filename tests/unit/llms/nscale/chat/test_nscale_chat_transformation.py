@@ -1,7 +1,9 @@
 import os
 from unittest.mock import patch
 
+import pytest
 
+import litellm
 from litellm.llms.nscale.chat.transformation import NscaleConfig
 
 
@@ -49,3 +51,39 @@ class TestNscaleConfig:
             "litellm.llms.nscale.chat.transformation.get_secret_str", return_value=None
         ):
             assert self.config.get_api_base() == NscaleConfig.API_BASE_URL
+
+
+def test_nscale_forwards_documented_tool_and_sampling_params():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+            },
+        }
+    ]
+    requested = {
+        "tools": tools,
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+        "max_completion_tokens": 64,
+        "seed": 7,
+        "stream_options": {"include_usage": True},
+        "reasoning_effort": "low",
+        "user": "end-user-1",
+    }
+
+    optional_params = litellm.get_optional_params(
+        model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", drop_params=True, **requested
+    )
+
+    forwarded = {name: value for name, value in optional_params.items() if name in requested}
+    assert forwarded == requested, f"nscale dropped or rewrote documented params: {optional_params}"
+
+
+def test_nscale_still_rejects_params_missing_from_its_request_schema():
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(
+            model="Qwen/Qwen3.8-27B", custom_llm_provider="nscale", web_search_options={"search_context_size": "low"}
+        )
