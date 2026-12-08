@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
-from itertools import accumulate, chain, islice
+from itertools import accumulate, chain, islice, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -1892,16 +1892,14 @@ class PdfCountBudgetExceeded(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _PdfFrame:
-    form_id: int | None
-    resources: Mapping[str, object]
+class _PdfReading:
+    work_left: int
 
 
 @dataclass(frozen=True, slots=True)
-class _PdfReading:
-    work_left: int
-    size_bound_past_budget: bool
-    frames: tuple[_PdfFrame, ...] = ()
+class _PdfFormDraw:
+    form: Mapping[str, object]
+    ancestor_ids: frozenset[int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1912,7 +1910,6 @@ class _PdfWidthScan:
 
 _pdf_reading: Final[ContextVar[_PdfReading | None]] = ContextVar("pdf_reading", default=None)
 _NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
-_SKIPPED_PDF_FORM: Final = _PdfFrame(None, _NO_PDF_RESOURCES)
 _PDF_FONT_PROGRAMS: Final = (("/FontFile", 128), ("/FontFile3", 16))
 _PDF_FONT_WORK: Final = 64
 _PDF_FORM_DRAW_WORK: Final = 128
@@ -1923,10 +1920,10 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 
 
 @contextmanager
-def pdf_count_budget(max_work: int, size_bound_past_budget: bool = False) -> Generator[None]:
+def pdf_count_budget(max_work: int) -> Generator[None]:
     """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content or CMap byte
-    pypdf parses plus its font and form work. Past that, a PDF counts as its size when `size_bound_past_budget`."""
-    token: Final = _pdf_reading.set(_PdfReading(max_work, size_bound_past_budget))
+    pypdf parses plus its font and form work."""
+    token: Final = _pdf_reading.set(_PdfReading(max_work))
     try:
         yield
     finally:
@@ -2115,82 +2112,97 @@ def _pdf_extraction_work(resources: Mapping[str, object], content: Callable[[], 
     yield len(content())
 
 
-def _pdf_drawn_form(frames: tuple[_PdfFrame, ...], operands: object) -> Mapping[str, object] | None:
-    """The form XObject pypdf reads text from for a `Do` with `operands`, or None where it reads none."""
-    names: Final = as_object_list(operands)
-    name: Final = names[0] if names else None
-    xobjects: Final = _pdf_dictionary(_pdf_value(frames[-1].resources, "/XObject")) if frames else None
-    form: Final = (
-        _pdf_dictionary(_pdf_value(xobjects, name)) if xobjects is not None and isinstance(name, str) else None
-    )
+_PDF_NAME: Final = re.compile(rb"/([^" + _PDF_TOKEN_END + rb"]*)")
+
+
+def _pdf_xobjects_read(resources: Mapping[str, object]) -> Mapping[str, object] | None:
+    try:
+        return _pdf_dictionary(_pdf_value(resources, "/XObject"))
+    except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
+        return None
+
+
+def _pdf_form(xobjects: Mapping[str, object], name: str) -> Mapping[str, object] | None:
+    """The form XObject pypdf reads text from for a `Do` of `name`, or None where it reads none."""
+    try:
+        form: Final = _pdf_dictionary(_pdf_value(xobjects, name))
+    except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
+        return None
     if form is None or "/Subtype" not in form or _pdf_value(form, "/Subtype") == "/Image":
         return None
-    return None if any(frame.form_id == id(form) for frame in frames) else form
+    return form
 
 
-def _pdf_form_frame(frames: tuple[_PdfFrame, ...], operands: object) -> _PdfFrame:
+def _pdf_drawn_forms(
+    content: bytes, resources: Mapping[str, object], ancestor_ids: frozenset[int]
+) -> Iterator[_PdfFormDraw]:
+    """A draw for every name in `content` that is a form pypdf can read text from, so at least each one it reads.
+
+    Every `Do` pypdf runs names its form with a name token, so counting name tokens never misses a draw it reads.
+    """
+    xobjects: Final = _pdf_xobjects_read(resources) if b"Do" in content else None
+    if xobjects is None:
+        return
+    names: Final = (_pdf_name(token[1]) for token in _PDF_NAME.finditer(content))
+    forms: Final = (_pdf_form(xobjects, name) for name in names if name in xobjects)
+    yield from (_PdfFormDraw(form, ancestor_ids) for form in forms if form is not None and id(form) not in ancestor_ids)
+
+
+def _pdf_form_work(draw: _PdfFormDraw) -> Iterator[int]:
+    yield _PDF_FORM_DRAW_WORK
     try:
-        form: Final = _pdf_drawn_form(frames, operands)
-        if form is None:
-            return _SKIPPED_PDF_FORM
-        resources: Final = _pdf_resources(form)
-        _charge_pdf_work(
-            chain((_PDF_FORM_DRAW_WORK,), _pdf_extraction_work(resources, partial(_pdf_stream_bytes, form)))
-        )
-        return _PdfFrame(id(form), resources)
-    except PdfCountBudgetExceeded:
-        raise
+        yield from _pdf_extraction_work(_pdf_resources(draw.form), partial(_pdf_stream_bytes, draw.form))
     except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
-        return _SKIPPED_PDF_FORM
+        return
 
 
-def _before_pdf_operator(operator: object, operands: object, *_matrices: object) -> None:
+def _pdf_form_draws(draw: _PdfFormDraw) -> Iterator[_PdfFormDraw]:
+    try:
+        resources: Final = _pdf_resources(draw.form)
+        content: Final = _pdf_stream_bytes(draw.form) if resources else b""
+    except Exception:  # noqa: BLE001  # pypdf skips a form that fails for any reason, so counting skips it too
+        return
+    yield from _pdf_drawn_forms(content, resources, draw.ancestor_ids.union((id(draw.form),)))
+
+
+def _pdf_draws_affordable() -> int:
+    """More form draws than the work left pays for, so a level past it is cut where its charge runs out anyway."""
     reading: Final = _pdf_reading.get()
-    if reading is None:
-        return
-    if reading.work_left < 0:
-        raise PdfCountBudgetExceeded
-    if operator != b"Do":
-        return
-    frame: Final = _pdf_form_frame(reading.frames, operands)
-    charged: Final = _pdf_reading.get() or reading
-    _ = _pdf_reading.set(replace(charged, frames=(*charged.frames, frame)))
+    return (max(reading.work_left, 0) if reading is not None else 0) // _PDF_FORM_DRAW_WORK + 1
 
 
-def _after_pdf_operator(operator: object, *_operands_and_matrices: object) -> None:
-    reading: Final = _pdf_reading.get()
-    if reading is None or operator != b"Do":
+def _pdf_nested_draws(draws: tuple[_PdfFormDraw, ...], _: None) -> tuple[_PdfFormDraw, ...]:
+    return tuple(islice(chain.from_iterable(map(_pdf_form_draws, draws)), _pdf_draws_affordable()))
+
+
+def _pdf_page_text_work(page: _PdfPage) -> Iterator[int]:
+    """The work pypdf does to read `page`'s text: its fonts and content, then every form it draws, level by level."""
+    resources: Final = _pdf_resources(page)
+    if not resources:
         return
-    _ = _pdf_reading.set(replace(reading, frames=reading.frames[:-1]))
+    content: Final = _pdf_page_content(page)
+    yield from _pdf_extraction_work(resources, lambda: content)
+    drawn: Final = tuple(islice(_pdf_drawn_forms(content, resources, frozenset()), _pdf_draws_affordable()))
+    levels: Final = accumulate(repeat(None), _pdf_nested_draws, initial=drawn)
+    yield from chain.from_iterable(map(_pdf_form_work, chain.from_iterable(takewhile(bool, levels))))
+
+
+def _pdf_pages_charged(reader: "_PdfReader") -> Sequence[_PdfPage]:
+    """`reader`'s pages once the work to read all their text fits what `pdf_count_budget` has left, so a document
+    past it stops before pypdf reads any page."""
+    pages: Final = reader.pages
+    if _pdf_reading.get() is not None:
+        _charge_pdf_work(chain.from_iterable(map(_pdf_page_text_work, pages)))
+    return pages
 
 
 def _page_text(page: _PdfPage) -> str:
-    reading: Final = _pdf_reading.get()
-    if reading is None:
-        return page.extract_text() or ""
-    resources: Final = _pdf_resources(page)
-    _charge_pdf_work(_pdf_extraction_work(resources, lambda: _pdf_page_content(page)))
-    charged: Final = _pdf_reading.get() or reading
-    _ = _pdf_reading.set(replace(charged, frames=(_PdfFrame(None, resources),)))
-    text: Final = (
-        page.extract_text(visitor_operand_before=_before_pdf_operator, visitor_operand_after=_after_pdf_operator) or ""
-    )
-    read: Final = _pdf_reading.get()
-    # pypdf logs and skips a form XObject whose extraction raised, so a budget a page's last form ran out shows here
-    if read is not None and read.work_left < 0:
-        raise PdfCountBudgetExceeded
-    return text
+    return page.extract_text() or ""
 
 
 def _pdf_page_content(page: _PdfPage) -> bytes:
     contents: Final = page.get_contents()
     return contents.get_data() if contents is not None else b""
-
-
-def _pdf_size_tokens(data_url: str, pages: int) -> int:
-    """A PDF's decoded size in bytes plus a full-size page image per page, for one past its counting budget."""
-    decoded_bytes: Final = (len(data_url) - len(PDF_DATA_URL_PREFIX)) * 3 // 4
-    return decoded_bytes + pages * _anthropic_rendered_page_image_tokens(1, 1)
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -2229,13 +2241,9 @@ def _count_inline_pdf_tokens(
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
-    try:
-        return _pdf_or_none(lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages))
-    except PdfCountBudgetExceeded:
-        reading: Final = _pdf_reading.get()
-        if reading is None or not reading.size_bound_past_budget:
-            raise
-        return _pdf_or_none(lambda: _pdf_size_tokens(data_url, len(reader.pages)))
+    return _pdf_or_none(
+        lambda: sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in _pdf_pages_charged(reader))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2256,7 +2264,7 @@ def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tupl
     reader: Final = _inline_pdf_reader(data_url)
     if reader is None:
         return None
-    return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in reader.pages))
+    return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in _pdf_pages_charged(reader)))
 
 
 def _read_claude_page_tokens(page: _ReadPdfPage) -> int:

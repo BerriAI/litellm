@@ -9,7 +9,6 @@ import json
 import struct
 import wave
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from functools import partial
 from types import MappingProxyType
 from typing import Final
@@ -23,7 +22,6 @@ from litellm.proxy.spend_tracking.input_tokens import (
     TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS,
     _count_text_tokens,
     _Counting,
-    _UTF8_BYTE_BOUND,
     count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
@@ -547,11 +545,6 @@ def _responses_tool_output_pdf(pdf: str) -> dict[str, object]:
     }
 
 
-_PDF_REQUEST_SHAPES: Final = pytest.mark.parametrize(
-    "request_with_pdf",
-    [_chat_pdf, _responses_pdf, _anthropic_tool_result_pdf, _responses_tool_output_pdf],
-    ids=["chat_file", "responses_input_file", "anthropic_tool_result", "responses_tool_output"],
-)
 _PDFS: Final = pytest.mark.parametrize(
     "pdf",
     [_FORTY_PAGE_PDF, _pdf_with_a_form_drawn_on_its_page(form_operations=200)],
@@ -559,11 +552,9 @@ _PDFS: Final = pytest.mark.parametrize(
 )
 
 
-def _counted_within(
-    body: dict[str, object], model: str, counting: _Counting = _Counting()
-) -> Callable[[int], int | None]:
+def _counted_within(body: dict[str, object], model: str) -> Callable[[int], int | None]:
     return lambda max_pdf_work: count_input_tokens_for_model(
-        request_body=body, model=model, counting=replace(counting, max_pdf_work=max_pdf_work)
+        request_body=body, model=model, counting=_Counting(max_pdf_work=max_pdf_work)
     )
 
 
@@ -698,20 +689,6 @@ def test_a_bigger_font_needs_more_pdf_work_each_time_its_text_is_read(
 
     assert on_the_page > 0
     assert extra_work(form_depth, draws) == draws * on_the_page
-
-
-@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
-@_PDF_REQUEST_SHAPES
-@_PDFS
-def test_a_pdf_bounded_past_the_work_limit_is_bounded_at_least_as_high_as_without_a_limit(
-    model: str, request_with_pdf: Callable[[str], dict[str, object]], pdf: str
-) -> None:
-    bounded_within: Final = _counted_within(request_with_pdf(pdf), model, _UTF8_BYTE_BOUND)
-    without_a_limit: Final = bounded_within(10**12)
-    past_the_limit: Final = bounded_within(1)
-
-    assert without_a_limit is not None and past_the_limit is not None
-    assert past_the_limit >= without_a_limit
 
 
 @pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])

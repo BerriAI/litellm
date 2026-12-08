@@ -2331,24 +2331,27 @@ async def test_a_long_prompt_holds_a_token_per_byte_while_its_cancel_floor_keeps
 
 
 @pytest.mark.asyncio
-async def test_a_strict_key_holds_a_pdf_too_big_to_read_at_its_size_on_a_deployment_with_no_context_window(
+async def test_a_strict_key_holds_a_pdf_too_big_to_read_at_the_largest_input_window_on_a_deployment_without_one(
     spend_counter_store: SpendCounterStore,
 ) -> None:
     group: Final = "self-hosted"
     pdf: Final = pdf_base64(("Cover page.",), drawing=b" n" * (BUDGET_HOLD_MAX_PDF_WORK // 2 + 1))
     pdf_part: Final = {"type": "file", "file": {"filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}}
     body: Final = {"model": group, "messages": [{"role": "user", "content": [pdf_part]}], "max_tokens": 16}
+    largest_window: Final = max(
+        row["max_input_tokens"] for row in litellm.model_cost.values() if isinstance(row.get("max_input_tokens"), int)
+    )
 
     reservation: Final = await _reserve_long_prompt(
         _single_deployment_router(group, "hosted_vllm/self-hosted-model"),
         group,
-        max_budget=1000.0,
+        max_budget=2 * largest_window * _LONG_PROMPT_INPUT_RATE,
         fail_closed=True,
         request_body=body,
     )
 
     assert reservation is not None
-    assert reservation["reserved_cost"] >= len(base64.b64decode(pdf)) * _LONG_PROMPT_INPUT_RATE
+    assert reservation["reserved_cost"] >= largest_window * _LONG_PROMPT_INPUT_RATE
     await reconcile_budget_reservation(reservation, actual_cost=0.0)
 
 

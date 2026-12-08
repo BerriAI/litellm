@@ -8,7 +8,8 @@ from typing import Final
 
 import pytest
 
-from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.constants import BUDGET_HOLD_MAX_PDF_WORK
+from litellm.litellm_core_utils.token_counter import pdf_count_budget, token_counter
 
 TEXT_LINE: Final = "Revenue grew eleven percent while churn fell to two percent."
 
@@ -96,7 +97,18 @@ def _page_of_parents_sharing_a_child_form() -> str:
     return _pdf_base64(TEXT_LINE, page_resources, page_drawing, (*parents, child))
 
 
+def _page_of_vector_plots() -> str:
+    plot: Final = _form(7, b" 0 0 m 1 1 l S" * 2000)
+    return _pdf_base64(
+        TEXT_LINE,
+        "<< /Font << /F1 3 0 R >> /XObject << /X0 6 0 R >> >>",
+        b" q /X0 Do Q" * 10,
+        (plot, b"<< /ProcSet [ /PDF ] >>"),
+    )
+
+
 PAGE_OF_DRAWING_OPERATORS: Final = _page_of_drawing_operators()
+PAGE_OF_VECTOR_PLOTS: Final = _page_of_vector_plots()
 PAGE_OF_FORMS_SHARING_RESOURCES: Final = _page_of_forms_sharing_resources()
 PAGE_OF_PARENTS_SHARING_A_CHILD_FORM: Final = _page_of_parents_sharing_a_child_form()
 BLANK_PAGE_COUNT: Final = _count_pdf(_pdf_base64("", "<< >>", b""))
@@ -119,6 +131,12 @@ def test_pdf_page_of_forms_sharing_one_resources_dictionary() -> None:
 @pytest.mark.benchmark
 def test_pdf_page_of_parent_forms_sharing_one_child_form() -> None:
     assert _count_pdf(PAGE_OF_PARENTS_SHARING_A_CHILD_FORM) > TEXT_PAGE_COUNT
+
+
+@pytest.mark.benchmark
+def test_pdf_page_of_vector_plots_within_the_budget_hold_pdf_work_limit() -> None:
+    with pdf_count_budget(BUDGET_HOLD_MAX_PDF_WORK):
+        assert _count_pdf(PAGE_OF_VECTOR_PLOTS) == TEXT_PAGE_COUNT
 
 
 @pytest.mark.benchmark

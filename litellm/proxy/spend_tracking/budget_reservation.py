@@ -1766,7 +1766,8 @@ async def _bound_uncounted_input_tokens(
     team_id: str | None,
     input_token_counts: Mapping[str, int | None],
 ) -> Mapping[str, int | None]:
-    """`input_token_counts` with each uncounted model held at one token per UTF-8 byte, for a fail-closed hold on a
+    """`input_token_counts` with each uncounted model held at one token per UTF-8 byte, or at the largest input window
+    in the cost map when even that cannot be read, such as a PDF past its work limit, for a fail-closed hold on a
     deployment with no context window to fall back on."""
     uncounted: Final = tuple(model for model, tokens in input_token_counts.items() if tokens is None)
     if not uncounted:
@@ -1788,9 +1789,21 @@ async def _bound_uncounted_input_tokens(
     )
     return MappingProxyType(
         {
-            model: tokens if tokens is not None else _largest_count(bounds, names[model], 0)
+            model: tokens
+            if tokens is not None
+            else _bound_or_largest_input_window(_largest_count(bounds, names[model], 0))
             for model, tokens in input_token_counts.items()
         }
+    )
+
+
+def _bound_or_largest_input_window(bound: int | None) -> int | None:
+    if bound is not None:
+        return bound
+    model_cost: Final = as_str_mapping(_get_value(litellm, "model_cost")) or {}
+    return max(
+        filter(None, (_non_negative_int(_get_value(row, "max_input_tokens")) for row in model_cost.values())),
+        default=None,
     )
 
 

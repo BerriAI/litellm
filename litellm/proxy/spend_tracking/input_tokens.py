@@ -97,7 +97,6 @@ class _Counting:
     custom_tokenizer: SelectTokenizerResponse | None = None
     use_default_image_token_count: bool = False
     max_pdf_work: int = BUDGET_HOLD_MAX_PDF_WORK
-    pdf_size_bound_past_budget: bool = False
 
 
 _ESTIMATE: Final = _Counting()
@@ -113,7 +112,6 @@ _UTF8_BYTE_BOUND: Final = _Counting(
         ),
     },
     use_default_image_token_count=True,
-    pdf_size_bound_past_budget=True,
 )
 
 _UNREAD_INPUT_FIELDS: Final = MappingProxyType(
@@ -478,7 +476,7 @@ def count_input_tokens_for_model(
 ) -> int | None:
     tokenizer: Final = counting.custom_tokenizer
     try:
-        with pdf_count_budget(counting.max_pdf_work, counting.pdf_size_bound_past_budget):
+        with pdf_count_budget(counting.max_pdf_work):
             if "messages" in request_body:
                 messages: Final = _as_object(request_body.get("messages"))
                 try:
