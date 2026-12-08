@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final, Generic, TypeVar
 from zoneinfo import ZoneInfo
 
@@ -72,4 +72,30 @@ def filter_reserved_deployments(
     return ReservationFilterResult(
         deployments=tuple(deployment for deployment, blocking in checks if blocking is None),
         blocking_window=next((blocking for _, blocking in checks if blocking is not None), None),
+    )
+
+
+_MINUTES_PER_DAY: Final = 24 * 60
+
+
+def _is_open_to_team_within_a_day(deployment: Mapping[str, object], request_team_id: str | None, now: datetime) -> bool:
+    model_info: Final = deployment.get("model_info")
+    windows: Final = parse_access_windows(model_info) if isinstance(model_info, Mapping) else ()
+    withholding: Final = tuple(
+        window for window in windows if request_team_id is None or request_team_id not in window.team_ids
+    )
+    admitting: Final = tuple(window for window in windows if window not in withholding)
+    return any(
+        not any(is_window_active(window, moment) for window in withholding)
+        or any(is_window_active(window, moment) for window in admitting)
+        for moment in (now + timedelta(minutes=minute) for minute in range(_MINUTES_PER_DAY))
+    )
+
+
+def without_deployments_reserved_around_the_clock(
+    deployments: Sequence[_DeploymentT], request_team_id: str | None, now: datetime
+) -> tuple[_DeploymentT, ...]:
+    """The deployments whose access windows admit the team at some minute of the day starting at ``now``."""
+    return tuple(
+        deployment for deployment in deployments if _is_open_to_team_within_a_day(deployment, request_team_id, now)
     )

@@ -10,7 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import litellm
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
+from litellm.litellm_core_utils.access_windows import (
+    filter_reserved_deployments,
+    without_deployments_reserved_around_the_clock,
+)
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     inferred_provider,
@@ -205,9 +208,27 @@ def _named_deployments(llm_router: "Router", model: str, team_id: str | None) ->
 
 
 def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
+    """The deployments ``model`` reaches. For a team `*` route, also the proxy-wide `*` deployments whose
+    ``wildcard_order`` serves the team on some endpoint or once an access window ends."""
     target: Final = llm_router.registry().resolve(model)
-    return _named_deployments(llm_router, target, team_id) or llm_router.registry().deployments(
+    named: Final = _named_deployments(llm_router, target, team_id)
+    if named:
+        return named
+    served: Final = llm_router.registry().deployments(
         target, source="wildcard", team_id=team_id, allowed_models=(target,)
+    )
+    team_route: Final = tuple(deployment for deployment in served if _is_team_deployment(deployment))
+    if team_id is None or not team_route:
+        return served
+    proxy_wide: Final = _proxy_wide_route_for_team(llm_router, team_id, (target,))
+    listed: Final = frozenset(_deployment_id(deployment) for deployment in served)
+    return (
+        *served,
+        *{
+            _deployment_id(deployment): deployment
+            for deployment in chain.from_iterable(_proxy_wide_route_by_endpoint(team_id, proxy_wide, team_route))
+            if _deployment_id(deployment) not in listed
+        }.values(),
     )
 
 
@@ -301,7 +322,7 @@ def _proxy_wide_route_for_team(
     usable: Final = tuple(
         deployment for deployment in routed if team_may_use_deployment(_deployment_owner(deployment), team_id)
     )
-    return filter_reserved_deployments(usable, team_id, datetime.now(timezone.utc)).deployments
+    return without_deployments_reserved_around_the_clock(usable, team_id, datetime.now(timezone.utc))
 
 
 _Route: TypeAlias = Sequence[Mapping[str, object]]

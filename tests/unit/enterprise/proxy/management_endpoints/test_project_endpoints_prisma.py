@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final, TypeAlias
 from litellm._uuid import uuid
 from unittest import mock
@@ -1752,6 +1752,79 @@ def test_quota_route_of_a_listed_model_is_the_proxy_wide_wildcard_whose_order_se
     assert router_model_routes(router, "media-team")("or/google/gemini") == ModelRoute(
         providers=frozenset({"vertex_ai"})
     )
+
+
+def _windows_reserved_for(team_id: str, hours_from_now: tuple[int, int] | None) -> list[dict[str, object]]:
+    if hours_from_now is None:
+        return [
+            {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [team_id]},
+            {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [team_id]},
+        ]
+    start, end = ((datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%H:%M") for hours in hours_from_now)
+    return [{"start": start, "end": end, "timezone": "UTC", "team_ids": [team_id]}]
+
+
+_TEAM_WILDCARD_ROUTE: Final = frozenset({TeamDeployment(provider="runwayml", called_model="google/gemini")})
+
+
+@pytest.mark.parametrize(
+    ("team_members", "shared_info", "expected"),
+    [
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", (-2, 2))},
+            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="reserved-for-another-team-now-and-open-later",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", None)},
+            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="reserved-for-another-team-around-the-clock",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("media-team", (-2, 2))},
+            ModelRoute(providers=frozenset({"vertex_ai"})),
+            id="reserved-for-the-team-now",
+        ),
+        pytest.param(
+            (
+                {"wildcard_order": 1, "supported_endpoints": ["/v1/embeddings"], "enforce_supported_endpoints": True},
+                {"wildcard_order": 3},
+            ),
+            {"wildcard_order": 2},
+            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="ordered-between-the-team-members-of-two-endpoints",
+        ),
+        pytest.param(
+            ({},),
+            {"access_windows": _windows_reserved_for("another-team", (-2, 2))},
+            ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="no-orders",
+        ),
+    ],
+)
+def test_quota_route_of_a_listed_model_counts_every_wildcard_route_that_serves_the_team_at_some_hour_or_endpoint(
+    team_members: Sequence[Mapping[str, object]], shared_info: Mapping[str, object], expected: ModelRoute
+):
+    team_rows: Final = [
+        {**row, "model_info": {**row["model_info"], **member}}  # pyright: ignore[reportGeneralTypeIssues]  # model_info is the dict _team_deployment builds
+        for index, member in enumerate(team_members)
+        for row in (_team_deployment("or/*", f"t{index}", {"model": "runwayml/*"}),)
+    ]
+    router: Final = litellm.Router(
+        model_list=[
+            *team_rows,
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "vertex_ai/*", "vertex_project": "qa-project"},
+                "model_info": dict(shared_info),
+            },
+        ]
+    )
+
+    assert router_model_routes(router, "media-team")("or/google/gemini") == expected
 
 
 def _team_pattern_router() -> "litellm.Router":
