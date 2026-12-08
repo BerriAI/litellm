@@ -3808,6 +3808,13 @@ class Logging(LiteLLMLoggingBaseClass):
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""
         self.model_call_details["additional_args"] = {}
+        self.model_call_details.pop("raw_request_typed_dict", None)
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_str_keyed_dict(logged_params):
+            return
+        logged_metadata: Final[object] = logged_params.get("metadata")
+        if is_str_keyed_dict(logged_metadata) and "raw_request" in logged_metadata:
+            logged_params["metadata"] = {key: value for key, value in logged_metadata.items() if key != "raw_request"}
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):

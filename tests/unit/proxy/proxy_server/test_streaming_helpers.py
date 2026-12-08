@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -3450,6 +3450,37 @@ async def test_a_refused_chat_stream_logs_its_provider_call_without_the_deployme
     assert _LUNA_DEPLOYMENT_KEY not in json.dumps(logged_call, default=str)
     assert refusal["standard_logging_object"]["api_base"] == _LUNA_API_BASE
     assert LLMCallEvent.from_dict(refusal).reached_a_provider
+
+
+_CUSTOM_AUTH_VALUE: Final = "-".join(("orchard", "gate", "pass", "7731"))
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_keeps_its_raw_provider_request_out_of_the_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    _serve_two_chat_events(respx_mock, then_drops=False)
+    failure_inputs: Final = _FailureCallbackInputs()
+    deployment: Final = {
+        "model": "openai/gpt-6-luna",
+        "api_key": _LUNA_DEPLOYMENT_KEY,
+        "api_base": _LUNA_API_BASE,
+        "extra_headers": {"x-custom-auth": _CUSTOM_AUTH_VALUE},
+    }
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router(deployment),
+        [_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")), failure_inputs],
+    )
+
+    (refusal,) = failure_inputs.inputs
+    logged_metadata: Final = cast(Mapping[str, object], refusal["litellm_params"])["metadata"]
+    raw_request_snapshots: Final = (refusal.get("raw_request_typed_dict"), logged_metadata)
+    assert respx_mock.calls.last.request.headers["x-custom-auth"] == _CUSTOM_AUTH_VALUE
+    assert _CUSTOM_AUTH_VALUE not in json.dumps(raw_request_snapshots, default=str)
 
 
 class _RefusedStreamMarks(CustomLogger):

@@ -7302,6 +7302,7 @@ async def _cancel_with_cancel_scope(dispatch: Callable[[], Awaitable[None]], bui
         request.cancel_scope.cancel()
 
 
+@pytest.mark.parametrize("counting_disabled", (True, False), ids=("counting-disabled", "counting-enabled"))
 @pytest.mark.parametrize(
     "cancel_request",
     (_cancel_with_task_cancel, _cancel_with_cancel_scope),
@@ -7310,8 +7311,9 @@ async def _cancel_with_cancel_scope(dispatch: Callable[[], Awaitable[None]], bui
 async def test_client_cancel_during_threaded_partial_usage_logs_the_failure_with_its_usage(
     monkeypatch: pytest.MonkeyPatch,
     cancel_request: Callable[[Callable[[], Awaitable[None]], threading.Event], Awaitable[None]],
+    counting_disabled: bool,
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    monkeypatch.setattr(litellm, "disable_token_counter", counting_disabled)
     recorder: Final = _FailureRecorder()
     wrapper, _logging_obj = _wrapper_with_partial_chunks(
         chunk_model="gpt-4o-mini",
@@ -7334,6 +7336,47 @@ async def test_client_cancel_during_threaded_partial_usage_logs_the_failure_with
     await asyncio.wait_for(recorder.logged.wait(), timeout=10)
 
     assert recorder.failures == ((11, 1),)
+
+
+@pytest.mark.parametrize(
+    "upstream_error",
+    (httpx.ReadTimeout("upstream stalled"), httpx.ReadError("upstream stream closed"), ValueError("bad upstream frame")),
+    ids=("timeout", "connection-dropped", "other-error"),
+)
+async def test_async_stream_failure_counts_partial_usage_with_request_tools_while_the_event_loop_keeps_serving(
+    monkeypatch: pytest.MonkeyPatch, upstream_error: Exception
+) -> None:
+    recorder: Final = _FailureRecorder()
+    wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", failure_callbacks=[recorder])
+    logging_obj.optional_params = {"tools": [_ORCHARD_FACT_TOOL]}
+    inline, inline_logging = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini")
+    inline_logging.optional_params = {"tools": [_ORCHARD_FACT_TOOL]}
+    _ = inline._record_partial_usage_for_failure()
+    inline_counts: Final = _recorded_token_counts(inline_logging)
+    loop: Final = asyncio.get_running_loop()
+    loop_served: Final = threading.Event()
+    served_while_building: Final = queue.SimpleQueue[bool]()
+    build_chunks: Final = litellm.stream_chunk_builder
+
+    def builder_that_needs_the_loop(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        _ = loop.call_soon_threadsafe(loop_served.set)
+        served_while_building.put(loop_served.wait(5))
+        return build_chunks(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", builder_that_needs_the_loop)
+
+    async def interrupted_stream() -> AsyncIterator[None]:
+        yield None
+        raise upstream_error
+
+    wrapper.completion_stream = interrupted_stream()
+    with pytest.raises(MidStreamFallbackError):
+        await anext(wrapper)
+    await wrapper.wait_for_failure_logging(timeout=10)
+
+    assert served_while_building.get_nowait() is True
+    assert inline_counts is not None
+    assert recorder.failures == (inline_counts[:2],)
 
 
 def test_record_partial_usage_for_failure_prices_alias_restamped_chunks_at_real_model():

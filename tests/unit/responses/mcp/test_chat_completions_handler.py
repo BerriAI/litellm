@@ -28,6 +28,7 @@ from starlette.types import Message, Send
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -2992,6 +2993,41 @@ async def test_stream_auto_execute_served_from_the_cache_and_refused_logs_a_cach
     assert recorder.logged == ()
     assert [(failed["cache_hit"], failed["response_cost"]) for failed in recorder.failed] == [(True, 0.0)]
     assert recorder.failed[0]["completion_tokens"] > 0
+
+
+async def _forget_the_cached_round_one() -> None:
+    assert litellm.cache is not None
+    local_cache: Final = litellm.cache.cache
+    assert isinstance(local_cache, InMemoryCache)
+    cached_round_one: Final = tuple(
+        key for key in await local_cache.async_get_oldest_n_keys(2) if "call_echo" in str(local_cache.get_cache(key))
+    )
+    assert len(cached_round_one) == 1
+    local_cache.delete_cache(cached_round_one[0])
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_cached_follow_up_a_guardrail_blocks_bills_only_the_round_the_provider_served(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    await _cache_the_rounds(respx_mock, monkeypatch, (_CHAT_ROUND_ONE, _CHAT_ROUND_TWO))
+    await _forget_the_cached_round_one()
+    provider_calls_to_cache_it: Final = len(respx_mock.calls)
+    raised: Final = _blocked_by_a_streaming_guardrail()
+
+    recorder: Final = await _ended_by_a_proxy_stream_hook(
+        respx_mock,
+        monkeypatch,
+        _EndsTheStreamFromItsIteratorHook(asyncio.Event(), raised),
+        str(raised),
+        cache=_USE_THE_CACHE,
+    )
+
+    assert len(respx_mock.calls) == provider_calls_to_cache_it + 1
+    assert recorder.logged == ()
+    assert [(failed["cache_hit"] is True, failed["response_cost"]) for failed in recorder.failed] == [
+        (False, pytest.approx(_chat_round_cost(_CHAT_ROUND_ONE)))
+    ]
 
 
 _FLAT_CLIENT_TOOL_WITH_ITS_SCHEMA_AS_TEXT: Final = MappingProxyType(

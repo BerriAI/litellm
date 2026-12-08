@@ -566,7 +566,7 @@ async def acompletion_with_mcp(
                         follow_up_response.bill_failure_after_earlier_rounds(earlier_rounds)
                     follow_up_response.messages = follow_up_messages
                     if self._round_billing is not None:
-                        self._round_billing.follow_up_started(follow_up_response.partial_response)
+                        self._round_billing.follow_up_started(follow_up_response)
                     self.follow_up_stream = follow_up_response
                     from litellm._logging import verbose_logger
 

@@ -3279,11 +3279,11 @@ class CustomStreamWrapper:
         self._handle_stream_fallback_error(surfaced_error)
 
     async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        from litellm.litellm_core_utils.token_counter import offload_token_count
+
         try:
-            if litellm.disable_token_counter is True and self.chunks:
-                await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
-            else:
-                _ = self._record_partial_usage_for_failure()
+            if self.chunks:
+                await finish_even_if_cancelled(offload_token_count(self._record_partial_usage_for_failure)())
         finally:
             self._failure_logging = asyncio.create_task(
                 self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
@@ -3359,7 +3359,7 @@ class CustomStreamWrapper:
         return self._source_streamed_from_cache
 
     @property
-    def _replays_a_cached_reply(self) -> bool:
+    def replays_a_cached_reply(self) -> bool:
         return self.custom_llm_provider == "cached_response" or self._source_streamed_from_cache
 
     def _record_partial_usage_for_failure(self) -> bool:
@@ -3387,7 +3387,7 @@ class CustomStreamWrapper:
             usage: Final[object] = getattr(partial_response, "usage", None)
             if not isinstance(usage, Usage):
                 return False
-            replays_a_cached_reply: Final = self._replays_a_cached_reply
+            replays_a_cached_reply: Final = self.replays_a_cached_reply
             if replays_a_cached_reply:
                 self.logging_obj.label_failure_a_cache_hit_unless_a_provider_was_called()
             partial_cost: Final = (
