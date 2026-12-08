@@ -1810,12 +1810,15 @@ export const skillHubPublicCall = async () => {
   return response.json();
 };
 
-export const modelHubCall = async (accessToken: string) => {
+export const modelHubCall = async (accessToken: string, teamId?: string) => {
   /**
    * Get all models on proxy
    */
   try {
-    const data = await apiClient.get(`/model_group/info`, { accessToken });
+    const data = await apiClient.get(`/model_group/info`, {
+      accessToken,
+      query: teamId ? { team_id: teamId } : undefined,
+    });
     return data;
     // Handle success - you might want to update some state or UI based on the created key
   } catch (error) {

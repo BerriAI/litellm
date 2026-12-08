@@ -11833,6 +11833,7 @@ export interface paths {
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
          *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - /model_group/info?team_id=team-1 returns the model groups that team can call, under the names the team calls them, including the team's own (BYOK) models. The caller must be a member of the team or a proxy admin
          *
          *
          *
@@ -76178,6 +76179,7 @@ export interface operations {
         parameters: {
             query?: {
                 model_group?: string | null;
+                team_id?: string | null;
             };
             header?: never;
             path?: never;

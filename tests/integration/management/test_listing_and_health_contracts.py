@@ -142,6 +142,27 @@ def test_model_group_info_expands_a_wildcard_deployment_into_concrete_groups(gat
         assert any(group.startswith(f"{prefix}/claude") for group in groups), sorted(groups)[:20]
 
 
+def test_model_group_info_scoped_to_a_team_lists_the_teams_own_models_to_its_member(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        granted: Final = scenario.model()
+        ungranted: Final = scenario.model()
+        team: Final = scenario.team(models=[granted])
+        team_model: Final = scenario.model(model_info={"team_id": team})
+        member_key: Final = scenario.key(user_id=scenario.member(team))
+        scoped: Final = {
+            entry["model_group"] for entry in _data(gateway, "/model_group/info", member_key, {"team_id": team})
+        }
+        assert {granted, team_model} <= scoped
+        assert ungranted not in scoped
+        outsider_key: Final = scenario.key(user_id=scenario.member(scenario.team()))
+        outsider: Final = gateway.request("GET", "/model_group/info", key=outsider_key, params={"team_id": team})
+        assert outsider.status_code == 403, outsider.text
+        missing: Final = gateway.request(
+            "GET", "/model_group/info", key=member_key, params={"team_id": f"integration-{uuid.uuid4().hex}"}
+        )
+        assert missing.status_code == 404, missing.text
+
+
 def test_azure_deployment_route_denies_a_model_outside_the_keys_list(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         allowed: Final = scenario.model()
