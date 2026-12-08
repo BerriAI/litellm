@@ -2641,6 +2641,10 @@ class Logging(LiteLLMLoggingBaseClass):
     def stream_success_refused(self) -> bool:
         return self._stream_success_refused
 
+    def withhold_call_credentials(self) -> None:
+        self.model_call_details["api_key"] = ""
+        self.model_call_details["additional_args"] = {}
+
     async def dispatch_failure_handlers(
         self,
         exception: Exception,
@@ -4223,7 +4227,10 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
-        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = self._stream_success_refused
+        if self._stream_success_refused:
+            self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
+        else:
+            self.model_call_details.pop(LITELLM_LOGGING_PROXY_REFUSED_STREAM, None)
 
         if (
             self.model_call_details.get("exception") is exception

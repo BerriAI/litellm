@@ -4,7 +4,7 @@ import base64
 import io
 import math
 import struct
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Iterable, Mapping, Sequence
 from itertools import accumulate
 from typing import TYPE_CHECKING, Final, Literal, cast
 
@@ -35,6 +35,7 @@ from litellm.constants import (
     TOKEN_COUNTER_MAX_EXACT_CHARS,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
@@ -1099,18 +1100,20 @@ def _format_single_function_definition(function: Mapping[str, object]) -> tuple[
     )
 
 
-def _format_object_parameters(parameters, indent):
+def _format_object_parameters(parameters, indent: int):
     properties: Final = parameters.get("properties")
     if not properties:
         return ""
-    required_params: Final = parameters.get("required", [])
+    required_keys: Final = frozenset(
+        item for item in as_object_list(parameters.get("required")) or () if isinstance(item, Hashable)
+    )
     lines: Final = []
     for key, props in properties.items():
         description = props.get("description")
         if description:
             lines.append(f"// {description}")
         question = "?"
-        if required_params and key in required_params:
+        if key in required_keys:
             question = ""
         lines.append(f"{key}{question}: {_format_type(props, indent)},")
     return "\n".join([" " * max(0, indent) + line for line in lines])

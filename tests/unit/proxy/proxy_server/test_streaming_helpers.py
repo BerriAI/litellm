@@ -1256,6 +1256,117 @@ async def test_an_iterator_hook_error_that_is_not_a_refusal_at_the_end_of_a_stre
     assert billed[0]["completion_tokens"] > 0
 
 
+_LUNA_DEPLOYMENT_KEY: Final = "-".join(("sk", "luna", "deployment", "key"))
+
+
+class _FailureCallbackInputs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: tuple[Mapping[str, object], ...] = ()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.inputs = (*self.inputs, dict(kwargs))
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_logs_its_provider_call_without_the_deployment_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    failure_inputs: Final = _FailureCallbackInputs()
+    logged: Final = _LoggedEvents()
+    deployment: Final = {
+        **_CHAT_API_DEPLOYMENT,
+        "api_key": _LUNA_DEPLOYMENT_KEY,
+        "extra_headers": {"x-gateway-auth": f"Bearer {_LUNA_DEPLOYMENT_KEY}"},
+    }
+
+    response, database = await _open_a_proxy_stream(
+        monkeypatch,
+        _luna_router(deployment),
+        [_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")), failure_inputs],
+        logged,
+    )
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    _ = await _logged_spend_rows(logged, database)
+
+    (refusal,) = failure_inputs.inputs
+    logged_call: Final = {key: refusal.get(key) for key in ("api_key", "additional_args")}
+    assert _LUNA_DEPLOYMENT_KEY not in json.dumps(logged_call, default=str)
+    assert refusal["standard_logging_object"]["api_base"] == "https://chat.example.com/v1"
+    assert logged.failures_without_a_provider_call == (False,)
+
+
+class _RefusedStreamMarks(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.marks: tuple[tuple[str, Mapping[str, object]], ...] = ()
+
+    def _record(self, event: str, kwargs: Mapping[str, object]) -> None:
+        mark: Final = {key: value for key, value in kwargs.items() if key == LITELLM_LOGGING_PROXY_REFUSED_STREAM}
+        self.marks = (*self.marks, (event, mark))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self._record("success", kwargs)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self._record("failure", kwargs)
+
+
+@pytest.mark.parametrize(
+    ("refused", "marks"),
+    [(False, {}), (True, {LITELLM_LOGGING_PROXY_REFUSED_STREAM: True})],
+    ids=["provider-drops-the-stream", "guardrail-refuses-the-stream"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_only_a_refused_stream_marks_its_failure_callbacks_as_refused(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, refused: bool, marks: Mapping[str, object]
+) -> None:
+    serve: Final = (
+        _serve_the_full_reply_as_text_completion_events
+        if refused
+        else _serve_two_text_completion_events_then_drop_the_connection
+    )
+    serve(respx_mock)
+    seen: Final = _RefusedStreamMarks()
+    refusal: Final = (
+        _BlocksTheStreamAtItsEnd(GuardrailRaisedException(guardrail_name="trees", message="cedar is not allowed")),
+    )
+
+    await _stream_through_the_proxy(
+        monkeypatch, _luna_router(_TEXT_COMPLETION_DEPLOYMENT), [*(refusal if refused else ()), seen], _LoggedEvents()
+    )
+
+    assert seen.marks
+    assert seen.marks == tuple(("failure", marks) for _ in seen.marks)
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_success_after_a_failed_attempt_carries_no_refused_stream_mark(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    seen: Final = _RefusedStreamMarks()
+    logged: Final = _LoggedEvents()
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        _cut_luna_falling_back_to_bridged_luna(),
+        [seen],
+        logged,
+        {**_FOUR_TREES_STREAM, "model": "luna-primary"},
+    )
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+    assert len(logged.successes) == 1
+    assert sorted(seen.marks, key=lambda seen_mark: seen_mark[0]) == [("failure", {}), ("success", {})]
+
+
 @pytest.fixture
 def _a_fresh_prometheus_registry() -> Iterator[None]:
     def _unregister_every_collector() -> None:

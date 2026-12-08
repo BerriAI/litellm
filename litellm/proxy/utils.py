@@ -4284,6 +4284,8 @@ class ProxyLogging:
                     input=input,
                     api_key="",
                 )
+            else:
+                logged_provider_call.withhold_call_credentials()
 
             await self._dispatch_proxy_only_failure_handlers(
                 litellm_logging_obj=litellm_logging_obj,
