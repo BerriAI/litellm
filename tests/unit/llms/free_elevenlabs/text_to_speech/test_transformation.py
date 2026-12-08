@@ -1,3 +1,4 @@
+import socket
 from typing import Final
 
 import httpx
@@ -482,6 +483,7 @@ def test_speech_rejects_a_team_deployment_on_a_private_or_loopback_api_base(api_
 
 @respx.mock
 def test_speech_withholds_the_environment_key_from_a_team_deployment(monkeypatch: pytest.MonkeyPatch):
+    _resolve_to(monkeypatch, "93.184.216.34")
     monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "https://tts.example.com/v1")
     monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
     route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
@@ -493,6 +495,7 @@ def test_speech_withholds_the_environment_key_from_a_team_deployment(monkeypatch
 
 @respx.mock
 def test_speech_sends_a_team_deployments_own_key(monkeypatch: pytest.MonkeyPatch):
+    _resolve_to(monkeypatch, "93.184.216.34")
     monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "https://tts.example.com/v1")
     monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
     route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
@@ -546,7 +549,9 @@ def test_speech_rejects_an_oversized_declared_length_before_streaming_the_body()
         _speak(stream=True)
 
 
-@pytest.mark.parametrize("content_type", ["audio/mpeg, text/html", "audio/mpeg,text/html", "audio/", "audio/mpeg/extra"])
+@pytest.mark.parametrize(
+    "content_type", ["audio/mpeg, text/html", "audio/mpeg,text/html", "audio/", "audio/mpeg/extra"]
+)
 @respx.mock
 def test_speech_rejects_an_ambiguous_response_content_type(content_type: str):
     _audio_route(content_type=content_type)
@@ -572,6 +577,191 @@ def test_speech_bounds_an_oversized_upstream_error_body():
         _speak()
 
     assert len(str(error.value)) < 20_000
+
+
+@respx.mock
+def test_speech_withholds_a_deployment_key_from_an_overridden_endpoint():
+    route: Final = _audio_route("https://caller.example.com/v1/audio/speech")
+
+    _speak(
+        api_key="deployment-key",
+        api_base="https://caller.example.com/v1",
+        metadata={"api_base": "https://tts.example.com/v1", "deployment": "free-elevenlabs/tts-1"},
+    )
+
+    assert route.calls[-1].request.headers.get("authorization") in ("", None)
+
+
+@respx.mock
+def test_speech_sends_a_deployment_key_to_its_configured_endpoint():
+    route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
+
+    _speak(
+        api_key="deployment-key",
+        api_base="https://tts.example.com/v1",
+        metadata={"api_base": "https://tts.example.com/v1", "deployment": "free-elevenlabs/tts-1"},
+    )
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer deployment-key"
+
+
+@respx.mock
+def test_speech_withholds_a_deployment_key_when_the_caller_redirects_without_a_key():
+    route: Final = _audio_route("https://caller.example.com/v1/audio/speech")
+
+    _speak(
+        api_key="deployment-key",
+        api_base="https://caller.example.com/v1",
+        proxy_server_request={"body": {"api_base": "https://caller.example.com/v1"}},
+    )
+
+    assert route.calls[-1].request.headers.get("authorization") in ("", None)
+
+
+@respx.mock
+def test_speech_sends_the_callers_key_when_the_caller_redirects_with_one():
+    route: Final = _audio_route("https://caller.example.com/v1/audio/speech")
+
+    _speak(
+        api_key="caller-key",
+        api_base="https://caller.example.com/v1",
+        proxy_server_request={"body": {"api_base": "https://caller.example.com/v1", "api_key": "caller-key"}},
+    )
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer caller-key"
+
+
+@respx.mock
+def test_speech_sends_the_callers_key_when_the_proxy_marks_it_supplied():
+    route: Final = _audio_route("https://caller.example.com/v1/audio/speech")
+
+    _speak(
+        api_key="caller-key",
+        api_base="https://caller.example.com/v1",
+        proxy_server_request={"body": {"api_base": "https://caller.example.com/v1"}, "credential_fields": ("api_key",)},
+    )
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer caller-key"
+
+
+@respx.mock
+def test_speech_sends_an_explicit_key_without_router_metadata():
+    route: Final = _audio_route("https://caller.example.com/v1/audio/speech")
+
+    _speak(api_key="caller-key", api_base="https://caller.example.com/v1")
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer caller-key"
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://127.1/v1",
+        "https://2130706433/v1",
+        "https://0x7f000001/v1",
+        "https://0177.0.0.1/v1",
+    ],
+)
+def test_speech_rejects_a_team_deployment_on_a_short_form_loopback_base(api_base: str):
+    with pytest.raises(litellm.BadRequestError, match="public https api_base"):
+        _speak(api_base=api_base, model_info=_TEAM_MODEL_INFO)
+
+
+@pytest.mark.parametrize("api_base", ["https://2852039166/v1", "https://169.254.43518/v1"])
+def test_speech_rejects_short_form_metadata_bases(api_base: str):
+    with pytest.raises(litellm.BadRequestError, match="link-local or cloud metadata"):
+        _speak(api_base=api_base)
+
+
+def _resolve_to(monkeypatch: pytest.MonkeyPatch, *addresses: str) -> None:
+    infos: Final = tuple((socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 443)) for address in addresses)
+    monkeypatch.setattr(
+        "litellm.llms.free_elevenlabs.text_to_speech.transformation.socket.getaddrinfo",
+        lambda *args, **kwargs: list(infos),
+    )
+
+
+def test_speech_rejects_a_team_deployment_whose_host_resolves_privately(monkeypatch: pytest.MonkeyPatch):
+    _resolve_to(monkeypatch, "10.0.0.5")
+
+    with pytest.raises(litellm.BadRequestError, match="public https api_base"):
+        _speak(api_base="https://sneaky.example.com/v1", model_info=_TEAM_MODEL_INFO)
+
+
+def test_speech_rejects_a_team_deployment_whose_host_does_not_resolve(monkeypatch: pytest.MonkeyPatch):
+    def _fail(*args: object, **kwargs: object) -> object:
+        raise socket.gaierror("name or service not known")
+
+    monkeypatch.setattr("litellm.llms.free_elevenlabs.text_to_speech.transformation.socket.getaddrinfo", _fail)
+
+    with pytest.raises(litellm.BadRequestError, match="public https api_base"):
+        _speak(api_base="https://missing.example.com/v1", model_info=_TEAM_MODEL_INFO)
+
+
+def test_speech_rejects_a_host_resolving_to_a_metadata_address(monkeypatch: pytest.MonkeyPatch):
+    _resolve_to(monkeypatch, "169.254.169.254")
+
+    with pytest.raises(litellm.BadRequestError, match="link-local or cloud metadata"):
+        _speak(api_base="https://sneaky.example.com/v1")
+
+
+@respx.mock
+def test_speech_accepts_a_team_deployment_whose_host_resolves_publicly(monkeypatch: pytest.MonkeyPatch):
+    _resolve_to(monkeypatch, "93.184.216.34")
+    route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
+
+    _speak(api_base="https://tts.example.com/v1", api_key="team-key", model_info=_TEAM_MODEL_INFO)
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer team-key"
+
+
+def test_speech_closes_a_rejected_streaming_response():
+    from litellm.llms.free_elevenlabs.text_to_speech.transformation import (
+        FreeElevenLabsException,
+        FreeElevenLabsTextToSpeechConfig,
+    )
+
+    response: Final = httpx.Response(
+        200,
+        stream=httpx.ByteStream(b"not audio"),
+        headers={"content-type": "text/html"},
+        request=httpx.Request("POST", _URL),
+    )
+    assert not response.is_closed
+
+    with pytest.raises(FreeElevenLabsException, match="instead of audio"):
+        FreeElevenLabsTextToSpeechConfig().transform_text_to_speech_response(
+            model="tts-1", raw_response=response, logging_obj=object()
+        )
+
+    assert response.is_closed
+
+
+@pytest.mark.asyncio
+async def test_aspeech_closes_a_rejected_streaming_response():
+    from litellm.llms.free_elevenlabs.text_to_speech.transformation import (
+        FreeElevenLabsException,
+        FreeElevenLabsTextToSpeechConfig,
+    )
+
+    class _Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"not audio"
+
+    response: Final = httpx.Response(
+        200,
+        stream=_Stream(),
+        headers={"content-type": "audio/mpeg", "content-length": str(64 * 1024 * 1024)},
+        request=httpx.Request("POST", _URL),
+    )
+    assert not response.is_closed
+
+    with pytest.raises(FreeElevenLabsException, match="size limit"):
+        await FreeElevenLabsTextToSpeechConfig().async_transform_text_to_speech_response(
+            model="tts-1", raw_response=response, logging_obj=object()
+        )
+
+    assert response.is_closed
 
 
 def test_free_elevenlabs_models_are_listed_as_free_audio_speech_models():
