@@ -2,7 +2,7 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from concurrent.futures import TimeoutError as DownloadTimeoutError
 from functools import partial
 from types import MappingProxyType
@@ -245,11 +245,12 @@ def _download_seconds(timeout: float | httpx.Timeout | None) -> float:
     return NON_LLM_CONNECTION_TIMEOUT if request_seconds is None else min(request_seconds, NON_LLM_CONNECTION_TIMEOUT)
 
 
-_CACHE_DOWNLOADS: Final = ThreadPoolExecutor(thread_name_prefix="litellm-vertex-cache-download")
-
-
 def _fallback_seconds(ttl: str | None) -> float:
-    return _VERTEX_DEFAULT_CACHE_TTL_SECONDS if ttl is None else float(ttl.removesuffix("s"))
+    return (
+        _VERTEX_DEFAULT_CACHE_TTL_SECONDS
+        if ttl is None
+        else min(float(ttl.removesuffix("s")), _VERTEX_DEFAULT_CACHE_TTL_SECONDS)
+    )
 
 
 def _inline_cached_turns(
@@ -265,19 +266,34 @@ def _inline_cached_turns(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
     seconds: Final = _download_seconds(timeout)
-    downloads: Final = _CACHE_DOWNLOADS.submit(
-        inline_remote_media,
-        turns,
-        should_inline=cache_inlines,
-        max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
-        timeout=seconds,
-    )
+    downloads: Final[Future[Sequence[AllMessageValues]]] = Future()
+    threading.Thread(
+        target=_settle,
+        args=(
+            downloads,
+            partial(
+                inline_remote_media,
+                turns,
+                should_inline=cache_inlines,
+                max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+                timeout=seconds,
+            ),
+        ),
+        name="litellm-vertex-cache-download",
+        daemon=True,
+    ).start()
     try:
         cache_turns: Final = downloads.result(timeout=seconds)
     except (litellm.ImageFetchError, DownloadTimeoutError) as error:
-        downloads.cancel()
         raise _CacheCannotDownloadWebMediaError(error) from error
     return (*cached_messages[:turns_start], *cache_turns)
+
+
+def _settle(downloads: Future[Sequence[AllMessageValues]], download: Callable[[], Sequence[AllMessageValues]]) -> None:
+    try:
+        downloads.set_result(download())
+    except Exception as error:  # noqa: BLE001  # the waiting caller re-raises whatever the download raised
+        downloads.set_exception(error)
 
 
 async def _async_inline_cached_turns(
