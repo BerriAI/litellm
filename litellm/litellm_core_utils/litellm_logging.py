@@ -1,6 +1,7 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import asyncio
 import copy
 import datetime
 import functools
@@ -45,6 +46,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     INTERNAL_CALLBACK_NAMES,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REDACTED_BY_LITELLM,
 )
@@ -689,6 +691,7 @@ class Logging(LiteLLMLoggingBaseClass):
     a2a_agent_id: str | None = None
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
+    price_region: str | None = None
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
@@ -913,7 +916,41 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_enqueued: bool = False
         self._sync_success_scheduled: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
+        self.on_stream_refused: Callable[[], Awaitable[None]] | None = None
+        self._stream_success_refused: bool = False
+        self._stream_success_claimed: bool = False
+        self._stream_success_log: asyncio.Task[None] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
+
+    def refuse_stream_success(self) -> None:
+        """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
+        stream bills later, at teardown, is dropped."""
+        self._stream_success_refused = True
+
+    @property
+    def stream_success_refused(self) -> bool:
+        return self._stream_success_refused
+
+    def claim_stream_success(self) -> bool:
+        """The stream's success log is about to run, so a later refusal keeps it instead of billing a second row.
+        Returns False when a post-call hook already refused the stream."""
+        if self._stream_success_refused:
+            return False
+        self._stream_success_claimed = True
+        return True
+
+    @property
+    def stream_success_claimed(self) -> bool:
+        return self._stream_success_claimed
+
+    def track_stream_success_log(self, success_log: asyncio.Task[None]) -> None:
+        self._stream_success_log = success_log
+
+    async def stream_success_logged(self) -> None:
+        """A failure log rewrites the payload an in-flight success log is still delivering, so it waits for that
+        log first, bounded like any logging coroutine."""
+        if self._stream_success_log is not None:
+            await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -1139,6 +1176,16 @@ class Logging(LiteLLMLoggingBaseClass):
             web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(kwargs or {}),
             file_search=StandardBuiltInToolCostTracking.get_file_search_tool_call(kwargs or {}),
         )
+
+    def set_price_region(self, region: str | None) -> None:
+        self.price_region = region
+
+    def region_for_cost(self, custom_llm_provider: str | None) -> str | None:
+        mantle_region: Final = _resolve_mantle_region_for_cost(
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=self.model_call_details.get("litellm_params"),
+        )
+        return mantle_region or (self.price_region if custom_llm_provider == "bedrock" else None)
 
     def get_router_model_id(self) -> str | None:
         """Extract the router deployment model_id from litellm_params.
@@ -2234,10 +2281,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 "litellm_logging_obj": self,
                 "data_residency": data_residency,
                 "vertex_location": vertex_location,
-                "region_name": _resolve_mantle_region_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=self.model_call_details.get("litellm_params"),
-                ),
+                "region_name": self.region_for_cost(cost_custom_llm_provider),
             }
         except Exception as e:  # error creating kwargs for cost calculation
             debug_info = StandardLoggingModelCostFailureDebugInformation(
@@ -2388,10 +2432,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=self.custom_pricing_for(result),
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-            ),
+            region_name=self.region_for_cost(custom_llm_provider),
             litellm_logging_obj=self,
         )
         if pricing is None:
@@ -4080,23 +4121,7 @@ class Logging(LiteLLMLoggingBaseClass):
         for callback in callbacks:
             try:
                 if isinstance(callback, CustomGuardrail):
-                    from litellm.types.guardrails import GuardrailEventHooks
-
-                    if (
-                        callback.should_run_guardrail(
-                            data=self.model_call_details,
-                            event_type=GuardrailEventHooks.logging_only,
-                        )
-                        is not True
-                    ):
-                        continue
-
-                    self.shadow_eval_request_snapshot = None
-                    self.model_call_details, result = await callback.async_logging_hook(
-                        kwargs=self.model_call_details,
-                        result=result,
-                        call_type=self.call_type,
-                    )
+                    result = await self._run_guardrail_logging_hook(callback, result)
                 elif isinstance(callback, CustomLogger):
                     result = redact_message_input_output_from_custom_logger(
                         result=result, litellm_logging_obj=self, custom_logger=callback
@@ -4255,6 +4280,45 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self._handle_callback_failure(callback=callback)
         await flush_post_call_redis_batches()
+
+    async def _run_guardrail_logging_hook(self, callback: CustomGuardrail, result: object) -> object:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        if (
+            callback.should_run_guardrail(data=self.model_call_details, event_type=GuardrailEventHooks.logging_only)
+            is not True
+        ):
+            return result
+        self.shadow_eval_request_snapshot = None
+        self.model_call_details, hooked_result = await callback.async_logging_hook(
+            kwargs=self.model_call_details,
+            result=result,
+            call_type=self.call_type,
+        )
+        return hooked_result
+
+    async def mask_refused_stream_failure_log(self) -> None:
+        if should_redact_message_logging(self.model_call_details):
+            return
+        for callback in self._async_failure_callbacks():
+            if not isinstance(callback, CustomGuardrail):
+                continue
+            try:
+                await self._run_guardrail_logging_hook(callback, None)
+            except Exception:  # noqa: BLE001  # one failing hook must not skip the failure log
+                verbose_logger.error(
+                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
+                    traceback.format_exc(),
+                )
+                self._handle_callback_failure(callback=callback)
+
+    def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
+        return tuple(
+            self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+                global_callbacks=litellm._async_failure_callback,
+            )
+        )
 
     def _handle_callback_failure(self, callback: object):
         """
@@ -4596,10 +4660,7 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
         )
 
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-            global_callbacks=litellm._async_failure_callback,
-        )
+        callbacks: Final = self._async_failure_callbacks()
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 

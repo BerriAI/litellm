@@ -115,7 +115,7 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -140,7 +140,9 @@ from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unr
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_price_region,
     bedrock_route_for_request,
+    bedrock_served_endpoint,
     deployment_model_info,
     without_bedrock_native_output_opt_in,
     without_bedrock_route_prefix,
@@ -4412,6 +4414,19 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    additional_drop_params: Final = (
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
+        if ctx.kwargs.get("additional_drop_params") is not None
+        else None
+    )
+    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
+    price_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
+    price_region: Final = bedrock_price_region(
+        bedrock_route, model, bedrock_served_endpoint(bedrock_route, api_base, price_params), price_params
+    )
+    logging.set_price_region(price_region)
+    if price_region is not None:
+        set_hidden_param(model_response, "region_name", price_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
@@ -4430,12 +4445,6 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
-    additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
-        else None
-    )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,

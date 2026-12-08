@@ -366,10 +366,17 @@ class _RoundsLog:
         self._dispatched = False
 
     def _success_log(self) -> Coroutine[object, None, None]:
-        return _success_dispatcher(self._logging_obj).dispatch_success_handlers(
+        return self._success_log_unless_refused(
+            datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline start_time
+        )
+
+    async def _success_log_unless_refused(self, end_time: datetime) -> None:
+        if not self._logging_obj.claim_stream_success():
+            return
+        await _success_dispatcher(self._logging_obj).dispatch_success_handlers(
             self._served,
             start_time=self._logging_obj.start_time,
-            end_time=datetime.now(),  # noqa: DTZ005  # naive to match the logging pipeline start_time
+            end_time=end_time,
             cache_hit=None,
             prefer_async_handlers=True,
         )

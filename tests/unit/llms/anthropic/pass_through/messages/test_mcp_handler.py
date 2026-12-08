@@ -982,24 +982,40 @@ async def test_auto_execute_stream_holds_its_one_row_until_a_post_call_guardrail
     _assert_bills(recorder.logged[0], plain_rows)
 
 
-class _BlocksAtTheEndOfTheStream(CustomLogger):
+class _BlocksTheStream(CustomLogger):
+    def __init__(self, chunks_let_through: int | None) -> None:
+        super().__init__()
+        self._chunks_let_through: Final = chunks_let_through
+
     async def async_post_call_streaming_iterator_hook(
         self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[bytes], request_data: dict[str, object]
     ) -> AsyncIterator[bytes]:
-        async for chunk in response:
-            yield chunk
+        if self._chunks_let_through is None:
+            async for chunk in response:
+                yield chunk
+        else:
+            upstream: Final = aiter(response)
+            for _ in range(self._chunks_let_through):
+                yield await anext(upstream)
         raise GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
 
 
-@pytest.mark.asyncio
-async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_call_guardrail_blocks_the_stream(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-):
-    rounds: Final = (_ASKS_FOR_ADD, _ANSWERS)
+_BLOCKED_WHERE: Final = pytest.mark.parametrize(
+    "chunks_let_through", [None, 2], ids=["blocked_at_the_end", "blocked_partway"]
+)
+
+
+async def _stream_a_post_call_guardrail_blocks(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    rounds: Sequence[Mapping[str, object]],
+    chunks_let_through: int | None,
+    call_id: str,
+) -> _RoundRecorder:
     _serve_rounds(respx_mock, monkeypatch, _ROUNDS_HOST, tuple(_ok(body) for body in rounds))
-    monkeypatch.setattr(litellm, "callbacks", [_BlocksAtTheEndOfTheStream()])
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksTheStream(chunks_let_through)])
     recorder: Final = _RoundRecorder()
-    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-messages-guardrail-blocks", stream=True)
+    logging_obj: Final = _rounds_logging_obj(recorder, call_id, stream=True)
     with _add_tool_served(AsyncMock(return_value=list(_ADDED))):
         stream: Final = await litellm.anthropic_messages(
             model=_ROUNDS_MODEL,
@@ -1014,7 +1030,10 @@ async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_cal
         )
         user_api_key_dict: Final = UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages")
         ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
-            response=stream, route_type="anthropic_messages", user_api_key_dict=user_api_key_dict, logging_obj=logging_obj
+            response=stream,
+            route_type="anthropic_messages",
+            user_api_key_dict=user_api_key_dict,
+            logging_obj=logging_obj,
         )
         guarded: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache()).async_post_call_streaming_iterator_hook(
             response=stream,
@@ -1025,11 +1044,38 @@ async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_cal
             _ = [chunk async for chunk in guarded]
     await logging_obj.async_failure_handler(blocked.value, "blocked by output-policy")
     await recorder.settled(failed=1)
+    return recorder
+
+
+@_BLOCKED_WHERE
+@pytest.mark.asyncio
+async def test_auto_execute_bills_every_round_on_the_failure_row_when_a_post_call_guardrail_blocks_the_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, chunks_let_through: int | None
+):
+    rounds: Final = (_ASKS_FOR_ADD, _ANSWERS)
+    recorder: Final = await _stream_a_post_call_guardrail_blocks(
+        respx_mock, monkeypatch, rounds, chunks_let_through, f"mcp-messages-guardrail-blocks-{chunks_let_through}"
+    )
     plain_rows: Final = await _plain_rows(respx_mock, monkeypatch, rounds)
 
     assert recorder.logged == ()
     assert len(recorder.failed) == 1
     _assert_bills(recorder.failed[0], plain_rows)
+
+
+@_BLOCKED_WHERE
+@pytest.mark.asyncio
+async def test_auto_execute_stream_a_post_call_guardrail_blocks_after_one_round_logs_only_its_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, chunks_let_through: int | None
+):
+    recorder: Final = await _stream_a_post_call_guardrail_blocks(
+        respx_mock, monkeypatch, (_ANSWERS,), chunks_let_through, f"mcp-messages-one-round-blocked-{chunks_let_through}"
+    )
+
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    assert recorder.failed[0]["prompt_tokens"] == 492
+    assert recorder.failed[0]["response_cost"] > 0
 
 
 @pytest.mark.parametrize("stream", [False, True])

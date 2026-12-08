@@ -511,6 +511,48 @@ def test_imported_llama_model_arn_is_encoded_and_max_tokens_become_max_gen_len(r
 
 
 @pytest.mark.parametrize(
+    ("partition", "region", "host"),
+    [
+        ("aws", "us-east-1", "bedrock-runtime.us-east-1.amazonaws.com"),
+        ("aws-iso", "us-iso-west-1", "bedrock-runtime.us-iso-west-1.c2s.ic.gov"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_region_path_invoke_with_a_model_id_arn_goes_to_and_signs_for_the_arn_region(
+    partition: str, region: str, host: str, respx_mock: respx.Router
+) -> None:
+    route: Final = respx_mock.post(
+        f"https://{host}/model/"
+        f"arn%3A{partition}%3Abedrock%3A{region}%3A123456789012%3Aapplication-inference-profile%2Fabc123/invoke"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": f"from {region}"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 4},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/invoke/us-west-2/us.anthropic.claude-sonnet-5-5",
+        model_id=f"arn:{partition}:bedrock:{region}:123456789012:application-inference-profile/abc123",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+
+    assert response.choices[0].message.content == f"from {region}"
+    assert f"/{region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.parametrize(
     "model",
     [
         "anthropic.claude-sonnet-4-6",
