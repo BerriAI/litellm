@@ -990,8 +990,9 @@ class TestToolResultItemsReachTextsGuardrails:
                 [{"type": "input_text", "text": "card 4111"}],
                 [{"type": "input_text", "text": "card 4111 [GUARDRAILED]"}],
             ),
+            ({"note": "card 4111"}, '{"note": "card 4111"} [GUARDRAILED]'),
         ],
-        ids=["string", "text_parts"],
+        ids=["string", "text_parts", "object_sent_as_json"],
     )
     @pytest.mark.parametrize("call_items", [(), ({"type": "computer_call", "call_id": "cu_1", "id": "cu_1"},)])
     async def test_text_in_a_computer_call_output_is_scanned_with_or_without_its_call(
@@ -1009,7 +1010,9 @@ class TestToolResultItemsReachTextsGuardrails:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == [["Open the page", "card 4111"]]
+        assert [[text.removeprefix('{"note": "').removesuffix('"}') for text in guardrail.seen_texts[0]]] == [
+            ["Open the page", "card 4111"]
+        ]
         assert result["input"][-1]["output"] == rewritten_output
 
     @pytest.mark.asyncio
@@ -1311,6 +1314,26 @@ class TestToolResultItemsReachTextsGuardrails:
         assert "real forecast" not in guardrail.seen_message_contents[0]
         assert result["input"][2]["output"] == "real forecast"
         assert result["input"][3]["output"] == "card 4111 [GUARDRAILED]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_id", [None, "call_unknown"], ids=["no_call_id", "answers_no_call"])
+    async def test_skip_tool_message_still_scans_a_tool_role_message_the_model_receives_as_a_user_turn(
+        self, call_id: str | None
+    ) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+        call_item, output_type = _TOOL_TURNS[0]
+        request: Final = _tool_result_request(call_item, output_type, "real forecast")
+        request["input"] = [
+            *request["input"],
+            {"type": "message", "role": "tool", "tool_call_id": call_id, "content": "card 4111"},
+        ]
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
+
+        assert guardrail.seen_texts == [["Weather?", "card 4111"]]
+        assert result["input"][2]["output"] == "real forecast"
+        assert result["input"][3]["content"] == "card 4111 [GUARDRAILED]"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("call_item", "output_type"), _TOOL_TURNS, ids=["function", "custom"])

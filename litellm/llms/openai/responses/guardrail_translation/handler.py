@@ -1089,9 +1089,7 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    if stream_item_field(item, "type") == "computer_call_output" and not isinstance(
-        stream_item_field(item, "output"), (str, list, tuple)
-    ):
+    if stream_item_field(stream_item_field(item, "output"), "type") == "computer_screenshot":
         return ()
     parts: Final = stream_item_items(item, "output")
     part_texts: Final = tuple(
@@ -1151,22 +1149,11 @@ def _tool_output_items_sent_as_user_turns(
     if isinstance(input_data, str) or data.get("previous_response_id"):
         return frozenset(), frozenset()
     user_turn_rows: Final = indexes_of_tool_outputs_sent_as_user_turns(messages)
-    item_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id") or ""), index)
-        for index, item in enumerate(input_data)
-        if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
-    )
-    row_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(message.get("tool_call_id") or ""), index)
-        for index, message in enumerate(messages)
-        if message.get("role") == "tool"
-    )
-    item_for_row: Final = chain.from_iterable(
-        zip(rows, item_indices_by_call_id[call_id], strict=True)
-        for call_id, rows in row_indices_by_call_id.items()
-        if len(rows) == len(item_indices_by_call_id.get(call_id, ()))
-    )
-    return user_turn_rows, frozenset(item for row, item in item_for_row if row in user_turn_rows)
+    tool_items: Final = tuple(index for index, item in enumerate(input_data) if _input_item_role(item) == "tool")
+    tool_rows: Final = tuple(index for index, message in enumerate(messages) if message.get("role") == "tool")
+    if len(tool_items) != len(tool_rows):
+        return user_turn_rows, frozenset(tool_items) if user_turn_rows else frozenset()
+    return user_turn_rows, frozenset(item for row, item in zip(tool_rows, tool_items) if row in user_turn_rows)
 
 
 def _is_string_tool_row(message: Mapping[str, object]) -> bool:
