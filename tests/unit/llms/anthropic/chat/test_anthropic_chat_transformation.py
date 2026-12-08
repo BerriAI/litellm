@@ -2124,9 +2124,7 @@ def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", modify_params)
     config: Final = AnthropicConfig()
-    optional_params: Final = config.map_openai_params(
-        {"reasoning_effort": "none"}, {}, model, False
-    )
+    optional_params: Final = config.map_openai_params({"reasoning_effort": "none"}, {}, model, False)
     result: Final = config.transform_request(
         model=model,
         messages=[
@@ -10218,6 +10216,14 @@ def test_advisor_iteration_without_a_priced_model_is_billed_at_the_executor_rate
     assert _advisor_call_cost(unpriced_advisor_iteration) == pytest.approx(_advisor_call_cost({"type": "message"}))
 
 
+def test_advisor_iteration_reporting_token_counts_as_strings_is_billed_like_one_reporting_integers():
+    advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
+
+    assert _advisor_call_cost({**advisor_iteration, "input_tokens": "1000", "output_tokens": "500"}) == pytest.approx(
+        _advisor_call_cost(advisor_iteration)
+    )
+
+
 def test_advisor_iteration_carries_the_regional_uplift_of_the_request():
     advisor_iteration: Final = {"type": "advisor_message", "model": "claude-opus-5-5"}
     rows: Final = [
@@ -12418,7 +12424,10 @@ def test_chat_transform_request_keeps_the_generic_400_when_thinking_blocks_are_n
 
 
 _REMOTE_IMAGE: Final = {"type": "image_url", "image_url": {"url": "http://images.test/large.png"}}
-_REMOTE_FILE_DATA: Final = {"type": "file", "file": {"file_data": "http://files.test/report.pdf", "format": "application/pdf"}}
+_REMOTE_FILE_DATA: Final = {
+    "type": "file",
+    "file": {"file_data": "http://files.test/report.pdf", "format": "application/pdf"},
+}
 _FETCHED_IMAGE: Final = "data:image/png;base64,ZmV0Y2hlZA=="
 _REMOTE_MEDIA_PARAMS: Final = (
     pytest.param(_REMOTE_IMAGE, id="image_url"),
@@ -12438,9 +12447,12 @@ def _turns_with_remote_media(media: Mapping[str, object], thinking_blocks: objec
 def test_chat_transform_request_fetches_no_media_for_a_request_it_rejects(
     local_model_cost_map, media: Mapping[str, object]
 ):
-    with patch(
-        "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
-    ) as fetch, pytest.raises(AnthropicError, match=r"messages\[1\]\.thinking_blocks"):
+    with (
+        patch(
+            "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
+        ) as fetch,
+        pytest.raises(AnthropicError, match=r"messages\[1\]\.thinking_blocks"),
+    ):
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, _turns_with_remote_media(media, "abc"))
 
     fetch.assert_not_called()
@@ -12483,9 +12495,12 @@ def test_chat_transform_request_fetches_once_when_another_field_is_the_real_caus
         {"role": "user", "content": "Go on"},
     ]
 
-    with patch(
-        "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
-    ) as fetch, pytest.raises(AnthropicError) as raised:
+    with (
+        patch(
+            "litellm.litellm_core_utils.prompt_templates.factory.convert_url_to_base64", return_value=_FETCHED_IMAGE
+        ) as fetch,
+        pytest.raises(AnthropicError) as raised,
+    ):
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, messages)
 
     assert fetch.call_count == 1
@@ -12514,7 +12529,9 @@ def test_chat_transform_request_names_a_thinking_block_whose_type_is_not_a_strin
         _chat_request(AnthropicConfig(), UNFLAGGED_CLAUDE, messages)
 
     assert raised.value.status_code == 400
-    assert raised.value.message == f"Invalid type for 'messages[1].thinking_blocks[0].type': expected a string, got {got}"
+    assert (
+        raised.value.message == f"Invalid type for 'messages[1].thinking_blocks[0].type': expected a string, got {got}"
+    )
 
     dropped: Final = AnthropicConfig().transform_request(
         model=UNFLAGGED_CLAUDE,

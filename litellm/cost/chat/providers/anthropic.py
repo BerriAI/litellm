@@ -55,6 +55,10 @@ def is_unbilled_refusal(message: Mapping[str, object], output_tokens: int) -> bo
 class _UsageIteration(TypedDict, total=False, extra_items=object):
     type: ReadOnly[object]
     model: ReadOnly[object]
+    input_tokens: ReadOnly[int | None]
+    output_tokens: ReadOnly[int | None]
+    cache_creation_input_tokens: ReadOnly[int | None]
+    cache_read_input_tokens: ReadOnly[int | None]
 
 
 _USAGE_ITERATIONS: Final[TypeAdapter[tuple[_UsageIteration, ...]]] = TypeAdapter(tuple[_UsageIteration, ...])
