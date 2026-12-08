@@ -2802,21 +2802,19 @@ class LiteLLMProxyRequestSetup:
         headers: Mapping[str, str],
         data: dict[str, object],
     ) -> list[str] | None:
-        tags = None
         _strip_system_tags(data)
+        body_tags: Final = data.get("tags")
+        if isinstance(body_tags, list):
+            return [tag for tag in _OBJECT_LIST_ADAPTER.validate_python(body_tags) if isinstance(tag, str)]
 
-        # Check request headers for tags
-        if "x-litellm-tags" in headers:
-            if isinstance(headers["x-litellm-tags"], str):
-                _tags: Final = headers["x-litellm-tags"].split(",")
-                tags = [tag.strip() for tag in _tags if not is_system_tag(tag.strip())]
-            elif isinstance(headers["x-litellm-tags"], list):
-                tags = [tag for tag in headers["x-litellm-tags"] if not is_system_tag(tag)]
-        # Check request body for tags
-        if "tags" in data and isinstance(data["tags"], list):
-            tags = data["tags"]
-
-        return tags
+        header_tags: Final[object] = headers.get("x-litellm-tags")
+        if isinstance(header_tags, str):
+            tags: Final = tuple(value.strip() for value in header_tags.split(","))
+            return [tag for tag in tags if not is_system_tag(tag)]
+        if isinstance(header_tags, list):
+            tags_from_header: Final = _OBJECT_LIST_ADAPTER.validate_python(header_tags)
+            return [tag for tag in tags_from_header if isinstance(tag, str) and not is_system_tag(tag)]
+        return None
 
     @staticmethod
     def pre_seed_litellm_metadata_for_route(

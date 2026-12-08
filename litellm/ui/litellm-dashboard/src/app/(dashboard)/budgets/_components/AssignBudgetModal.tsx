@@ -152,6 +152,25 @@ function TargetField({
   );
 }
 
+function PatternStatus({
+  hasSpendLimit,
+  editable,
+  error,
+}: {
+  hasSpendLimit: boolean;
+  editable: boolean | undefined;
+  error: Error | null;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {!hasSpendLimit && <p role="alert">{t("budgets.assignModal.patterns.spendLimitRequired")}</p>}
+      {error && <p role="alert">{error.message}</p>}
+      {editable === false && <p role="alert">{t("budgets.assignModal.patterns.configManaged")}</p>}
+    </>
+  );
+}
+
 export default function AssignBudgetModal({ budget, accessToken, onClose }: AssignBudgetModalProps) {
   const { t } = useTranslation();
   const id = useId();
@@ -284,13 +303,11 @@ export default function AssignBudgetModal({ budget, accessToken, onClose }: Assi
                   />
                   <FieldDescription>{t("budgets.assignModal.patterns.description")}</FieldDescription>
                 </Field>
-                {budget.max_budget == null && (
-                  <p role="alert">{t("budgets.assignModal.patterns.spendLimitRequired")}</p>
-                )}
-                {patterns.isError && <p role="alert">{patterns.error.message}</p>}
-                {patterns.data?.editable === false && (
-                  <p role="alert">{t("budgets.assignModal.patterns.configManaged")}</p>
-                )}
+                <PatternStatus
+                  hasSpendLimit={budget.max_budget != null}
+                  editable={patterns.data?.editable}
+                  error={patterns.error}
+                />
               </>
             )}
           </FieldGroup>

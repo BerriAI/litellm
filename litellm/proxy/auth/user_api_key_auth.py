@@ -2816,8 +2816,7 @@ async def run_centralized_common_checks(
     Invariants:
     - ``user_custom_auth`` with ``custom_auth_run_common_checks`` unset
       skips the gate — matches the existing custom-auth RPS guarantee.
-      Custom-auth deployments don't use OAuth2 / DB-fallback paths, so
-      the skip does not re-open any bypass.
+      Explicitly assigned pattern budgets still apply.
     - ``PROXY_ADMIN`` tokens still run through ``common_checks`` so
       team-blocked / team-budget / end-user-budget / tag-budget /
       vector-store / tool-allowlist enforcement applies to admin keys
@@ -2855,26 +2854,19 @@ async def run_centralized_common_checks(
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
         )
 
-    # Public routes (e.g. /health/liveness) are exempt from
-    # auth in the builder — the wrapper must not retroactively apply
-    # authz on top, or k8s readiness probes and other unauthenticated
-    # callers get 401.
-    if not force_virtual_key_checks and (
-        route in LiteLLMRoutes.public_routes.value or route_in_additonal_public_routes(current_route=route)
-    ):
-        return
-
-    # User-configured pass-through endpoints with ``auth: false`` are
-    # explicitly unauthenticated — the builder returns an empty
-    # UserAPIKeyAuth() and the request is forwarded as-is. Running
-    # common_checks on the empty token would reject the request as
-    # admin-only. The "auth" flag on the endpoint config is the
-    # contract; honor it.
     pass_through_endpoints: Final[object] = general_settings.get("pass_through_endpoints")
-    if (
-        not force_virtual_key_checks
-        and isinstance(pass_through_endpoints, (tuple, list))
-        and pass_through_auth_off(route, pass_through_endpoints)
+    public_pass_through: Final = isinstance(pass_through_endpoints, (tuple, list)) and pass_through_auth_off(
+        route, pass_through_endpoints
+    )
+    custom_auth_skips_common_checks: Final = user_custom_auth is not None and not general_settings.get(
+        "custom_auth_run_common_checks", False
+    )
+    if not force_virtual_key_checks and (
+        route in LiteLLMRoutes.public_routes.value
+        or route_in_additonal_public_routes(current_route=route)
+        or public_pass_through
+        or is_no_auth_dev_mode(master_key, general_settings)
+        or custom_auth_skips_common_checks
     ):
         from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
         from litellm.types.proxy.request_tag_mappings import PATTERN_BUDGET_TAG_PREFIX
@@ -2887,22 +2879,6 @@ async def run_centralized_common_checks(
         await tag_max_budget_check_for_tags(
             pattern_tags, prisma_client, user_api_key_cache, proxy_logging_obj, user_api_key_auth_obj
         )
-        return
-
-    # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
-    # configured. The builder returns an INTERNAL_USER token for any
-    # api_key; the proxy is unauthenticated by configuration.
-    # Running common_checks would block every admin route on these
-    # deployments where that was previously not the contract. If any
-    # authn is enabled (JWT, OAuth2, OAuth2-proxy), authz must run.
-    if not force_virtual_key_checks and is_no_auth_dev_mode(master_key, general_settings):
-        return
-
-    if (
-        not force_virtual_key_checks
-        and user_custom_auth is not None
-        and not general_settings.get("custom_auth_run_common_checks", False)
-    ):
         return
 
     parent_otel_span: Final = user_api_key_auth_obj.parent_otel_span

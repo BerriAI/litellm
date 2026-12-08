@@ -2980,6 +2980,53 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
     assert messages == []
 
 
+@pytest.mark.asyncio
+async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+
+    async def authenticate(request: StarletteRequest, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key)
+
+    tag: Final = "litellm:budget:qa"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag,
+            spend=11,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa", max_budget=10),
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"request_pattern_tag_mappings": [{"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}]},
+    )
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b'{"model":"qa-model"}'}
+
+    request: Final = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [(b"content-type", b"application/json"), (b"user-agent", b"qa/1")],
+        },
+        receive,
+    )
+    with pytest.raises(ProxyException, match=f"Tag={tag}") as error:
+        await user_api_key_auth(request=request, api_key="Bearer sk-qa-custom")
+    assert error.value.code == "422"
+
+
 async def _auth_then_serve_chat(monkeypatch, general_settings, body, headers):
     import copy
 
