@@ -902,6 +902,34 @@ async def test_auth_error_preserves_classification_with_non_object_context(
             id="401_x_forwarded_for",
         ),
         pytest.param(
+            ProxyException(
+                message="Invalid API key",
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=status.HTTP_401_UNAUTHORIZED,
+            ),
+            {"allow_requests_on_db_unavailable": False, "use_x_forwarded_for": True},
+            {"client_host": "198.51.100.99", "headers": {"x-forwarded-for": "203.0.113.9"}},
+            "198.51.100.99",
+            id="401_x_forwarded_for_from_public_peer",
+        ),
+        pytest.param(
+            ProxyException(
+                message="Invalid API key",
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=status.HTTP_401_UNAUTHORIZED,
+            ),
+            {
+                "allow_requests_on_db_unavailable": False,
+                "use_x_forwarded_for": True,
+                "x_forwarded_for_from_any_peer": True,
+            },
+            {"client_host": "198.51.100.99", "headers": {"x-forwarded-for": "203.0.113.9"}},
+            "203.0.113.9",
+            id="401_x_forwarded_for_from_public_peer_any_peer_setting",
+        ),
+        pytest.param(
             BudgetExceededError(message="Budget exceeded", current_cost=100, max_budget=100),
             {"allow_requests_on_db_unavailable": False},
             {},
@@ -913,7 +941,7 @@ async def test_auth_error_preserves_classification_with_non_object_context(
 async def test_auth_failure_logs_requester_ip_address(
     auth_error: Exception,
     general_settings: dict[str, bool],
-    request_kwargs: dict[str, dict[str, str]],
+    request_kwargs: dict[str, str | dict[str, str]],
     expected_ip: str,
 ) -> None:
     """401s and budget 422s are rejected before `add_litellm_data_to_request` stamps

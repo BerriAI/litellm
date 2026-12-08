@@ -99,7 +99,7 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
+from litellm.proxy.auth.auth_utils import get_request_ip_address, get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import AI_TOOL_TAG_PREFIX, ai_tool_id, is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
@@ -3584,20 +3584,14 @@ async def add_litellm_data_to_request(
     start_time: Final = time.time()
     ## [Enterprise Only]
     # Add User-IP Address
-    requester_ip_address = ""
-    if True:  # Always set the IP Address if available
-        # logic for tracking IP Address
-
-        # logic for tracking IP Address
-        if (
-            general_settings is not None
-            and general_settings.get("use_x_forwarded_for") is True
-            and hasattr(request, "headers")
-            and "x-forwarded-for" in request.headers
-        ):
-            requester_ip_address = request.headers["x-forwarded-for"]
-        elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
-            requester_ip_address = request.client.host
+    requester_ip_address: Final = (
+        get_request_ip_address(
+            request,
+            use_x_forwarded_for=general_settings is not None and general_settings.get("use_x_forwarded_for") is True,
+            general_settings=general_settings,
+        )
+        or ""
+    )
     data[_metadata_variable_name]["requester_ip_address"] = requester_ip_address
 
     # Add User-Agent

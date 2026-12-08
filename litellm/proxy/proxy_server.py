@@ -541,6 +541,7 @@ from litellm.proxy.auth.model_checks import (
     wildcard_row_priced_model,
 )
 from litellm.proxy.auth.password_policy import validate_password_not_breached, validate_password_policy
+from litellm.proxy.auth.trusted_proxy_utils import warn_forwarded_for_without_trusted_proxies
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401, RUF100  # legacy module exports
     _fetch_global_spend_with_event_coordination,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     fetch_global_spend_with_event_coordination,
@@ -7308,6 +7309,7 @@ class ProxyConfig:
             warn_login_counters_are_per_worker(os.getenv("NUM_WORKERS", "1"))
         if declared_proxy_ranges(general_settings) is None:
             warn_source_login_limit_is_off()
+        warn_forwarded_for_without_trusted_proxies(typed_general_settings)
 
         _bg_hc_model_groups: Final = parse_background_health_check_model_groups(general_settings)
         _enable_hc_routing = False

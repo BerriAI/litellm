@@ -282,6 +282,52 @@ async def test_add_litellm_data_to_request_parses_string_metadata():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer, extra_settings, expected_ip",
+    [
+        pytest.param("10.0.0.9", {}, "203.0.113.9", id="private_peer_no_ranges_declared"),
+        pytest.param("198.51.100.99", {}, "198.51.100.99", id="public_peer_no_ranges_declared"),
+        pytest.param(
+            "198.51.100.99", {"trusted_proxy_ranges": ["10.0.0.0/8"]}, "198.51.100.99", id="public_peer_outside_range"
+        ),
+        pytest.param(
+            "198.51.100.99", {"trusted_proxy_ranges": ["198.51.100.0/24"]}, "203.0.113.9", id="public_peer_in_range"
+        ),
+        pytest.param(
+            "198.51.100.99", {"x_forwarded_for_from_any_peer": True}, "203.0.113.9", id="public_peer_any_peer_setting"
+        ),
+    ],
+)
+async def test_add_litellm_data_to_request_stamps_forwarded_for_only_from_a_trusted_peer(
+    monkeypatch: pytest.MonkeyPatch, peer: str, extra_settings: dict[str, object], expected_ip: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    settings: Final[dict[str, object]] = {"use_x_forwarded_for": True, **extra_settings}
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-forwarded-for": "203.0.113.9"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = peer
+
+    updated_data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o"},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings=settings,
+    )
+
+    assert updated_data["metadata"]["requester_ip_address"] == expected_ip
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("disabled", [False, True])
 async def test_add_litellm_data_to_request_keeps_requester_ip_address_for_guardrails_when_ip_logging_is_disabled(
     monkeypatch: pytest.MonkeyPatch, disabled: bool

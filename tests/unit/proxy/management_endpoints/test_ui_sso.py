@@ -3632,6 +3632,32 @@ class TestCLIKeyRegenerationFlow:
         assert exc_info.value.status_code == 429
         mock_cache.set_cache.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "peer, general_settings, keys_follow_header",
+        [
+            pytest.param("127.0.0.1", {}, True, id="private_peer_no_ranges_declared"),
+            pytest.param("198.51.100.99", {}, False, id="public_peer_no_ranges_declared"),
+            pytest.param("198.51.100.99", {"trusted_proxy_ranges": ["10.0.0.0/8"]}, False, id="peer_outside_range"),
+            pytest.param("198.51.100.99", {"trusted_proxy_ranges": ["198.51.100.0/24"]}, True, id="peer_in_range"),
+            pytest.param("198.51.100.99", {"x_forwarded_for_from_any_peer": True}, True, id="any_peer_setting"),
+        ],
+    )
+    def test_cli_sso_start_rate_limit_key_follows_forwarded_for_only_from_a_trusted_peer(
+        self, peer: str, general_settings: dict[str, object], keys_follow_header: bool
+    ) -> None:
+        from litellm.proxy.management_endpoints.ui_sso import (
+            _get_cli_sso_start_rate_limit_cache_key,
+        )
+
+        def key_for(forwarded_for: str) -> str:
+            request: Final = MagicMock(spec=Request)
+            request.client = SimpleNamespace(host=peer)
+            request.headers = {"x-forwarded-for": forwarded_for}
+            return _get_cli_sso_start_rate_limit_cache_key(request, use_x_forwarded_for=True)
+
+        with patch("litellm.proxy.proxy_server.general_settings", general_settings):
+            assert (key_for("203.0.113.1") != key_for("203.0.113.2")) is keys_follow_header
+
     @pytest.mark.asyncio
     async def test_cli_sso_start_returns_verification_uri_complete_when_enabled(self):
         """Test CLI SSO start returns a verification_uri_complete that round-trips the user_code only when the operator opts in"""

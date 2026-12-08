@@ -4357,6 +4357,34 @@ async def test_load_config_warns_that_the_source_login_limit_is_off_without_trus
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "general_settings, warns",
+    [
+        pytest.param("  use_x_forwarded_for: true\n", True, id="forwarded_for_on_without_ranges"),
+        pytest.param("  use_x_forwarded_for: true\n  trusted_proxy_ranges: ['10.0.0.0/8']\n", False, id="ranges_set"),
+        pytest.param("  trusted_proxy_ranges: ['10.0.0.0/8']\n", False, id="forwarded_for_off"),
+        pytest.param(
+            "  use_x_forwarded_for: true\n  x_forwarded_for_from_any_peer: true\n", False, id="any_peer_setting"
+        ),
+    ],
+)
+async def test_load_config_warns_when_forwarded_for_is_on_without_trusted_proxy_ranges(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, general_settings: str, warns: bool
+) -> None:
+    import logging
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(f"model_list: []\ngeneral_settings:\n{general_settings}")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+
+    assert ("X-Forwarded-For is read only from a private, loopback or link-local peer" in caplog.text) is warns
+
+
+@pytest.mark.asyncio
 async def test_load_environment_variables_direct_and_os_environ():
     """
     Test _load_environment_variables method with direct values and os.environ/ prefixed values
