@@ -629,7 +629,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
         url: Final = image_url_data.get("url", "") if isinstance(image_url_data, dict) else image_url_data
 
         data_uri: Final = parse_data_uri_leniently(url)
-        if data_uri is None:
+        if data_uri is None or not isinstance(url, str):
             return item
 
         try:
@@ -712,7 +712,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
                         sanitized_content if isinstance(sanitized_content, bytes) else sanitized_content.encode()
                     ).decode()
 
-                    if data_uri is not None:
+                    if data_uri is not None and isinstance(url, str):
                         sanitized_url: Final = _sanitized_data_uri(url, data_uri, sanitized_encoded)
                         if isinstance(doc_data, dict):
                             doc_data[url_key] = sanitized_url
