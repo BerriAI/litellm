@@ -82,6 +82,13 @@ GET /team/metadata_schema
 GET /team/{team_id}/members/me
 GET /user/available_users
 
+# Known gap: budget-scope coverage is deferred to the Terraform provider follow-up.
+GET /budget/scope/info
+GET /budget/scope/list
+POST /budget/scope/delete
+POST /budget/scope/new
+POST /budget/scope/update
+
 # Imperative one-shot operations: bulk edits, rotation, health probes, test hooks,
 # migrations, and approval workflows; procedural, not declarative state
 GET /cache/ping
