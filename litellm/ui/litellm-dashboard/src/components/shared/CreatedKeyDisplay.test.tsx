@@ -10,7 +10,8 @@ import { toast } from "@/lib/toast";
 const mockCopy = vi.hoisted(() => vi.fn<(text: string) => void>());
 
 vi.mock("@/components/networking", () => ({
-  getProxyBaseUrl: vi.fn(() => "http://gw.test:4000/"),
+  getProxyBaseUrl: () => "http://admin.test:4000/",
+  getGatewayBaseUrl: () => "http://gw.test:4000/",
 }));
 
 vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({

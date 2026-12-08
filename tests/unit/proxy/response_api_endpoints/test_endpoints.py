@@ -3472,7 +3472,7 @@ class TestResponsesWSFirstFrameModelAuth:
     )
     async def test_frame_guard_bills_a_refused_turn_without_the_logging_state_its_frame_forges(
         self, client_metadata: object
-    ):
+    ) -> None:
         from unittest.mock import create_autospec
 
         from litellm.exceptions import RateLimitError
@@ -3496,7 +3496,7 @@ class TestResponsesWSFirstFrameModelAuth:
                     "session_id": "socket-session",
                 },
             },
-            UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses"),
+            UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses", agent_id="socket-agent"),
             proxy_logging_obj,
             MagicMock(),
         )
@@ -4980,6 +4980,101 @@ class TestResponsesWSFirstFrameModelAuth:
 
         assert tuple(probes_while_turn_logged) == admitted_while_its_turn_logged
         assert (await opens_another_session(), await opens_another_session()) == sessions_after_close
+
+    async def test_a_closing_socket_gives_back_the_tpm_reservation_of_a_turn_that_never_logged(self):
+        import uuid
+
+        from litellm.proxy._types import hash_token
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+        from litellm.proxy.utils import InternalUsageCache
+        from litellm.redis.stores.rate_limits import RateLimitScope
+        from litellm.responses.streaming_iterator import ResponsesWsTokenLimits, with_token_limit_checks
+        from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
+
+        limiter_cache: Final = DualCache()
+        limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(limiter_cache))
+        release_through: Final = ProxyLogging(user_api_key_cache=DualCache())
+        release_through.proxy_hook_mapping["parallel_request_limiter"] = limiter
+        key: Final = UserAPIKeyAuth(
+            api_key=hash_token("socket-with-an-unlogged-turn"),
+            tpm_limit=100,
+            metadata={"default_estimated_output_tokens": 30},
+        )
+        admit_turn: Final = with_token_limit_checks(
+            None, ResponsesWsTokenLimits((limiter,), key, "gpt-4o-mini"), ResponsesWsTurnHistory()
+        )
+        assert admit_turn is not None
+
+        async def admitted(**kwargs: object):
+            await limiter.async_pre_call_hook(
+                user_api_key_dict=key,
+                cache=limiter_cache,
+                data={"litellm_call_id": str(uuid.uuid4())},
+                call_type="aresponses_websocket",
+            )
+            return {"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock()
+
+        def held() -> object:
+            return limiter.rate_limits.local((RateLimitScope("api_key", key.api_key).counter("tokens"),))[0] or 0
+
+        held_by_the_turn: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
+
+        def route_request(data, **kwargs):
+            async def relay_a_turn_that_never_logs():
+                opened = held()
+                _ = await admit_turn({"input": "x" * 160, "max_output_tokens": 10})
+                held_by_the_turn.set_result(held() - opened)
+
+            return relay_a_turn_that_never_logs()
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(
+            return_value=json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": []})
+        )
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(side_effect=admitted)
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        proxy_logging_obj.arelease_responses_websocket_slot = release_through.arelease_responses_websocket_slot
+        proxy_logging_obj.leave_responses_websocket_reservation_to_close = (
+            release_through.leave_responses_websocket_reservation_to_close
+        )
+
+        with (
+            patch(  # test-quality-ok: first-frame model auth needs a live router and has its own tests above
+                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                new_callable=AsyncMock,
+            ),
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy, so it admits through the real limiter
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: routing is the seam that hands back a relay whose turn never logs
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                side_effect=route_request,
+            ),
+            patch(  # test-quality-ok: the release goes through the proxy's limiter hook
+                "litellm.proxy.proxy_server.proxy_logging_obj",
+                proxy_logging_obj,
+            ),
+        ):
+            before_the_socket: Final = asyncio.all_tasks()
+            await asyncio.create_task(
+                responses_websocket_endpoint(websocket=ws, model=None, user_api_key_dict=key),
+                context=contextvars.Context(),
+            )
+            await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - before_the_socket)), timeout=5)
+
+        assert held_by_the_turn.result() > 0
+        assert held() == 0
 
     @pytest.mark.parametrize("relay_ends", ["crashed", "failed"])
     async def test_a_socket_gives_back_its_team_ptu_estimate_whether_its_relay_crashed_or_failed(self, relay_ends: str):

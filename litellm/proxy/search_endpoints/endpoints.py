@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import Annotated, Final
 
 import orjson
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import ORJSONResponse
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr, TypeAdapter, ValidationError
 
@@ -13,6 +13,7 @@ from litellm.llms.base_llm.search.transformation import FetchResponse, SearchRes
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.http_parsing_utils import request_body_kind
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 
 router: Final = APIRouter()
@@ -81,6 +82,17 @@ def _parsed_object(raw: object) -> Mapping[str, object]:
         return _STRING_KEY_DICT.validate_python(raw)
     except ValidationError:
         return {}
+
+
+def _body_error(request: Request, error: Exception) -> Exception:
+    if request_body_kind(request.headers.get("content-type", "")) != "form":
+        return error
+    return ProxyException(
+        message="Send the request body as JSON with the header 'Content-Type: application/json'",
+        type="invalid_request_error",
+        param="content-type",
+        code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+    )
 
 
 @router.post(
@@ -181,8 +193,13 @@ async def search(
     }
     ```
     """
-    body: Final = await request.body()
-    incoming: Final = _parsed_object(orjson.loads(body))
+    try:
+        parsed: Final[object] = orjson.loads(await request.body())
+        if not isinstance(parsed, dict):
+            raise TypeError("search request body must be a JSON object")
+    except (RuntimeError, ValueError, TypeError) as error:
+        raise _body_error(request, error) from None
+    incoming: Final = _parsed_object(parsed)
     named: Final[Mapping[str, object]] = {"search_tool_name": search_tool_name} if search_tool_name is not None else {}
     return await _dispatch_search(
         request=request,

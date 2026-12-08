@@ -126,6 +126,7 @@ const GENERATE_KEY_EXCLUDED_FIELDS = [
   "tags",
   "guardrails",
   "max_budget",
+  "model_max_budget",
   "budget_duration",
   "tpm_limit",
   "rpm_limit",

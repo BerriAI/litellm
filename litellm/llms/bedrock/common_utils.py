@@ -37,7 +37,11 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm import verbose_logger
 from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
-from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
+from litellm.litellm_core_utils.aws_partition import (
+    get_aws_dns_suffix,
+    get_bedrock_arn_region,
+    get_bedrock_host_region,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -51,6 +55,7 @@ from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
 )
+from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -81,6 +86,7 @@ BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS: Final[Mapping[str, str]] = Mapping
 _ERROR_REQUEST_URL: Final = "https://docs.litellm.ai/docs"
 _OPENAI_FAMILY_MODEL_RE: Final = re.compile(r"(^|[./])openai\.")
 _OPENAI_GPT_VERSION_RE: Final = re.compile(r"(^|[./])openai\.gpt-(\d{1,3})(?!\d)(?:\.(\d{1,3})(?!\d))?")
+_OPENAI_GPT_FAMILY_RE: Final = re.compile(r"(^|[./])openai\.gpt-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_DEFAULT_SINCE: Final = (5, 6)
 _XAI_GROK_MODEL_RE: Final = re.compile(r"(^|[./])xai\.grok-")
 _BEDROCK_RUNTIME_CHAT_COMPLETIONS_ENDPOINT: Final = "/v1/chat/completions"
@@ -1293,6 +1299,45 @@ def split_bedrock_region_path(model: str) -> tuple[str | None, str]:
     return None, stripped
 
 
+_RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "chat_completions"})
+_MODEL_ID_REGION_BEDROCK_ROUTES: Final[frozenset[BedrockRoute]] = frozenset({"converse", "invoke"})
+
+
+def bedrock_runtime_endpoint(params: Mapping[str, object]) -> str | None:
+    configured_endpoint: Final = params.get("aws_bedrock_runtime_endpoint")
+    return (configured_endpoint if isinstance(configured_endpoint, str) else None) or get_secret_str(
+        "AWS_BEDROCK_RUNTIME_ENDPOINT"
+    )
+
+
+def bedrock_served_endpoint(route: BedrockRoute, api_base: str | None, params: Mapping[str, object]) -> str | None:
+    runtime_endpoint: Final = bedrock_runtime_endpoint(params)
+    if route in _RUNTIME_ENDPOINT_FIRST_BEDROCK_ROUTES:
+        return runtime_endpoint or api_base
+    return api_base or runtime_endpoint
+
+
+def _bedrock_model_id_price_region(route: BedrockRoute, model: str, params: Mapping[str, object]) -> str | None:
+    model_id: Final = params.get("model_id")
+    if route not in _MODEL_ID_REGION_BEDROCK_ROUTES or not isinstance(model_id, str):
+        return None
+    path_region, _ = split_bedrock_region_path(model)
+    arn_region: Final = get_bedrock_arn_region(model_id)
+    return None if path_region is None or arn_region in (None, path_region) else arn_region
+
+
+def bedrock_price_region(
+    route: BedrockRoute, model: str, served_endpoint: str | None, params: Mapping[str, object]
+) -> str | None:
+    if route == "claude_platform":
+        return None
+    configured_region: Final = params.get("aws_region_name")
+    caller_region: Final = configured_region if isinstance(configured_region, str) else None
+    if served_endpoint is not None:
+        return get_bedrock_host_region(served_endpoint) or caller_region
+    return caller_region or _bedrock_model_id_price_region(route, model, params)
+
+
 _MODEL_COST_ENTRY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
@@ -1315,6 +1360,11 @@ def _bedrock_price_map_entries(model: str) -> tuple[Mapping[str, object] | None,
 
 def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
+
+
+def _bedrock_inference_profile_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
+    arn_profile_id: Final = extract_model_name_from_bedrock_arn(strip_bedrock_routing_prefix(model))
+    return (*_bedrock_price_map_entries(model), _model_cost_entry(arn_profile_id))
 
 
 def _price_map_entry_lists_endpoint(entry: Mapping[str, object] | None, endpoint: str) -> bool:
@@ -1351,14 +1401,70 @@ def bedrock_runtime_chat_completions_is_default(model: str) -> bool:
     )
 
 
-def bedrock_rejects_stop_sequences(model: str) -> bool:
-    """Whether AWS refuses stop sequences for this model on every Bedrock route.
+def bedrock_row_rejects_stop_sequences(model: str) -> bool:
+    """Whether the model's price-map row sets ``supports_stop_sequences: false``.
 
-    Grok and GPT 5.6 and newer answer ``stopSequences`` on Converse and ``stop`` on native Chat Completions
-    alike with ``This model doesn't support the stopSequences field`` (Grok 4.6 and 4.7, GPT 5.6 and GPT 6.1
-    checked live on 2026-10-09), so litellm drops ``stop`` for them instead of forwarding it to a 400.
+    Amazon Ergo answers Converse's ``stopSequences`` with ``This model doesn't support the stopSequences field``
+    (checked live on 2026-12-02), so Converse leaves ``stop`` out of its supported params and litellm refuses it,
+    or drops it under ``drop_params``, like any other unsupported param. The native Chat Completions config leaves
+    it out too, since AWS's native endpoint applies ``stop`` to Ergo's hidden reasoning and answers with no content
+    (checked live on 2026-12-04).
     """
-    return _bedrock_runtime_chat_completions_default_family(model)
+    return any(
+        entry is not None and entry.get("supports_stop_sequences") is False
+        for entry in _bedrock_inference_profile_entries(model)
+    )
+
+
+def bedrock_row_rejects_sampling_params(model: str) -> bool:
+    """Whether the price-map row sets ``supports_sampling_params: false`` for a model AWS refuses them on outright.
+
+    Amazon Ergo answers ``temperature`` and ``top_p`` with a 400 unless they hold its fixed values. Claude rows set the
+    flag for Anthropic's own rule, which lets ``temperature: 1`` through, and GPT rows, Daybreak Blue included, for AWS
+    refusing them only while the model reasons, so neither counts here.
+    """
+    if _is_claude_behind_any_region_prefix(model) or _OPENAI_GPT_FAMILY_RE.search(model) is not None:
+        return False
+    return any(
+        entry is not None and entry.get("supports_sampling_params") is False
+        for entry in _bedrock_inference_profile_entries(model)
+    )
+
+
+def bedrock_rejects_stop_sequences(model: str) -> bool:
+    """Whether litellm keeps stop sequences away from AWS for this model on every Bedrock route.
+
+    A price-map row declares it with ``supports_stop_sequences: false`` (``bedrock_row_rejects_stop_sequences``).
+    Grok and GPT 5.6 and newer answer ``stopSequences`` on Converse and ``stop`` on native Chat Completions alike
+    with the same error (Grok 4.6 and 4.7, GPT 5.6 and GPT 6.1 checked live on 2026-10-09) and stay a family check
+    for rows that do not declare it. litellm drops ``stop`` for these models instead of forwarding it to a 400.
+    """
+    return bedrock_row_rejects_stop_sequences(model) or _bedrock_runtime_chat_completions_default_family(model)
+
+
+def bedrock_converse_takes_reasoning_effort_block(model: str) -> bool:
+    """Whether Converse takes this model's effort as ``additionalModelRequestFields.reasoning.effort``.
+
+    Data-driven from the price-map ``supports_bedrock_converse_reasoning_effort_block`` flag. Amazon Ergo reads its
+    effort only there and answers 200 to the Anthropic ``thinking`` field while ignoring it (checked live on
+    2026-12-02), so without the flag every effort level was a no-op.
+    """
+    return any(
+        entry is not None and entry.get("supports_bedrock_converse_reasoning_effort_block") is True
+        for entry in _bedrock_inference_profile_entries(model)
+    )
+
+
+def bedrock_chat_completions_takes_reasoning_effort(model: str, effort: str) -> bool:
+    """Whether AWS's native Chat Completions takes an effort level the model's Converse row turns off.
+
+    Data-driven from the price-map ``supports_bedrock_chat_completions_<level>_reasoning_effort`` flag. GPT 5.4 and
+    5.5 take ``minimal`` there while Converse answers it with a 400 (both checked live on 2026-12-05).
+    """
+    return any(
+        entry is not None and entry.get(f"supports_bedrock_chat_completions_{effort}_reasoning_effort") is True
+        for entry in _bedrock_inference_profile_entries(model)
+    )
 
 
 def bedrock_runtime_chat_completions_serves_tools_with_reasoning(model: str) -> bool:
@@ -1618,6 +1724,18 @@ def bedrock_reasoning_effort_disabled(model: str, effort: str) -> bool:
     return is_explicitly_disabled_factory(
         model=model, custom_llm_provider="bedrock_converse", key=f"supports_{effort}_reasoning_effort"
     )
+
+
+BEDROCK_REASONING_EFFORT_LEVELS: Final = ("none", *REASONING_EFFORT_STRENGTH_ORDER)
+
+
+def bedrock_unknown_reasoning_effort_message(model: str, effort: str) -> str | None:
+    if not bedrock_converse_takes_reasoning_effort_block(model) or effort in BEDROCK_REASONING_EFFORT_LEVELS:
+        return None
+    levels_taken: Final = (
+        level for level in BEDROCK_REASONING_EFFORT_LEVELS if not bedrock_reasoning_effort_disabled(model, level)
+    )
+    return f"{model} does not take reasoning_effort={effort!r}. Send one of {', '.join(levels_taken)}."
 
 
 def bedrock_supports_openai_responses(model: str | None, model_cost: Mapping[str, object]) -> bool:
