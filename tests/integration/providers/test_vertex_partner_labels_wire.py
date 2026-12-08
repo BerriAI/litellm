@@ -138,6 +138,8 @@ def test_guard_vertex_claude_labels_param_wins_over_caller_metadata(gateway: Gat
 
 
 def test_regression_vertex_claude_caller_metadata_is_rewritten_to_labels_vertex_accepts(gateway: Gateway) -> None:
+    """63-character value cap, 2026-10-28:
+    https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls"""
     with gateway.scenario() as scenario, wire_server(_peer) as wire:
         sent: Final = _chat(gateway, wire, scenario, False, metadata={"Team": "AI Platform", "trace": "t" * 80})
 
