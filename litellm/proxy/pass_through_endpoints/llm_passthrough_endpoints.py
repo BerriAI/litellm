@@ -4640,7 +4640,8 @@ async def soniox_websocket_route(
         route: Final = normalize_route_for_root_path(websocket.url.path) or websocket.url.path
         if (
             RouteChecks.matching_denied_passthrough_route(
-                route, (user_api_key_dict.metadata, user_api_key_dict.team_metadata)
+                route,
+                (as_str_mapping(attribute_or_none(user_api_key_dict, "metadata")), user_api_key_dict.team_metadata),
             )
             is not None
             or _soniox_has_unsupported_content_controls()
