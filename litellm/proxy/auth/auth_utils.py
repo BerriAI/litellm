@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment, wildcard_rank
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     SSRFError,
@@ -269,6 +270,27 @@ def deployment_clientside_auth_params(litellm_params: LiteLLMParamsTypedDict) ->
 _DEPLOYMENT_LIST: Final = TypeAdapter(tuple[DeploymentTypedDict, ...], config=ConfigDict(arbitrary_types_allowed=True))
 
 
+def _wildcard_deployments_that_can_serve(model: str, llm_router: Router, team_id: str) -> Sequence[DeploymentTypedDict]:
+    """The team's wildcard route for ``model`` and, once a ``wildcard_order`` is set on it, the proxy-wide one too:
+    which of the two serves depends on the caller's grant and the endpoint, and neither is known here."""
+    registry: Final = llm_router.registry()
+    team_route: Final = _DEPLOYMENT_LIST.validate_python(
+        registry.deployments(model, source="wildcard", team_id=team_id)
+    )
+    proxy_wide: Final = tuple(
+        deployment
+        for deployment in _DEPLOYMENT_LIST.validate_python(registry.deployments(model, source="wildcard"))
+        if team_may_use_deployment(deployment.get("model_info", {}).get("team_id"), team_id)
+    )
+    if wildcard_rank(proxy_wide)[0]:
+        return team_route
+    listed: Final = frozenset(deployment.get("model_info", {}).get("id") for deployment in team_route)
+    return (
+        *team_route,
+        *(deployment for deployment in proxy_wide if deployment.get("model_info", {}).get("id") not in listed),
+    )
+
+
 def _model_group_deployments(
     model: str, llm_router: Router, team_id: str | None = None
 ) -> Sequence[DeploymentTypedDict]:
@@ -277,7 +299,7 @@ def _model_group_deployments(
     if team_id is not None and registry.routing_group(model) is None:
         team_deployments: Final = registry.deployments(
             model, source="all", team_id=team_id
-        ) or _DEPLOYMENT_LIST.validate_python(registry.deployments(model, source="wildcard", team_id=team_id))
+        ) or _wildcard_deployments_that_can_serve(model, llm_router, team_id)
         if team_deployments:
             return team_deployments
     return (
