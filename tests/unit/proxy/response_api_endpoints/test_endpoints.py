@@ -3472,7 +3472,7 @@ class TestResponsesWSFirstFrameModelAuth:
     )
     async def test_frame_guard_bills_a_refused_turn_without_the_logging_state_its_frame_forges(
         self, client_metadata: object
-    ):
+    ) -> None:
         from unittest.mock import create_autospec
 
         from litellm.exceptions import RateLimitError
@@ -3496,7 +3496,7 @@ class TestResponsesWSFirstFrameModelAuth:
                     "session_id": "socket-session",
                 },
             },
-            UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses"),
+            UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses", agent_id="socket-agent"),
             proxy_logging_obj,
             MagicMock(),
         )
