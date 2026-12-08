@@ -11,6 +11,7 @@ from litellm.cost.shared.constants import (
     SEARCH_CALL_TYPES,
     SPEECH_CALL_TYPES,
     TRANSCRIPTION_CALL_TYPES,
+    VIDEO_CALL_TYPES,
 )
 
 
@@ -50,12 +51,25 @@ class ImageRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class VideoRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
 
 
 CostRoute: TypeAlias = (
-    A2ARoute | McpRoute | SearchRoute | RerankRoute | SpeechRoute | TranscriptionRoute | ImageRoute | UnroutedCall
+    A2ARoute
+    | McpRoute
+    | SearchRoute
+    | RerankRoute
+    | SpeechRoute
+    | TranscriptionRoute
+    | ImageRoute
+    | VideoRoute
+    | UnroutedCall
 )
 
 _A2A: Final = A2ARoute()
@@ -65,6 +79,7 @@ _RERANK: Final = RerankRoute()
 _SPEECH: Final = SpeechRoute()
 _TRANSCRIPTION: Final = TranscriptionRoute()
 _IMAGE: Final = ImageRoute()
+_VIDEO: Final = VideoRoute()
 _UNROUTED: Final = UnroutedCall()
 
 
@@ -83,4 +98,6 @@ def cost_route(call_type: str) -> CostRoute:
         return _TRANSCRIPTION
     if call_type in IMAGE_CALL_TYPES:
         return _IMAGE
+    if call_type in VIDEO_CALL_TYPES:
+        return _VIDEO
     return _UNROUTED
