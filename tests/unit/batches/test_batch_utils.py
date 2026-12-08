@@ -1563,6 +1563,31 @@ def test_anthropic_usage_conversion_includes_cache_tokens():
     assert usage.prompt_tokens_details.cache_creation_tokens == 2000
 
 
+def _anthropic_batch_cost(model: str, iterations: list[dict[str, object]]) -> float:
+    usage = {**_anthropic_usage(100, 20), "iterations": iterations}
+    return bu._aggregate_batch_cost_usage_models(
+        entries=[_anthropic_succeeded_row(model=model, usage=usage)], custom_llm_provider="anthropic"
+    ).cost
+
+
+def test_anthropic_batch_line_bills_advisor_iteration_at_the_advisor_model_batch_rates():
+    executor, advisor = "claude-sonnet-5-5", "claude-opus-5-5"
+    executor_iteration = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    advisor_tokens = {"input_tokens": 1000, "output_tokens": 500}
+
+    with_advisor = _anthropic_batch_cost(
+        executor, [executor_iteration, {"type": "advisor_message", "model": advisor, **advisor_tokens}]
+    )
+
+    assert with_advisor == pytest.approx(
+        _anthropic_batch_cost(executor, [executor_iteration])
+        + _anthropic_batch_cost(advisor, [{"type": "message", **advisor_tokens}])
+    )
+    assert with_advisor != pytest.approx(
+        _anthropic_batch_cost(executor, [executor_iteration, {"type": "message", **advisor_tokens}])
+    )
+
+
 def test_bedrock_model_output_line_success_check():
     row = {
         "recordId": "1",
