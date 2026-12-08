@@ -2815,8 +2815,7 @@ def test_project_itpm_adds_what_openai_chat_bills_on_top_of_a_pdf_files_pages_on
         ("bridge", True, True),
         ("bridge", False, False),
         ("mixed", True, True),
-        ("ollama", True, True),
-        ("ollama", False, True),
+        ("ollama", True, False),
     ],
 )
 async def test_ordinary_tpm_reserves_commentary_only_for_routes_that_send_it(

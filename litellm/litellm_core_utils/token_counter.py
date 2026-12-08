@@ -1286,7 +1286,7 @@ def commentary_count_mode(
     if provider is None:
         return "none"
     if provider == "ollama":
-        return "output"
+        return "output" if fields.get("text_completion") else "none"
     if not replays_responses_history(provider):
         return "none"
     return (

@@ -4633,6 +4633,27 @@ def test_commentary_count_mode_follows_summary_aliases_that_bridge_to_responses(
     assert commentary_count_mode("openai/gpt-5", {"litellm_params": {**plain, **summary_params}}) == "replay"
 
 
+@pytest.mark.parametrize("text_completion", [False, True])
+def test_ollama_counts_a_replayed_note_only_when_its_prompt_sends_it(text_completion: bool) -> None:
+    from litellm.llms.ollama.completion.transformation import OllamaConfig
+
+    note: Final = "replayed reasoning note"
+    answer: Final = {"role": "assistant", "content": "answer"}
+    turns: Final = (
+        {"role": "user", "content": "hi"},
+        {**answer, "provider_specific_fields": {"commentary": note}},
+        {"role": "user", "content": "next"},
+    )
+    context: Final = {"text_completion": text_completion}
+    prompt: Final = OllamaConfig().transform_request("llama3", list(turns), {}, context, {})["prompt"]
+    with_note: Final = token_counter_new(model="ollama/llama3", messages=list(turns), request_context=context)
+    without_note: Final = token_counter_new(
+        model="ollama/llama3", messages=[turns[0], answer, turns[2]], request_context=context
+    )
+
+    assert (with_note > without_note) == (note in prompt)
+
+
 def test_token_counter_with_input_audio_content_block():
     from litellm.litellm_core_utils.audio_utils.utils import AUDIO_BYTES_PER_TOKEN, DEFAULT_AUDIO_TOKEN_ESTIMATE
 

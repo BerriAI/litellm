@@ -230,7 +230,7 @@ def _assistant_turn(
             model=model,
             messages=[USER],
             tools=list(TOOLS),
-            api_key="sk-test",
+            api_key="synthetic",
             stream=stream,
             response_format=response_format,
             **route_params,
@@ -256,7 +256,7 @@ def _next_turn_input(
             model=model,
             messages=[USER, dict(assistant), TOOL_RESULT],
             tools=list(tools),
-            api_key="sk-test",
+            api_key="synthetic",
             drop_params=drop_params,
             **route_params,
         )
@@ -306,7 +306,7 @@ def test_tool_loop_saves_commentary_and_replays_the_original_item_order() -> Non
             messages=[USER],
             tools=TOOLS,
             execute_tool=execute_weather,
-            api_key="sk-test",
+            api_key="synthetic",
         )
 
     sent: Final = json.loads(upstream.calls[1].request.content)["input"]
@@ -553,7 +553,7 @@ def test_a_phase_openai_does_not_define_is_rejected_without_drop_params(model: s
                 model=model,
                 messages=[USER, {**assistant, "phase": "analysis"}, TOOL_RESULT],
                 tools=list(TOOLS),
-                api_key="sk-test",
+                api_key="synthetic",
                 **route_params,
             )
 
@@ -708,7 +708,7 @@ def _streamed_chunks(
     with respx.mock(assert_all_called=True) as router:
         router.post(url__startswith=upstream_url).mock(return_value=_sse(output, terminal_event))
         stream: Final = litellm.completion(
-            model=model, messages=[USER], tools=list(TOOLS), api_key="sk-test", stream=True, **route_params
+            model=model, messages=[USER], tools=list(TOOLS), api_key="synthetic", stream=True, **route_params
         )
         return tuple(_chunks_before_error(iter(stream)))
 
@@ -718,7 +718,7 @@ async def _async_streamed_chunks(model: str) -> tuple[object, ...]:
     with respx.mock(assert_all_called=True) as router:
         router.post(url__startswith=upstream_url).mock(return_value=_sse(OUTPUT))
         stream: Final = await litellm.acompletion(
-            model=model, messages=[USER], tools=list(TOOLS), api_key="sk-test", stream=True, **route_params
+            model=model, messages=[USER], tools=list(TOOLS), api_key="synthetic", stream=True, **route_params
         )
         return tuple([chunk async for chunk in stream])
 
@@ -915,7 +915,7 @@ def test_a_custom_tool_call_replays_with_its_custom_output(stream: bool) -> None
             model=OPENAI_MODEL,
             messages=[USER, assistant, {"role": "tool", "tool_call_id": "call_patch_readme", "content": "applied"}],
             tools=[{"type": "custom", "custom": {"name": "apply_patch"}}],
-            api_key="sk-test",
+            api_key="synthetic",
         )
     sent: Final = json.loads(upstream.calls[0].request.content)["input"]
 
