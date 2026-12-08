@@ -235,6 +235,14 @@ def _automatic_detection_mode(model: str) -> str | None:
     return None
 
 
+def _with_zoom_ai_extra_body(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+    return {
+        **{key: value for key, value in extra_body.items() if key in ZOOM_AI_CONFIG_PARAMS or key == "text_polishing"},
+        **optional_params,
+    }
+
+
 def zoom_ai_recognition_config(model: str, optional_params: Mapping[str, object]) -> Mapping[str, object]:
     pinned_language: Final = _pinned_language(optional_params)
     locale: Final = zoom_ai_locale(pinned_language) if pinned_language is not None else _model_locale(model)
@@ -507,10 +515,11 @@ class ZoomAIAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         litellm_params: dict[str, object],  # mutable-ok: overrides the BaseAudioTranscriptionConfig signature
     ) -> AudioTranscriptionRequestData:
         processed_audio: Final = process_audio_file(audio_file)
+        zoom_params: Final = _with_zoom_ai_extra_body(optional_params)
         return AudioTranscriptionRequestData(
             data={
-                "config": json.dumps(zoom_ai_recognition_config(model, optional_params)),
-                **zoom_ai_outputs(optional_params),
+                "config": json.dumps(zoom_ai_recognition_config(model, zoom_params)),
+                **zoom_ai_outputs(zoom_params),
             },
             files={
                 "file": (
@@ -534,10 +543,11 @@ class ZoomAIAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         optional_params: Mapping[str, object],
     ) -> TranscriptionResponse:
         scribe: Final = _scribe_response(raw_response)
+        zoom_params: Final = _with_zoom_ai_extra_body(optional_params)
         return _priced_response(
             scribe,
             response_format=optional_params.get("response_format"),
             addon_pricing_models=zoom_ai_addon_pricing_models(
-                model, optional_params, polished=scribe.polished_text() is not None
+                model, zoom_params, polished=scribe.polished_text() is not None
             ),
         )

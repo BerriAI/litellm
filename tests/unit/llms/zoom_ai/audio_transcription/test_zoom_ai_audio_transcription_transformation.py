@@ -186,6 +186,44 @@ def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
     assert cost == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * rate)
 
 
+@pytest.mark.parametrize(
+    ("top_level", "expected_diarization"),
+    [({}, True), ({"diarization": False}, False)],
+)
+def test_zoom_extra_body_add_ons_are_sent_and_billed(
+    zoom_ai_env: None,
+    local_model_cost_map: None,
+    respx_mock: respx.MockRouter,
+    top_level: Mapping[str, object],
+    expected_diarization: bool,
+) -> None:
+    route: Final = respx_mock.post(ZOOM_AI_FAST_URL).respond(
+        json={**SCRIBE_RESPONSE, "outputs": {"text_polishing": {"text": "Hi there."}}}
+    )
+    response: Final = litellm.transcription(
+        model="zoom_ai/zoom-scribe-en",
+        file=AUDIO,
+        extra_body={"diarization": True, "text_polishing": True, "model": "ignored"},
+        **top_level,
+    )
+
+    request: Final = route.calls.last.request
+    assert _sent_config(request) == {
+        "model": "zoom-scribe-en",
+        "language": "en-US",
+        "diarization": expected_diarization,
+    }
+    assert json.loads(_form_fields(request)["outputs"]) == {"text_polishing": {"enabled": True}}
+    rate: Final = (
+        _rate("zoom-scribe-en")
+        + _rate("add-on/text_polishing")
+        + (_rate("add-on/diarization") if expected_diarization else 0)
+    )
+    assert litellm.completion_cost(
+        completion_response=response, model="zoom_ai/zoom-scribe-en", call_type="transcription"
+    ) == pytest.approx(SCRIBE_RESPONSE["usage"]["input_units"] * rate)
+
+
 def test_a_failed_polish_bills_only_the_model_rate(
     zoom_ai_env: None, local_model_cost_map: None, respx_mock: respx.MockRouter
 ) -> None:
