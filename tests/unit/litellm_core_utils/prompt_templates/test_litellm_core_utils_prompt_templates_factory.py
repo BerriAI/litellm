@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_tool_invoke,
     convert_url_to_base64,
     create_anthropic_image_param,
+    custom_prompt,
     has_tool_with_name,
     llama_2_chat_pt,
     prompt_factory,
@@ -9714,3 +9715,17 @@ def test_a_tool_message_whose_tool_call_id_is_not_a_string_is_refused_whether_or
             llm_provider="anthropic",
             rewrites_tool_use_ids=rewrites_tool_use_ids,
         )
+
+
+def test_custom_prompt_keeps_every_text_part_including_bare_strings():
+    prompt: Final = custom_prompt(
+        role_dict={"user": {"pre_message": "[INST] ", "post_message": " [/INST]"}},
+        messages=[
+            {
+                "role": "user",
+                "content": ["Hello, ", "some text here, ", {"type": "text", "text": "and a typed part"}],
+            }
+        ],
+    )
+
+    assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"

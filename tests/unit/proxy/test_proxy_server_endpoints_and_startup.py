@@ -8403,6 +8403,87 @@ async def test_batch_cost_poller_is_confirmed_before_serving(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_bucket_name", "deployment_params", "poller_owns_it"),
+    (
+        ("batch-bucket", {}, True),
+        ("logs-bucket", {}, False),
+        ("team-bucket", {"gcs_bucket_name": "team-bucket"}, True),
+    ),
+    ids=(
+        "input_in_the_batch_bucket",
+        "input_in_the_logging_bucket_the_batch_bucket_overrides",
+        "input_in_the_deployment_bucket",
+    ),
+)
+async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_bucket_its_output_read_uses(
+    monkeypatch, input_bucket_name, deployment_params, poller_owns_it
+):
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "logs-bucket")
+    monkeypatch.setenv("GCS_BATCH_BUCKET_NAME", "batch-bucket")
+    from litellm.files.main import vertex_ai_files_instance
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.router import Router
+    from litellm.types.utils import LiteLLMBatch
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+    mock_proxy_logging = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    vertex_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gemini-3.5-flash-lite",
+                "litellm_params": {"model": "vertex_ai/gemini-3.5-flash-lite", **deployment_params},
+                "model_info": {"id": "batch-deployment"},
+            }
+        ]
+    )
+    batch_row: Final = MagicMock()
+    batch_row.unified_object_id = "8823717160934178816"
+    batch_row.file_purpose = "batch"
+    batch_row.batch_processed = False
+    batch_row.status = "validating"
+    batch_row.created_at = datetime.now(timezone.utc)
+    batch_row.file_object = LiteLLMBatch(
+        id="8823717160934178816",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id=(
+            f"gs://{input_bucket_name}/litellm-vertex-files/publishers/google/models/gemini-3.5-flash-lite/batch-input"
+        ),
+        object="batch",
+        status="validating",
+    ).model_dump_json()
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+        patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        patch("litellm.proxy.proxy_server.llm_router", vertex_router),
+        patch("litellm.proxy.proxy_server.PROXY_BATCH_POLLING_ENABLED", True),
+        patch("litellm.constants.PROXY_BATCH_POLLING_ENABLED", True),
+        patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+        patch.object(vertex_ai_files_instance, "BUCKET_NAME", "logs-bucket"),
+    ):
+        await ProxyStartupEvent.initialize_scheduled_background_jobs(
+            general_settings={"track_unmanaged_batch_cost": True},
+            prisma_client=mock_prisma_client,
+            proxy_budget_rescheduler_min_time=1,
+            proxy_budget_rescheduler_max_time=2,
+            proxy_batch_write_at=5,
+            proxy_logging_obj=mock_proxy_logging,
+        )
+
+        poller = proxy_server_module.scheduler.get_job("check_batch_cost_job").func.__self__
+        assert poller.owns_unmanaged_batch_cost(batch_row) is poller_owns_it
+
+
+@pytest.mark.asyncio
 async def test_store_model_in_db_db_override_when_config_false():
     """
     Verify the early DB check in initialize_scheduled_background_jobs

@@ -26,7 +26,7 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
-from litellm.exceptions import UnresolvablePreviousResponseError
+from litellm.exceptions import MissingMessageRoleError, UnresolvablePreviousResponseError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.gemini.empty_image_response import IMAGE_ANSWER_ERRORS
 from litellm.router_utils.cooldown_cache import ROUTER_COOLDOWNS_TARGET, CooldownCacheValue
@@ -81,7 +81,7 @@ def is_advisor_orchestration_failure(exception: BaseException | None) -> bool:
 def is_failure_outside_selected_deployment(exception: BaseException | None) -> bool:
     return (
         is_advisor_orchestration_failure(exception)
-        or isinstance(exception, UnresolvablePreviousResponseError)
+        or isinstance(exception, (MissingMessageRoleError, UnresolvablePreviousResponseError))
         or is_previous_response_rejected(exception)
     )
 
