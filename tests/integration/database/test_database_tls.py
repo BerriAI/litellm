@@ -30,10 +30,7 @@ from litellm.rust_bridge._rust import RustDatabaseFailure
 pytestmark: Final = pytest.mark.timeout(300)
 
 SSL_REQUEST: Final = struct.pack("!II", 8, 80877103)
-TRAILING_DOT_GUIDANCE: Final = (
-    "The server certificate names the host with a trailing dot, which hostname verification never matches."
-    " Verify the certificate authority only, with sslmode=verify-ca&sslrootcert=<CA file> in the database URL"
-)
+TRAILING_DOT_DIAGNOSIS: Final = "The server certificate names the host with a trailing dot"
 RUST_POOL_REFUSED: Final = "Rust database pool cannot reach the database"
 SCRATCH_ONLY: Final = ("DATABASE_URL_READ_REPLICA",)
 CONFIG: Final = "model_list: []\ngeneral_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
@@ -212,7 +209,7 @@ async def _rust_pool(url: str) -> RustPoolOutcome:
         assert database.native is not None
         await database.native.health_check()
     except RustDatabaseFailure as failure:
-        return "refuses and names the trailing dot" if TRAILING_DOT_GUIDANCE in str(failure) else "refuses"
+        return "refuses and names the trailing dot" if TRAILING_DOT_DIAGNOSIS in str(failure) else "refuses"
     finally:
         await database.aclose()
     return "connects"
@@ -282,7 +279,7 @@ async def test_prisma_and_the_rust_pool_judge_a_tls_database_the_documented_way(
 
 @OPENSSL_ONLY_ON_LINUX
 @pytest.mark.parametrize("mode", ["verify-full", "prisma strict"])
-def test_proxy_refuses_to_boot_on_a_trailing_dot_certificate_and_names_the_workaround(
+def test_proxy_refuses_to_boot_on_a_trailing_dot_certificate_and_names_the_cause(
     gateway: Gateway, tmp_path: Path, mode: Mode
 ) -> None:
     config: Final = tmp_path / "config.yaml"
@@ -291,7 +288,7 @@ def test_proxy_refuses_to_boot_on_a_trailing_dot_certificate_and_names_the_worka
         log: Final = refused_boot_log(gateway, tmp_path, {"DATABASE_URL": configured}, config=config)
 
     assert RUST_POOL_REFUSED in log
-    assert TRAILING_DOT_GUIDANCE in log
+    assert TRAILING_DOT_DIAGNOSIS in log
 
 
 @OPENSSL_ONLY_ON_LINUX

@@ -134,7 +134,7 @@ pyo3::create_exception!(
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."
 );
 
-const TRAILING_DOT_GUIDANCE: &str = "The server certificate names the host with a trailing dot, which hostname verification never matches. Verify the certificate authority only, with sslmode=verify-ca&sslrootcert=<CA file> in the database URL";
+const TRAILING_DOT_GUIDANCE: &str = "The server certificate names the host with a trailing dot, which hostname verification never matches. Reissue it with the host name the database URL dials, without the trailing dot";
 
 fn failure_message(error: &litellm_db::Error) -> String {
     let report = litellm_error::Report::new(error);
@@ -278,16 +278,16 @@ mod tests {
     #[case::trailing_dot(name_mismatch("db.example.com.", "db.example.com."), true)]
     #[case::another_host(name_mismatch("db.example.com", "other.example.com"), false)]
     #[case::pool_timeout(litellm_db::Error::from(sqlx::Error::PoolTimedOut), false)]
-    fn names_the_verify_ca_workaround_only_for_a_trailing_dot_certificate(
+    fn suggests_reissuing_only_a_trailing_dot_certificate(
         #[case] error: litellm_db::Error,
-        #[case] names_workaround: bool,
+        #[case] suggests_reissue: bool,
     ) {
         let message = failure_message(&error);
 
         assert!(message.starts_with("database query failed"), "{message}");
         assert_eq!(
             message.ends_with(TRAILING_DOT_GUIDANCE),
-            names_workaround,
+            suggests_reissue,
             "{message}"
         );
     }
