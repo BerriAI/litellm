@@ -79,6 +79,7 @@ class FakeArtifactTable:
             "description": None,
             "tags": [],
             "shared_with_user_ids": [],
+            "shared_by_admin": False,
             "updated_at": UPDATED_AT,
         }
         row = SimpleNamespace(**{**defaults, **data})

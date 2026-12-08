@@ -317,19 +317,21 @@ async def test_organizations_kept_apart_turn_sharing_with_everyone_off_for_every
     shared_again = gateway.patch(path, json={"visibility": "org"})
     gateway.sign_in("root")
     for_admin = gateway.get("/artifact/list").json()
-    someone_elses_by_admin = gateway.patch(path, json={"visibility": "org"})
+    by_admin = gateway.patch(path, json={"visibility": "org"})
+    gateway.sign_in("out")
+    opened_once_an_admin_shared_it = gateway.get(f"/artifacts/{shared.artifact_id}/content", headers=INTO_A_FRAME)
 
     assert (for_other["artifacts"], for_other["allow_sharing_with_everyone"]) == ([], False)
     assert opened_by_other.status_code == 404
     assert for_owner["allow_sharing_with_everyone"] is False
     assert (made_private.status_code, shared_again.status_code) == (200, 400)
     assert "only a proxy admin can share a page with every signed-in user" in shared_again.json()["detail"]
-    assert (for_admin["allow_sharing_with_everyone"], someone_elses_by_admin.status_code) == (True, 400)
-    assert "and only a page of their own" in someone_elses_by_admin.json()["detail"]
+    assert (for_admin["allow_sharing_with_everyone"], by_admin.status_code) == (True, 200)
+    assert (opened_once_an_admin_shared_it.status_code, opened_once_an_admin_shared_it.text) == (200, PAGE)
 
 
 @pytest.mark.asyncio
-async def test_a_page_a_proxy_admin_shares_with_everyone_opens_by_its_link_on_a_gateway_that_keeps_organizations_apart(
+async def test_a_page_a_proxy_admin_shares_with_everyone_opens_and_is_listed_on_a_gateway_that_keeps_organizations_apart(
     gateway, monkeypatch
 ):
     admin = Viewer(user_id="root", is_admin=True)
@@ -341,12 +343,13 @@ async def test_a_page_a_proxy_admin_shares_with_everyone_opens_by_its_link_on_a_
     shared = gateway.patch(f"/artifact/{notice.artifact_id}", json={"visibility": "org"})
     gateway.sign_in("out")
     opened = gateway.get(f"/artifacts/{notice.artifact_id}/content", headers=INTO_A_FRAME)
-    listed = gateway.get("/artifact/list").json()["artifacts"]
+    listed = [listed["artifact_id"] for listed in gateway.get("/artifact/list").json()["artifacts"]]
     gateway.sign_in(None)
     anonymous = gateway.get(f"/artifacts/{notice.artifact_id}")
 
     assert shared.status_code == 200, shared.text
-    assert (opened.status_code, opened.text, listed, anonymous.status_code) == (200, PAGE, [], 303)
+    assert (opened.status_code, opened.text, listed) == (200, PAGE, [notice.artifact_id])
+    assert anonymous.status_code == 303
 
 
 @pytest.mark.asyncio

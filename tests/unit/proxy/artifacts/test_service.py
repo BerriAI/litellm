@@ -21,6 +21,7 @@ from litellm.proxy.artifacts.service import (
     Refused,
     load_artifact_settings,
 )
+from litellm.proxy.common_utils.state_cache import StateCache
 from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
 from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma, settings
 
@@ -71,6 +72,7 @@ async def test_publish_stores_html_in_the_bucket_and_only_metadata_in_the_row(mo
         "tags": ["finance", "q4"],
         "visibility": "private",
         "shared_with_user_ids": [],
+        "shared_by_admin": False,
         "user_id": "owner",
         "team_id": "team-a",
         "storage_url": f"s3://{key}",
@@ -1042,15 +1044,72 @@ async def test_sharing_with_everyone_is_refused_for_anyone_but_a_proxy_admin_whe
     prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     with fake_s3(monkeypatch) as objects:
-        assert re.search(
-            "only a proxy admin can share a page with every signed-in user",
-            _refusal(await _try_publish(prisma, visibility="org")),
-        )
+        refused = _refusal(await _try_publish(prisma, visibility="org"))
         by_admin = await _publish(prisma, ADMIN, visibility="org")
 
+        assert "only a proxy admin can share a page with every signed-in user" in refused
         assert (by_admin.visibility, len(objects)) == ("org", 1)
         assert await _read(prisma, settings(), OUTSIDER, by_admin.artifact_id) == b"<p>v1</p>"
-        assert await _listed_titles(prisma, OUTSIDER) == []
+        assert await _listed_titles(prisma, OUTSIDER) == ["Report"]
+
+
+def _keep_organizations_apart(prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", StateCache())
+
+
+@pytest.mark.asyncio
+async def test_a_page_an_admin_shared_with_everyone_stays_open_when_its_owner_saves_it_with_the_visibility_unchanged(
+    monkeypatch,
+):
+    """The Share dialog sends the current visibility back with every save, so a save that only edits the invite
+    list must neither be refused nor withdraw what the admin shared. Taking the page back is the owner's to do,
+    sharing it again is not."""
+    prisma = fake_prisma()
+    _keep_organizations_apart(prisma, monkeypatch)
+    page = (await _publish(prisma, config=db_settings())).artifact_id
+
+    async def set_sharing(viewer: Viewer, **sharing: object) -> ArtifactSummary | Refused:
+        update = ArtifactSharingUpdate.model_validate(sharing)
+        return await service.update_artifact(prisma, db_settings(), viewer, page, update)
+
+    async def opens_for_an_outsider() -> bool:
+        return await _read(prisma, db_settings(), OUTSIDER, page) is not None
+
+    by_admin = await set_sharing(ADMIN, visibility="org")
+    after_the_admin = await opens_for_an_outsider()
+    saved_unchanged = await set_sharing(OWNER, visibility="org", share_with=[])
+    after_the_owner_saved = await opens_for_an_outsider()
+    taken_back = await set_sharing(OWNER, visibility="private")
+    after_taking_back = await opens_for_an_outsider()
+    shared_again = await set_sharing(OWNER, visibility="org")
+
+    assert not isinstance(by_admin, Refused) and not isinstance(saved_unchanged, Refused)
+    assert not isinstance(taken_back, Refused)
+    assert (after_the_admin, after_the_owner_saved, after_taking_back) == (True, True, False)
+    assert "only a proxy admin can share a page with every signed-in user" in _refusal(shared_again)
+
+
+@pytest.mark.asyncio
+async def test_a_page_its_owner_shared_with_everyone_closes_when_organizations_are_kept_apart_until_an_admin_saves_it(
+    monkeypatch,
+):
+    prisma = fake_prisma()
+    page = (await _publish(prisma, config=db_settings(), visibility="org")).artifact_id
+    opened_before = await _read(prisma, db_settings(), OUTSIDER, page)
+    _keep_organizations_apart(prisma, monkeypatch)
+
+    closed = await _read(prisma, db_settings(), OUTSIDER, page)
+    republished = await _try_publish(prisma, config=db_settings(), artifact_id=page, visibility="org", html="<p>v2</p>")
+    still_closed = await _read(prisma, db_settings(), OUTSIDER, page)
+    approved = await service.update_artifact(
+        prisma, db_settings(), ADMIN, page, ArtifactSharingUpdate(visibility=ArtifactVisibility.ORG)
+    )
+
+    assert (opened_before, closed, still_closed) == (b"<p>v1</p>", None, None)
+    assert not isinstance(republished, Refused) and not isinstance(approved, Refused)
+    assert await _read(prisma, db_settings(), OUTSIDER, page) == b"<p>v2</p>"
 
 
 @pytest.mark.asyncio

@@ -1,11 +1,11 @@
 """Publish, list, read and delete artifacts: one metadata row in Postgres per artifact, the HTML in object storage."""
 
 import asyncio
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, TypeVar
 
 import anyio
 from pydantic import (
@@ -460,22 +460,40 @@ async def _share_fields(
 
 
 def _sharing_refused(
-    visibility: ArtifactVisibility, owner_id: str | None, team_id: str | None, viewer: Viewer, audience: Audience
+    visibility: ArtifactVisibility, team_id: str | None, viewer: Viewer, audience: Audience
 ) -> Refused | None:
-    """On a gateway that keeps organizations apart, a page is shared with every signed-in user only by a proxy
-    admin and only when it is the admin's own. Opening such a page then asks whether its owner is a proxy admin,
-    so an admin turning the setting on for somebody else's page would grant nothing."""
     if visibility == ArtifactVisibility.PUBLIC and not audience.public_links:
         return Refused("Public links are disabled on this gateway")
     if visibility == ArtifactVisibility.TEAM and team_id is None:
         return Refused("Team visibility needs an artifact published with a key that belongs to a team")
-    shares_own_page_as_admin: Final = viewer.is_admin and owner_id == viewer.user_id
-    if visibility == ArtifactVisibility.ORG and not (audience.everyone or shares_own_page_as_admin):
+    if visibility == ArtifactVisibility.ORG and not (audience.everyone or viewer.is_admin):
         return Refused(
             "This gateway keeps its organizations separate, so only a proxy admin can share a page with every "
-            "signed-in user, and only a page of their own. Share it with your team or invite people instead."
+            "signed-in user. Share it with your team or invite people instead."
         )
     return None
+
+
+def _visibility_change(
+    requested: ArtifactVisibility | None, existing: ArtifactAccessRow, viewer: Viewer
+) -> ArtifactVisibility | None:
+    """The visibility this request sets, or None when it leaves sharing as it is. The dashboard's Share dialog
+    and many agents send the current visibility back with every save. From anyone but a proxy admin that neither
+    shares the page again nor withdraws what an admin shared, while an admin saving it has approved it."""
+    if requested is None or (requested.value == existing.visibility and not viewer.is_admin):
+        return None
+    return requested
+
+
+def _visibility_fields(visibility: ArtifactVisibility | None, viewer: Viewer) -> Mapping[str, object]:
+    """``shared_by_admin`` records that a proxy admin was the one who shared the page with every signed-in user,
+    which is what keeps it open on a gateway that keeps its organizations apart."""
+    if visibility is None:
+        return {}
+    return {
+        "visibility": visibility.value,
+        "shared_by_admin": visibility == ArtifactVisibility.ORG and viewer.is_admin,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,6 +506,18 @@ class _WithinTransaction:
 _OWNER_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext('artifact-owner:' || $1)) IS NULL AS locked"
 _TEAM_STILL_THERE_SQL: Final = 'SELECT 1 AS found FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR KEY SHARE'
 _OWNER_STILL_THERE_SQL: Final = 'SELECT 1 AS found FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR KEY SHARE'
+
+
+_Written = TypeVar("_Written")
+
+
+async def _past_cancellation(write: Awaitable[_Written]) -> _Written:
+    """Run a write to its end even when the caller cancels meanwhile. A page is stored and its row is saved in two
+    steps, and a caller that could stop in between would leave a stored page that no limit counts and no one can
+    delete."""
+    with anyio.CancelScope(shield=True):
+        return await write
+    raise AssertionError("a shielded scope does not swallow what runs inside it")
 
 
 def _quota_reached(settings: ArtifactSettings) -> Refused:
@@ -568,11 +598,11 @@ async def _replace_page(
 
 
 def _written_fields(
-    request: PublishRequest, visibility: ArtifactVisibility | None, shared: Mapping[str, object]
+    request: PublishRequest, visibility: Mapping[str, object], shared: Mapping[str, object]
 ) -> Mapping[str, object]:
     return {
         "title": request.title,
-        **({"visibility": visibility.value} if visibility is not None else {}),
+        **visibility,
         **({"description": request.description} if request.description is not None else {}),
         **({"tags": list(_tags(request.tags))} if request.tags is not None else {}),
         **shared,
@@ -588,7 +618,7 @@ async def _published(
     content: bytes,
 ) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
     visibility: Final = request.visibility or ArtifactVisibility.PRIVATE
-    refused: Final = _sharing_refused(visibility, viewer.user_id, viewer.publish_team_id, viewer, audience)
+    refused: Final = _sharing_refused(visibility, viewer.publish_team_id, viewer, audience)
     if refused is not None:
         return refused
     if await _table(prisma_client).count(where=owned_filter(viewer)) >= settings.max_artifacts_per_user:
@@ -601,7 +631,7 @@ async def _published(
     if isinstance(page, Refused):
         return page
     row: Final = {
-        **_written_fields(request, visibility, shared),
+        **_written_fields(request, _visibility_fields(visibility, viewer), shared),
         "artifact_id": artifact_id,
         "user_id": viewer.user_id,
         "team_id": viewer.publish_team_id,
@@ -630,11 +660,8 @@ async def _republished(
     existing: Final = await _table(prisma_client).find_unique(where={"artifact_id": request.artifact_id})
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
-    refused: Final = (
-        None
-        if request.visibility is None
-        else _sharing_refused(request.visibility, existing.user_id, existing.team_id, viewer, audience)
-    )
+    change: Final = _visibility_change(request.visibility, existing, viewer)
+    refused: Final = None if change is None else _sharing_refused(change, existing.team_id, viewer, audience)
     if refused is not None:
         return refused
     shared: Final = await _share_fields(prisma_client, request.share_with, viewer, audience)
@@ -644,7 +671,7 @@ async def _republished(
     if isinstance(page, Refused):
         return page
     return await _replace_page(
-        prisma_client, settings, existing, _written_fields(request, request.visibility, shared), page
+        prisma_client, settings, existing, _written_fields(request, _visibility_fields(change, viewer), shared), page
     )
 
 
@@ -652,8 +679,7 @@ async def publish_artifact(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, request: PublishRequest
 ) -> ArtifactSummary | Refused:
     """Create an artifact, or replace the page of one the viewer owns when ``artifact_id`` is given. The owner and
-    team come from the viewer, never from the request. A caller that cancels cannot stop the write between storing
-    the page and saving its row, which would leave a stored page that nothing counts or can delete."""
+    team come from the viewer, never from the request."""
     if viewer.user_id is None:
         return Refused(NO_IDENTITY)
     if viewer.read_only:
@@ -662,12 +688,11 @@ async def publish_artifact(
     if len(content) > MAX_ARTIFACT_BYTES:
         return Refused(f"Artifact HTML is larger than {MAX_ARTIFACT_BYTES} bytes")
     audience: Final = await audience_for(settings)
-    with anyio.CancelScope(shield=True):
-        saved: Final = (
-            await _republished(prisma_client, settings, viewer, audience, request, content)
-            if request.artifact_id
-            else await _published(prisma_client, settings, viewer, audience, request, content)
-        )
+    saved: Final = await _past_cancellation(
+        _republished(prisma_client, settings, viewer, audience, request, content)
+        if request.artifact_id
+        else _published(prisma_client, settings, viewer, audience, request, content)
+    )
     return saved if isinstance(saved, Refused) else (await _summaries(prisma_client, [saved], viewer))[0]
 
 
@@ -740,11 +765,8 @@ async def update_artifact(
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
     audience: Final = await audience_for(settings)
-    refused: Final = (
-        None
-        if request.visibility is None
-        else _sharing_refused(request.visibility, existing.user_id, existing.team_id, viewer, audience)
-    )
+    change: Final = _visibility_change(request.visibility, existing, viewer)
+    refused: Final = None if change is None else _sharing_refused(change, existing.team_id, viewer, audience)
     if refused is not None:
         return refused
     shared: Final = await _share_fields(prisma_client, request.share_with, viewer, audience)
@@ -752,9 +774,17 @@ async def update_artifact(
         return shared
     updated: Final = await table.update(
         where={"artifact_id": artifact_id},
-        data={**({"visibility": request.visibility.value} if request.visibility is not None else {}), **shared},
+        data={**_visibility_fields(change, viewer), **shared},
     )
     return NOT_FOUND if updated is None else (await _summaries(prisma_client, [updated], viewer))[0]
+
+
+async def _delete_row_then_page(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, existing: "prisma_models.LiteLLM_ArtifactTable"
+) -> None:
+    """The row may have been republished since it was read, so the page to discard is the one the delete removed."""
+    deleted: Final = await _table(prisma_client).delete(where={"artifact_id": existing.artifact_id})
+    await _discard((deleted or existing).storage_url, settings, prisma_client)
 
 
 async def delete_artifact(
@@ -764,11 +794,7 @@ async def delete_artifact(
     existing: Final = await table.find_unique(where={"artifact_id": artifact_id})
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
-    # The row may have been republished since it was read, so the page to discard is the one the delete removed.
-    # A caller that cancels in between would leave that page stored with no row.
-    with anyio.CancelScope(shield=True):
-        deleted: Final = await table.delete(where={"artifact_id": artifact_id})
-        await _discard((deleted or existing).storage_url, settings, prisma_client)
+    await _past_cancellation(_delete_row_then_page(prisma_client, settings, existing))
     return None
 
 
@@ -806,24 +832,12 @@ async def forget_users(tx: "Prisma", user_ids: Sequence[str]) -> tuple[str, ...]
     return tuple(page.storage_url for page in deleted)
 
 
-async def _shared_by_a_proxy_admin(prisma_client: "PrismaClient", row: ArtifactAccessRow) -> bool:
-    owner: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(row.user_id)
-    return owner is not None and owner.user_role == LitellmUserRoles.PROXY_ADMIN.value
-
-
 async def viewable_artifact(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str
 ) -> "prisma_models.LiteLLM_ArtifactTable | None":
-    """The artifact, or None when it does not exist or the viewer may not open it. On a gateway that keeps
-    organizations apart, a page shared with every signed-in user still opens by its link when a proxy admin is
-    the one who shared it."""
+    """The artifact, or None when it does not exist or the viewer may not open it."""
     row: Final = await _table(prisma_client).find_unique(where={"artifact_id": artifact_id})
-    if row is None:
-        return None
-    if can_view(row, viewer, await audience_for(settings)):
-        return row
-    shared_with_everyone: Final = viewer.user_id is not None and row.visibility == ArtifactVisibility.ORG
-    return row if shared_with_everyone and await _shared_by_a_proxy_admin(prisma_client, row) else None
+    return row if row is not None and can_view(row, viewer, await audience_for(settings)) else None
 
 
 async def stored_page(

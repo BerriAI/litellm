@@ -22,6 +22,8 @@ class ArtifactAccessRow(Protocol):
     def visibility(self) -> str: ...
     @property
     def shared_with_user_ids(self) -> Sequence[str]: ...
+    @property
+    def shared_by_admin(self) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +49,8 @@ class Viewer:
 class Audience:
     """How far the gateway's settings let sharing reach beyond the owner, invites and the team. ``everyone`` is
     off on a gateway that keeps its organizations separate, where a page shared with every signed-in user would
-    cross them."""
+    cross them. There such a page opens only when a proxy admin was the one who shared it, which the row records
+    as ``shared_by_admin``."""
 
     public_links: bool = False
     everyone: bool = True
@@ -68,6 +71,10 @@ def _follows_invites(viewer: Viewer) -> bool:
     return not viewer.key_bound or viewer.publish_team_id is None
 
 
+def _open_to_everyone(artifact: ArtifactAccessRow, audience: Audience) -> bool:
+    return artifact.visibility == ArtifactVisibility.ORG and (audience.everyone or artifact.shared_by_admin)
+
+
 def can_edit(artifact: ArtifactAccessRow, viewer: Viewer) -> bool:
     return not viewer.read_only and _owns_or_administers(artifact, viewer)
 
@@ -81,7 +88,7 @@ def can_view(artifact: ArtifactAccessRow, viewer: Viewer, audience: Audience) ->
         return True
     if _follows_invites(viewer) and viewer.user_id in artifact.shared_with_user_ids:
         return True
-    if audience.everyone and artifact.visibility == ArtifactVisibility.ORG:
+    if _open_to_everyone(artifact, audience):
         return True
     return (
         artifact.visibility == ArtifactVisibility.TEAM
@@ -105,7 +112,7 @@ def listing_filter(viewer: Viewer, audience: Audience) -> Mapping[str, object] |
     return {
         "OR": [
             owned_filter(viewer),
-            *([{"visibility": ArtifactVisibility.ORG.value}] if audience.everyone else []),
+            {"visibility": ArtifactVisibility.ORG.value, **({} if audience.everyone else {"shared_by_admin": True})},
             *([{"shared_with_user_ids": {"has": viewer.user_id}}] if _follows_invites(viewer) else []),
             *(
                 # bounded-ok: the teams on one user row, or the one team of the key in use

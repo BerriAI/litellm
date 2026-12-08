@@ -39,16 +39,23 @@ PUBLIC_LINKS = Audience(public_links=True)
 ORGANIZATIONS_KEPT_APART = Audience(everyone=False)
 
 
-def _artifact(visibility: str, invited: tuple[str, ...] = (), team_id: str | None = "team-a") -> SimpleNamespace:
+def _artifact(
+    visibility: str, invited: tuple[str, ...] = (), team_id: str | None = "team-a", shared_by_admin: bool = False
+) -> SimpleNamespace:
     return SimpleNamespace(
-        artifact_id="a", user_id="owner", team_id=team_id, visibility=visibility, shared_with_user_ids=list(invited)
+        artifact_id="a",
+        user_id="owner",
+        team_id=team_id,
+        visibility=visibility,
+        shared_with_user_ids=list(invited),
+        shared_by_admin=shared_by_admin,
     )
 
 
 EVERY_ARTIFACT = tuple(
-    _artifact(visibility, invited, team_id)
-    for visibility, invited, team_id in product(
-        ("private", "team", "org", "public", "unknown"), ((), ("guest",)), ("team-a", "team-b", None)
+    _artifact(visibility, invited, team_id, shared_by_admin)
+    for visibility, invited, team_id, shared_by_admin in product(
+        ("private", "team", "org", "public", "unknown"), ((), ("guest",)), ("team-a", "team-b", None), (False, True)
     )
 )
 
@@ -89,6 +96,22 @@ def test_a_page_shared_with_everyone_opens_only_for_its_owner_and_admins_when_or
     viewer, allowed
 ):
     assert can_view(_artifact("org"), viewer, ORGANIZATIONS_KEPT_APART) is allowed
+
+
+@pytest.mark.parametrize(
+    ("viewer", "allowed"), [(OUTSIDER, True), (TEAMMATE, True), (GUEST_TEAM_KEY, True), (ANONYMOUS, False)]
+)
+def test_a_page_a_proxy_admin_shared_with_everyone_opens_for_every_signed_in_user_when_organizations_are_kept_apart(
+    viewer, allowed
+):
+    assert can_view(_artifact("org", shared_by_admin=True), viewer, ORGANIZATIONS_KEPT_APART) is allowed
+
+
+@pytest.mark.parametrize("visibility", ["private", "team", "public", "unknown"])
+def test_an_admins_earlier_sharing_opens_nothing_once_the_page_is_no_longer_shared_with_everyone(visibility):
+    taken_back = _artifact(visibility, shared_by_admin=True)
+
+    assert can_view(taken_back, OUTSIDER, ORGANIZATIONS_KEPT_APART) is False
 
 
 @pytest.mark.parametrize(
