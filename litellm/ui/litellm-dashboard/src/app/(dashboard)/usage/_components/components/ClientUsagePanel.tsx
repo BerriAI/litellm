@@ -9,6 +9,7 @@ import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
 import type { DateRangePickerValue } from "@/components/shared/date_picker_types";
 import UserDropdown from "@/components/common_components/UserDropdown";
 import { SearchSelect } from "@/components/shared/SearchSelect";
+import { aiToolById } from "@/components/shared/aiTools";
 import type { ClientUsageScopeOption } from "../hooks/clientUsageScope";
 import { stackedUsageColor } from "@/components/shared/charts";
 import { Button } from "@/components/ui/button";
@@ -17,8 +18,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import i18n from "@/i18n/i18n";
 import { EMPTY_DAILY_ACTIVITY_METADATA, toDailyData } from "@/components/UsagePage/dailyActivityApi";
 import type { DailyData } from "@/components/UsagePage/types";
-import claudeLogo from "../../../../../../public/assets/logos/claude.svg";
-import type { UsageClient } from "../hooks/clientUsageData";
+import type { ClientUsageScope } from "../hooks/clientUsageData";
+import { ALL_AI_TOOLS } from "../usageUrlState";
 import { useClientUsage } from "../hooks/useClientUsage";
 import { topAgents, type AgentRow } from "./overview/agentCatalog";
 import { useClientAgentModels } from "../hooks/useClientAgentModels";
@@ -30,7 +31,7 @@ import { Panel, Stat } from "./overview/Primitives";
 import { AgentMark } from "./overview/TopAgents";
 
 interface ClientUsagePanelProps {
-  client: UsageClient;
+  client: ClientUsageScope["client"];
   userId: string | null;
   canChooseUser: boolean;
   teamId?: string | null;
@@ -41,6 +42,7 @@ interface ClientUsagePanelProps {
   onTeamChange?: (teamId: string | null) => void;
   onUserChange: (userId: string | null) => void;
   onClose: () => void;
+  onClearFilters?: () => void;
   accessToken: string | null;
   startTime: Date | null;
   endTime: Date | null;
@@ -72,6 +74,7 @@ export default function ClientUsagePanel({
   onTeamChange,
   onUserChange,
   onClose,
+  onClearFilters,
   accessToken,
   startTime,
   endTime,
@@ -86,7 +89,9 @@ export default function ClientUsagePanel({
   onRetry,
 }: ClientUsagePanelProps) {
   const { t, i18n: locale } = useTranslation();
-  const label = client === "claude-desktop" ? "Claude Desktop" : "Claude Code";
+  const tool = aiToolById(client);
+  const label =
+    client === ALL_AI_TOOLS ? t("usage.clientPanel.allAITools") : tool?.label ?? client.replace(/^user-agent:/, "");
   const scopedRequest = Boolean(userId || teamId) && !accessError;
   const personRequest = {
     accessToken,
@@ -95,6 +100,7 @@ export default function ClientUsagePanel({
     userId,
     teamId,
     client: scopedRequest ? client : null,
+    fromToolBudget: Boolean(onClearFilters),
   };
   const personUsage = useClientUsage(personRequest);
   const allUsersEnabled = canChooseUser && !scopedRequest && !accessError;
@@ -143,6 +149,7 @@ export default function ClientUsagePanel({
   const canFilterPerson = canChooseUser && !teamId && !accessError;
   const canRetry = !accessError && (scopedRequest || canChooseUser);
   const ready = !pending && !error;
+  const showToolFilter = onClearFilters && teamLabel && !accessError;
   const retryModels = () => {
     void summaryQuery.refetch();
     onRetry?.();
@@ -162,7 +169,7 @@ export default function ClientUsagePanel({
             <ArrowLeft className="size-4" /> {t("usage.clientPanel.back")}
           </Button>
           <div className="flex items-center gap-3">
-            <AgentMark agent={{ id: client, label, logo: claudeLogo.src }} />
+            <AgentMark agent={{ id: client, label, logo: tool?.logo ?? null }} />
             <div>
               <SheetTitle className="text-sm font-medium">{label}</SheetTitle>
               <SheetDescription className="mt-0.5 text-xs">
@@ -170,6 +177,18 @@ export default function ClientUsagePanel({
               </SheetDescription>
             </div>
           </div>
+          {showToolFilter && (
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-md bg-muted px-3 py-2 text-xs">
+              <p>
+                {userId
+                  ? t("usage.clientPanel.toolMemberFilter", { tool: label, member: personLabel, team: teamLabel })
+                  : t("usage.clientPanel.toolTeamFilter", { tool: label, team: teamLabel })}
+              </p>
+              <Button size="xs" variant="outline" onClick={onClearFilters}>
+                {t("usage.clientPanel.clearFilters")}
+              </Button>
+            </div>
+          )}
         </SheetHeader>
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-background px-4 py-4 sm:px-6">
           <div className="border-b pb-3">
@@ -190,7 +209,7 @@ export default function ClientUsagePanel({
                 aria-label={t("usage.clientPanel.scope.ariaLabel")}
                 value={teamId ? `team:${teamId}` : "default"}
                 options={[
-                  { value: "default", label: defaultScopeLabel },
+                  ...(onClearFilters ? [] : [{ value: "default", label: defaultScopeLabel }]),
                   ...teams.map((team) => ({ ...team, value: `team:${team.value}` })),
                 ]}
                 allowClear={false}

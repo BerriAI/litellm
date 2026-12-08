@@ -921,6 +921,39 @@ async def test_unconverted_mcp_request_keeps_its_reservation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_rest_mcp_tool_request_and_its_tool_call_spend_one_request_of_the_keys_rpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.mcp_server.utils import build_synthetic_mcp_request
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [handler])
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("rest-mcp-rpm"), rpm_limit=2)
+
+    await ProxyBaseLLMRequestProcessing(
+        data={"name": "add", "arguments": {"a": 1}, "server_id": "math"}
+    ).common_processing_pre_call_logic(
+        request=build_synthetic_mcp_request(path="/mcp-rest/tools/call"),
+        general_settings={},
+        user_api_key_dict=caller,
+        proxy_logging_obj=logger,
+        proxy_config=ProxyConfig(),
+        route_type="call_mcp_tool",
+        skip_guardrails=True,
+    )
+    await logger.pre_call_hook(
+        user_api_key_dict=caller,
+        data=logger.convert_mcp_to_llm_format(MCPPreCallRequestObject(tool_name="add", arguments={"a": 1}), {}),
+        call_type="call_mcp_tool",
+    )
+
+    assert _local(handler, _counter("api_key", caller.api_key, "requests")) == 1
+
+
+@pytest.mark.asyncio
 async def test_async_log_failure_event_v3():
     """
     async_log_failure_event releases exactly this request's slot id: the
