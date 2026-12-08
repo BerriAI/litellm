@@ -23136,6 +23136,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.00003e-06,
         "output_dbu_cost_per_token": 7.1429e-05,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -23208,6 +23209,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.500001e-05,
         "output_dbu_cost_per_token": 0.00035714,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -23233,6 +23235,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 2.500001e-05,
         "output_dbu_cost_per_token": 0.00035714,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -23431,6 +23434,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.500002e-05,
         "output_dbu_cost_per_token": 0.00021429,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -23456,6 +23460,7 @@
             "notes": "Input/output cost per token is dbu cost * $0.070. Number provided for reference, '*_dbu_cost_per_token' used in actual calculation."
         },
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 1.500002e-05,
         "output_dbu_cost_per_token": 0.00021429,
         "source": "https://www.databricks.com/product/pricing/proprietary-foundation-model-serving",
@@ -67453,6 +67458,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supports_assistant_prefill": true,
@@ -111877,6 +111883,7 @@
         "max_input_tokens": 200000,
         "max_output_tokens": 64000,
         "mode": "chat",
+        "supports_temperature_with_top_p": false,
         "output_cost_per_token": 5.5e-06,
         "output_cost_per_token_batches": 2.75e-06,
         "prompt_cache_min_tokens": 4096.0,

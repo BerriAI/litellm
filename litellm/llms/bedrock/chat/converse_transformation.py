@@ -80,7 +80,7 @@ from litellm.llms.anthropic.chat.transformation import (
     tools_without_unsupported_tool_search,
     without_malformed_thinking_blocks,
 )
-from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo, SamplingPairRefused
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
@@ -1570,11 +1570,14 @@ class AmazonConverseConfig(BaseConfig):
         drop_reasoning_effort_param: Final = self._model_rejects_reasoning_effort_param(
             model=model, base_model=base_model
         )
-        sampling_param_left_out: Final = AnthropicModelInfo.sampling_param_left_out(
+        sampling_pair: Final = AnthropicModelInfo.sampling_pair_decision(
             model,
             cast(Mapping[str, object], request_params),  # cast-ok: untyped dict of the shared signature
             drop_params,
+            "bedrock",
         )
+        if isinstance(sampling_pair, SamplingPairRefused):
+            raise litellm.utils.UnsupportedParamsError(message=sampling_pair.message, status_code=400)
         takes_effort_block_row: Final = bedrock_converse_takes_reasoning_effort_block(model)
 
         for param, value in request_params.items():
@@ -1609,7 +1612,7 @@ class AmazonConverseConfig(BaseConfig):
                         continue
                     value = [value]
                 optional_params["stopSequences"] = value
-            if (param == "temperature" or param == "top_p") and param != sampling_param_left_out:
+            if (param == "temperature" or param == "top_p") and param != sampling_pair:
                 if base_model.startswith("anthropic"):
                     AnthropicConfig.apply_sampling_param(
                         optional_params=optional_params,

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse
 from types import MappingProxyType
-from typing import Annotated, Any, ClassVar, Final, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Final, Literal, TypeAlias, TypeVar
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -875,6 +875,19 @@ def _legacy_budget_tokens(budget_tokens: object, *, drop_params: bool) -> int | 
     raise non_numeric_thinking_budget_error(budget_tokens)
 
 
+@dataclass(frozen=True, slots=True)
+class SamplingPairRefused:
+    message: str = (
+        "This model does not support temperature and top_p in the same request. "
+        f"Send only one of them. {DROP_UNSUPPORTED_PARAMS_HINT}"
+    )
+
+
+SamplingPairDecision: TypeAlias = Literal["temperature", "top_p"] | SamplingPairRefused | None
+
+_SAMPLING_PAIR_PARTNER: Final = MappingProxyType({"temperature": "top_p", "top_p": "temperature"})
+
+
 class AnthropicModelInfo(BaseLLMModelInfo):
     _workload_identity_eligible: ClassVar[bool] = True
 
@@ -1114,22 +1127,38 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return cls._apply_sampling_param(optional_params, model, param, value, drop_params, output_key)
 
     @staticmethod
-    def sampling_param_left_out(
-        model: str, requested: Mapping[str, object], drop_params: bool
-    ) -> Literal["temperature", "top_p"] | None:
+    def rejects_sampling_pair(model: str, custom_llm_provider: str) -> bool:
+        key: Final = "supports_temperature_with_top_p"
+        provider_flag: Final = AnthropicModelInfo._get_model_capability(f"{custom_llm_provider}/{model}", key)
+        flag: Final = (
+            provider_flag if provider_flag is not None else AnthropicModelInfo._get_model_capability(model, key)
+        )
+        return flag is False
+
+    @staticmethod
+    def sampling_pair_decision(
+        model: str, requested: Mapping[str, object], drop_params: bool, custom_llm_provider: str
+    ) -> SamplingPairDecision:
         if "temperature" not in requested or "top_p" not in requested:
             return None
-        if AnthropicModelInfo._get_model_capability(model, "supports_temperature_with_top_p") is not False:
+        if not AnthropicModelInfo.rejects_sampling_pair(model, custom_llm_provider):
             return None
         if not (litellm.drop_params or drop_params):
-            raise litellm.utils.UnsupportedParamsError(
-                message=(
-                    f"{model} does not support temperature and top_p in the same request. "
-                    f"Send only one of them. {DROP_UNSUPPORTED_PARAMS_HINT}"
-                ),
-                status_code=400,
-            )
+            return SamplingPairRefused()
+        if AnthropicModelInfo.will_think(model, custom_llm_provider, requested):
+            return "temperature"
         return "temperature" if requested["temperature"] == 1 and requested["top_p"] != 1 else "top_p"
+
+    @staticmethod
+    def default_completes_refused_sampling_pair(
+        model: str, custom_llm_provider: str, name: str, params: Container[str]
+    ) -> bool:
+        partner: Final = _SAMPLING_PAIR_PARTNER.get(name)
+        return (
+            partner is not None
+            and partner in params
+            and AnthropicModelInfo.rejects_sampling_pair(model, custom_llm_provider)
+        )
 
     @staticmethod
     def forced_tool_use_unsupported(model: str) -> bool:
