@@ -526,6 +526,26 @@ fn follow_up_to_an_unknown_response() -> AttemptError {
     failed
 }
 
+fn a_chat_message_without_a_role() -> AttemptError {
+    let mut failed = failure(FailureKind::Declined, 400);
+    failed.classes = [
+        "MissingMessageRoleError".into(),
+        "MalformedRequestFieldError".into(),
+        "BadRequestError".into(),
+    ]
+    .into();
+    failed.names_provider = true;
+    failed
+}
+
+fn a_responses_message_without_a_role() -> AttemptError {
+    let mut failed = a_chat_message_without_a_role();
+    failed.classes = std::iter::once("MissingResponsesMessageRoleError".into())
+        .chain(failed.classes.iter().cloned())
+        .collect();
+    failed
+}
+
 fn create_may_exist() -> AttemptError {
     let mut failed = failure(FailureKind::Timeout, 408);
     failed.create_may_exist = true;
@@ -2666,6 +2686,47 @@ async fn a_follow_up_to_an_unknown_response_on_a_fallback_ends_the_call_before_t
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("UnknownPreviousResponseError"))
     );
     assert_eq!(host.selected(), ["p1", "b1"]);
+}
+
+#[rstest]
+#[case::fallbacks(json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}))]
+#[case::default_fallbacks(json!({"num_retries": 3, "default_fallbacks": ["backup"]}))]
+#[tokio::test]
+async fn a_responses_message_without_a_role_is_neither_retried_nor_falls_back(
+    config: RouterConfig,
+    #[case] dynamic: Value,
+) {
+    let mut config = config;
+    config.retry_policy = serde_json::from_value(json!({"BadRequestErrorRetries": 2})).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![a_responses_message_without_a_role()],
+    ));
+    let router = router(config, dynamic, host.clone());
+    let refused = router.call(Op::from("aresponses"), request()).await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.is_a("MissingResponsesMessageRoleError"))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (0, 1));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_chat_message_without_a_role_still_falls_back(config: RouterConfig) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![a_chat_message_without_a_role()],
+    ));
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(response.deployment_id, "b1");
 }
 
 #[rstest]

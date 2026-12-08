@@ -1499,7 +1499,12 @@ def _opens_message_start(chunk: object) -> bool:
     if event is not None:
         return event.get("type") == "message_start"
     return isinstance(chunk, (bytes, bytearray)) and chunk.startswith(
-        (b"event: message_start\n", b"event: message_start\r\n")
+        (
+            b"event: message_start\n",
+            b"event: message_start\r\n",
+            b"event:message_start\n",
+            b"event:message_start\r\n",
+        )
     )
 
 
@@ -1568,7 +1573,7 @@ def _goes_out_live_while_held(chunk: object, holding: bool, message_start_live: 
     return _is_keepalive_frame(chunk) or (nothing_held and _is_whole_message_start(chunk))
 
 
-_ANTHROPIC_PREAMBLE_EVENT_LINES: Final = frozenset((b"event: message_start", b"event: ping"))
+_ANTHROPIC_PREAMBLE_EVENT_NAMES: Final = frozenset((b"message_start", b"ping"))
 
 
 def _is_anthropic_preamble_chunk(chunk: object) -> bool:
@@ -1577,10 +1582,12 @@ def _is_anthropic_preamble_chunk(chunk: object) -> bool:
         return event.get("type") in ("message_start", "ping")
     if not isinstance(chunk, (bytes, bytearray)):
         return False
-    event_lines: Final = tuple(line for line in chunk.splitlines() if line.startswith(b"event:"))
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_event_name
+
+    event_names: Final = tuple(name for name in map(sse_event_name, chunk.splitlines()) if name is not None)
     return (
-        bool(event_lines)
-        and all(line in _ANTHROPIC_PREAMBLE_EVENT_LINES for line in event_lines)
+        bool(event_names)
+        and all(name in _ANTHROPIC_PREAMBLE_EVENT_NAMES for name in event_names)
         and chunk.startswith(b"event:")
     )
 
