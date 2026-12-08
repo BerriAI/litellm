@@ -1,0 +1,281 @@
+"""
+The realmlabs guardrail asks the service behind ``api_base`` and applies what it answers. Every test loads the
+customer's config the way the proxy does and scripts the service at the HTTP boundary.
+"""
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from functools import reduce
+from http import HTTPStatus
+from typing import Final
+
+import httpx
+import pytest
+import yaml
+from pydantic import TypeAdapter
+
+from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import GuardrailRaisedException
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy import proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_endpoints import get_provider_specific_params
+from litellm.proxy.guardrails.guardrail_hooks.realmlabs.realmlabs import RealmLabsGuardrail
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+from litellm.proxy.utils import ProxyLogging
+from litellm.types.utils import CallTypesLiteral, Choices, Message, ModelResponse
+
+CUSTOMER_CONFIG: Final = r"""
+guardrail_name: realmguard
+litellm_params:
+  guardrail: realmlabs
+  mode: [pre_call, post_call]
+  api_base: https://realmguard.realmlabs.ai/integrations/v1/litellm
+  extra_headers: [x-realm-appid]
+  additional_provider_specific_params:
+    app_id: 0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4
+    patterns:
+      - {name: employee_id, regex: "EMP-\\d{6}", action: redact}
+"""
+APP_ID: Final = "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4"
+CALL_ID: Final = "790b754f-1f43-42a4-8ad0-00bcf2a22d1b"
+REQUEST_ID: Final = "a3c1f7e2-5b0d-4c8e-9f21-6d7e8b9a0c14"
+
+SERVICE_REWRITES: Final[Mapping[str, str]] = {"alex@example.com": "[email]"}
+SERVICE_BLOCKS: Final[Mapping[str, str]] = {
+    "seventeen": "Blocked by policy: forbidden number",
+}
+
+
+def _rewritten(text: str) -> str:
+    return reduce(lambda rewritten, rule: rewritten.replace(*rule), SERVICE_REWRITES.items(), text)
+
+
+class _RealmLabsService:
+    """Stands in for the service behind ``api_base``: records every check and answers it by one fixed policy."""
+
+    def __init__(self) -> None:
+        self.checks: tuple[Mapping[str, object], ...] = ()
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        check: Final = json.loads(request.content)
+        self.checks = (*self.checks, check)
+        texts: Final[list[str]] = check["texts"] or []
+        checked: Final = " ".join(texts)
+        blocked_reason: Final = next((reason for word, reason in SERVICE_BLOCKS.items() if word in checked), None)
+        if blocked_reason is not None:
+            return httpx.Response(HTTPStatus.OK, json={"action": "BLOCKED", "blocked_reason": blocked_reason})
+        answer: Final = {
+            "action": "NONE" if _rewritten(checked) == checked else "GUARDRAIL_INTERVENED",
+            "texts": [_rewritten(text) for text in texts],
+        }
+        return httpx.Response(HTTPStatus.OK, json=answer)
+
+
+def _never_answers(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("The read operation timed out", request=request)
+
+
+def _customer_guardrail(
+    respond: Callable[[httpx.Request], httpx.Response], config: str = CUSTOMER_CONFIG
+) -> RealmLabsGuardrail:
+    """The guardrail as the proxy builds it from the customer's config, asking ``respond`` instead of the network."""
+    handler: Final = InMemoryGuardrailHandler()
+    loaded: Final = handler.initialize_guardrail(guardrail=yaml.safe_load(config))
+    assert loaded is not None
+    guardrail: Final = handler.guardrail_id_to_custom_guardrail[loaded["guardrail_id"]]
+    assert isinstance(guardrail, RealmLabsGuardrail)
+    guardrail.async_handler = AsyncHTTPHandler(transport=httpx.MockTransport(respond))
+    return guardrail
+
+
+@pytest.fixture
+def service() -> _RealmLabsService:
+    answering: Final = _RealmLabsService()
+    _customer_guardrail(answering.respond)
+    return answering
+
+
+def _chat_prompt(text: str) -> list[dict[str, str]]:
+    return [{"role": "user", "content": text}]
+
+
+def _chat_reply(message: Message, finish_reason: str) -> ModelResponse:
+    return ModelResponse(
+        id="chatcmpl-AZ8zyGmBZlq5ngjG1PcRvLCxMo5qT",
+        created=1724900000,
+        model="gpt-4o-mini",
+        choices=[Choices(index=0, finish_reason=finish_reason, message=message)],
+    )
+
+
+def _chat_text_reply(text: str) -> ModelResponse:
+    return _chat_reply(Message(role="assistant", content=text), finish_reason="stop")
+
+
+@dataclass(frozen=True, slots=True)
+class _Endpoint:
+    route: str
+    call_type: CallTypesLiteral
+    model: str
+    prompt_field: str
+    prompt: Callable[[str], object]
+
+    def request(self, prompt: str) -> dict[str, object]:
+        """What the proxy hands its hooks for a client request that turns the guardrail on."""
+        return {
+            "model": self.model,
+            self.prompt_field: self.prompt(prompt),
+            "guardrails": ["realmguard"],
+            "metadata": {},
+            "proxy_server_request": {"headers": {"x-realm-appid": APP_ID, "x-request-id": REQUEST_ID}},
+            "litellm_logging_obj": Logging(
+                model=self.model,
+                messages=[],
+                stream=False,
+                call_type=self.call_type,
+                start_time=datetime(2026, 12, 4),
+                litellm_call_id=CALL_ID,
+                function_id="",
+            ),
+        }
+
+    def caller(self) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(request_route=self.route)
+
+    async def pre_call(self, request: dict[str, object]) -> dict[str, object]:
+        return await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+            user_api_key_dict=self.caller(), data=request, call_type=self.call_type
+        )
+
+    async def post_call(self, request: dict[str, object], reply: ModelResponse) -> object:
+        return await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
+            data=request, response=reply, user_api_key_dict=self.caller()
+        )
+
+
+CHAT: Final = _Endpoint(
+    route="/v1/chat/completions",
+    call_type="acompletion",
+    model="gpt-4o-mini",
+    prompt_field="messages",
+    prompt=_chat_prompt,
+)
+
+
+async def test_customer_config_loads_a_guardrail_that_asks_the_configured_service() -> None:
+    asked: Final[list[str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return _RealmLabsService().respond(request)
+
+    _customer_guardrail(respond)
+
+    await CHAT.pre_call(CHAT.request("Where did the receipt go?"))
+
+    assert asked == ["https://realmguard.realmlabs.ai/integrations/v1/litellm/beta/litellm_basic_guardrail_api"]
+
+
+def test_config_without_api_base_never_falls_back_to_the_generic_guardrail_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GENERIC_GUARDRAIL_API_BASE", "https://guardrails.internal.example.com")
+    config_without_api_base: Final = "\n".join(
+        line for line in CUSTOMER_CONFIG.splitlines() if not line.lstrip().startswith("api_base:")
+    )
+
+    with pytest.raises(ValueError, match="needs api_base"):
+        _customer_guardrail(_RealmLabsService().respond, config_without_api_base)
+
+
+async def test_guardrail_settings_endpoint_offers_the_realmlabs_form() -> None:
+    form: Final = (await get_provider_specific_params())["realmlabs"]
+
+    assert form["ui_friendly_name"] == "Realm Labs"
+    assert {name: field["type"] for name, field in form.items() if name != "ui_friendly_name"} == {
+        "api_base": "string",
+        "api_key": "string",
+        "additional_provider_specific_params": "dict",
+        "unreachable_fallback": "select",
+        "fail_on_error": "boolean",
+    }
+
+
+@pytest.mark.usefixtures("service")
+async def test_one_check_writes_one_entry_to_the_guardrail_log() -> None:
+    metadata: Final[dict[str, object]] = {}
+    request: Final = {**CHAT.request("Is invoice 8841 paid?"), "metadata": metadata}
+
+    await CHAT.post_call(request, _chat_text_reply("Invoice 8841 is paid."))
+
+    logged: Final = TypeAdapter(list[Mapping[str, object]]).validate_python(
+        metadata["standard_logging_guardrail_information"]
+    )
+    assert [entry["guardrail_name"] for entry in logged] == ["realmguard"]
+
+
+async def test_header_the_config_names_in_extra_headers_reaches_the_service(service: _RealmLabsService) -> None:
+    await CHAT.pre_call(CHAT.request("Is invoice 8841 paid?"))
+
+    [check] = service.checks
+    assert check["request_headers"] == {"x-realm-appid": APP_ID, "x-request-id": "[present]"}
+
+
+async def test_config_value_wins_over_the_value_a_request_sends_for_the_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    service: Final = _RealmLabsService()
+    _customer_guardrail(
+        service.respond,
+        config="""
+guardrail_name: realmguard
+litellm_params:
+  guardrail: realmlabs
+  mode: [pre_call, post_call]
+  api_base: https://realmguard.realmlabs.ai/integrations/v1/litellm
+  additional_provider_specific_params:
+    app_id: 0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4
+""",
+    )
+    requested: Final = {
+        "app_id": "1e0a078c-db18-493d-926d-cb04d28883f6",
+        "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
+    }
+
+    await CHAT.pre_call(
+        {**CHAT.request("Is invoice 8841 paid?"), "guardrails": [{"realmguard": {"extra_body": requested}}]}
+    )
+
+    [check] = service.checks
+    assert check["additional_provider_specific_params"] == {
+        "app_id": "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4",
+        "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
+    }
+
+
+@pytest.mark.parametrize("respond", [_never_answers])
+async def test_failed_check_blocks_the_request(respond: Callable[[httpx.Request], httpx.Response]) -> None:
+    _customer_guardrail(respond)
+
+    with pytest.raises(Exception, match=r"^Generic Guardrail API failed: "):
+        await CHAT.pre_call(CHAT.request("Is invoice 8841 paid?"))
+
+
+@pytest.mark.usefixtures("service")
+async def test_reply_reaches_the_client_with_the_text_the_service_answered() -> None:
+    reply: Final = await CHAT.post_call(
+        CHAT.request("Where did the receipt go?"), _chat_text_reply("The receipt was sent to alex@example.com.")
+    )
+
+    assert isinstance(reply, ModelResponse)
+    assert isinstance(choice := reply.choices[0], Choices)
+    assert choice.message.content == "The receipt was sent to [email]."
+
+
+@pytest.mark.usefixtures("service")
+async def test_prompt_the_service_blocks_never_reaches_the_model() -> None:
+    with pytest.raises(GuardrailRaisedException, match=r"^Blocked by policy: forbidden number$"):
+        await CHAT.pre_call(CHAT.request("Count on from fifteen, sixteen, seventeen."))
