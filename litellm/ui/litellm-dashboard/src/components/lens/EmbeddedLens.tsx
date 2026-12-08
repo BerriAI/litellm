@@ -124,6 +124,7 @@ function LensFrame({ credentials, onRetry }: { credentials: LensCredentials | nu
         title={t("lensWorkspace.frameTitle")}
         src={source}
         data-lens-auth={credentials ? LENS_UI_AUTH : undefined}
+        data-lens-view-navigation=""
         className="min-h-0 w-full flex-1 border-0"
       />
     </div>

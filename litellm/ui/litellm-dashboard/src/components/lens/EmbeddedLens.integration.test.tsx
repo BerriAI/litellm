@@ -243,6 +243,13 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
       ],
       agentLabel: "Agent",
       bookCallLabel: "Book a call",
+      workspaceView: {
+        current: "developer",
+        options: [
+          { value: "developer", label: "Dev view" },
+          { value: "company", label: "Exec/Admin view" },
+        ],
+      },
     },
   };
   const send = (data: object, source: Window = child, origin = window.location.origin) => {
@@ -264,6 +271,12 @@ it("renders the connected frame's Lens navigation in the gateway sidebar and kee
     expect(sidebar.queryByRole("button", { name: "Findings" })).not.toBeInTheDocument();
 
     send(message);
+    expect(sidebar.getByRole("button", { name: "Dev view", pressed: true })).toBeVisible();
+    await user.click(sidebar.getByRole("button", { name: "Exec/Admin view" }));
+    expect(postMessage).toHaveBeenLastCalledWith(
+      { channel: "litellm-lens:v1", command: { type: "workspace-view", value: "company" } },
+      window.location.origin,
+    );
     expect(sidebar.getByRole("button", { name: "Traces" })).toHaveAttribute("aria-current", "page");
     expect(sidebar.getAllByText("Monitor")).toHaveLength(1);
     expect(sidebar.getByText("Improve")).toBeVisible();

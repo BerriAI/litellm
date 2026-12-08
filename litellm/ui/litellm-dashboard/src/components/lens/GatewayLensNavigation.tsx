@@ -9,6 +9,7 @@ import {
   Bot,
   CalendarDays,
   ChartNoAxesColumn,
+  CodeXml,
   Database,
   FlaskConical,
   Layers,
@@ -17,6 +18,7 @@ import {
   House,
   Plug,
   Settings,
+  Settings2,
   Sparkles,
 } from "lucide-react";
 import { z } from "zod";
@@ -30,11 +32,17 @@ import {
   ComboboxTrigger,
 } from "@/components/ui/combobox";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cva.config";
 
 export const LENS_FRAME_CHANNEL = "litellm-lens:v1";
 
 const option = z.object({ value: z.string(), label: z.string() });
+const workspaceViewAction = z.enum(["developer", "company", "settings"]);
+const workspaceView = z.object({
+  current: z.enum(["developer", "company"]).nullable(),
+  options: z.array(option.extend({ value: workspaceViewAction })),
+});
 const tabFields = {
   status: z.string().optional(),
   disabledReason: z.string().optional(),
@@ -49,6 +57,7 @@ const navigationFields = {
   agents: z.array(option),
   agentLabel: z.string(),
   bookCallLabel: z.string(),
+  workspaceView: workspaceView.optional(),
 };
 const model = z.object(navigationFields);
 
@@ -59,7 +68,8 @@ export const lensFrameMessage = z.discriminatedUnion("type", [
   z.object({ channel: z.literal(LENS_FRAME_CHANNEL), type: z.literal("navigation"), navigation: model }),
 ]);
 
-type Selection = { type: "tab" | "agent"; value: string };
+type ViewSelection = z.infer<typeof workspaceViewAction>;
+type Selection = { type: "tab" | "agent"; value: string } | { type: "workspace-view"; value: ViewSelection };
 type Navigation = {
   model: z.infer<typeof model>;
   select: (selection: Selection) => void;
@@ -100,12 +110,49 @@ const tabIcons = new Map([
   ["connectors", Plug],
 ]);
 
+const viewIcons = { developer: CodeXml, company: ChartNoAxesColumn, settings: Settings2 };
+
+function GatewayWorkspaceView({ view, collapsed, onChange }: {
+  view: z.infer<typeof workspaceView>;
+  collapsed: boolean;
+  onChange: (value: ViewSelection) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Lens workspace view"
+      className={cn(
+        "grid w-full shrink-0 rounded-lg border border-sidebar-border bg-muted/70 p-0.5",
+        !collapsed && view.current !== null && "grid-cols-[2fr_3fr]",
+      )}
+    >
+      {view.options.map(({ value, label }) => {
+        const Icon = viewIcons[value];
+        return (
+          <Button
+            key={value}
+            variant="ghost"
+            size="sm"
+            className="h-8 min-w-0 whitespace-nowrap px-1 text-xs text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm dark:aria-pressed:bg-background"
+            aria-pressed={view.current === null ? undefined : view.current === value}
+            title={collapsed ? label : undefined}
+            onClick={() => { if (view.current !== value) onChange(value); }}
+          >
+            {collapsed && <Icon aria-hidden />}
+            <span className={collapsed ? "sr-only" : undefined}>{label}</span>
+          </Button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
   const navigation = useContext(NavigationState);
   const { setOpenMobile } = useSidebar();
   const { t } = useTranslation();
   if (!navigation) return null;
-  const { activeTab, tabs, agents, currentAgent, agentLabel, bookCallLabel } = navigation.model;
+  const { activeTab, tabs, agents, currentAgent, agentLabel, bookCallLabel, workspaceView } = navigation.model;
   const selectedAgent =
     currentAgent === null
       ? null
@@ -118,6 +165,13 @@ export function GatewayLensNavigation({ collapsed }: { collapsed: boolean }) {
   const buttonClassName = collapsed ? navMenuButtonClassName : undefined;
   return (
     <nav aria-label={t("lensWorkspace.frameTitle")} className={cn("flex flex-col px-3 pb-3", menuClassName ?? "gap-2")}>
+      {workspaceView && (
+        <GatewayWorkspaceView
+          view={workspaceView}
+          collapsed={collapsed}
+          onChange={(value) => select({ type: "workspace-view", value })}
+        />
+      )}
       <SidebarMenu className={menuClassName}>
         {!collapsed && selectedAgent !== null && (
           <SidebarMenuItem>
