@@ -334,6 +334,58 @@ async def test_route_request_returns_403_for_a_team_chat_call_on_a_paused_lower_
     assert (exc_info.value.status_code, "Model is blocked" in exc_info.value.message) == (403, True)
 
 
+def _serving_only(row, endpoint: str):
+    bound = {"enforce_supported_endpoints": True, "supported_endpoints": [endpoint]}
+    return {**row, "model_info": {**row["model_info"], **bound}}
+
+
+def _team_routes_split_by_endpoint(shared_blocked: bool):
+    return [
+        _wildcard_row("or/google/*", "shared", None, 2, shared_blocked),
+        _serving_only(_wildcard_row("or/*", "team-embeddings", "team-a", 1, False), "/v1/embeddings"),
+        _wildcard_row("or/*", "team-chat", "team-a", 3, False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_route_request_serves_a_team_chat_call_from_the_wildcard_ordered_ahead_of_its_chat_route(monkeypatch):
+    response = await (await _route_team_chat(monkeypatch, _team_routes_split_by_endpoint(shared_blocked=False)))
+
+    assert (response.choices[0].message.content, response._hidden_params["model_id"]) == ("served", "shared")
+
+
+@pytest.mark.asyncio
+async def test_route_request_returns_403_for_a_team_chat_call_on_a_paused_wildcard_ordered_ahead_of_its_chat_route(
+    monkeypatch,
+):
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await _route_team_chat(monkeypatch, _team_routes_split_by_endpoint(shared_blocked=True))
+
+    assert (exc_info.value.status_code, "Model is blocked" in exc_info.value.message) == (403, True)
+
+
+@pytest.mark.parametrize("team_id", ["team-a", None])
+def test_route_request_reads_a_paused_wildcard_beside_an_active_sibling_the_same_for_a_team_it_outranks(team_id):
+    from litellm.proxy.route_llm_request import _raise_if_model_fully_blocked
+
+    router = litellm.Router(
+        model_list=[
+            _serving_only(_wildcard_row("or/google/*", "shared-chat", None, 1, True), "/v1/chat/completions"),
+            _serving_only(_wildcard_row("or/google/*", "shared-embeddings", None, 2, False), "/v1/embeddings"),
+            _wildcard_row("or/*", "team", "team-a", 9, False),
+        ]
+    )
+
+    refused = _raise_if_model_fully_blocked(
+        llm_router=router,
+        data={"model": "or/google/gemini", "messages": [{"role": "user", "content": "hi"}]},
+        route_type="acompletion",
+        team_id=team_id,
+    )
+
+    assert refused is None
+
+
 @pytest.mark.asyncio
 async def test_model_block_surfaces_wholesale_reload_failure(monkeypatch):
     """The write endpoints owe the caller an error when the pod failed to reload at all;

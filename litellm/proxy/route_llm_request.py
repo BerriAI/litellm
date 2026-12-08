@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
+from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, wildcard_rank
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
@@ -177,24 +177,19 @@ def _proxy_wide_wildcard_winner(
 ) -> "Sequence[DeploymentTypedDict]":
     """The listed proxy-wide wildcard route a lower ``wildcard_order`` serves the team's request by in place of its
     own listed wildcard route, so its pause is read as it is where it is the only route. Empty in every other case."""
-    model_name: Final = str(data.get("model"))
-    if team_id is None or all(_model_info_field(deployment, "team_id") is None for deployment in listed):
-        return ()
-    registry: Final = llm_router.registry()
-    serving: Final = registry.deployments(model_name, source="wildcard", team_id=team_id)
-    if any(_model_info_field(deployment, "team_id") is not None for deployment in serving):
-        return ()
-    serving_ids: Final = {_model_info_field(deployment, "id") for deployment in serving}
-    winner: Final = tuple(deployment for deployment in listed if _model_info_field(deployment, "id") in serving_ids)
-    if not winner or len(winner) != len(serving_ids):
+    proxy_wide: Final = tuple(deployment for deployment in listed if _model_info_field(deployment, "team_id") is None)
+    if team_id is None or len(proxy_wide) == len(listed) or wildcard_rank(proxy_wide)[0]:
         return ()
     metadata: Final = as_str_mapping(data.get("metadata")) or {}
     request: Final = {**data, "metadata": {**metadata, "user_api_key_team_id": team_id}}
-    routable: Final = registry.deployments(model_name, source="routable", request=request, call_type=route_type)
-    serves_the_request: Final = bool(routable) and all(
-        _model_info_field(deployment, "id") in serving_ids for deployment in routable
+    routable: Final = llm_router.registry().deployments(
+        str(data.get("model")), source="routable", request=request, call_type=route_type
     )
-    return winner if serves_the_request else ()
+    proxy_wide_ids: Final = {_model_info_field(deployment, "id") for deployment in proxy_wide}
+    serves_the_request: Final = bool(routable) and all(
+        _model_info_field(deployment, "id") in proxy_wide_ids for deployment in routable
+    )
+    return proxy_wide if serves_the_request else ()
 
 
 def _raise_if_model_fully_blocked(
