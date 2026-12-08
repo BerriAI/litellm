@@ -69,8 +69,6 @@ _STS_REGION_FROM_ENDPOINT_PATTERN: Final = re.compile(
 
 SIGV4_COMPUTED_HEADERS: Final = frozenset({"authorization", "x-amz-date", "x-amz-security-token", "date"})
 
-_AWS_KEY_ENV_VARS: Final = frozenset({"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"})
-
 _AWS_SESSION_TAGS_ADAPTER: Final[TypeAdapter[tuple[AwsSessionTag, ...]]] = TypeAdapter(tuple[AwsSessionTag, ...])
 _AWS_REQUEST_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -122,9 +120,9 @@ def _assume_role_params(
 
 def _ambient_aws_env(env_var: str) -> str | None:
     value: Final = os.getenv(env_var)
-    if env_var in _AWS_KEY_ENV_VARS:
-        return value or None
-    return value
+    if env_var == "AWS_SESSION_TOKEN":
+        return value
+    return value or None
 
 
 def pop_aws_auth_params(

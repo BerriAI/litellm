@@ -123,17 +123,12 @@ def _blank_aws_env_with_shared_credentials_file(tmp_path: Path) -> Dict[str, str
         "AWS_ACCESS_KEY_ID": "",
         "AWS_SECRET_ACCESS_KEY": "",
         "AWS_SESSION_TOKEN": "",
+        "AWS_PROFILE_NAME": "",
+        "AWS_ROLE_NAME": "",
         "AWS_SHARED_CREDENTIALS_FILE": str(credentials_file),
         "AWS_CONFIG_FILE": str(tmp_path / "config"),
         "AWS_EC2_METADATA_DISABLED": "true",
     }
-
-
-def test_blank_aws_credential_env_vars_fall_through_to_the_credential_chain(tmp_path: Path):
-    with patch.dict(os.environ, _blank_aws_env_with_shared_credentials_file(tmp_path), clear=True):
-        credentials: Final = BaseAWSLLM().get_credentials(aws_region_name="us-west-2")
-
-    assert credentials.get_frozen_credentials()[:2] == ("AKIASHAREDFILE", "shared-secret")
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +153,18 @@ def _assume_role_answer_naming_its_signer(request: AWSPreparedRequest, **_: obje
   </AssumeRoleResult>
 </AssumeRoleResponse>"""
     return AWSResponse(request.url, 200, {}, _RawBody(body.encode()))
+
+
+def test_blank_aws_env_vars_fall_through_to_the_credential_chain(tmp_path: Path):
+    with (
+        patch.dict(os.environ, _blank_aws_env_with_shared_credentials_file(tmp_path), clear=True),
+        patch.object(boto3, "DEFAULT_SESSION", None),
+    ):
+        boto3.setup_default_session()
+        boto3.DEFAULT_SESSION.events.register("before-send.sts", _assume_role_answer_naming_its_signer)
+        credentials: Final = BaseAWSLLM().get_credentials(aws_region_name="us-west-2")
+
+    assert credentials.get_frozen_credentials()[:2] == ("AKIASHAREDFILE", "shared-secret")
 
 
 def test_assume_role_with_blank_aws_credential_env_vars_signs_sts_with_the_credential_chain(tmp_path: Path):

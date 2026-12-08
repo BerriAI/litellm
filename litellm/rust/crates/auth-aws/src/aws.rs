@@ -248,17 +248,27 @@ impl AwsAuthConfig {
             session_token: self
                 .session_token
                 .or_else(|| non_empty(env_lookup(AWS_SESSION_TOKEN)).map(SecretValue::new)),
-            region_name: self.region_name.or_else(|| env_lookup(AWS_REGION_NAME)),
-            session_name: self.session_name.or_else(|| env_lookup(AWS_SESSION_NAME)),
-            profile_name: self.profile_name.or_else(|| env_lookup(AWS_PROFILE_NAME)),
-            role_name: self.role_name.or_else(|| env_lookup(AWS_ROLE_NAME)),
+            region_name: self
+                .region_name
+                .or_else(|| non_empty(env_lookup(AWS_REGION_NAME))),
+            session_name: self
+                .session_name
+                .or_else(|| non_empty(env_lookup(AWS_SESSION_NAME))),
+            profile_name: self
+                .profile_name
+                .or_else(|| non_empty(env_lookup(AWS_PROFILE_NAME))),
+            role_name: self
+                .role_name
+                .or_else(|| non_empty(env_lookup(AWS_ROLE_NAME))),
             web_identity_token: self
                 .web_identity_token
-                .or_else(|| env_lookup(AWS_WEB_IDENTITY_TOKEN).map(SecretValue::new)),
-            sts_endpoint: self.sts_endpoint.or_else(|| env_lookup(AWS_STS_ENDPOINT)),
+                .or_else(|| non_empty(env_lookup(AWS_WEB_IDENTITY_TOKEN)).map(SecretValue::new)),
+            sts_endpoint: self
+                .sts_endpoint
+                .or_else(|| non_empty(env_lookup(AWS_STS_ENDPOINT))),
             external_id: self
                 .external_id
-                .or_else(|| env_lookup(AWS_EXTERNAL_ID).map(SecretValue::new)),
+                .or_else(|| non_empty(env_lookup(AWS_EXTERNAL_ID)).map(SecretValue::new)),
             session_tags: self.session_tags,
             session_policy: self.session_policy,
             require_session_attribution: self.require_session_attribution,
@@ -1169,7 +1179,7 @@ fn lookup_setting(
     spec.wire
         .iter()
         .find_map(|name| params.get(name))
-        .or_else(|| spec.env.iter().find_map(|name| env_lookup(name)))
+        .or_else(|| spec.env.iter().find_map(|name| non_empty(env_lookup(name))))
 }
 
 pub fn aws_auth_config(
@@ -1505,7 +1515,7 @@ mod tests {
     #[rstest::rstest]
     #[case::param_wins(Some("from-params"), &[(AWS_SECRET_ACCESS_KEY, "from-env")], Some("from-params"))]
     #[case::blank_param_counts_as_set(Some("  "), &[(AWS_SECRET_ACCESS_KEY, "from-env")], Some("  "))]
-    #[case::blank_environment_counts_as_set(None, &[(AWS_SECRET_ACCESS_KEY, "")], Some(""))]
+    #[case::empty_environment_counts_as_unset(None, &[(AWS_SECRET_ACCESS_KEY, "")], None)]
     #[case::absent_param_falls_to_environment(None, &[(AWS_SECRET_ACCESS_KEY, "from-env")], Some("from-env"))]
     #[case::nothing(None, &[], None)]
     fn auth_config_reads_each_spec_from_params_then_the_environment(
@@ -1671,6 +1681,18 @@ mod tests {
         };
 
         assert_eq!(classify_auth(config, &env), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::profile(AWS_PROFILE_NAME)]
+    #[case::role(AWS_ROLE_NAME)]
+    fn blank_ambient_settings_count_as_unset(#[case] setting: &str) {
+        let env = |key: &str| (key == setting).then(String::new);
+
+        assert_eq!(
+            classify_auth(AwsAuthConfig::default(), &env),
+            AwsAuthFlow::DefaultChain
+        );
     }
 
     #[test]

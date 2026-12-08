@@ -227,6 +227,10 @@ class _RdsAuthTokenClient(Protocol):
     def generate_db_auth_token(self, *, DBHostname: str, Port: str, DBUsername: str, Region: str | None) -> str: ...
 
 
+def _non_empty_env(*names: str) -> str | None:
+    return next((value for name in names if (value := os.getenv(name))), None)
+
+
 def generate_iam_auth_token(
     db_host: str,
     db_port: str,
@@ -239,14 +243,14 @@ def generate_iam_auth_token(
 
     if client is None:
         boto_client = init_rds_client(
-            aws_region_name=os.getenv("AWS_REGION_NAME"),
-            aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-            aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-            aws_session_token=os.getenv("AWS_SESSION_TOKEN"),
-            aws_session_name=os.getenv("AWS_SESSION_NAME"),
-            aws_profile_name=os.getenv("AWS_PROFILE_NAME"),
-            aws_role_name=os.getenv("AWS_ROLE_NAME", os.getenv("AWS_ROLE_ARN")),
-            aws_web_identity_token=os.getenv("AWS_WEB_IDENTITY_TOKEN", os.getenv("AWS_WEB_IDENTITY_TOKEN_FILE")),
+            aws_region_name=_non_empty_env("AWS_REGION_NAME"),
+            aws_access_key_id=_non_empty_env("AWS_ACCESS_KEY_ID"),
+            aws_secret_access_key=_non_empty_env("AWS_SECRET_ACCESS_KEY"),
+            aws_session_token=_non_empty_env("AWS_SESSION_TOKEN"),
+            aws_session_name=_non_empty_env("AWS_SESSION_NAME"),
+            aws_profile_name=_non_empty_env("AWS_PROFILE_NAME"),
+            aws_role_name=_non_empty_env("AWS_ROLE_NAME", "AWS_ROLE_ARN"),
+            aws_web_identity_token=_non_empty_env("AWS_WEB_IDENTITY_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE"),
         )
     else:
         boto_client = client
