@@ -1555,13 +1555,13 @@ async def common_checks(
         )
         or pass_through_route
     )
-    checks_request_attribution: Final = (
-        request.method not in ("GET", "HEAD", "OPTIONS") or request.scope.get("litellm_fixed_model_websocket") is True
-    )
     team_trace_id_gate_applies: Final = (
         team_object is not None
         and _team_metadata_requires_trace_id(team_object)
-        and checks_request_attribution
+        and (
+            request.scope.get("litellm_fixed_model_websocket") is True
+            or request.method not in ("GET", "HEAD", "OPTIONS")
+        )
         and (RouteChecks.runs_inference_checks(route) or pass_through_route)
         and not RouteChecks.check_route_access(
             route=route,
