@@ -1853,6 +1853,7 @@ async def test_aaaproxy_startup_master_key(mock_prisma, monkeypatch, tmp_path):
     # Mock the Prisma import
     monkeypatch.setattr("litellm.proxy.proxy_server.PrismaClient", MockPrisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
 
     # Create test app
     app = FastAPI()
@@ -2148,6 +2149,7 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
 
     with (
@@ -2172,6 +2174,7 @@ async def test_proxy_startup_after_a_failed_migration_does_not_reuse_the_closed_
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _PrismaClientWhoseDatabaseRejectsQueries())
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setenv("LITELLM_MIGRATE_FROM_MASTER_KEY", PUBLICLY_KNOWN_KEY)
     with pytest.raises(RuntimeError, match="permission denied"):
         async with proxy_startup_event(FastAPI()):
@@ -2226,6 +2229,8 @@ class _ShutdownAwarePrisma(MockPrisma):
     def __init__(self):
         super().__init__()
         self.stop_background_tasks = AsyncMock()
+        self.health_check = AsyncMock()
+        self.attempt_db_reconnect = AsyncMock(return_value=False)
 
 
 @pytest.mark.asyncio
@@ -2242,6 +2247,7 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
     monkeypatch.setenv("CONFIG_FILE_PATH", str(config_path))
     monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
     monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
 
     async with proxy_startup_event(FastAPI()):
@@ -2252,6 +2258,91 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
         "stopped_after_shutdown": fake_prisma.stop_background_tasks.await_count,
     }
     assert actual == {"stopped_while_serving": 0, "stopped_after_shutdown": 1}
+
+
+def _unreachable_pool_failure(pool: str) -> Exception:
+    from litellm.rust_bridge._rust import RustDatabaseFailure
+
+    if pool == "Prisma":
+        return httpx.ConnectError("All connection attempts failed")
+    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    failure.unavailable = True
+    failure.tls_rejected = pool == "Rust TLS"
+    return failure
+
+
+def _boot_with_one_unreachable_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
+) -> Exception:
+    from litellm.rust_bridge._rust import RustDatabase
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": MASTER_KEY, **general_settings})
+    prisma: Final = _ShutdownAwarePrisma()
+    failure: Final = _unreachable_pool_failure(pool)
+    if pool == "Prisma":
+        prisma.health_check.side_effect = failure
+    monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
+    monkeypatch.setattr(RustDatabase, "health_check", AsyncMock(side_effect=None if pool == "Prisma" else failure))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://litellm@db.invalid/proxy")
+    monkeypatch.delenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", raising=False)
+    return failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pool", "general_settings"),
+    [
+        pytest.param("Prisma", {}, id="Prisma"),
+        pytest.param("Rust", {}, id="Rust"),
+        pytest.param("Rust TLS", {"allow_requests_on_db_unavailable": True}, id="Rust TLS with outages tolerated"),
+    ],
+)
+async def test_proxy_startup_refuses_a_database_one_pool_cannot_reach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
+) -> None:
+    """Key reads run on the Rust pool and most other queries on Prisma, so a proxy that boots without either
+    fails requests while the other pool makes it look healthy. A TLS failure never clears on its own, so the
+    outage opt-in does not cover it."""
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    failure: Final = _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
+
+    with pytest.raises(type(failure)) as refused:
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    assert refused.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pool", ["Prisma", "Rust"])
+@pytest.mark.parametrize(
+    ("general_settings", "environment"),
+    [
+        pytest.param({"allow_requests_on_db_unavailable": True}, {}, id="outage tolerated by the operator"),
+        pytest.param({}, {"DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP": "true"}, id="startup health check disabled"),
+    ],
+)
+async def test_proxy_startup_keeps_booting_with_an_unreachable_pool_when_the_operator_asks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pool: str,
+    general_settings: Mapping[str, bool],
+    environment: Mapping[str, str],
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    async with proxy_startup_event(FastAPI()) as state:
+        assert state["database"].native is not None
 
 
 def test_team_info_masking():
@@ -6695,12 +6786,10 @@ async def test_tag_cache_update_multiple_tags():
 
 
 @pytest.mark.asyncio
-async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
+async def test_update_cache_adds_spend_without_moving_the_entry_deadline():
     """
-    Regression for LIT-3338: the spend-update writeback must honor
-    ``user_api_key_cache_ttl`` (configured as ``default_in_memory_ttl``) instead of
-    a hardcoded 60s, otherwise every priced request resets an active key's cache
-    entry back to 60s and the configured TTL is never observed.
+    Regression for LIT-3338: a priced request must not reset an active entry's
+    deadline, so the entry expires on the TTL it was loaded with.
     """
     cache, fake = shared_cache(default_in_memory_ttl=300)
     cache.set_local(AuthObject.tag("active-tag"), {"tag_name": "active-tag", "spend": 1.0}, 60)
@@ -6716,10 +6805,36 @@ async def test_update_cache_pipeline_honors_user_api_key_cache_ttl():
         cache=cache,
     )
 
-    stored, ttl = fake.memory["tag:active-tag"]
-    assert ttl == 300
-    assert stored["spend"] == 6.0
+    assert fake.memory["tag:active-tag"] == ({"tag_name": "active-tag", "spend": 6.0}, 60)
     assert fake.commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "ids"),
+    [
+        pytest.param(AuthObject.user("u1"), {"user_id": "u1"}, id="user"),
+        pytest.param(AuthObject.end_user("e1"), {"end_user_id": "e1"}, id="end_user"),
+        pytest.param(AuthObject.team("t1"), {"team_id": "t1"}, id="team"),
+        pytest.param(AuthObject.tag("g1"), {"tags": ["g1"]}, id="tag"),
+    ],
+)
+async def test_update_cache_does_not_recreate_an_evicted_object(key: AuthObject, ids: dict[str, object]):
+    """An object a peer's update evicted must stay evicted when a finished request adds its spend."""
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    cache = UserApiKeyCache()
+    cache.set_local(key, {"models": ["old-model"], "spend": 1.0}, None)
+    cache.delete_local(key.key)
+
+    await litellm.proxy.proxy_server.update_cache(
+        **{"token": None, "user_id": None, "end_user_id": None, "team_id": None, **ids},
+        response_cost=5.0,
+        parent_otel_span=None,
+        cache=cache,
+    )
+
+    assert cache.get_local(key) is None
 
 
 @pytest.mark.asyncio
@@ -7618,7 +7733,7 @@ async def test_async_data_generator_cleanup_on_early_exit():
     from litellm.proxy.proxy_server import async_data_generator
     from litellm.proxy.utils import ProxyLogging
 
-    mock_user_api_key_dict = MagicMock(spec=UserAPIKeyAuth)
+    mock_user_api_key_dict = UserAPIKeyAuth()
     mock_request_data = {
         "model": "gpt-3.5-turbo",
         "messages": [{"role": "user", "content": "test"}],
@@ -7767,7 +7882,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_before_returning_
             cleanup_ran.append(True)
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         await gen.aclose()
 
@@ -7828,7 +7943,7 @@ async def test_async_data_generator_closes_the_guardrail_chain_while_a_keepalive
         patch.object(litellm, "sse_keepalive_ping_interval_seconds", 1.0),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", _guarded_chain_logging(guarded_chain)),
     ):
-        gen = async_data_generator(MagicMock(), MagicMock(spec=UserAPIKeyAuth), {"model": "gpt-4o-mini"})
+        gen = async_data_generator(MagicMock(), UserAPIKeyAuth(), {"model": "gpt-4o-mini"})
         first_chunk = await gen.__anext__()
         heartbeat = await gen.__anext__()
         await gen.aclose()
@@ -14776,7 +14891,7 @@ async def test_late_costs_for_many_tokens_without_windows_leave_the_cached_team_
     assert _charged_windows(enqueued) == [("team-1", "7d", pytest.approx(1.5))]
 
 
-def _mock_startup_prisma_client(health_check_error=None, connect_error=None):
+def _mock_startup_prisma_client(connect_error=None):
     client = MagicMock()
     client.connect = AsyncMock(side_effect=connect_error)
     client.disconnect = AsyncMock()
@@ -14786,7 +14901,6 @@ def _mock_startup_prisma_client(health_check_error=None, connect_error=None):
     client._set_spend_logs_row_count_in_proxy_state = AsyncMock()
     client.start_view_setup_task = MagicMock()
     client.start_db_health_watchdog_task = AsyncMock()
-    client.health_check = AsyncMock(side_effect=health_check_error)
 
     async def close_client() -> None:
         try:
@@ -14812,59 +14926,6 @@ async def _run_setup_prisma_client(mock_client):
 
 
 @pytest.mark.asyncio
-async def test_setup_prisma_client_retains_connected_client_when_startup_health_check_fails(
-    monkeypatch,
-):
-    """A transient failure of the startup ``SELECT 1`` must not discard a client
-    whose ``connect()`` already succeeded.
-
-    Discarding it assigns ``None`` to the module-level ``prisma_client`` for the
-    life of the process, so a database that came back a second later is never
-    used again until the proxy is restarted."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": True},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    result = await _run_setup_prisma_client(mock_client)
-
-    assert mock_client.connect.await_count == 1
-    assert mock_client.health_check.await_count == 1
-    assert result is mock_client
-
-
-@pytest.mark.asyncio
-async def test_setup_prisma_client_arms_health_watchdog_before_startup_health_check(
-    monkeypatch,
-):
-    """The health watchdog is the only thing that reconnects a dropped DB, so it
-    has to be armed before the startup health check can fail.
-
-    Armed after, the single failure it exists to recover from is exactly the one
-    that skips it, and recovery never happens."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": True},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    call_order = MagicMock()
-    call_order.attach_mock(mock_client.start_view_setup_task, "view_setup")
-    call_order.attach_mock(mock_client.start_db_health_watchdog_task, "watchdog")
-    call_order.attach_mock(mock_client.health_check, "health_check")
-
-    await _run_setup_prisma_client(mock_client)
-
-    assert mock_client.start_db_health_watchdog_task.await_count == 1
-    assert [call[0] for call in call_order.mock_calls] == ["view_setup", "watchdog", "health_check"]
-
-
-@pytest.mark.asyncio
 async def test_setup_prisma_client_hands_view_creation_to_the_held_task(monkeypatch):
     monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "True")
 
@@ -14886,26 +14947,6 @@ async def test_setup_prisma_client_hands_view_creation_to_the_held_task(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_setup_prisma_client_raises_when_db_unavailable_is_not_allowed(monkeypatch):
-    """Without ``allow_requests_on_db_unavailable`` a failed startup health check
-    must still hard-fail startup. Retaining the client is a fallback for
-    operators who opted into serving traffic without a database, never a way to
-    boot a proxy whose DB never answered."""
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
-    monkeypatch.setattr(
-        proxy_server_module,
-        "general_settings",
-        {"allow_requests_on_db_unavailable": False},
-    )
-
-    mock_client = _mock_startup_prisma_client(health_check_error=httpx.ReadTimeout("startup health check timed out"))
-    with pytest.raises(httpx.ReadTimeout):
-        await _run_setup_prisma_client(mock_client)
-    mock_client.stop_background_tasks.assert_awaited_once()
-    mock_client.disconnect.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_setup_prisma_client_returns_none_when_connect_itself_fails(monkeypatch):
     """Retaining only ever applies to a client that connected. If ``connect()``
     failed there is no usable client and no watchdog to recover it, so the caller
@@ -14922,22 +14963,20 @@ async def test_setup_prisma_client_returns_none_when_connect_itself_fails(monkey
 
     assert result is None
     assert mock_client.start_db_health_watchdog_task.await_count == 0
-    assert mock_client.health_check.await_count == 0
     mock_client.stop_background_tasks.assert_awaited_once()
     mock_client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_cancelling_prisma_setup_closes_the_client_before_publishing_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "False")
     checking: Final = asyncio.Event()
     client: Final = _mock_startup_prisma_client()
 
-    async def health_check() -> None:
+    async def arm_watchdog() -> None:
         checking.set()
         await asyncio.Event().wait()
 
-    client.health_check = health_check
+    client.start_db_health_watchdog_task = arm_watchdog
     setup: Final = asyncio.create_task(_run_setup_prisma_client(client))
     try:
         await asyncio.wait_for(checking.wait(), timeout=2)

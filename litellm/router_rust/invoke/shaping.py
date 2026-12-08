@@ -8,8 +8,9 @@ the same precedence and the same oddities. Nothing here reads a Python router.
 """
 
 import dataclasses
+import math
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from functools import partial
+from functools import cache, partial
 from itertools import product
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
@@ -18,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm import exceptions as litellm_exceptions
+from litellm._logging import verbose_router_logger
 from litellm.constants import (
     BAGGAGE_MAPPED_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -89,6 +91,7 @@ _BEDROCK_MANTLE_DESTINATION: Final = (("api_base", "base_url"), ("BEDROCK_MANTLE
 _OPENAI_DESTINATION: Final = (("api_base", "base_url"), ("OPENAI_BASE_URL", "OPENAI_API_BASE"))
 _ANTHROPIC_API_KEY_PREFIX: Final = "sk-ant-"
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 # Generic handlers whose stream timeout is split from the request timeout.
 STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS: Final = frozenset({"anthropic_messages", "aresponses", "responses"})
 
@@ -107,6 +110,7 @@ class Shaping:
     request_timeout: float | None
     stream_timeout: object
     cache_responses: bool
+    host: "PythonHost"
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -289,6 +293,40 @@ def _resolved_upstream(params: Mapping[str, object], group: str, host: "PythonHo
     return model, custom_llm_provider
 
 
+def deployment_upstream(deployment: Mapping[str, object], group: str, host: "PythonHost") -> tuple[str, str] | None:
+    params: Final = as_dict(deployment.get("litellm_params"))
+    if not params:
+        return None
+    try:
+        return _resolved_upstream(params, group, host)
+    except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no upstream to ask
+        return None
+
+
+def _drop_clear_thinking_edits_the_deployment_cannot_keep(
+    deployment: Mapping[str, object],
+    kwargs: MutableMapping[str, object],  # mutable-ok: removes the edit from the attempt's request in place
+    host: "PythonHost",
+) -> None:
+    from litellm.llms.anthropic.common_utils import (
+        drop_clear_thinking_edits,
+        effort_none_pin_drops_clear_thinking_edits,
+    )
+
+    group: Final = deployment.get("model_name")
+    upstream: Final = deployment_upstream(deployment, group if isinstance(group, str) else "", host)
+    if upstream is None:
+        return
+    if effort_none_pin_drops_clear_thinking_edits(
+        *upstream, kwargs, kwargs.get("max_tokens")
+    ) and drop_clear_thinking_edits(kwargs):
+        verbose_router_logger.warning(
+            "litellm.router.py: removed the clear_thinking context-management edit for model=%s because its tier "
+            "pins reasoning_effort=none and this deployment does not think under that pin",
+            upstream[0],
+        )
+
+
 def _deployment_base_model(deployment: Mapping[str, object], params: Mapping[str, object]) -> str | None:
     base_model: Final = params.get("base_model") or as_dict(deployment.get("model_info")).get("base_model")
     return base_model if isinstance(base_model, str) else None
@@ -397,6 +435,41 @@ def stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping
         or shaping.request_timeout
         or shaping.default_litellm_params.get("stream_timeout", None)
     )
+
+
+def _stream_ttft_seconds(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        seconds: Final = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+def is_requested_stream_ttft_timeout(value: object) -> bool:
+    """Only a positive finite number overrides the deployment value, as a request's ``stream_timeout`` does."""
+    return _stream_ttft_seconds(value) is not None
+
+
+@cache
+def _warn_unusable_deployment_stream_ttft_timeout(value: str) -> None:
+    verbose_router_logger.warning(
+        "stream_ttft_timeout=%s is not a positive number of seconds, so streams on this deployment have no "
+        "first-output deadline",
+        value,
+    )
+
+
+def stream_ttft_timeout(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> float | None:
+    requested: Final = _stream_ttft_seconds(kwargs.get("stream_ttft_timeout"))
+    if requested is not None:
+        return requested
+    configured: Final = deployment_params.get("stream_ttft_timeout")
+    seconds: Final = _stream_ttft_seconds(configured)
+    if seconds is None and configured is not None:
+        _warn_unusable_deployment_stream_ttft_timeout(repr(configured))
+    return seconds
 
 
 def non_stream_timeout(shaping: Shaping, kwargs: Mapping[str, object], data: Mapping[str, object]) -> object:
@@ -708,6 +781,8 @@ def update_kwargs_with_deployment(
         deployment_params, kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
     ):
         kwargs.pop(key, None)
+    if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False) and kwargs.get("reasoning_effort") == "none":
+        _drop_clear_thinking_edits_the_deployment_cannot_keep(deployment, kwargs, shaping.host)
     kwargs.pop("daily_reset_time", None)
     defaults: Final = shaping.default_litellm_params
     merge_tools_from_deployment(deployment_params, kwargs, defaults)
@@ -806,6 +881,9 @@ def update_kwargs_with_deployment(
         model_info
     )
     _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
+    ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
+    if kwargs.get("stream") and ttft_timeout is not None:
+        kwargs["stream_ttft_timeout"] = ttft_timeout  # rebind-ok: the attempt's kwargs are shaped in place
 
     if router_config_requests_stream_usage(kwargs, (deployment_params, defaults)):
         kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them

@@ -77,7 +77,7 @@ async def test_only_internal_estimator_transport_can_mark_persisted_spend(path: 
             assert response.status_code == 200
             logged: Final = response.json()
             assert logged["metadata"].get("litellm_roi_estimator") is expected
-            assert set(logged["tags"]) == set(tags)
+            assert set(logged["tags"]) == {*tags, "litellm:ai-tool:user-agent:python-httpx"}
             assert logged["spend"] == 0.25
 
 

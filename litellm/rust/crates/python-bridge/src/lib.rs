@@ -1,6 +1,7 @@
 mod auth;
 mod billable_route;
 mod budget_counters;
+mod budget_scopes;
 mod budgets;
 mod cache;
 mod callable;
@@ -47,7 +48,7 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 mod _rust {
     #[pymodule_export]
     use litellm_host_python::{ForkedAfterRustRuntimeStarted, ProcessReservedForForking};
-    use pyo3::{prelude::*, types::PyModule};
+    use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyModule};
 
     #[pymodule_export]
     use crate::auth::{
@@ -63,6 +64,11 @@ mod _rust {
     };
     #[pymodule_export]
     use crate::billable_route::{billable_route_passthrough_prefixes, classify_billable_route};
+    #[pymodule_export]
+    use crate::budget_scopes::{
+        budget_scope_ai_tool_id, budget_scope_counters, budget_scope_match,
+        budget_scope_valid_duration, budget_scope_window,
+    };
     #[pymodule_export]
     use crate::budgets::PyBudgets;
     #[pymodule_export]
@@ -85,11 +91,11 @@ mod _rust {
     #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
-        RustBudgetRepository, RustEndUserRepository, RustJwtKeyMappingRepository,
-        RustKeyOwnersRepository, RustKeyRepository, RustModelAccessGroupRepository,
-        RustObjectPermissionRepository, RustOrganizationRepository, RustProjectRepository,
-        RustSpendLogRepository, RustTagRepository, RustTeamMembershipRepository,
-        RustTeamRepository, RustUserRepository,
+        RustBudgetRepository, RustBudgetScopeRepository, RustEndUserRepository,
+        RustJwtKeyMappingRepository, RustKeyOwnersRepository, RustKeyRepository,
+        RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
+        RustProjectRepository, RustSpendLogRepository, RustTagRepository,
+        RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
     #[pymodule_export]
@@ -188,6 +194,8 @@ mod _rust {
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         let _ = crate::crypto_provider().install_default();
+        litellm_gateway_auth_core::authn::jwt::install_crypto_provider()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         let _ = crate::logger::process().install_global();
         module.add(
             "JWT_ID_JAG_TYP",
@@ -290,6 +298,7 @@ mod tests {
                 "RustJwtKeyMappingRepository",
                 "RustModelAccessGroupRepository",
                 "RustBudgetRepository",
+                "RustBudgetScopeRepository",
                 "RustEndUserRepository",
                 "RustUserRepository",
                 "RustOrganizationRepository",
@@ -343,6 +352,11 @@ mod tests {
                 "billable_route_passthrough_prefixes",
                 "billable_service_tier",
                 "classify_billable_route",
+                "budget_scope_ai_tool_id",
+                "budget_scope_counters",
+                "budget_scope_match",
+                "budget_scope_valid_duration",
+                "budget_scope_window",
                 "claude_code_listed_id",
                 "claude_code_looks_listed",
                 "claude_code_picker_accepts",

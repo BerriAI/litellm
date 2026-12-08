@@ -34,10 +34,10 @@ from litellm.batches.batch_utils import (
     calculate_batch_cost_and_usage,
     get_file_content_as_dictionary,
 )
-from litellm.cost_calculator import batch_cost_calculator
+from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.types.llms.openai import BatchInputFormat
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from litellm.types.llms.openai import BatchInputFormat
 
 # --------------------------------------------------------------------------- #
 # Builders for batch OUTPUT file rows.
@@ -575,7 +575,7 @@ def test_aggregate_counts_successful_and_failed_requests(monkeypatch):
 
 
 def test_aggregate_returns_batch_cost_usage_result_dataclass(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.4, 0.6))
     result = bu._aggregate_batch_cost_usage_models(
@@ -598,7 +598,7 @@ def test_aggregate_returns_batch_cost_usage_result_dataclass(monkeypatch):
 
 def test_cost_without_model_info_prices_each_row_by_its_response_model(monkeypatch):
     # model_info is None -> batch_cost_calculator per successful row, model from the response body.
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     calls = []
 
@@ -650,7 +650,7 @@ def test_empty_body_line_does_not_zero_whole_batch():
 
 def test_cost_from_content_model_info_path(monkeypatch):
     # model_info set -> batch_cost_calculator(prompt_cost, completion_cost).
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.1, 0.2))
     rows = [
@@ -671,7 +671,7 @@ def test_aggregate_consumes_entries_in_a_single_pass(monkeypatch):
     """A one-shot generator: any implementation that iterates the entries twice
     (e.g. separate cost and usage passes) sees nothing on the second pass and
     returns wrong totals for at least one of cost/usage/models."""
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.25, 0.25))
     one_shot = (row for row in [_success_row(usage=_usage(10, 5)), _failed_row(), _success_row(usage=_usage(20, 10))])
@@ -742,7 +742,7 @@ async def test_calculate_vertex_disable_transform_needs_model_name(monkeypatch):
 
 
 def test_vertex_cost_and_usage_aggregation(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.1, 0.2))
     responses = [
@@ -816,7 +816,7 @@ def test_vertex_batch_usage_preserves_modality_token_details(monkeypatch):
 
 
 def test_vertex_cost_skips_none_response_body(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (1.0, 0.0))
     responses = [
@@ -842,7 +842,7 @@ def test_vertex_cost_skips_none_response_body(monkeypatch):
 
 def test_vertex_usage_total_token_fallback(monkeypatch):
     # no totalTokenCount -> falls back to prompt + completion.
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     responses = [{"response": {"usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 4}}}]
@@ -853,7 +853,7 @@ def test_vertex_usage_total_token_fallback(monkeypatch):
 
 def test_vertex_cost_error_in_line_is_swallowed(monkeypatch):
     # a cost error on one line must not abort aggregation; usage still tallies.
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     def _boom(**kw):
         raise RuntimeError("price map miss")
@@ -883,7 +883,7 @@ def test_vertex_cost_error_in_line_is_swallowed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_calculate_batch_cost_and_usage_orchestration(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     rows = [_success_row(model="gpt-4o", usage=_usage(10, 5))]
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (1.5, 1.0))
@@ -1294,7 +1294,7 @@ async def test_handle_completed_batch_orchestration(monkeypatch):
     async def fake_fetch(batch, custom_llm_provider, litellm_params=None):
         return _vertex_jsonl(rows)
 
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(bu, "_fetch_batch_output_file_content", fake_fetch)
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (2.0, 1.3))
@@ -1590,7 +1590,7 @@ def test_bedrock_cost_uses_deployment_model_name():
 
 
 def test_anthropic_total_usage_sums_succeeded_only(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     rows = [
@@ -1605,7 +1605,7 @@ def test_anthropic_total_usage_sums_succeeded_only(monkeypatch):
 
 
 def test_anthropic_total_usage_aggregates_cache_token_details(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     rows = [
@@ -1658,7 +1658,7 @@ def test_anthropic_cost_applies_batch_discount_and_cache_pricing():
 
 
 def test_anthropic_cost_without_model_info_uses_batch_cost_calculator(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     seen = []
 
@@ -1684,7 +1684,7 @@ def test_anthropic_cost_without_model_info_uses_batch_cost_calculator(monkeypatc
 
 
 def test_anthropic_batch_models_collected_from_succeeded_rows(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     monkeypatch.setattr(cc, "batch_cost_calculator", lambda **kw: (0.0, 0.0))
     rows = [
@@ -2221,7 +2221,7 @@ def _native_vertex_row(usage_metadata: dict, *, grounded: bool, model_version: s
 
 
 def _capture_cost_calls(monkeypatch, prompt_cost=0.5, completion_cost=0.25) -> list:
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     calls: list = []
 
@@ -2557,7 +2557,7 @@ def test_native_vertex_row_without_model_version_under_a_wildcard_deployment_bil
 
 
 def test_native_vertex_row_the_cost_map_cannot_price_is_billed_at_zero_and_the_rest_still_bills(monkeypatch):
-    import litellm.cost_calculator as cc
+    import litellm.cost.batch.calculator as cc
 
     def _calc(**kw):
         if kw["model"] == "gemini-unpriced":
@@ -2968,7 +2968,7 @@ async def test_batch_cost_calculator(sample_file_content_dict):
 
     so we expect the cost to be (0.3 + 0.2) * 2 = 1.0, split 0.6 / 0.4
     """
-    with patch("litellm.cost_calculator.batch_cost_calculator", return_value=(0.3, 0.2)):
+    with patch("litellm.cost.batch.calculator.batch_cost_calculator", return_value=(0.3, 0.2)):
         result = _aggregate_batch_cost_usage_models(
             entries=sample_file_content_dict,
             custom_llm_provider="openai",

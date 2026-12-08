@@ -169,6 +169,11 @@ pub(super) fn fields(entries: &[(Value, Value)]) -> HashMap<&str, &Value> {
         .collect()
 }
 
+/// The name a field is written under, which for a raw identifier such as `r#match` is the bare one.
+pub(super) fn name(field: &'static str) -> &'static str {
+    field.trim_start_matches("r#")
+}
+
 /// The default of a field the model requires, which an entry without it does not decode to.
 macro_rules! required {
     ($field:literal) => {
@@ -211,10 +216,10 @@ macro_rules! record {
                 };
                 let mut unnamed = $crate::auth_cache::types::record::fields(entries);
                 let record = Self {
-                    $($field: match unnamed.remove(stringify!($field)) {
+                    $($field: match unnamed.remove($crate::auth_cache::types::record::name(stringify!($field))) {
                         None => record!(@default $($default)?),
                         Some(value) => <$kind as $crate::auth_cache::types::record::Field>::read(value)
-                            .ok_or($crate::DecodeError::Shape(stringify!($field)))?,
+                            .ok_or($crate::DecodeError::Shape($crate::auth_cache::types::record::name(stringify!($field))))?,
                     },)+
                     unread: entries
                         .iter()
@@ -235,7 +240,7 @@ macro_rules! record {
 
         impl $name {
             pub(super) fn into_entries(self) -> Vec<(::litellm_python_compat::Value, ::litellm_python_compat::Value)> {
-                [$((stringify!($field), $crate::auth_cache::types::record::Field::dump(self.$field)),)+]
+                [$(($crate::auth_cache::types::record::name(stringify!($field)), $crate::auth_cache::types::record::Field::dump(self.$field)),)+]
                     .into_iter()
                     .filter_map(|(name, value)| Some((name.to_owned(), value?)))
                     .chain(self.unread)

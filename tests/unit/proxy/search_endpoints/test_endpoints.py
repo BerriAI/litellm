@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import orjson
 import pytest
 import respx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 import litellm
@@ -19,6 +19,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 from litellm.proxy.search_endpoints.endpoints import router, search
@@ -137,6 +138,86 @@ def test_direct_search_body_tool_name_is_denied_under_search_tool_deny_by_defaul
 
     assert response.status_code == 403, response.text
     assert response.json()["error"]["type"] == "key_search_tool_access_denied"
+    assert tavily.call_count == 0
+
+
+JSON_SEARCH_BODY: Final = orjson.dumps({"search_tool_name": "search-a", "query": "what is litellm"})
+MULTIPART_SEARCH_BODY: Final = (
+    b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nwhat is litellm\r\n--abc--\r\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/x-www-form-urlencoded", JSON_SEARCH_BODY),
+        ("Application/X-WWW-Form-Urlencoded", JSON_SEARCH_BODY),
+        ("multipart/form-data; boundary=abc", MULTIPART_SEARCH_BODY),
+    ],
+)
+@pytest.mark.parametrize("path", ["/v1/search", "/search", "/v1/search/search-a", "/search/search-a"])
+def test_form_labelled_body_already_read_by_auth_is_a_415_naming_the_json_header(
+    path: str, content_type: str, body: bytes, tavily: respx.Route
+) -> None:
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>")
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return caller
+
+    client: Final = _client(caller)
+    app: Final = client.app
+    assert isinstance(app, FastAPI)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = client.post(path, content=body, headers={"content-type": content_type})
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }
+    assert tavily.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "content_type", ["Application/X-WWW-Form-Urlencoded; charset=utf-8", "Multipart/Form-Data; boundary=abc"]
+)
+def test_form_labelled_json_body_that_is_still_readable_runs_the_search(
+    monkeypatch: pytest.MonkeyPatch, cache: UserApiKeyCache, tavily: respx.Route, content_type: str
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _cache_team(cache, [])
+    caller: Final = _team_key([])
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return caller
+
+    client: Final = _client(caller)
+    app: Final = client.app
+    assert isinstance(app, FastAPI)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = client.post("/v1/search", content=JSON_SEARCH_BODY, headers={"content-type": content_type})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["url"] == TAVILY_RESULT["url"]
+    assert tavily.call_count == 1
+
+
+@pytest.mark.parametrize("body", [b"query=what+is+litellm", b"[1,2]", b'"what is litellm"'])
+def test_non_object_body_under_a_form_label_starlette_does_not_parse_is_a_415(body: bytes, tavily: respx.Route) -> None:
+    response: Final = _client(UserAPIKeyAuth(api_key="<API_KEY>")).post(
+        "/v1/search/search-a",
+        content=body,
+        headers={"content-type": "Application/X-WWW-Form-Urlencoded; charset=utf-8"},
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"]["param"] == "content-type"
     assert tavily.call_count == 0
 
 

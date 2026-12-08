@@ -2054,23 +2054,51 @@ def batch_cost_poller_is_active() -> bool:
     invisible to it. Defaulting to False until the poller confirms support keeps the
     retrieve path accounting in exactly the cases the poller would drop the batch.
     """
+    return _active_batch_cost_poller() is not None
+
+
+def _active_batch_cost_poller() -> object | None:
     from litellm.constants import PROXY_BATCH_POLLING_ENABLED
 
     if not PROXY_BATCH_POLLING_ENABLED:
-        return False
+        return None
     try:
         import litellm.proxy.proxy_server as proxy_server_module
 
         scheduler: Final[_BatchCostJobScheduler | None] = getattr(proxy_server_module, "scheduler", None)
         if scheduler is None:
-            return False
+            return None
         job: Final = scheduler.get_job("check_batch_cost_job")
         if job is None:
-            return False
-        poller = getattr(getattr(job, "func", None), "__self__", None)
-        return getattr(poller, "batch_processed_support_confirmed", False) is True
+            return None
+        poller: Final[object] = getattr(getattr(job, "func", None), "__self__", None)
+        return poller if getattr(poller, "batch_processed_support_confirmed", False) is True else None
     except Exception:  # noqa: BLE001  # scheduler backends raise varied types from get_job; an unreadable scheduler means the poller cannot be relied on
+        return None
+
+
+@runtime_checkable
+class _UnmanagedBatchCostPoller(Protocol):
+    @property
+    def tracks_unmanaged_batch_cost(self) -> bool: ...
+
+    def owns_unmanaged_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
+
+
+async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    poller: Final = _active_batch_cost_poller()
+    if prisma_client is None or not isinstance(poller, _UnmanagedBatchCostPoller):
         return False
+    if not poller.tracks_unmanaged_batch_cost:
+        return False
+    try:
+        batch_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
+        return False
+    return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
 def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:
