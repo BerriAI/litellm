@@ -165,7 +165,7 @@ def translate_developer_role_for_openai_compatible_endpoint(
 
 
 _OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-_CHOICE_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_RAW_CHOICES: Final = TypeAdapter(tuple[object, ...])
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -1174,24 +1174,16 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
         )
         self.passthrough_top_level_fields = passthrough_top_level_fields
 
-    def _map_reasoning_to_reasoning_content(self, choices: list) -> list:
-        """
-        Map 'reasoning' field to 'reasoning_content' field in delta.
+    def _map_reasoning_to_reasoning_content(self, choice: Mapping[str, object]) -> Mapping[str, object]:
+        delta: Final = as_str_mapping(choice.get("delta"))
+        if delta is None or "reasoning" not in delta:
+            return choice
 
-        Some OpenAI-compatible providers (e.g., GLM-5, hosted_vllm) return
-        delta.reasoning, but LiteLLM expects delta.reasoning_content.
-
-        Args:
-            choices: List of choice objects from the streaming chunk
-
-        Returns:
-            List of choices with reasoning field mapped to reasoning_content
-        """
-        for choice in choices:
-            delta = choice.get("delta", {})
-            if "reasoning" in delta:
-                delta["reasoning_content"] = delta.pop("reasoning")
-        return choices
+        reasoning: Final = delta["reasoning"]
+        normalized_delta: Final = {key: value for key, value in delta.items() if key != "reasoning"}
+        if not delta.get("reasoning_content") and isinstance(reasoning, str):
+            return {**choice, "delta": {**normalized_delta, "reasoning_content": reasoning}}
+        return {**choice, "delta": normalized_delta}
 
     @staticmethod
     def _extract_error_from_chunk(chunk: Mapping[str, object]) -> tuple[str, int] | None:
@@ -1218,13 +1210,17 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
                     message=error_message,
                     body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
                 )
-            raw_choices: Final = chunk.get("choices") or []
-            if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):
+            raw_choices: Final = _RAW_CHOICES.validate_python(chunk.get("choices") or ())
+            choices: Final = [
+                self._map_reasoning_to_reasoning_content(_OBJECT_MAPPING.validate_python(choice))
+                for choice in raw_choices
+                if isinstance(choice, dict)
+            ]
+            if any(choice.get("finish_reason") == "abort" for choice in choices):
                 raise OpenAIError(
                     status_code=500,
                     message="Upstream generation aborted (finish_reason=abort)",
                 )
-            choices: Final = self._map_reasoning_to_reasoning_content(raw_choices)
             fingerprint: Final = _OBJECT_MAPPING.validate_python(chunk).get("system_fingerprint")
 
             kwargs: Final[dict[str, object]] = {
