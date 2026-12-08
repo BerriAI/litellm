@@ -24,7 +24,7 @@ PROVIDER_KEY: Final = "<Soniox API key>"
 PEER_ADDRESS: Final = TypeAdapter(tuple[str, int])
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 IDLE_SECONDS: Final = 0.3
-SECOND_RATE: Final = 0.00003333
+LOCAL_COST_MAP: Final = Path(__file__).resolve().parents[3] / "litellm" / "model_prices_and_context_window_backup.json"
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 
@@ -47,6 +47,10 @@ pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
     tmp_path: Path, end_of_stream: str | bytes | None, terminal: str | None, close_code: int, expected_status: str
 ) -> None:
+    pricing: Final = JSON_OBJECT.validate_json(LOCAL_COST_MAP.read_bytes())[MODEL]
+    assert isinstance(pricing, dict)
+    rate: Final = pricing["input_cost_per_second"]
+    assert isinstance(rate, (float, int)) and rate > 0
     calls: Final = asyncio.Queue[
         tuple[str, str | None, str | None, str | bytes, str | bytes, str | bytes, str | bytes, str | bytes | None]
     ]()
@@ -97,7 +101,9 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             restricted: Final = scenario.key(models=[other])
             aliased: Final = scenario.key(models=[other], aliases={MODEL: other})
             route_denied: Final = scenario.key(models=[MODEL], metadata={"denied_passthrough_routes": ["/soniox"]})
-            key: Final = scenario.key(models=[MODEL], max_budget=0.000005, metadata={"tags": ["soniox-wire"]})
+            key: Final = scenario.key(
+                models=[MODEL], max_budget=IDLE_SECONDS * rate / 2, metadata={"tags": ["soniox-wire"]}
+            )
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
             headers: Final = {"Authorization": f"Bearer {key}"}
 
@@ -146,7 +152,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             assert row["status"] == expected_status, row
             spend: Final = row["spend"]
             assert isinstance(spend, (int, float)), row
-            assert IDLE_SECONDS * SECOND_RATE <= spend <= (elapsed + 0.5) * SECOND_RATE, row
+            assert IDLE_SECONDS * rate <= spend <= (elapsed + 0.5) * rate, row
             tags: Final = row["request_tags"]
             assert isinstance(tags, list) and "soniox-wire" in tags
             eventually(
