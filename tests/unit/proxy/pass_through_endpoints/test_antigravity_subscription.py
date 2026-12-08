@@ -17,7 +17,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX, ExperimentalUIJWTToken
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponse
 from tests._master_key import MASTER_KEY
@@ -133,6 +133,80 @@ def test_code_assist_accepts_admin_cli_session_without_relaying_its_credential(
         assert google.calls.last.request.headers["authorization"] == credentials["Authorization"]
         assert "x-litellm-api-key" not in google.calls.last.request.headers
         assert "x-goog-api-client" not in google.calls.last.request.headers
+
+
+def _padded_admin_session() -> tuple[str, str]:
+    admin: Final = LiteLLM_UserTable(user_id="cli-admin", user_role=LitellmUserRoles.PROXY_ADMIN.value)
+    for team_alias in ("qa", "qa1", "qa12"):
+        session: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(admin, team_alias=team_alias)
+        padding: Final = -len(session.removeprefix(LITELLM_SESSION_TOKEN_PREFIX)) % 4
+        if padding:
+            return session, session + "=" * padding
+    raise AssertionError("Expected a CLI session that can be padded")
+
+
+def test_code_assist_rejects_a_padded_litellm_session_as_google_authorization(
+    credentials: dict[str, str], httpx_transport: None
+) -> None:
+    session, padded = _padded_admin_session()
+    with respx.mock(assert_all_called=False) as upstream:
+        google: Final = upstream.post(_UPSTREAM + "loadCodeAssist").respond(200)
+        result: Final = TestClient(proxy_server.app).post(
+            _PROXY + "loadCodeAssist",
+            headers={**credentials, "x-litellm-api-key": session, "Authorization": f"Bearer {padded}"},
+            json={},
+        )
+    assert result.status_code == 401, result.text
+    assert result.json() == {"detail": "A Google access token is required."}
+    assert not google.called
+
+
+@pytest.mark.asyncio
+async def test_code_assist_filters_session_copies_from_logging_and_response_hooks(
+    monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], httpx_transport: None
+) -> None:
+    session, padded = _padded_admin_session()
+    logged_headers: Final[list[object]] = []
+    hook_headers: Final[list[object]] = []
+
+    class HeaderLogger(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            logged_headers.append(kwargs["litellm_params"]["proxy_server_request"]["headers"])
+
+        async def async_post_call_response_headers_hook(
+            self, data, user_api_key_dict, response, request_headers=None, litellm_call_info=None
+        ):
+            hook_headers.append(request_headers)
+
+    logger: Final = HeaderLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+    headers: Final = {
+        **credentials,
+        "x-litellm-api-key": session,
+        "x-goog-api-client": padded,
+        "User-Agent": "antigravity",
+    }
+    with respx.mock as upstream:
+        google: Final = upstream.post(_UPSTREAM + "generateContent").respond(
+            200, json={"response": {"usageMetadata": {"totalTokenCount": 7}}}
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://test"
+        ) as client:
+            result: Final = await client.post(
+                _PROXY + "generateContent", headers=headers, json={"model": "gemini-2.5-flash"}
+            )
+            await GLOBAL_LOGGING_WORKER.flush()
+        assert result.status_code == 200, result.text
+        assert google.calls.last.request.headers["authorization"] == credentials["Authorization"]
+        assert "x-goog-api-client" not in google.calls.last.request.headers
+    for observed in (logged_headers, hook_headers):
+        assert len(observed) == 1
+        assert isinstance(observed[0], Mapping)
+        assert "x-goog-api-client" not in observed[0]
+        assert observed[0]["authorization"] != credentials["Authorization"]
+        assert observed[0]["user-agent"] == "antigravity"
 
 
 @pytest.mark.asyncio

@@ -26,10 +26,10 @@ async def _authenticate(request: Request) -> UserAPIKeyAuth:
     if isinstance(override, str) and override.lower() != "x-litellm-api-key" and override in request.headers:
         raise HTTPException(400, "Conflicting LiteLLM authentication headers.")
     auth: Final = await user_api_key_auth(request, keys[0], None, None, None, None, keys[0])
-    has_cli_session: Final = auth.is_session_token and bool(auth.token)
-    if (auth.api_key is None and not has_cli_session) or (
-        is_no_auth_dev_mode(master_key, general_settings_view()) and not auth.authenticated_by_custom_auth
-    ):
+    has_cli_session: Final = auth.is_session_token and auth.token
+    if auth.api_key is None and not has_cli_session:
+        raise HTTPException(401, "An authenticated LiteLLM key is required.")
+    if is_no_auth_dev_mode(master_key, general_settings_view()) and not auth.authenticated_by_custom_auth:
         raise HTTPException(401, "An authenticated LiteLLM key is required.")
     return auth
 
@@ -63,6 +63,7 @@ async def _relay(request: Request, auth: UserAPIKeyAuth, path: str) -> Response:
         target=f"https://{host.value}{path}",
         custom_headers=dict(upstream_headers),
         upstream_headers_filter=lambda _: upstream_headers,
+        request_headers_for_logging=incoming,
         user_api_key_dict=auth,
         stream=path == "/v1internal:streamGenerateContent" and request.query_params.get("alt") == "sse",
         custom_llm_provider="gemini",

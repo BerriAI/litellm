@@ -120,6 +120,7 @@ from litellm.passthrough.utils import BasePassthroughUtils
 from litellm.proxy._types import *
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.auth_checks import (
+    LITELLM_SESSION_TOKEN_PREFIX,
     can_agent_call_model,
     can_key_call_resolved_model,
     key_model_aliases_for_auth_check,
@@ -145,6 +146,7 @@ from litellm.proxy.common_request_processing import (
     resolve_litellm_call_id,
 )
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -3600,7 +3602,6 @@ def caller_headers_without_litellm_secrets(
     *,
     presented_credential: str | None = None,
 ) -> Mapping[str, str]:
-    incoming: Final = safe_get_request_headers(request)
     presented: Final = None if presented_credential is None else _normalize_credential_value(presented_credential)
     dropped_by_name: Final = never_forwarded.union(
         (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
@@ -3608,14 +3609,21 @@ def caller_headers_without_litellm_secrets(
     return MappingProxyType(
         {
             name: value
-            for name, value in incoming.items()
+            for name, value in request.headers.items()
             if name not in dropped_by_name
-            and (
-                presented is None
-                or not hmac.compare_digest(_normalize_credential_value(value).encode(), presented.encode())
-            )
+            and not _is_presented_caller_credential(value, presented)
             and not _is_authenticated_caller_secret(value, user_api_key_dict)
         }
+    )
+
+
+def _is_presented_caller_credential(value: str, presented: str | None) -> bool:
+    if presented is None:
+        return False
+    normalized: Final = _normalize_credential_value(value)
+    return hmac.compare_digest(normalized.encode(), presented.encode()) or (
+        normalized.startswith(LITELLM_SESSION_TOKEN_PREFIX)
+        and decrypt_bearer_token(normalized, LITELLM_SESSION_TOKEN_PREFIX) is not None
     )
 
 
