@@ -169,10 +169,12 @@ def _cli_inference_query_allowed(route: str, request: Request | None) -> bool:
     )
 
 
-def _includes_mcp_tool(tools: object) -> bool:
-    tool_list: Final = as_object_list(tools)
-    return tool_list is not None and any(
-        tool is not None and tool.get("type") == "mcp" for tool in map(as_str_mapping, tool_list)
+def _includes_mcp_configuration(request_data: Mapping[str, object]) -> bool:
+    if as_object_list(request_data.get("mcp_servers")):
+        return True
+    tools: Final = as_object_list(request_data.get("tools"))
+    return tools is not None and any(
+        tool is not None and tool.get("type") in ("mcp", "mcp_toolset") for tool in map(as_str_mapping, tools)
     )
 
 
@@ -206,7 +208,7 @@ class RouteChecks:
         if (
             request_data is not None
             and _is_cli_inference_session(valid_token)
-            and _includes_mcp_tool(request_data.get("tools"))
+            and _includes_mcp_configuration(request_data)
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

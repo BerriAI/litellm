@@ -55,14 +55,25 @@ def test_inference_session_allows_only_relay_methods_and_routes(method: str, rou
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
-async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(route: str) -> None:
+@pytest.mark.parametrize(
+    ("route", "tool_config"),
+    [
+        ("/v1/chat/completions", {"tools": [{"type": "mcp"}]}),
+        ("/v1/responses", {"tools": [{"type": "mcp"}]}),
+        ("/v1/messages", {"tools": [{"type": "mcp"}]}),
+        ("/v1/messages", {"tools": [{"type": "mcp_toolset"}]}),
+        ("/v1/messages", {"mcp_servers": [{}]}),
+    ],
+)
+async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(
+    route: str, tool_config: Mapping[str, object]
+) -> None:
     identity: Final = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT])
     request: Final = Request({"type": "http", "method": "POST", "path": route, "query_string": b""})
 
     with pytest.raises(HTTPException) as denied:
         await _authorize_authenticated_request(
-            identity, request, {"model": "qa-model", "tools": [{"type": "mcp"}]}, route, "verified-test-key"
+            identity, request, {"model": "qa-model", **tool_config}, route, "verified-test-key"
         )
 
     assert denied.value.status_code == 403
@@ -70,20 +81,24 @@ async def test_inference_session_refuses_mcp_tools_during_gateway_authorization(
 
 
 @pytest.mark.parametrize(
-    ("is_inference_session", "tool_type"),
-    [(True, "function"), (False, "mcp")],
+    ("is_inference_session", "route", "tool_config"),
+    [
+        (True, "/v1/chat/completions", {"tools": [{"type": "function"}]}),
+        (True, "/v1/messages", {"tools": [{"name": "answer"}], "mcp_servers": []}),
+        (False, "/v1/chat/completions", {"tools": [{"type": "mcp"}]}),
+        (False, "/v1/messages", {"mcp_servers": [{}]}),
+    ],
 )
 def test_tool_scope_keeps_client_functions_and_ordinary_keys_allowed(
-    is_inference_session: bool, tool_type: str
+    is_inference_session: bool, route: str, tool_config: Mapping[str, object]
 ) -> None:
     identity: Final = UserAPIKeyAuth(
         is_session_token=is_inference_session,
         allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT] if is_inference_session else None,
     )
-    route: Final = "/v1/chat/completions"
     request: Final = Request({"type": "http", "method": "POST", "path": route, "query_string": b""})
 
-    assert RouteChecks.should_call_route(route, identity, request, request_data={"tools": [{"type": tool_type}]})
+    assert RouteChecks.should_call_route(route, identity, request, request_data=tool_config)
 
 
 @pytest.mark.parametrize(
