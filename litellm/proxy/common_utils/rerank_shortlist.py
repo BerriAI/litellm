@@ -255,14 +255,15 @@ def router_reranker(
         verdict: Final = await within_deadline(deadline, caller_gate(rerank_model))
         if verdict != "allowed":
             return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
+        inference: Final = {"model": rerank_model, "query": query, "documents": list(documents)}
         spend_metadata: Final = (
-            await within_deadline(deadline, spend_metadata_for(rerank_model)) if spend_metadata_for is not None else {}
+            await within_deadline(deadline, spend_metadata_for(rerank_model, inference))
+            if spend_metadata_for is not None
+            else {}
         )
         request: Final = {
             **logging_fields,
-            "model": rerank_model,
-            "query": query,
-            "documents": list(documents),
+            **inference,
             "metadata": {
                 **embedding_spend_metadata(user_api_key_dict),
                 **_model_budget_metadata(user_api_key_dict),

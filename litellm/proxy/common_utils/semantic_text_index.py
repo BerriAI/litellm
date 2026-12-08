@@ -33,7 +33,7 @@ class Embedder(Protocol):
     def __call__(self, texts: Sequence[str]) -> Awaitable[Sequence[Vector]]: ...
 
 
-SearchSpendMetadata: TypeAlias = Callable[[str], Awaitable[Mapping[str, object]]]
+SearchSpendMetadata: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[Mapping[str, object]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,12 +102,12 @@ def router_embedder(
     """Embeds through the router after the same key rate-limit, budget and guardrail pre-call hooks /embeddings runs."""
 
     async def embed(texts: Sequence[str]) -> Sequence[Vector]:
+        inference: Final = {"model": embedding_model, "input": list(texts)}
         request: Final = {
-            "model": embedding_model,
-            "input": list(texts),
+            **inference,
             "metadata": {
                 **embedding_spend_metadata(user_api_key_dict),
-                **(await spend_metadata_for(embedding_model) if spend_metadata_for is not None else {}),
+                **(await spend_metadata_for(embedding_model, inference) if spend_metadata_for is not None else {}),
             },
         }
         processed: Final = _EmbeddingRequest.model_validate(

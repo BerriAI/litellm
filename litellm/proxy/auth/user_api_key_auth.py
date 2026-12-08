@@ -3715,13 +3715,17 @@ async def _authorize_authenticated_request_checks(
         ):
             from litellm.proxy.auth.auth_checks import MCP_TOOL_CALL_ROUTES, is_zero_cost_mcp_tool_call
             from litellm.proxy.common_utils.request_tag_mappings import is_baggage_mapped_route
+            from litellm.proxy.mcp_server.tool_search import MCP_MODEL_SEARCH_TOOL_NAMES, MCP_TOOL_CALL_TOOL_NAME
 
             mapping_settings: Final = _GENERAL_SETTINGS_ADAPTER.validate_python(general_settings)
             baggage_route: Final = is_baggage_mapped_route(route)
             mcp_tool_route: Final = route in MCP_TOOL_CALL_ROUTES and request.method == "POST"
+            mcp_name: Final = authorized_data.get("name")
+            model_search: Final = isinstance(mcp_name, str) and mcp_name in MCP_MODEL_SEARCH_TOOL_NAMES
             billable_mcp_route: Final = (
                 bool(mapping_settings.get("request_pattern_tag_mappings"))
                 and mcp_tool_route
+                and not model_search
                 and not is_zero_cost_mcp_tool_call(route, authorized_data)
             )
             if baggage_route or billable_mcp_route:
@@ -3731,6 +3735,19 @@ async def _authorize_authenticated_request_checks(
                     if route == "/queue/chat/completions"
                     else None
                 )
+                tool_arguments: Final = (
+                    as_str_mapping(authorized_data.get("arguments"))
+                    if billable_mcp_route and mcp_name == MCP_TOOL_CALL_TOOL_NAME
+                    else None
+                )
+                resolved_tool: Final = tool_arguments.get("tool_name") if tool_arguments is not None else None
+                resolved_body: Final = (
+                    {**authorized_data, "model": queued_model}
+                    if queued_model is not None and queued_model != authorized_data.get("model")
+                    else {**authorized_data, "name": resolved_tool}
+                    if isinstance(resolved_tool, str)
+                    else None
+                )
                 await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
                     request=request,
                     request_data=authorized_data,
@@ -3738,11 +3755,7 @@ async def _authorize_authenticated_request_checks(
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     include_baggage=baggage_route,
-                    additional_pattern_body=(
-                        {**authorized_data, "model": queued_model}
-                        if queued_model is not None and queued_model != authorized_data.get("model")
-                        else None
-                    ),
+                    additional_pattern_body=resolved_body,
                 )
         await run_centralized_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,

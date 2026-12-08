@@ -68,6 +68,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     publish_cache_invalidation,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.common_utils.semantic_text_index import SearchSpendMetadata
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     get_chain_id_from_headers,
@@ -537,7 +538,7 @@ async def _dispatch_virtual_mcp_tool(
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     pattern_request_for: Callable[[str], Awaitable[Request]] | None = None,
-    search_spend_metadata_for: Callable[[str], Awaitable[Mapping[str, object]]] | None = None,
+    search_spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -3696,13 +3697,12 @@ async def _discover_tools_listing(
 async def _mcp_request_with_pattern_budget(
     params: CallToolRequestParams,
     context: OperationContext,
-    tool_name: str | None,
+    tool_name: str,
 ) -> Request:
     from starlette.datastructures import Headers
 
-    from litellm.exceptions import BudgetExceededError
-    from litellm.proxy.auth.auth_checks import is_zero_cost_mcp_tool_call, tag_max_budget_check_for_tags
-    from litellm.proxy.proxy_server import general_settings_view, prisma_client, proxy_logging_obj, user_api_key_cache
+    from litellm.proxy.auth.auth_checks import is_zero_cost_mcp_tool_call
+    from litellm.proxy.proxy_server import general_settings_view
 
     request: Final = build_synthetic_mcp_request(
         path="/mcp/tools/call", raw_headers=context.raw_headers, client_ip=context.client_ip
@@ -3710,22 +3710,42 @@ async def _mcp_request_with_pattern_budget(
     settings: Final = general_settings_view()
     if not settings.get("request_pattern_tag_mappings"):
         return request
-    body: Final = dict[str, object](
-        method="tools/call",
-        params=params.model_dump(mode="json", by_alias=True, exclude_none=True),
-        mcp_servers=context.mcp_servers or (),
-    )
+    body: Final = _mcp_pattern_envelope(params, context)
     resolved_body: Final = (
         {**body, "params": params.model_copy(update={"name": tool_name}).model_dump(mode="json", by_alias=True)}
-        if tool_name is not None and tool_name != params.name
+        if tool_name != params.name
         else None
     )
-    if tool_name is not None and is_zero_cost_mcp_tool_call("/mcp", resolved_body or body):
+    if is_zero_cost_mcp_tool_call("/mcp", resolved_body or body):
         return request
     headers: Final = Headers(raw=list(context.http_headers)) if context.http_headers is not None else request.headers
+    await _check_mcp_pattern_budget(request, body, context.user_api_key_auth, settings, resolved_body, headers)
+    return request
+
+
+def _mcp_pattern_envelope(params: CallToolRequestParams, context: OperationContext) -> Mapping[str, object]:
+    return {
+        "method": "tools/call",
+        "params": params.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "mcp_servers": context.mcp_servers or (),
+    }
+
+
+async def _check_mcp_pattern_budget(
+    request: Request,
+    body: Mapping[str, object],
+    user_api_key_auth: UserAPIKeyAuth | None,
+    settings: Mapping[str, object],
+    resolved_body: Mapping[str, object] | None,
+    headers: Mapping[str, str] | None = None,
+) -> None:
+    from litellm.exceptions import BudgetExceededError
+    from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
         request,
-        body,
+        dict(body),
         settings,
         prisma_client,
         user_api_key_cache,
@@ -3733,7 +3753,6 @@ async def _mcp_request_with_pattern_budget(
         pattern_headers=headers,
         additional_pattern_body=resolved_body,
     )
-    user_api_key_auth: Final = context.user_api_key_auth
     try:
         await tag_max_budget_check_for_tags(
             LiteLLMProxyRequestSetup.authenticated_mapped_tags(request),
@@ -3746,25 +3765,50 @@ async def _mcp_request_with_pattern_budget(
         if user_api_key_auth is None or not user_api_key_auth.api_key:
             raise HTTPException(error.status_code, "Request budget exceeded") from None
         raise HTTPException(error.status_code, error.message) from None
-    return request
 
 
-async def _mcp_search_spend_metadata(
-    params: CallToolRequestParams, context: OperationContext, model: str
+async def mcp_search_spend_metadata(
+    request: Request,
+    outer_body: Mapping[str, object],
+    caller: UserAPIKeyAuth | None,
+    model: str,
+    inference: Mapping[str, object],
+    *,
+    pattern_headers: Mapping[str, str] | None = None,
 ) -> Mapping[str, object]:
     from litellm.proxy.auth.auth_checks import is_model_cost_zero
-    from litellm.proxy.proxy_server import llm_router
+    from litellm.proxy.proxy_server import general_settings_view, llm_router
 
-    if is_model_cost_zero(model, llm_router):
+    settings: Final = general_settings_view()
+    if not settings.get("request_pattern_tag_mappings") or is_model_cost_zero(model, llm_router):
         return {}
-    request: Final = await _mcp_request_with_pattern_budget(params, context, tool_name=None)
-    if not LiteLLMProxyRequestSetup.authenticated_mapped_tags(request):
+    sub_call: Final = Request({**request.scope, "state": {}})
+    await _check_mcp_pattern_budget(sub_call, outer_body, caller, settings, inference, pattern_headers)
+    if not LiteLLMProxyRequestSetup.authenticated_mapped_tags(sub_call):
         return {}
-    caller: Final = context.user_api_key_auth
     inherited: Final = LiteLLMProxyRequestSetup.get_inherited_tags(caller) if caller is not None else ()
     metadata: Final = dict[str, object](tags=list(inherited))
-    LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, {"metadata": metadata}, metadata_key="metadata")
+    LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(sub_call, {"metadata": metadata}, metadata_key="metadata")
     return metadata
+
+
+async def _streamable_mcp_search_spend_metadata(
+    params: CallToolRequestParams, context: OperationContext, model: str, inference: Mapping[str, object]
+) -> Mapping[str, object]:
+    from starlette.datastructures import Headers
+
+    request: Final = build_synthetic_mcp_request(
+        path="/mcp/tools/call", raw_headers=context.raw_headers, client_ip=context.client_ip
+    )
+    headers: Final = Headers(raw=list(context.http_headers)) if context.http_headers is not None else request.headers
+    return await mcp_search_spend_metadata(
+        request,
+        _mcp_pattern_envelope(params, context),
+        context.user_api_key_auth,
+        model,
+        inference,
+        pattern_headers=headers,
+    )
 
 
 async def _execute_mcp_server_tool_call(
@@ -3810,7 +3854,7 @@ async def _execute_mcp_server_tool_call(
             mcp_proxy_mode=context.mcp_proxy_mode,
             incoming_bearer_token=context.incoming_bearer_token,
             pattern_request_for=pattern_request_for,
-            search_spend_metadata_for=partial(_mcp_search_spend_metadata, params, context),
+            search_spend_metadata_for=partial(_streamable_mcp_search_spend_metadata, params, context),
         )
         if virtual_tool_result is not None:
             return virtual_tool_result

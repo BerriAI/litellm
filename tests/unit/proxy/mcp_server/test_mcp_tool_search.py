@@ -70,19 +70,21 @@ def _make_perm(**kwargs: Any) -> LiteLLM_ObjectPermissionTable:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "tool_name,uses_embeddings,over_budget",
+    "tool_name,uses_embeddings,over_budget,rest",
     [
-        (MCP_PROXY_SEARCH_TOOL_NAME, False, True),
-        (MCP_PROXY_SEARCH_TOOL_NAME, True, True),
-        (MCP_PROXY_SEARCH_TOOL_NAME, True, False),
-        (AGENT_SEARCH_TOOL_NAME, True, True),
-        (SKILL_SEARCH_TOOL_NAME, True, True),
+        (MCP_PROXY_SEARCH_TOOL_NAME, False, True, False),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, True, False),
+        (MCP_PROXY_SEARCH_TOOL_NAME, True, False, False),
+        (AGENT_SEARCH_TOOL_NAME, True, True, False),
+        (SKILL_SEARCH_TOOL_NAME, True, True, False),
+        (MCP_TOOL_SEARCH_TOOL_NAME, True, True, True),
     ],
 )
 async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it_runs_a_model(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, uses_embeddings: bool, over_budget: bool
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, uses_embeddings: bool, over_budget: bool, rest: bool
 ) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams
+    from starlette.requests import Request
 
     from litellm.models.budget import LiteLLM_BudgetTable
     from litellm.models.skills import LiteLLM_SkillsTable
@@ -90,7 +92,7 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints import agent_registry
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-    from litellm.proxy.mcp_server import mcp_server_manager, operations
+    from litellm.proxy.mcp_server import mcp_server_manager, operations, rest_endpoints
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.redis.stores.auth_cache import AuthObject
     from litellm.types.agents import AgentResponse
@@ -132,10 +134,15 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
     monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": model} if uses_embeddings else {})
     monkeypatch.setattr(litellm, "agent_search_embedding_model", model)
     monkeypatch.setattr(litellm, "skill_search_embedding_model", model)
+    rule: Final = (
+        {"source": "header", "field": "user-agent", "pattern": "search-qa/*", "tag": tag}
+        if rest
+        else {"source": "body", "field": "model", "pattern": model, "tag": tag}
+    )
     monkeypatch.setattr(
         proxy_server,
         "general_settings",
-        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": "*", "tag": tag}]},
+        {"request_pattern_tag_mappings": [rule]},
     )
     tool: Final = with_mcp_proxy_identity(Tool(name="budget-echo", description="Echo text", inputSchema={}), "qa")
     catalog: Final = AggregateToolListing(tools=[tool], outcomes={})
@@ -148,6 +155,27 @@ async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it
         user_role=LitellmUserRoles.PROXY_ADMIN,
         object_permission=_make_perm(mcp_tool_search_enabled=True),
     )
+    if rest:
+
+        async def receive() -> dict[str, object]:
+            body: Final = json.dumps({"name": tool_name, "arguments": {"query": "echo"}}).encode()
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp-rest/tools/call",
+                "headers": [(b"user-agent", b"search-qa/1")],
+            },
+            receive,
+        )
+        with pytest.raises(HTTPException, match=f"Tag={tag}") as error:
+            await rest_endpoints.call_tool_rest_api(request, auth)
+        assert error.value.status_code == 422
+        assert embedding.await_count == 0
+        return
+
     result: Final = await operations.GatewayOperations().execute(
         CallToolRequest(params=CallToolRequestParams(name=tool_name, arguments={"query": "echo"})),
         OperationContext(auth, mcp_proxy_mode=tool_name == MCP_PROXY_SEARCH_TOOL_NAME),
@@ -1518,11 +1546,10 @@ class TestDispatchVirtualMcpTool:
             )
 
         assert result == "AGENT_RESULT"
-        assert mock_agent_search.await_args.kwargs == {
-            "query": "translate a document",
-            "top_k": 2,
-            "user_api_key_dict": uak,
-        }
+        arguments: Final = mock_agent_search.await_args.kwargs
+        assert arguments["query"] == "translate a document"
+        assert arguments["top_k"] == 2
+        assert arguments["user_api_key_dict"] is uak
 
     @pytest.mark.asyncio
     async def test_agent_search_rejected_when_flag_disabled(self) -> None:
