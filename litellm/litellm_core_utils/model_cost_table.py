@@ -225,6 +225,11 @@ def publish(table: dict[str, object]) -> None:
 def write(rows: dict[str, object], written: Mapping[str, object]) -> None:
     """Writes one registration's rows into ``rows``, the published table."""
     rows.update(written)
+    record_write()
+
+
+def record_write() -> None:
+    """Moves the table version after a registration write."""
     _WRITES.record()
 
 

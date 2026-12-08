@@ -17,6 +17,7 @@ def entry(fields: Mapping[str, object], names: tuple[str, ...]) -> AliasedCostEn
 
 published: Final = model_cost_table.published
 write: Final = model_cost_table.write
+record_write: Final = model_cost_table.record_write
 
 
 def generation() -> tuple[

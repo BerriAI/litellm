@@ -84,6 +84,15 @@ impl<R: Rows> Store<R> {
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Updates a warm index after appending one row, with no other key or group changes between the two stamps
+    pub fn record_append(&self, before: R::Stamp, after: R::Stamp, key: &str, group: Option<&str>) {
+        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(built) = index.as_mut().filter(|built| built.stamp == before) {
+            built.names.append::<R>(key, group);
+            built.stamp = after;
+        }
+    }
+
     fn query<T>(&self, read: impl Fn(&NameIndex) -> T) -> T {
         let stamp = self.rows.stamp();
         if let Some(built) = self
@@ -353,6 +362,29 @@ mod tests {
         assert_eq!(store.find_key("O3-PRO").as_deref(), Some("o3-pro"));
         assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
         assert_eq!(model_cost.scans.get(), 1);
+    }
+
+    #[rstest]
+    #[case::warm_index(true)]
+    #[case::stale_index(false)]
+    fn an_append_keeps_case_collisions_and_provider_order(
+        model_cost: ModelCost,
+        #[case] warm: bool,
+    ) {
+        let store = Store::new(&model_cost);
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro"]);
+        if !warm {
+            model_cost.set("another-model", Some("azure"));
+        }
+        let before = store.rows().stamp();
+        model_cost.set("GPT-4o", Some("openai"));
+
+        store.record_append(before, store.rows().stamp(), "GPT-4o", Some("openai"));
+
+        assert_eq!(store.find_key("Gpt-4o").as_deref(), Some("GPT-4o"));
+        assert_eq!(store.find_key("gpt-4o").as_deref(), Some("gpt-4o"));
+        assert_eq!(store.keys_in("openai"), ["gpt-4o", "o3-pro", "GPT-4o"]);
+        assert_eq!(model_cost.scans.get(), if warm { 1 } else { 2 });
     }
 
     #[rstest]

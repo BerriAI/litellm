@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     get_model_cost_map_provenance,
     git_blob_id,
     install_model_cost_map,
+    model_cost_inputs,
     refetch_model_cost_map,
     registration_rows,
 )
@@ -662,6 +663,27 @@ def test_alias_names_share_one_entry_after_an_install_and_a_registration():
     assert runtime_model_cost_registrations("lit-owner", "openai") == (
         ("lit-owner", {"input_cost_per_token": 3e-06, "output_cost_per_token": 4e-06}),
     )
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_registration_that_moves_an_alias_to_another_provider_updates_both_provider_lists() -> None:
+    install_model_cost_map(
+        _document_with(**{"lit-owner": {"litellm_provider": "openai", "mode": "chat", "aliases": ["lit-alias"]}})
+    )
+    names: Final = {"lit-owner", "lit-alias"}
+    assert names <= set(model_cost_inputs.keys_in(litellm.model_cost, "openai"))
+
+    litellm.register_model(
+        {"lit-alias": {"litellm_provider": "anthropic"}},
+        persist_across_reloads=False,
+        custom_llm_provider="openai",
+        add_to_provider_model_sets=False,
+    )
+
+    assert get_model_cost_key("LIT-ALIAS") == "lit-alias"
+    assert names.isdisjoint(model_cost_inputs.keys_in(litellm.model_cost, "openai"))
+    assert names <= set(model_cost_inputs.keys_in(litellm.model_cost, "anthropic"))
+    assert litellm.model_cost["lit-alias"] is litellm.model_cost["lit-owner"]
 
 
 def test_without_registrations_the_registered_catalog_is_the_loaded_catalog():

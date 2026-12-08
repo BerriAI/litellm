@@ -586,8 +586,8 @@ impl<'py> RegistrationTable for PublishedTable<'_, 'py> {
             Some(rows) => rows.clone(),
             None => host::find_published_table(registration.py())?,
         };
-        table::write(&rows, &landing, registration)?;
-        self.map.invalidate();
+        table::write(&rows, &self.map.index_over(&rows), &landing, registration)?;
+        self.map.snapshots.forget();
         Ok(Some(Placed {
             key: landing.key,
             matched_builtin: landing.matched_builtin,
@@ -690,6 +690,9 @@ def merged(current, base, registration):
 
 def write(rows, written):
     rows.update(written)
+
+def record_write():
+    pass
 "#
     );
 

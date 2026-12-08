@@ -110,15 +110,20 @@ impl Rows for LiveDict {
                 let Ok(key) = key.extract::<String>() else {
                     continue;
                 };
-                let provider = row
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|row| row.get_item("litellm_provider").ok().flatten())
-                    .and_then(|provider| provider.extract::<String>().ok());
+                let provider = row_group(&row);
                 visit(&key, provider.as_deref());
             }
         });
     }
+}
+
+pub(crate) fn row_group(row: &Bound<'_, PyAny>) -> Option<String> {
+    row.cast::<PyDict>()
+        .ok()?
+        .get_item(intern!(row.py(), "litellm_provider"))
+        .ok()??
+        .extract()
+        .ok()
 }
 
 #[cfg(test)]

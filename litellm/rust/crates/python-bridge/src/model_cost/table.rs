@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use indexmap::IndexSet;
 use litellm_host_python::to_py;
 use litellm_model_catalog::wire::Fields;
-use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, Written};
+use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, Rows, Store, Written};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
 use super::host::{self, Landing};
+use super::live::{LiveDict, row_group};
 
 const ALIASES: &str = "aliases";
 
@@ -142,6 +143,7 @@ pub(crate) fn registered_keys<'a>(
 /// Writes `registration` over the row under `landing.key`, and under every name that shares that row object
 pub(crate) fn write<'py>(
     rows: &Bound<'py, PyDict>,
+    index: &Store<LiveDict>,
     landing: &Landing<'py>,
     registration: &Bound<'py, PyAny>,
 ) -> PyResult<()> {
@@ -162,5 +164,26 @@ pub(crate) fn write<'py>(
     sharing
         .into_iter()
         .try_for_each(|name| written.set_item(name, &row))?;
-    host::write(rows, &written)
+
+    if !rows.is_exact_instance_of::<PyDict>() {
+        host::write(rows, &written)?;
+        index.invalidate();
+        return Ok(());
+    }
+
+    // The dict update and index change must stay together under the GIL. A Python host call can release it.
+    let previous = rows.get_item(&landing.key)?;
+    let group = row_group(&row);
+    let append = (previous.is_none() && written.len() == 1).then(|| index.rows().stamp());
+    let same_group = previous
+        .as_ref()
+        .zip(current.as_ref())
+        .is_some_and(|(previous, current)| previous.is(current) && row_group(previous) == group);
+    rows.update(written.as_mapping())?;
+    if let Some(before) = append {
+        index.record_append(before, index.rows().stamp(), &landing.key, group.as_deref());
+    } else if !same_group {
+        index.invalidate();
+    }
+    host::record_write(rows.py())
 }

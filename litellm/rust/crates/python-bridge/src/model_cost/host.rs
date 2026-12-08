@@ -127,3 +127,7 @@ pub(crate) fn find_published_table(py: Python<'_>) -> PyResult<Bound<'_, PyDict>
 pub(crate) fn write(rows: &Bound<'_, PyDict>, written: &Bound<'_, PyDict>) -> PyResult<()> {
     call(rows.py(), "write", (rows, written)).map(drop)
 }
+
+pub(crate) fn record_write(py: Python<'_>) -> PyResult<()> {
+    call(py, "record_write", ()).map(drop)
+}
