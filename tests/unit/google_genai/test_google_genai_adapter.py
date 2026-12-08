@@ -2159,9 +2159,14 @@ def test_native_responses_with_client_generated_ids_pair_with_id_less_calls_by_n
 
 def _city_results(messages: Sequence[AllMessageValues]) -> tuple[tuple[str | None, object], ...]:
     city_by_call: Final = {
-        call["id"]: json.loads(call["function"]["arguments"])["city"] for call in _upstream_tool_calls(messages)
+        call["id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]: json.loads(call["function"]["arguments"])["city"]
+        for call in _upstream_tool_calls(messages)
     }
-    return tuple((city_by_call.get(msg["tool_call_id"]), msg["content"]) for msg in messages if msg["role"] == "tool")
+    return tuple(
+        (city_by_call.get(msg["tool_call_id"].partition(THOUGHT_SIGNATURE_SEPARATOR)[0]), msg["content"])
+        for msg in messages
+        if msg["role"] == "tool"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2235,6 +2240,12 @@ def test_native_extra_response_whose_id_cleans_to_an_answered_call_leaves_that_c
             "toolu_1_2",
             id="id_of_another_functions_call",
         ),
+        pytest.param(
+            ({"id": "k" * 70, "name": "search", "args": {"city": "London"}},),
+            {"id": "k" * 70, "name": "lookup"},
+            "call_lookup",
+            id="long_id_of_another_functions_call",
+        ),
     ],
 )
 def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_has(
@@ -2254,6 +2265,9 @@ def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_ha
     ("calls", "responses"),
     [
         pytest.param((), ({"id": "a.b", "name": "lookup"}, {"id": "a:b", "name": "lookup"}), id="ids_cleaning_alike"),
+        pytest.param(
+            (), ({"id": "a.b", "name": "lookup"}, {"id": "a-b", "name": "lookup"}), id="id_cleaning_to_a_later_valid_id"
+        ),
         pytest.param(
             ({"name": "pkg.lookup", "args": {"city": "London"}},),
             ({"name": "pkg.lookup"}, {"name": "pkg:lookup"}, {"name": "pkg:lookup"}),
@@ -2290,6 +2304,16 @@ def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_ha
         ),
         pytest.param((), ({"id": "k" * 70, "name": "lookup"}, {"id": "k" * 70, "name": "lookup"}), id="long_ids"),
         pytest.param(
+            ({"name": "pkg.lookup", "args": {"city": "London"}},),
+            ({"name": "pkg.lookup"}, {"name": "pkg.lookup"}),
+            id="repeated_responses_with_no_id_to_a_call_with_no_id",
+        ),
+        pytest.param(
+            ({"id": "a1", "name": "search", "args": {"city": "London"}},),
+            ({"id": "a1", "name": "lookup"}, {"id": "a1", "name": "lookup"}),
+            id="repeated_responses_with_the_valid_id_of_another_functions_call",
+        ),
+        pytest.param(
             ({"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
             (
                 {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
@@ -2319,32 +2343,84 @@ def test_native_results_in_one_reply_turn_go_upstream_with_distinct_valid_ids(
     assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in unsigned_ids)
 
 
+def _forecast_response(response_id: str, name: str, city: str) -> Mapping[str, object]:
+    return {"functionResponse": {"id": response_id, "name": name, "response": {"city": city}}}
+
+
 @pytest.mark.parametrize(
-    ("earlier_parts", "late_parts", "late_results"),
+    ("earlier_parts", "forecast_calls", "late_parts", "late_results"),
     [
-        pytest.param((), (), (("Paris", '{"city": "Paris"}'),), id="no_earlier_results"),
         pytest.param(
-            ({"functionResponse": {"id": "a:2", "name": "other", "response": {"city": "Nowhere"}}},),
             (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a.2", "forecast", "Paris"),),
+            (("Paris", '{"city": "Paris"}'),),
+            id="no_earlier_results",
+        ),
+        pytest.param(
+            (_forecast_response("a:2", "other", "Nowhere"),),
+            (("a.2", "Paris"),),
+            (_forecast_response("a.2", "forecast", "Paris"),),
             (("Paris", '{"city": "Paris"}'),),
             id="earlier_result_whose_id_cleans_alike",
         ),
         pytest.param(
             (),
-            ({"functionResponse": {"id": "a:2", "name": "other", "response": {"city": "Nowhere"}}},),
+            (("a.2", "Paris"),),
+            (_forecast_response("a:2", "other", "Nowhere"), _forecast_response("a.2", "forecast", "Paris")),
             ((None, '{"city": "Nowhere"}'), ("Paris", '{"city": "Paris"}')),
             id="result_whose_id_cleans_alike_ahead_of_it",
         ),
         pytest.param(
             (),
-            ({"functionResponse": {"id": "a.2", "name": "forecast", "response": {"city": "Paris"}}},),
+            ((f"a.2{THOUGHT_SIGNATURE_SEPARATOR}s1", "Paris"),),
+            (
+                _forecast_response("a:2", "other", "Nowhere"),
+                _forecast_response(f"a.2{THOUGHT_SIGNATURE_SEPARATOR}s1", "forecast", "Paris"),
+            ),
+            ((None, '{"city": "Nowhere"}'), ("Paris", '{"city": "Paris"}')),
+            id="result_whose_id_cleans_alike_ahead_of_a_signed_call",
+        ),
+        pytest.param(
+            (),
+            ((f"a.2{THOUGHT_SIGNATURE_SEPARATOR}s1", "Paris"),),
+            (_forecast_response("a:2", "other", "Nowhere"),),
+            ((None, '{"city": "Nowhere"}'),),
+            id="result_whose_id_cleans_to_a_signed_call_of_another_function",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a.2", "forecast", "Paris"), _forecast_response("a.2", "forecast", "Paris")),
             (("Paris", '{"city": "Paris"}'), ("Paris", '{"city": "Paris"}')),
             id="same_answer_sent_twice",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a:2", "forecast", "Paris"),),
+            (("Paris", '{"city": "Paris"}'),),
+            id="answer_whose_id_cleans_to_the_calls_id",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"),),
+            (_forecast_response("a:2", "forecast", "Rome"), _forecast_response("a.2", "forecast", "Paris")),
+            ((None, '{"city": "Rome"}'), ("Paris", '{"city": "Paris"}')),
+            id="answer_whose_id_cleans_alike_ahead_of_the_exact_answer",
+        ),
+        pytest.param(
+            (),
+            (("a.2", "Paris"), ("a:2", "Rome")),
+            (_forecast_response("a:2", "forecast", "Rome"), _forecast_response("a.2", "forecast", "Paris")),
+            (("Rome", '{"city": "Rome"}'), ("Paris", '{"city": "Paris"}')),
+            id="answers_to_calls_whose_ids_clean_alike",
         ),
     ],
 )
 def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
     earlier_parts: tuple[Mapping[str, object], ...],
+    forecast_calls: tuple[tuple[str, str], ...],
     late_parts: tuple[Mapping[str, object], ...],
     late_results: tuple[tuple[str | None, object], ...],
 ) -> None:
@@ -2354,7 +2430,10 @@ def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
             "role": "model",
             "parts": [
                 {"functionCall": {"id": "a.1", "name": "lookup", "args": {"city": "London"}}},
-                {"functionCall": {"id": "a.2", "name": "forecast", "args": {"city": "Paris"}}},
+                *(
+                    {"functionCall": {"id": call_id, "name": "forecast", "args": {"city": city}}}
+                    for call_id, city in forecast_calls
+                ),
             ],
         },
         {
@@ -2365,13 +2444,7 @@ def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
             ],
         },
         {"role": "model", "parts": [{"text": "Waiting for the forecast."}]},
-        {
-            "role": "user",
-            "parts": [
-                *late_parts,
-                {"functionResponse": {"id": "a.2", "name": "forecast", "response": {"city": "Paris"}}},
-            ],
-        },
+        {"role": "user", "parts": list(late_parts)},
     ]
     results: Final = _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents))
     assert ("London", '{"city": "London"}') in results
@@ -2962,6 +3035,32 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             ],
             [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("a_2", '{"temp_c": 21}')],
             id="repeat_in_a_later_turn_keeps_that_turn_call_id",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Paris")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 18)]},
+                {"role": "model", "parts": [_weather_call("a", "get_weather", "Rome")]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
+                {"role": "model", "parts": [{"text": "Both cities are done."}]},
+                {"role": "user", "parts": [_weather_result("a", "get_weather", 21)]},
+            ],
+            [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("a_2", '{"temp_c": 21}')],
+            id="repeat_after_the_turn_keeps_the_latest_call_id",
+        ),
+        pytest.param(
+            [
+                {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}]},
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}},
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}},
+                    ],
+                },
+            ],
+            [("call_get_weather", '{"temp_c": 18}'), ("call_get_weather", '{"temp_c": 18}')],
+            id="repeat_with_no_id_keeps_the_answered_call_id",
         ),
     ],
 )
