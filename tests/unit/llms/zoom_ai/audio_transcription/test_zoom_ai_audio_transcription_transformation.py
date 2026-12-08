@@ -188,14 +188,19 @@ def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
 
 @pytest.mark.parametrize(
     ("top_level", "expected_diarization"),
-    [({}, True), ({"diarization": False}, False)],
+    [
+        ({}, True),
+        ({"diarization": None, "text_polishing": None}, True),
+        ({"diarization": False}, False),
+        ({"additional_drop_params": ["diarization"]}, None),
+    ],
 )
 def test_zoom_extra_body_add_ons_are_sent_and_billed(
     zoom_ai_env: None,
     local_model_cost_map: None,
     respx_mock: respx.MockRouter,
     top_level: Mapping[str, object],
-    expected_diarization: bool,
+    expected_diarization: bool | None,
 ) -> None:
     route: Final = respx_mock.post(ZOOM_AI_FAST_URL).respond(
         json={**SCRIBE_RESPONSE, "outputs": {"text_polishing": {"text": "Hi there."}}}
@@ -211,7 +216,7 @@ def test_zoom_extra_body_add_ons_are_sent_and_billed(
     assert _sent_config(request) == {
         "model": "zoom-scribe-en",
         "language": "en-US",
-        "diarization": expected_diarization,
+        **({"diarization": expected_diarization} if expected_diarization is not None else {}),
     }
     assert json.loads(_form_fields(request)["outputs"]) == {"text_polishing": {"enabled": True}}
     rate: Final = (

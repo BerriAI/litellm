@@ -237,8 +237,14 @@ def _automatic_detection_mode(model: str) -> str | None:
 
 def _with_zoom_ai_extra_body(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+    drop_params: Final = optional_params.get("additional_drop_params")
+    dropped: Final = drop_params if isinstance(drop_params, (list, tuple)) else ()
     return {
-        **{key: value for key, value in extra_body.items() if key in ZOOM_AI_CONFIG_PARAMS or key == "text_polishing"},
+        **{
+            key: value
+            for key, value in extra_body.items()
+            if (key in ZOOM_AI_CONFIG_PARAMS or key == "text_polishing") and key not in dropped
+        },
         **optional_params,
     }
 
