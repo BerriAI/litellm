@@ -13,6 +13,7 @@ import json
 import unicodedata
 from collections.abc import Iterable, Mapping
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
 from pydantic import TypeAdapter
@@ -75,6 +76,16 @@ def string_labels(source: object) -> tuple[Label, ...]:
         return ()
     pairs: Final = _ANY_MAPPING.validate_python(source).items()
     return tuple((key, value) for key, value in pairs if isinstance(key, str) and isinstance(value, str))
+
+
+def vertex_partner_labels(labels: Mapping[str, str]) -> Mapping[str, str]:
+    """
+    ``labels`` rewritten like identity text and cut to the partner limit. rawPredict rejects the whole request with a
+    400 for one label that breaks Google's rules, where Gemini's generateContent accepts it.
+    """
+    rewritten: Final = (_normalized_label(key, value) for key, value in labels.items())
+    kept: Final = tuple(label for label in rewritten if label is not None)
+    return MappingProxyType(dict(_first_occurrences(kept, VERTEX_PARTNER_REQUEST_LABELS_MAX)))
 
 
 def _first_text(sources: tuple[Mapping[object, object], ...], field: str) -> str | None:

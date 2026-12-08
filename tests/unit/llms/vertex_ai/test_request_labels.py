@@ -403,3 +403,49 @@ def test_metadata_wins_over_litellm_metadata_for_the_same_identity_field(monkeyp
         "user_api_key_team_alias": "from-metadata",
         "user_api_key_alias": "key-a",
     }
+
+
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(("setting", "identity"), [(None, {}), (FIELDS, IDENTITY)], ids=["setting_off", "setting_on"])
+def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_google_accepts(
+    metadata_key: str,
+    setting: object,
+    identity: Mapping[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """rawPredict answers 400 for one key, value, or count past these rules, checked live 2026-12-08:
+    https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/add-labels-to-api-calls"""
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    requester_metadata: Final = {
+        "team": "triage",
+        "Owner": "Platform Team",
+        "trace": "t" * 80,
+        "1st": "dropped",
+        "cost": 3,
+        **{f"extra-{index:02d}": "v" for index in range(40)},
+    }
+
+    labels: Final = claude_labels(metadata(metadata_key, requester_metadata=requester_metadata, **IDENTITY), {})
+
+    assert isinstance(labels, dict)
+    assert len(labels) == 32
+    assert {key: labels[key] for key in (*identity, "team", "owner", "trace")} == {
+        **identity,
+        "team": "triage",
+        "owner": "platform_team",
+        "trace": "t" * 63,
+    }
+
+
+@pytest.mark.parametrize("setting", [None, FIELDS])
+def test_claude_labels_param_and_caller_header_each_win_over_requester_metadata(
+    setting: object, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
+    params: Final = metadata(requester_metadata={"team": "from-metadata", "env": "prod"})
+    caller_header: Final = {"X-Vertex-AI-Labels": encoded({"team": "from-header"})}
+
+    assert claude_labels(params, {"labels": {"Team": "From Param"}}) == {"Team": "From Param"}
+    assert decoded_labels(claude_headers(params, {"labels": {"team": "from-param"}}, caller_header)) == {
+        "team": "from-header"
+    }
