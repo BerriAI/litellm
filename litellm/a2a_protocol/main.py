@@ -163,6 +163,9 @@ def _card_http_kwargs(extra_headers: dict[str, str] | None) -> dict[str, object]
     return {"headers": extra_headers} if extra_headers else None
 
 
+_W3C_TRACE_HEADERS: Final = frozenset({"traceparent", "tracestate"})
+
+
 def _agent_request_headers(
     trace_id: str,
     agent_id: str | None,
@@ -174,7 +177,7 @@ def _agent_request_headers(
         **({"X-LiteLLM-Agent-Id": agent_id} if agent_id else {}),
         **(agent_extra_headers or {}),
     }
-    if any(name.lower() == "traceparent" for name in headers):
+    if any(name.lower() in _W3C_TRACE_HEADERS for name in headers):
         return headers
     try:
         from litellm.integrations.otel.plumbing.context import inject_trace_context

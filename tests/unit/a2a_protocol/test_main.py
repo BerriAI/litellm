@@ -1381,9 +1381,16 @@ async def test_agent_request_carries_the_callers_w3c_trace_context(
     )
 
 
+@pytest.mark.parametrize(
+    "configured",
+    [
+        {"traceparent": "00-{trace_id}-1111222233334444-01", "tracestate": "vendor=abc"},
+        {"tracestate": "vendor=abc"},
+    ],
+)
 @pytest.mark.asyncio
 async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_carry(
-    isolated_client_cache: LLMClientCache,
+    configured: Mapping[str, str], isolated_client_cache: LLMClientCache
 ):
     from opentelemetry.sdk.trace import TracerProvider
 
@@ -1391,10 +1398,8 @@ async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_car
 
     recorder: Final = await _seed_shared_a2a_client()
     server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
-    forwarded: Final = {
-        "traceparent": f"00-{server_span.get_span_context().trace_id:032x}-1111222233334444-01",
-        "tracestate": "vendor=abc",
-    }
+    trace_id: Final = f"{server_span.get_span_context().trace_id:032x}"
+    forwarded: Final = {name: value.format(trace_id=trace_id) for name, value in configured.items()}
 
     await a2a_main.asend_message(
         request=_send_request("reply"),
@@ -1404,4 +1409,8 @@ async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_car
     )
     server_span.end()
 
-    assert {name: recorder.rpc_requests[0][name] for name in forwarded} == forwarded
+    sent: Final = recorder.rpc_requests[0]
+    assert {name: sent.get(name) for name in ("traceparent", "tracestate")} == {
+        "traceparent": forwarded.get("traceparent"),
+        "tracestate": forwarded["tracestate"],
+    }
