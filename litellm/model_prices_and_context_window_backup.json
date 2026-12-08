@@ -66224,7 +66224,6 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-5.6-terra": {
@@ -66269,7 +66268,6 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.html",
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-5.6-cyber": {
@@ -66305,7 +66303,6 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol": {
@@ -66386,7 +66383,6 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.html",
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "us.openai.gpt-5.6-sol": {
@@ -67233,7 +67229,6 @@
         "supports_vision": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-astra.html",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/gpt-astra-latest": {
@@ -67278,7 +67273,6 @@
         "supports_vision": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards-openai.html",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-6-luna": {
@@ -67686,7 +67680,6 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-55.html",
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/openai.gpt-5.4": {
@@ -67727,7 +67720,6 @@
         "supports_xhigh_reasoning_effort": true,
         "supports_web_search": true,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.html",
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/google.gemma-4-31b": {
@@ -71339,9 +71331,9 @@
             },
             {
                 "name": "openai-gpt-max-completion-tokens",
-                "pattern": "^(?!.*gpt-5-chat)(?:[a-z0-9_.-]+/)*(?:ft:)?gpt-[5-9](?:\\.\\d+)?(?![0-9.])",
-                "fill_missing_for_providers": ["azure", "azure_ai", "openai"],
-                "description": "GPT models from gpt-5 through gpt-9 by id shape, under any provider namespace and with an optional ft: prefix, including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra, gpt-7). Their chat completions endpoint rejects max_tokens and takes max_completion_tokens instead, so a caller's max_tokens is sent under the new name. gpt-5-chat ids are left out because each provider decides them on its own. A row that sets requires_max_completion_tokens to true or false overrides the id shape either way. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
+                "pattern": "^(?!.*gpt-5-chat)(?:[a-z0-9_.-]+/)*(?:openai\\.)?(?:ft:)?gpt-[5-9](?:\\.\\d+)?(?![0-9.])",
+                "fill_missing_for_providers": ["azure", "azure_ai", "bedrock_mantle", "openai"],
+                "description": "GPT models from gpt-5 through gpt-9 by id shape, under any provider namespace and with an optional openai. vendor prefix or ft: prefix, including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra, gpt-7). Their chat completions endpoint rejects max_tokens and takes max_completion_tokens instead, so a caller's max_tokens is sent under the new name. gpt-5-chat ids are left out because each provider decides them on its own. A row that sets requires_max_completion_tokens to true or false overrides the id shape either way. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
                 "model_info": {
                     "requires_max_completion_tokens": true
                 }
@@ -76974,7 +76966,6 @@
         "search_context_cost_per_query": {"search_context_size_high":0.0144,"search_context_size_low":0.0144,"search_context_size_medium":0.0144},
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.md",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-west-1/openai.gpt-5.6-luna": {
@@ -77029,7 +77020,6 @@
         "search_context_cost_per_query": {"search_context_size_high":0.0144,"search_context_size_low":0.0144,"search_context_size_medium":0.0144},
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.md",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-west-1/openai.gpt-5.4": {
@@ -77062,7 +77052,6 @@
         "search_context_cost_per_query": {"search_context_size_high":0.0144,"search_context_size_low":0.0144,"search_context_size_medium":0.0144},
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.md",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-west-1/xai.grok-4.3": {
@@ -77353,7 +77342,6 @@
         "cache_read_input_token_cost": 3.375e-07,
         "output_cost_per_token": 2.025e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-54.md",
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-terra": {
@@ -77396,7 +77384,6 @@
         },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-terra.md",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-east-1/openai.gpt-5.6-luna": {
@@ -77439,7 +77426,6 @@
         },
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-56-luna.md",
         "supports_web_search": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/us-gov-east-1/xai.grok-4.6": {
@@ -86813,7 +86799,6 @@
         "supports_web_search": true,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "bedrock_mantle/gpt-sol-latest": {
@@ -110146,7 +110131,6 @@
         "supports_web_search": false,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "fal_ai/fal-ai/kling-video/v2.6/pro/image-to-video": {
@@ -131425,7 +131409,6 @@
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
         "use_openai_responses_path": true,
-        "requires_max_completion_tokens": true,
         "supports_sampling_params": false
     },
     "baseten/zai-org/GLM-5.4": {

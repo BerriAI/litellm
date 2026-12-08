@@ -1048,16 +1048,35 @@ def test_shipped_rule_sends_max_tokens_as_max_completion_tokens_for_unmapped_gpt
 
 @pytest.mark.parametrize(
     "model",
-    ["gpt-4o", "gpt-10", "gpt-35-turbo", "gpt-5-chat-latest", "azure/gpt-5-chat", "o5-mini", "my-gpt-7-deployment"],
+    [
+        "gpt-4o",
+        "gpt-10",
+        "gpt-35-turbo",
+        "gpt-5-chat-latest",
+        "azure/gpt-5-chat",
+        "o5-mini",
+        "my-gpt-7-deployment",
+        "openai.gpt-daybreak-blue-6-sol",
+        "openai.gpt-oss-120b",
+    ],
 )
 def test_shipped_max_completion_tokens_rule_skips_ids_outside_the_gpt_5_to_9_shape(shipped_cost_map, model: str):
     assert "requires_max_completion_tokens" not in (match_capability_generalizations(model) or {})
 
 
-def test_shipped_max_completion_tokens_rule_fills_only_openai_azure_and_foundry_rows(shipped_cost_map):
+@pytest.mark.parametrize("model", ["openai.gpt-7", "us-east-1/openai.gpt-7-mini", "bedrock_mantle/openai.gpt-8"])
+def test_shipped_max_completion_tokens_rule_matches_unmapped_bedrock_mantle_gpt_ids(shipped_cost_map, model: str):
+    assert model not in litellm.model_cost
+    assert match_capability_generalizations(model)["requires_max_completion_tokens"] is True
+
+
+def test_shipped_max_completion_tokens_rule_fills_only_openai_azure_foundry_and_mantle_rows(shipped_cost_map):
     for provider in ("openai", "azure", "azure_ai"):
         assert match_fill_missing_generalizations("gpt-5.4", provider)["requires_max_completion_tokens"] is True
-    for provider in ("bedrock_mantle", "openrouter", "github_copilot"):
+    mantle_fill = match_fill_missing_generalizations("openai.gpt-5.6-sol", "bedrock_mantle")
+    assert mantle_fill["requires_max_completion_tokens"] is True
+    assert match_fill_missing_generalizations("openai.gpt-daybreak-blue-6-sol", "bedrock_mantle") is None
+    for provider in ("openrouter", "github_copilot"):
         assert "requires_max_completion_tokens" not in (match_fill_missing_generalizations("gpt-5.4", provider) or {})
 
 

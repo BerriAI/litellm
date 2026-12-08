@@ -523,11 +523,8 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             if temperature_value is not None:
                 # a non-default temperature rides on the effort resolving to "none", not on
                 # the model merely supporting it
-                if (
-                    not restricts_sampling
-                    or temperature_value == 1
-                    or (supports_none and self.effort_resolves_to_none(model, effective_effort))
-                ):
+                effort_is_none: Final = supports_none and self.effort_resolves_to_none(model, effective_effort)
+                if not restricts_sampling or temperature_value == 1 or effort_is_none:
                     optional_params["temperature"] = temperature_value
                 elif litellm.drop_params or drop_params:
                     pass
