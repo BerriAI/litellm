@@ -2,7 +2,7 @@ import React from "react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, it, expect, vi } from "vitest";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
-import { getProxyUISettings } from "@/components/networking";
+import { getGatewayBaseUrl, getProxyBaseUrl, getProxyUISettings } from "@/components/networking";
 import MCPConnect from "./mcp_connect";
 import { act, renderWithProviders, screen, waitFor, within } from "@/../tests/test-utils";
 
@@ -27,6 +27,8 @@ const snippetLines = (pattern: RegExp) =>
     .map((line) => line.trim());
 
 beforeEach(() => {
+  vi.mocked(getProxyBaseUrl).mockReturnValue("https://backend.example.com");
+  vi.mocked(getGatewayBaseUrl).mockReturnValue("https://gateway.example.com");
   vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings(null));
 });
 
@@ -57,6 +59,55 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
       expect(document.body).not.toHaveTextContent("gateway.example.com");
     },
   );
+
+  it("percent-encodes an apostrophe so it cannot close the quoted curl arguments", async () => {
+    vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings("https://docs.example.com/it's"));
+    const user = userEvent.setup();
+    renderWithProviders(<MCPConnect accessToken="token for apostrophe" />);
+
+    await waitFor(() =>
+      expect(snippetLines(/"server_url":/)).toContain('"server_url": "https://docs.example.com/it%27s/mcp",'),
+    );
+    await user.click(screen.getByRole("tab", { name: "LiteLLM Proxy" }));
+    expect(snippetLines(/curl --location/)).toContain(
+      "curl --location 'https://docs.example.com/it%27s/v1/responses' \\",
+    );
+    expect(document.body).not.toHaveTextContent("it's");
+  });
+
+  it.each(["http://docs.example.com", "ftp://docs.example.com", "docs.example.com"])(
+    "keeps the HTTPS backend and gateway URLs when the setting is %j",
+    async (docBaseUrl) => {
+      vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings(docBaseUrl));
+      const user = userEvent.setup();
+      renderWithProviders(<MCPConnect accessToken={`token for ${docBaseUrl}`} />);
+
+      await waitFor(() => expect(getProxyUISettings).toHaveBeenCalledWith(`token for ${docBaseUrl}`));
+      await act(async () => {});
+      expect(snippetLines(/"server_url":/)).toContain('"server_url": "https://backend.example.com/mcp",');
+      await user.click(screen.getByRole("tab", { name: "LiteLLM Proxy" }));
+      expect(snippetLines(/curl --location/)).toContain(
+        "curl --location 'https://gateway.example.com/v1/responses' \\",
+      );
+      expect(document.body).not.toHaveTextContent("docs.example.com");
+    },
+  );
+
+  it("uses a plain HTTP setting when the dashboard itself is served over HTTP", async () => {
+    vi.mocked(getProxyBaseUrl).mockReturnValue("http://localhost:4000");
+    vi.mocked(getGatewayBaseUrl).mockReturnValue("http://localhost:4000");
+    vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings("http://internal.example.com"));
+    const user = userEvent.setup();
+    renderWithProviders(<MCPConnect accessToken="token for http" />);
+
+    await waitFor(() =>
+      expect(snippetLines(/"server_url":/)).toContain('"server_url": "http://internal.example.com/mcp",'),
+    );
+    await user.click(screen.getByRole("tab", { name: "LiteLLM Proxy" }));
+    expect(snippetLines(/curl --location/)).toContain(
+      "curl --location 'http://internal.example.com/v1/responses' \\",
+    );
+  });
 
   it("keeps the OpenAI snippet pointed at the OpenAI API", async () => {
     vi.mocked(getProxyUISettings).mockResolvedValue(uiSettings("https://docs.example.com"));

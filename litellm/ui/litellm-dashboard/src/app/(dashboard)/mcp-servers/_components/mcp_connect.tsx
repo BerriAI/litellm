@@ -208,6 +208,16 @@ const StepCard: React.FC<{
   </div>
 );
 
+const resolveSnippetBaseUrl = (configured: string | null | undefined, fallback: string): string => {
+  const trimmed = configured?.trim();
+  if (!trimmed || !URL.canParse(trimmed)) return fallback;
+  const url = new URL(trimmed);
+  const isHttp = url.protocol === "http:";
+  if (!isHttp && url.protocol !== "https:") return fallback;
+  if (isHttp && fallback.startsWith("https://")) return fallback;
+  return url.href.replace(/'/g, "%27").replace(/\/+$/, "");
+};
+
 interface MCPConnectProps {
   accessToken: string | null;
   currentServerAccessGroups?: string[];
@@ -216,9 +226,9 @@ interface MCPConnectProps {
 const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAccessGroups = [] }) => {
   const term = useTerminology();
   const { t } = useTranslation();
-  const docBaseUrl = useProxySettings(accessToken).LITELLM_UI_API_DOC_BASE_URL?.trim().replace(/\/+$/, "");
-  const proxyBaseUrl = docBaseUrl || getProxyBaseUrl();
-  const gatewayBaseUrl = docBaseUrl || getGatewayBaseUrl();
+  const docBaseUrl = useProxySettings(accessToken).LITELLM_UI_API_DOC_BASE_URL;
+  const proxyBaseUrl = resolveSnippetBaseUrl(docBaseUrl, getProxyBaseUrl());
+  const gatewayBaseUrl = resolveSnippetBaseUrl(docBaseUrl, getGatewayBaseUrl());
   const [currentServer] = useState("Zapier_MCP"); // This should match the current server being viewed
   const [connectClient, setConnectClient] = useUrlTab(CONNECT_CLIENTS, "openai", "connect_client");
 
