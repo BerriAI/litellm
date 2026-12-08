@@ -2250,9 +2250,106 @@ def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_ha
     assert expected_id not in {call["id"] for call in _upstream_tool_calls(messages)}
 
 
-def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call() -> None:
+@pytest.mark.parametrize(
+    ("calls", "responses"),
+    [
+        pytest.param((), ({"id": "a.b", "name": "lookup"}, {"id": "a:b", "name": "lookup"}), id="ids_cleaning_alike"),
+        pytest.param(
+            ({"name": "pkg.lookup", "args": {"city": "London"}},),
+            ({"name": "pkg.lookup"}, {"name": "pkg:lookup"}, {"name": "pkg:lookup"}),
+            id="repeated_responses_to_an_answered_call",
+        ),
+        pytest.param(
+            ({"id": "a.b", "name": "search", "args": {"city": "London"}},),
+            ({"id": "a.b", "name": "search"}, {"id": "a.b", "name": "lookup"}, {"id": "a.b_2", "name": "other"}),
+            id="id_cleaning_to_an_earlier_results_id",
+        ),
+        pytest.param(
+            ({"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
+            (
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+            ),
+            id="ids_differing_only_by_thought_signature",
+        ),
+        pytest.param(
+            (),
+            (
+                {"id": f"x.y{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup"},
+                {"id": f"x.y{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+            ),
+            id="ids_differing_only_by_thought_signature_with_no_call",
+        ),
+        pytest.param(
+            ({"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
+            (
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+                {"id": f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
+            ),
+            id="unmatched_result_before_the_calls_answer",
+        ),
+        pytest.param((), ({"id": "k" * 70, "name": "lookup"}, {"id": "k" * 70, "name": "lookup"}), id="long_ids"),
+        pytest.param(
+            ({"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search", "args": {"city": "London"}},),
+            (
+                {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "search"},
+                {"id": f"{'k' * 70}{THOUGHT_SIGNATURE_SEPARATOR}s2", "name": "lookup"},
+            ),
+            id="long_ids_differing_only_by_thought_signature",
+        ),
+    ],
+)
+def test_native_results_in_one_reply_turn_go_upstream_with_distinct_valid_ids(
+    calls: tuple[Mapping[str, object], ...], responses: tuple[Mapping[str, object], ...]
+) -> None:
     contents: Final = [
-        {"role": "user", "parts": [{"text": "Weather and forecast?"}]},
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "working"}, *({"functionCall": call} for call in calls)]},
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {**response, "response": {"city": "Paris"}}} for response in responses],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    unsigned_ids: Final = tuple(
+        call_id.partition(THOUGHT_SIGNATURE_SEPARATOR)[0] for call_id in _tool_response_ids(messages)
+    )
+    assert len(unsigned_ids) == len(responses)
+    assert len(set(unsigned_ids)) == len(unsigned_ids)
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in unsigned_ids)
+
+
+@pytest.mark.parametrize(
+    ("earlier_parts", "late_parts", "late_results"),
+    [
+        pytest.param((), (), (("Paris", '{"city": "Paris"}'),), id="no_earlier_results"),
+        pytest.param(
+            ({"functionResponse": {"id": "a:2", "name": "other", "response": {"city": "Nowhere"}}},),
+            (),
+            (("Paris", '{"city": "Paris"}'),),
+            id="earlier_result_whose_id_cleans_alike",
+        ),
+        pytest.param(
+            (),
+            ({"functionResponse": {"id": "a:2", "name": "other", "response": {"city": "Nowhere"}}},),
+            ((None, '{"city": "Nowhere"}'), ("Paris", '{"city": "Paris"}')),
+            id="result_whose_id_cleans_alike_ahead_of_it",
+        ),
+        pytest.param(
+            (),
+            ({"functionResponse": {"id": "a.2", "name": "forecast", "response": {"city": "Paris"}}},),
+            (("Paris", '{"city": "Paris"}'), ("Paris", '{"city": "Paris"}')),
+            id="same_answer_sent_twice",
+        ),
+    ],
+)
+def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call(
+    earlier_parts: tuple[Mapping[str, object], ...],
+    late_parts: tuple[Mapping[str, object], ...],
+    late_results: tuple[tuple[str | None, object], ...],
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [*earlier_parts, {"text": "Weather and forecast?"}]},
         {
             "role": "model",
             "parts": [
@@ -2270,11 +2367,15 @@ def test_native_late_response_whose_id_needed_cleaning_pairs_with_its_call() -> 
         {"role": "model", "parts": [{"text": "Waiting for the forecast."}]},
         {
             "role": "user",
-            "parts": [{"functionResponse": {"id": "a.2", "name": "forecast", "response": {"city": "Paris"}}}],
+            "parts": [
+                *late_parts,
+                {"functionResponse": {"id": "a.2", "name": "forecast", "response": {"city": "Paris"}}},
+            ],
         },
     ]
-    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    assert _city_results(messages) == (("London", '{"city": "London"}'), ("Paris", '{"city": "Paris"}'))
+    results: Final = _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents))
+    assert ("London", '{"city": "London"}') in results
+    assert results[-len(late_results) :] == late_results
 
 
 @pytest.mark.parametrize(
