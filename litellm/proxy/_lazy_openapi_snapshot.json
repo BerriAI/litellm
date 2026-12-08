@@ -17776,6 +17776,389 @@
       }
     }
   },
+  "focus": {
+    "components": {
+      "schemas": {
+        "FocusDryRunRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "end_time_utc": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Exclusive end of the preview window in UTC; a value without an offset is read as UTC",
+              "title": "End Time Utc"
+            },
+            "limit": {
+              "default": 500,
+              "description": "Maximum number of FOCUS rows to return; totals cover all rows",
+              "maximum": 5000.0,
+              "minimum": 1.0,
+              "title": "Limit",
+              "type": "integer"
+            },
+            "start_time_utc": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Inclusive start of the preview window in UTC; a value without an offset is read as UTC. Leave both bounds out to preview the last closed scheduler window",
+              "title": "Start Time Utc"
+            }
+          },
+          "title": "FocusDryRunRequest",
+          "type": "object"
+        },
+        "FocusDryRunResponse": {
+          "properties": {
+            "data_granularity": {
+              "title": "Data Granularity",
+              "type": "string"
+            },
+            "returned_rows": {
+              "title": "Returned Rows",
+              "type": "integer"
+            },
+            "rows": {
+              "items": {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              "title": "Rows",
+              "type": "array"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "total_billed_cost": {
+              "title": "Total Billed Cost",
+              "type": "number"
+            },
+            "total_effective_cost": {
+              "title": "Total Effective Cost",
+              "type": "number"
+            },
+            "total_list_cost": {
+              "title": "Total List Cost",
+              "type": "number"
+            },
+            "total_rows": {
+              "title": "Total Rows",
+              "type": "integer"
+            },
+            "window": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FocusExportWindow"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "data_granularity",
+            "window",
+            "total_rows",
+            "total_billed_cost",
+            "total_effective_cost",
+            "total_list_cost",
+            "returned_rows",
+            "rows"
+          ],
+          "title": "FocusDryRunResponse",
+          "type": "object"
+        },
+        "FocusExportRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "end_time_utc": {
+              "description": "Exclusive end of the export range in UTC; a value without an offset is read as UTC",
+              "format": "date-time",
+              "title": "End Time Utc",
+              "type": "string"
+            },
+            "start_time_utc": {
+              "description": "Inclusive start of the export range in UTC; a value without an offset is read as UTC",
+              "format": "date-time",
+              "title": "Start Time Utc",
+              "type": "string"
+            }
+          },
+          "required": [
+            "start_time_utc",
+            "end_time_utc"
+          ],
+          "title": "FocusExportRequest",
+          "type": "object"
+        },
+        "FocusExportResponse": {
+          "properties": {
+            "data_granularity": {
+              "title": "Data Granularity",
+              "type": "string"
+            },
+            "source": {
+              "title": "Source",
+              "type": "string"
+            },
+            "total_rows": {
+              "title": "Total Rows",
+              "type": "integer"
+            },
+            "windows": {
+              "items": {
+                "$ref": "#/components/schemas/FocusExportedWindow"
+              },
+              "title": "Windows",
+              "type": "array"
+            }
+          },
+          "required": [
+            "source",
+            "data_granularity",
+            "windows",
+            "total_rows"
+          ],
+          "title": "FocusExportResponse",
+          "type": "object"
+        },
+        "FocusExportWindow": {
+          "properties": {
+            "end_time_utc": {
+              "format": "date-time",
+              "title": "End Time Utc",
+              "type": "string"
+            },
+            "start_time_utc": {
+              "format": "date-time",
+              "title": "Start Time Utc",
+              "type": "string"
+            }
+          },
+          "required": [
+            "start_time_utc",
+            "end_time_utc"
+          ],
+          "title": "FocusExportWindow",
+          "type": "object"
+        },
+        "FocusExportedWindow": {
+          "properties": {
+            "end_time_utc": {
+              "format": "date-time",
+              "title": "End Time Utc",
+              "type": "string"
+            },
+            "rows": {
+              "description": "FOCUS rows uploaded for this window",
+              "title": "Rows",
+              "type": "integer"
+            },
+            "start_time_utc": {
+              "format": "date-time",
+              "title": "Start Time Utc",
+              "type": "string"
+            },
+            "uploaded": {
+              "description": "Whether a file was written. A window without usage writes nothing and leaves any earlier file for that window in place",
+              "title": "Uploaded",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "start_time_utc",
+            "end_time_utc",
+            "rows",
+            "uploaded"
+          ],
+          "title": "FocusExportedWindow",
+          "type": "object"
+        },
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/focus/dry-run": {
+        "post": {
+          "description": "Return the FOCUS rows an export of [start_time_utc, end_time_utc) would upload, without uploading them. Totals\ncover every row in the window and ``limit`` caps the rows returned. The window is widened to whole buckets the\nsame way /focus/export widens it, and defaults to the last closed scheduler window. Only proxy admins can call\nit.",
+          "operationId": "focus_dry_run_focus_dry_run_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FocusDryRunRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/FocusDryRunResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Focus Dry Run",
+          "tags": [
+            "focus"
+          ]
+        }
+      },
+      "/focus/export": {
+        "post": {
+          "description": "Export [start_time_utc, end_time_utc) to the configured destination, one file per scheduled window, e.g. to\nbackfill history. The range is widened to whole buckets and stops before the bucket still in progress, so\nre-running a range overwrites the same files. On the default daily_spend source the range selects daily rollups\nby their last update time rather than by usage date. Each window reports the rows it uploaded; a window without\nusage writes no file, so an earlier file for that window stays until it is removed. Only proxy admins can call\nit.",
+          "operationId": "focus_export_focus_export_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FocusExportRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/FocusExportResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Focus Export",
+          "tags": [
+            "focus"
+          ]
+        }
+      }
+    }
+  },
   "gemini_agents": {
     "components": {
       "schemas": {

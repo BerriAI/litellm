@@ -3975,7 +3975,7 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
-    input_cost: float  # Cost of raw (non-cached) input tokens only
+    input_cost: float  # Cost of all input tokens, including cache_read_cost and cache_creation_cost
     cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
     cache_creation_cost: float  # Cost of cache-write tokens (premium rate)
     output_cost: float  # Cost of output/completion tokens (includes reasoning if applicable)

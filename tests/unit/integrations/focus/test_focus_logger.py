@@ -1,7 +1,25 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
-from litellm.integrations.focus.focus_logger import FocusLogger
+import litellm
+from litellm import Router
+from litellm.integrations.focus.destinations.base import FocusTimeWindow
+from litellm.integrations.focus.focus_logger import (
+    FocusLogger,
+    aligned_windows,
+    check_deployment_overrides,
+    last_closed_window,
+)
+from litellm.integrations.focus.overrides import deployments_with_overrides
+from litellm.integrations.focus.settings import FocusExportSettings
+from litellm.integrations.focus.spend_logs_database import FocusSpendLogsDatabase
+from litellm.litellm_core_utils import litellm_logging
 from litellm.proxy import proxy_server
+
+SPEND_LOGS: FocusExportSettings = FocusExportSettings(source="spend_logs")
 
 FOCUS_LOCK = "cronjob_lock:focus_export_usage_data"
 VANTAGE_LOCK = "cronjob_lock:vantage_export_usage_data"
@@ -90,3 +108,183 @@ async def test_scheduled_focus_export_is_skipped_while_another_pod_holds_the_foc
 
     assert redis.locks == {FOCUS_LOCK: "another-pod"}
     assert redis.granted == []
+
+
+@pytest.mark.parametrize(("configured", "expected"), ((None, "hourly"), ("DAILY", "daily"), ("interval", "interval")))
+def test_daily_source_keeps_the_configured_frequency(configured: str | None, expected: str) -> None:
+    assert FocusLogger(frequency=configured).frequency == expected
+
+
+@pytest.mark.parametrize("granularity", ("daily", "hourly"))
+def test_spend_logs_writes_one_file_per_charge_period(monkeypatch: pytest.MonkeyPatch, granularity: str) -> None:
+    monkeypatch.delenv("FOCUS_FREQUENCY", raising=False)
+
+    logger = FocusLogger(settings=FocusExportSettings(source="spend_logs", data_granularity=granularity))
+
+    assert logger.frequency == granularity
+
+
+def test_spend_logs_rejects_a_frequency_that_differs_from_the_granularity() -> None:
+    with pytest.raises(ValueError, match="FOCUS_FREQUENCY='hourly'"):
+        FocusLogger(frequency="hourly", settings=SPEND_LOGS)
+
+
+def test_spend_logs_engine_reads_spend_logs_at_the_configured_granularity() -> None:
+    settings = FocusExportSettings(source="spend_logs", data_granularity="hourly")
+    engine = FocusLogger(settings=settings, destination_config={"bucket_name": "focus-test"})._ensure_engine()
+
+    assert isinstance(engine.database, FocusSpendLogsDatabase)
+    assert engine.settings is settings
+
+
+def test_the_focus_callback_is_configured_from_callback_settings_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(
+        litellm, "callback_settings", {"focus": {"source": "spend_logs", "billing_account_id": "acct-1"}}
+    )
+    monkeypatch.setenv("FOCUS_DATA_GRANULARITY", "hourly")
+    monkeypatch.delenv("FOCUS_FREQUENCY", raising=False)
+
+    logger = litellm_logging.build_custom_logger_compatible_class("focus", internal_usage_cache=None, llm_router=None)
+
+    assert isinstance(logger, FocusLogger)
+    assert logger.settings.billing is not None
+    assert (
+        logger.settings.source,
+        logger.settings.data_granularity,
+        logger.settings.billing.billing_account_id,
+        logger.frequency,
+    ) == ("spend_logs", "hourly", "acct-1", "hourly")
+
+
+def _at(day: int, hour: int = 0, minute: int = 0) -> datetime:
+    return datetime(2026, 9, day, hour, minute, tzinfo=timezone.utc)
+
+
+def _bounds(windows: tuple[FocusTimeWindow, ...]) -> list[tuple[datetime, datetime]]:
+    return [(window.start_time, window.end_time) for window in windows]
+
+
+def test_aligned_windows_widen_a_partial_range_to_whole_hours() -> None:
+    windows = aligned_windows(
+        start_time_utc=_at(10, 10, 30), end_time_utc=_at(10, 12, 15), frequency="hourly", now=_at(20)
+    )
+
+    assert _bounds(windows) == [(_at(10, 10), _at(10, 11)), (_at(10, 11), _at(10, 12)), (_at(10, 12), _at(10, 13))]
+    assert {window.frequency for window in windows} == {"hourly"}
+
+
+def test_aligned_windows_do_not_widen_an_end_already_on_a_boundary() -> None:
+    windows = aligned_windows(start_time_utc=_at(10), end_time_utc=_at(12), frequency="daily", now=_at(20))
+
+    assert _bounds(windows) == [(_at(10), _at(11)), (_at(11), _at(12))]
+
+
+def test_aligned_windows_stop_before_the_bucket_still_in_progress() -> None:
+    windows = aligned_windows(
+        start_time_utc=_at(10, 9), end_time_utc=_at(10, 18), frequency="hourly", now=_at(10, 11, 20)
+    )
+
+    assert _bounds(windows) == [(_at(10, 9), _at(10, 10)), (_at(10, 10), _at(10, 11))]
+
+
+def test_aligned_windows_treat_naive_times_as_utc_and_convert_offsets() -> None:
+    windows = aligned_windows(
+        start_time_utc=datetime(2026, 9, 10, 2, 0),
+        end_time_utc=datetime(2026, 9, 10, 5, 0, tzinfo=timezone(timedelta(hours=2))),
+        frequency="hourly",
+        now=_at(20),
+    )
+
+    assert _bounds(windows) == [(_at(10, 2), _at(10, 3))]
+
+
+def test_aligned_windows_are_empty_when_the_range_is_still_in_progress() -> None:
+    assert (
+        aligned_windows(start_time_utc=_at(10, 9), end_time_utc=_at(10, 10), frequency="hourly", now=_at(10, 9, 30))
+        == ()
+    )
+
+
+def test_aligned_windows_reject_interval_frequency() -> None:
+    with pytest.raises(ValueError, match="FOCUS_FREQUENCY=hourly or daily"):
+        aligned_windows(start_time_utc=_at(10), end_time_utc=_at(11), frequency="interval", now=_at(20))
+
+
+def test_aligned_windows_cap_the_span_at_31_days() -> None:
+    with pytest.raises(ValueError, match="limit is 31 days"):
+        aligned_windows(
+            start_time_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            end_time_utc=datetime(2026, 2, 2, tzinfo=timezone.utc),
+            frequency="daily",
+            now=_at(20),
+        )
+
+
+def test_aligned_windows_allow_a_full_31_day_span() -> None:
+    windows = aligned_windows(
+        start_time_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end_time_utc=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        frequency="daily",
+        now=_at(20),
+    )
+
+    assert len(windows) == 31
+
+
+@pytest.mark.parametrize(
+    ("frequency", "start", "end"),
+    (("hourly", _at(10, 9), _at(10, 10)), ("daily", _at(9), _at(10))),
+)
+def test_last_closed_window_is_the_bucket_before_now(frequency: str, start: datetime, end: datetime) -> None:
+    window = last_closed_window(frequency=frequency, now=_at(10, 10, 20))
+
+    assert (window.start_time, window.end_time, window.frequency) == (start, end, frequency)
+
+
+class _RecordingFocusLogger(FocusLogger):
+    def __init__(self) -> None:
+        super().__init__(settings=SPEND_LOGS, destination_config={"bucket_name": "focus-test"})
+        self.exported: list[tuple[FocusTimeWindow, int | None]] = []  # mutable-ok: records exports for assertions
+
+    async def _upload_window(self, *, window: FocusTimeWindow, limit: int | None) -> int:
+        self.exported.append((window, limit))
+        return 0 if window.start_time.day == 11 else 4
+
+
+@pytest.mark.asyncio
+async def test_export_range_exports_each_aligned_window_in_order() -> None:
+    logger = _RecordingFocusLogger()
+
+    exports = await logger.export_range(start_time_utc=_at(10, 6), end_time_utc=_at(12, 6), limit=7, now=_at(20))
+    windows = tuple(export.window for export in exports)
+
+    assert logger.exported == [(window, 7) for window in windows]
+    assert _bounds(windows) == [(_at(10), _at(11)), (_at(11), _at(12)), (_at(12), _at(13))]
+    assert [export.rows for export in exports] == [4, 0, 4]
+
+
+def _router(focus_block: dict[str, str]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "spark",
+                "litellm_params": {"model": "hosted_vllm/spark", "api_base": "http://localhost:1"},
+                "model_info": {"id": "spark-1", "focus": focus_block},
+            }
+        ]
+    )
+
+
+def test_a_broken_focus_block_is_rejected_when_the_job_is_registered() -> None:
+    with pytest.raises(ValueError, match="deployment spark-1"):
+        check_deployment_overrides(SPEND_LOGS, _router({"region_id": "on-prem"}))
+
+
+def test_focus_blocks_need_the_spend_logs_source() -> None:
+    with pytest.raises(ValueError, match="spark-1 needs FOCUS_SOURCE=spend_logs"):
+        check_deployment_overrides(FocusExportSettings(), _router({"billed_by": "vendor"}))
+
+
+def test_valid_focus_blocks_are_found_by_deployment() -> None:
+    assert deployments_with_overrides(_router({"billed_by": "vendor"})) == ("spark-1",)

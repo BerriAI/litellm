@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
@@ -14,18 +15,106 @@ from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 
 from .destinations import FocusTimeWindow
+from .settings import FocusExportSettings
 
 if TYPE_CHECKING:
+    import polars as pl
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 
     from .export_engine import FocusExportEngine
+    from .overrides import SupportsListDeployments
 else:
     AsyncIOScheduler = Any
 
 FOCUS_USAGE_DATA_JOB_NAME: Final = "focus_export_usage_data"
 DEFAULT_DRY_RUN_LIMIT: Final = 500
+MAX_EXPORT_SPAN: Final = timedelta(days=31)
+
+
+@dataclass(frozen=True, slots=True)
+class FocusWindowExport:
+    """One window of a manual export and how many FOCUS rows it uploaded; 0 means no file was written."""
+
+    window: FocusTimeWindow
+    rows: int
+
+
+def resolve_export_frequency(settings: FocusExportSettings, configured: str | None) -> str:
+    """FOCUS_FREQUENCY (default hourly) on the daily source. The spend_logs source writes one file per charge
+    period, so FOCUS_FREQUENCY may only restate the granularity there."""
+    requested: Final = (configured or "").strip().lower()
+    match settings.source:
+        case "daily_spend":
+            return requested or "hourly"
+        case "spend_logs":
+            if requested and requested != settings.data_granularity:
+                raise ValueError(
+                    f"FOCUS_FREQUENCY='{requested}' doesn't apply to FOCUS_SOURCE=spend_logs, which writes one file "
+                    f"per {settings.data_granularity} charge period. Unset it or set it to "
+                    f"'{settings.data_granularity}'"
+                )
+            return settings.data_granularity
+
+
+def _bucket_step(frequency: str) -> timedelta:
+    match frequency:
+        case "hourly":
+            return timedelta(hours=1)
+        case "daily":
+            return timedelta(days=1)
+        case _:
+            raise ValueError(f"Manual FOCUS exports need FOCUS_FREQUENCY=hourly or daily, got '{frequency}'")
+
+
+def _to_utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+
+
+def _floor(moment: datetime, step: timedelta) -> datetime:
+    hour_start: Final = _to_utc(moment).replace(minute=0, second=0, microsecond=0)
+    return hour_start if step == timedelta(hours=1) else hour_start.replace(hour=0)
+
+
+def last_closed_window(*, frequency: str, now: datetime) -> FocusTimeWindow:
+    """The most recent whole bucket before ``now``, which is the window the scheduler exports."""
+    step: Final = _bucket_step(frequency)
+    end: Final = _floor(now, step)
+    return FocusTimeWindow(start_time=end - step, end_time=end, frequency=frequency)
+
+
+def aligned_windows(
+    *, start_time_utc: datetime, end_time_utc: datetime, frequency: str, now: datetime
+) -> tuple[FocusTimeWindow, ...]:
+    """Split [start, end) into the windows the scheduler exports, widened to whole buckets and stopping before the
+    bucket that is still open at ``now``."""
+    step: Final = _bucket_step(frequency)
+    start: Final = _floor(start_time_utc, step)
+    end_floor: Final = _floor(end_time_utc, step)
+    widened_end: Final = end_floor if end_floor == _to_utc(end_time_utc) else end_floor + step
+    end: Final = min(widened_end, _floor(now, step))
+    if end - start > MAX_EXPORT_SPAN:
+        raise ValueError(
+            f"Manual FOCUS export spans {(end - start).days} days; the limit is {MAX_EXPORT_SPAN.days} days"
+        )
+    count: Final = max(0, (end - start) // step)
+    return tuple(
+        FocusTimeWindow(start_time=start + index * step, end_time=start + (index + 1) * step, frequency=frequency)
+        for index in range(count)
+    )
+
+
+def check_deployment_overrides(settings: FocusExportSettings, router: SupportsListDeployments | None) -> None:
+    """Validate every ``model_info.focus`` block, and reject them unless the spend_logs source can apply them."""
+    from .overrides import deployments_with_overrides
+
+    with_overrides: Final = deployments_with_overrides(router)
+    if with_overrides and settings.source != "spend_logs":
+        raise ValueError(
+            f"model_info.focus on deployments {', '.join(with_overrides)} needs FOCUS_SOURCE=spend_logs, since the "
+            "daily spend table has no deployment id"
+        )
 
 
 class _CustomLoggerOptions(TypedDict, total=False, extra_items=object):
@@ -47,12 +136,14 @@ class FocusLogger(CustomLogger):
         interval_seconds: int | None = None,
         prefix: str | None = None,
         destination_config: Mapping[str, str | None] | None = None,
+        settings: FocusExportSettings | None = None,
         **kwargs: Unpack[_CustomLoggerOptions],
     ) -> None:
         super().__init__(**kwargs)
+        self.settings: Final = settings or FocusExportSettings()
         self.provider = (provider or os.getenv("FOCUS_PROVIDER") or "s3").lower()
         self.export_format = (export_format or os.getenv("FOCUS_FORMAT") or "parquet").lower()
-        self.frequency = (frequency or os.getenv("FOCUS_FREQUENCY") or "hourly").lower()
+        self.frequency = resolve_export_frequency(self.settings, frequency or os.getenv("FOCUS_FREQUENCY"))
         self.cron_offset_minute = (
             cron_offset_minute if cron_offset_minute is not None else int(os.getenv("FOCUS_CRON_OFFSET", "5"))
         )
@@ -82,6 +173,7 @@ class FocusLogger(CustomLogger):
                 export_format=self.export_format,
                 prefix=self.prefix,
                 destination_config=self._destination_config,
+                settings=self.settings,
             )
         return self._engine
 
@@ -117,6 +209,39 @@ class FocusLogger(CustomLogger):
         """Return transformed data without uploading."""
         engine: Final = self._ensure_engine()
         return await engine.dry_run_export_usage_data(limit=limit)
+
+    async def preview(
+        self,
+        *,
+        limit: int | None = DEFAULT_DRY_RUN_LIMIT,
+        start_time_utc: datetime | None = None,
+        end_time_utc: datetime | None = None,
+    ) -> pl.DataFrame:
+        """Return the FOCUS rows an export of the window would upload, without uploading them."""
+        engine: Final = self._ensure_engine()
+        return await engine.preview(limit=limit, start_time_utc=start_time_utc, end_time_utc=end_time_utc)
+
+    async def export_range(
+        self,
+        *,
+        start_time_utc: datetime,
+        end_time_utc: datetime,
+        limit: int | None = None,
+        now: datetime | None = None,
+    ) -> tuple[FocusWindowExport, ...]:
+        """Export every scheduler-sized window covering [start, end), e.g. to backfill history."""
+        windows: Final = aligned_windows(
+            start_time_utc=start_time_utc,
+            end_time_utc=end_time_utc,
+            frequency=self.frequency,
+            now=now or datetime.now(timezone.utc),
+        )
+        return tuple(
+            [
+                FocusWindowExport(window=window, rows=await self._upload_window(window=window, limit=limit))
+                for window in windows
+            ]
+        )
 
     async def initialize_focus_export_job(self) -> None:
         """Entry point for scheduler jobs to run export cycle with locking."""
@@ -158,6 +283,9 @@ class FocusLogger(CustomLogger):
             return
 
         focus_logger: Final = cast(FocusLogger, focus_loggers[0])
+        from litellm.proxy.proxy_server import llm_router
+
+        check_deployment_overrides(focus_logger.settings, llm_router)
         trigger_kwargs: Final = focus_logger._build_scheduler_trigger()
         scheduler.add_job(
             focus_logger.initialize_focus_export_job,
@@ -205,6 +333,10 @@ class FocusLogger(CustomLogger):
         engine: Final = self._ensure_engine()
         await engine.export_window(window=window, limit=limit)
 
+    async def _upload_window(self, *, window: FocusTimeWindow, limit: int | None) -> int:
+        engine: Final = self._ensure_engine()
+        return await engine.upload_window(window=window, limit=limit)
+
     def _compute_time_window(self, now: datetime) -> FocusTimeWindow:
         """Derive the time window to export based on configured frequency."""
         now_utc: Final = now.astimezone(timezone.utc)
@@ -227,4 +359,11 @@ class FocusLogger(CustomLogger):
         )
 
 
-__all__ = ["FocusLogger"]
+__all__ = (
+    "FocusLogger",
+    "FocusWindowExport",
+    "aligned_windows",
+    "check_deployment_overrides",
+    "last_closed_window",
+    "resolve_export_frequency",
+)
