@@ -11,9 +11,14 @@ use crate::{Error, HostServices, breaker, connect};
 /// with its last user and the next caller builds a fresh one.
 #[derive(Default)]
 pub struct RedisHosts {
-    breakers: Mutex<Vec<(BreakerKey, WeakBreaker)>>,
+    breakers: Arc<RedisBreakers>,
     clients: Mutex<Vec<(ClientKey, WeakRedisClient)>>,
 }
+
+/// The breakers of the Redis servers one host talks to, held weakly. A state gauge keeps this alone rather than
+/// `RedisHosts`, whose client keys hold resolved credentials.
+#[derive(Default)]
+pub struct RedisBreakers(Mutex<Vec<(BreakerKey, WeakBreaker)>>);
 
 /// A breaker's server and the phase its transitions mirror, which is read without the breaker's own
 /// lock, so a transition observer, which runs under that lock, can read every breaker's phase.
@@ -28,7 +33,7 @@ struct ClientKey {
     guarded: bool,
 }
 
-impl RedisHosts {
+impl RedisBreakers {
     /// The breaker of the server `endpoint` names, built from `config` by its first caller. Without an endpoint
     /// the breaker is this caller's own, which `breakers` still lists.
     pub fn breaker(
@@ -37,7 +42,7 @@ impl RedisHosts {
         config: BreakerConfig,
         events: Option<Arc<dyn RedisEvents>>,
     ) -> Breaker {
-        let mut breakers = live(&self.breakers, WeakBreaker::upgrade);
+        let mut breakers = live(&self.0, WeakBreaker::upgrade);
         if let Some(shared) = breakers
             .iter()
             .filter(|(key, _)| key.endpoint.is_some() && key.endpoint == endpoint)
@@ -49,6 +54,40 @@ impl RedisHosts {
         let built = breaker(config, events, phase.clone());
         breakers.push((BreakerKey { endpoint, phase }, built.downgrade()));
         built
+    }
+
+    /// Every breaker a caller still holds.
+    pub fn breakers(&self) -> Vec<Breaker> {
+        live(&self.0, WeakBreaker::upgrade)
+            .iter()
+            .filter_map(|(_, weak)| weak.upgrade())
+            .collect()
+    }
+
+    /// The phase of every breaker a caller still holds. It takes no breaker's lock, so a transition
+    /// observer may call it.
+    pub fn phases(&self) -> Vec<Phase> {
+        live(&self.0, WeakBreaker::upgrade)
+            .iter()
+            .map(|(key, _)| *key.phase.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect()
+    }
+}
+
+impl RedisHosts {
+    /// The breaker of the server `endpoint` names, as `RedisBreakers::breaker` builds it.
+    pub fn breaker(
+        &self,
+        endpoint: Option<Endpoint>,
+        config: BreakerConfig,
+        events: Option<Arc<dyn RedisEvents>>,
+    ) -> Breaker {
+        self.breakers.breaker(endpoint, config, events)
+    }
+
+    /// The breakers alone, for a gauge that outlives this registry's client keys.
+    pub fn breaker_registry(&self) -> Arc<RedisBreakers> {
+        self.breakers.clone()
     }
 
     /// The client for `resolved`, connected by its first caller and guarded by its server's breaker unless `breaker`
@@ -80,19 +119,7 @@ impl RedisHosts {
 
     /// Every breaker a caller still holds, for a state gauge.
     pub fn breakers(&self) -> Vec<Breaker> {
-        live(&self.breakers, WeakBreaker::upgrade)
-            .iter()
-            .filter_map(|(_, weak)| weak.upgrade())
-            .collect()
-    }
-
-    /// The phase of every breaker a caller still holds. It takes no breaker's lock, so a transition
-    /// observer may call it.
-    pub fn breaker_phases(&self) -> Vec<Phase> {
-        live(&self.breakers, WeakBreaker::upgrade)
-            .iter()
-            .map(|(key, _)| *key.phase.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect()
+        self.breakers.breakers()
     }
 }
 
@@ -120,7 +147,7 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::RedisHosts;
+    use super::{RedisBreakers, RedisHosts};
     use crate::HostServices;
 
     const CONFIG: Config = Config {
@@ -216,7 +243,7 @@ mod tests {
         open(&dropped);
         drop(dropped);
 
-        let mut phases = hosts.breaker_phases();
+        let mut phases = hosts.breaker_registry().phases();
         phases.sort_by_key(|phase| *phase as u8);
 
         assert_eq!(phases, vec![Phase::Closed, Phase::Open]);
@@ -224,7 +251,7 @@ mod tests {
     }
 
     struct PhasesOnTransition {
-        hosts: Arc<RedisHosts>,
+        breakers: Arc<RedisBreakers>,
         seen: std::sync::mpsc::Sender<Vec<Phase>>,
     }
 
@@ -232,16 +259,16 @@ mod tests {
         fn call(&self, _: &CallEvent) {}
 
         fn breaker(&self, _: &Transition<State>) {
-            let _ = self.seen.send(self.hosts.breaker_phases());
+            let _ = self.seen.send(self.breakers.phases());
         }
     }
 
     #[rstest]
     fn a_transition_observer_reads_every_phase_including_its_own_new_one() {
-        let hosts = Arc::new(RedisHosts::default());
+        let hosts = RedisHosts::default();
         let (seen, transitions) = std::sync::mpsc::channel();
         let events: Arc<dyn RedisEvents> = Arc::new(PhasesOnTransition {
-            hosts: hosts.clone(),
+            breakers: hosts.breaker_registry(),
             seen,
         });
         let breaker = hosts.breaker(endpoint("r1", 0), CONFIG, Some(events.clone()));

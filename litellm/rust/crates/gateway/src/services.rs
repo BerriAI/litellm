@@ -20,7 +20,7 @@ use litellm_inference::outbound::ExchangeObserver;
 use litellm_redis_client::{
     CallEvent, FailureKind, Operation, Outcome as RedisOutcome, RedisEvents,
 };
-use litellm_redis_connect::RedisHosts;
+use litellm_redis_connect::RedisBreakers;
 use tokio::runtime::Handle;
 
 use crate::host::RustRows;
@@ -160,29 +160,29 @@ impl Observer for DatabaseEvents {
 }
 
 /// The Redis clients' calls and their breakers' transitions, handed to `logged` and recorded when
-/// `services` is set, with the breaker state gauge read from the breakers `hosts` holds. A
+/// `services` is set, with the breaker state gauge read from `breakers`. A
 /// transition is recorded on `runtime`, since its observer runs under the breaker's lock and a
 /// metrics write can grow the multiprocess file.
 pub(crate) struct RedisCalls {
     pub(crate) logged: Arc<dyn RedisEvents>,
     pub(crate) services: Option<Arc<Services>>,
-    pub(crate) hosts: Arc<RedisHosts>,
+    pub(crate) breakers: Arc<RedisBreakers>,
     pub(crate) runtime: Handle,
 }
 
 impl RedisCalls {
-    /// Sets the breaker state gauge from every breaker `hosts` holds, as Python's logger does when
+    /// Sets the breaker state gauge from every breaker in `breakers`, as Python's logger does when
     /// it starts and on every breaker hook.
     pub(crate) fn record_breaker_phases(&self) {
         if let Some(services) = &self.services {
-            record_breaker_phases(services, &self.hosts);
+            record_breaker_phases(services, &self.breakers);
         }
     }
 }
 
-fn record_breaker_phases(services: &Services, hosts: &RedisHosts) {
+fn record_breaker_phases(services: &Services, breakers: &RedisBreakers) {
     recorded(
-        services.record_breaker_phases(&hosts.breaker_phases()),
+        services.record_breaker_phases(&breakers.phases()),
         "the redis circuit breaker states",
     );
 }
@@ -256,10 +256,10 @@ impl RedisEvents for RedisCalls {
         let Some(services) = self.services.clone() else {
             return;
         };
-        let hosts = self.hosts.clone();
+        let breakers = self.breakers.clone();
         let to = transition.to.phase();
         spawn_detached_on(&self.runtime, async move {
-            record_breaker_phases(&services, &hosts);
+            record_breaker_phases(&services, &breakers);
             recorded(
                 services.record_breaker_transition(to),
                 "a redis circuit breaker transition",
@@ -337,7 +337,7 @@ mod tests {
         RedisCalls {
             logged: Arc::new(Silent),
             services: Some(services(store)),
-            hosts: Arc::new(RedisHosts::default()),
+            breakers: Arc::default(),
             runtime: Handle::current(),
         }
     }
