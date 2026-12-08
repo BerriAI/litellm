@@ -1119,6 +1119,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
+    from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1172,6 +1173,9 @@ if MCP_AVAILABLE:
         async with subscriptions.initializing(ctx) as start:
             if start:
                 async with _subscription_authorization(ctx) as authorization:
+                    # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
+                    if artifact_tool_definitions() and not await subscriptions.has_targets(authorization):
+                        return
                     await subscriptions.legacy_session(ctx, authorization)
 
     async def subscribe_resource(ctx: ServerRequestContext, params: SubscribeRequestParams) -> EmptyResult:
@@ -3422,3 +3426,17 @@ if MCP_AVAILABLE:
 
 else:
     app = FastAPI()
+
+
+def active_gateway_base_url() -> str:
+    """The gateway's public base URL as the MCP request being served reached it, for links handed back to clients."""
+    from starlette.requests import Request
+
+    from litellm.proxy.mcp_server.oauth_utils import get_request_base_url
+    from litellm.proxy.middleware.per_request_root_path_middleware import get_request_root_path
+    from litellm.proxy.utils import get_proxy_base_url
+
+    request: Final[object] = getattr(get_active_mcp_request_ctx(), "request", None)
+    if isinstance(request, Request):
+        return get_request_base_url(request)
+    return get_proxy_base_url() or get_request_root_path()

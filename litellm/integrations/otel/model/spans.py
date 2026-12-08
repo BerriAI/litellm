@@ -365,6 +365,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_SkillSubmission",
         "LiteLLM_ClaudeCodePluginDownload",
         "LiteLLM_MemoryTable",
+        "LiteLLM_ArtifactTable",
         "LiteLLM_AdaptiveRouterState",
         "LiteLLM_AdaptiveRouterSession",
         "LiteLLM_AutoRouterBaselineComparison",

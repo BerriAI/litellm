@@ -1253,6 +1253,10 @@ async def _raise_if_initialize_grants_no_mcp_servers(
             user_api_key_auth=user_api_key_auth,
             client_ip=client_ip,
         )
+    from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
+
+    if artifact_tool_definitions():
+        return
     no_servers_denial: Final[_McpDeniedDetail] = {
         "error": (
             "The key has no MCP servers granted, or none of its granted servers is loaded and allowed for "
@@ -3622,6 +3626,7 @@ async def _execute_handle_list_tools(
         )
         from mcp.types import Tool
 
+        from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
         from litellm.proxy.mcp_server.tool_search import (
             get_mcp_proxy_tool_definitions,
             get_virtual_tool_definitions,
@@ -3638,7 +3643,9 @@ async def _execute_handle_list_tools(
         ):
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
-            return ListToolsResult(tools=[Tool.model_validate(d) for d in get_virtual_tool_definitions()])
+            return ListToolsResult(
+                tools=[*artifact_tool_definitions(), *(Tool.model_validate(d) for d in get_virtual_tool_definitions())]
+            )
 
         from litellm.proxy.mcp_server.catalog import list_gateway_catalog
         from litellm.proxy.mcp_server.server_resolution import MCPServerTargetCatalog
@@ -3649,6 +3656,8 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
+        if params.cursor is None:
+            return result.model_copy(update={"tools": [*artifact_tool_definitions(), *result.tools]})
         return result
     except MCPError:
         raise
@@ -3709,6 +3718,13 @@ async def _execute_mcp_server_tool_call(
     try:
         # Inside this try so virtual-tool errors convert to isError
         # CallToolResult instead of raising out of the protocol handler.
+        if not context.mcp_proxy_mode:
+            from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
+
+            artifact_tool_result: Final = await dispatch_artifact_tool(params.name, params.arguments, user_api_key_auth)
+            if artifact_tool_result is not None:
+                return artifact_tool_result
+
         virtual_tool_result: Final = await _dispatch_virtual_mcp_tool(
             name=params.name,
             arguments=params.arguments,

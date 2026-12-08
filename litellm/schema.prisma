@@ -2049,6 +2049,24 @@ model LiteLLM_MemoryTable {
   @@index([team_id])
 }
 
+// Metadata for a published artifact page. The HTML itself lives in the configured object storage.
+model LiteLLM_ArtifactTable {
+  artifact_id String   @id @default(uuid())
+  title       String
+  description String?
+  tags        String[] @default([])
+  user_id     String
+  team_id     String?
+  visibility  String   @default("private")
+  shared_with String[] @default([])
+  storage_url String
+  created_at  DateTime @default(now())
+  updated_at  DateTime @default(now()) @updatedAt
+
+  @@index([user_id])
+  @@index([team_id])
+}
+
 // Per-(router, request_type, model) Beta posterior for the adaptive router.
 model LiteLLM_AdaptiveRouterState {
   router_name     String
