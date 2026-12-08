@@ -934,7 +934,7 @@ def _flat_fee_candidate_error(
     model: str | None,
     messages: Sequence[object],
     prompt: str,
-    completion: str | list[str] | None,
+    completion: str | list[str] | None,  # mutable-ok: the type completion_cost accepts and token_counter reads
     litellm_logging_obj: LitellmLoggingObject | None,
     *,
     requires_model: bool,
@@ -963,7 +963,7 @@ def _raise_unless_a_candidate_reaches_its_flat_fee(
     custom_llm_provider: str | None,
     messages: Sequence[object],
     prompt: str,
-    completion: str | list[str] | None,
+    completion: str | list[str] | None,  # mutable-ok: the type completion_cost accepts and token_counter reads
     litellm_logging_obj: LitellmLoggingObject | None,
     *,
     requires_model: bool,
