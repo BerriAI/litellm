@@ -211,27 +211,35 @@ describe("UserInfoView", () => {
     expect(await screen.findByRole("spinbutton", { name: /rpm limit/i })).toHaveValue(50);
   });
 
-  it("sends a changed max parallel requests to /user/update and shows it when the edit form reopens", async () => {
-    mockUserGetInfoV2.mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: 5 });
+  it.each([
+    { typed: "10", sent: 10, stored: 10 },
+    { typed: "", sent: null, stored: 5 },
+  ])(
+    "sends max parallel requests '$typed' as $sent and reopens the form on the stored $stored",
+    async ({ typed, sent, stored }) => {
+      mockUserGetInfoV2
+        .mockResolvedValueOnce({ ...MOCK_USER_DATA, max_parallel_requests: 5 })
+        .mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: stored });
 
-    render(<UserInfoView {...defaultProps} userRole="proxy_admin" initialTab={1} startInEditMode />);
+      render(<UserInfoView {...defaultProps} userRole="proxy_admin" initialTab={1} startInEditMode />);
 
-    const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
-    expect(input).toHaveValue(5);
-    fireEvent.change(input, { target: { value: "10" } });
-    await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
-    await waitFor(() => {
-      expect(mockUserUpdateUserCall).toHaveBeenCalledWith(
-        "test-token",
-        expect.objectContaining({ max_parallel_requests: 10 }),
-        null,
-      );
-    });
+      const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
+      expect(input).toHaveValue(5);
+      fireEvent.change(input, { target: { value: typed } });
+      await userEvent.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => {
+        expect(mockUserUpdateUserCall).toHaveBeenCalledWith(
+          "test-token",
+          expect.objectContaining({ max_parallel_requests: sent }),
+          null,
+        );
+      });
 
-    await userEvent.click(await screen.findByRole("button", { name: /edit settings/i }));
+      await userEvent.click(await screen.findByRole("button", { name: /edit settings/i }));
 
-    expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(10);
-  });
+      expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(stored);
+    },
+  );
 
   it("should render overview spend and budget with two decimal places", async () => {
     mockUserGetInfoV2.mockResolvedValue({

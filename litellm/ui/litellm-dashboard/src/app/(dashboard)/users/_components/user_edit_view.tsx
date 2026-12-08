@@ -154,8 +154,6 @@ const parseMetadata = (metadata: string | null | undefined): ParsedMetadata => {
 const changedLimit = (value: number | null, stored: number | null | undefined): number | null | undefined =>
   value === (stored ?? null) ? undefined : value;
 
-export const unlessUndefined = <T,>(next: T | undefined, current: T): T => (next === undefined ? current : next);
-
 const labelWithHint = (label: string, hint: string): React.ReactNode => (
   <>
     {label}
