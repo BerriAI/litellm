@@ -434,6 +434,10 @@ def rust_spend_loggers(prisma_client: object) -> RustLogger | None:
     return spend_logger(writer, handle)
 
 
+def is_rust_spend_logger(callback: object) -> bool:
+    return isinstance(callback, _SpendLogRustLogger)
+
+
 def _registered_rust_spend_logger() -> RustLogger | None:
     import litellm
 
@@ -469,4 +473,4 @@ async def bill_failure_in_rust(
     )
 
 
-__all__ = ["SpendLogHost", "bill_failure_in_rust", "rust_spend_loggers", "spend_logger"]
+__all__ = ["SpendLogHost", "bill_failure_in_rust", "is_rust_spend_logger", "rust_spend_loggers", "spend_logger"]

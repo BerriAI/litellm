@@ -839,9 +839,7 @@ async def _settle_detached_stream(
 async def _close_stream_and_settle_cache_estimate(
     response: object, logging_obj: LiteLLMLoggingObj | None, completed: bool
 ) -> None:
-    if has_attributes(response, _ClosesAsync, "aclose") and not (
-        logging_obj is not None and logging_obj.refusal_closes_stream
-    ):
+    if has_attributes(response, _ClosesAsync, "aclose"):
         try:
             await response.aclose()
         except BaseException as e:  # noqa: BLE001
@@ -5980,11 +5978,7 @@ class ProxyBaseLLMRequestProcessing:
         release_reservation_if_unbilled: bool = False,
     ) -> None:
         with anyio.CancelScope(shield=True):
-            request_logging_obj: Final = request_data.get("litellm_logging_obj")
-            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
-            failure_report_frees_slot: Final = logging_obj is not None and logging_obj.stream_failure_report_detached
-            frees_slot_on_completion: Final = stream_completed and not failure_report_frees_slot
-            if frees_slot_on_completion and proxy_logging_obj is not None and user_api_key_dict is not None:
+            if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
                 await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
             should_record_client_disconnect: Final = client_disconnected or (not stream_completed)
             recorded_client_disconnect = False
@@ -5994,6 +5988,8 @@ class ProxyBaseLLMRequestProcessing:
                     request_data,
                     client_disconnected,
                 )
+            request_logging_obj: Final = request_data.get("litellm_logging_obj")
+            logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
                 response, drain=recorded_client_disconnect
             )
@@ -6035,7 +6031,7 @@ class ProxyBaseLLMRequestProcessing:
                         request_data, response
                     )
                 if (
-                    not (success_event_owns_slot_release or failure_report_frees_slot)
+                    not success_event_owns_slot_release
                     and proxy_logging_obj is not None
                     and user_api_key_dict is not None
                 ):

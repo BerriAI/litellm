@@ -67,7 +67,6 @@ from litellm.constants import (
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     MAX_TEAM_LIST_LIMIT,
     MESSAGE_THREAD_MAX_TRACKED_OWNERS,
-    PROVIDERS_GENERATING_PAST_A_DISCONNECT,
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
     REDACTED_BY_LITELLM,
     REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT,
@@ -1907,11 +1906,10 @@ def _usage_the_success_left_unbilled(logging_obj: Logging) -> tuple[Usage, float
 _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
 
 
-def _generates_past_a_disconnect(litellm_logging_obj: object) -> bool:
-    return (
-        isinstance(litellm_logging_obj, Logging)
-        and litellm_logging_obj.model_call_details.get("custom_llm_provider") in PROVIDERS_GENERATING_PAST_A_DISCONNECT
-    )
+def _callbacks_answering_a_held_failure() -> tuple[object, ...]:
+    from litellm.proxy.hooks.proxy_track_cost_callback import bills_failures_on_spend_logs
+
+    return tuple(callback for callback in litellm.callbacks if not bills_failures_on_spend_logs(callback))
 
 
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
@@ -4853,42 +4851,39 @@ class ProxyLogging:
         # so drop the key before it can masquerade as the built payload.
         request_data.pop("standard_logging_object", None)
 
-        ### LOGGING ###
-        if isinstance(logging_obj, Logging) and logging_obj.prepared_cost is not None:
-            await self._dispatch_proxy_only_failure_handlers(logging_obj, original_exception)
-        elif not reply_logs_success and self._is_proxy_only_llm_api_error(
+        log_failure: Final = partial(
+            self._log_failure,
             original_exception=original_exception,
+            user_api_key_dict=user_api_key_dict,
             error_type=error_type,
-            route=user_api_key_dict.request_route,
-            team_id=user_api_key_dict.team_id,
-            stream_refused=_is_refused_stream(logging_obj),
-        ):
-            await self._handle_logging_proxy_only_error(
-                request_data=request_data,
-                user_api_key_dict=user_api_key_dict,
-                route=route,
-                original_exception=original_exception,
-                error_type=error_type,
-                dispatched_call_type=dispatched_call_type,
-                logging_safe_proxy_server_request=logging_safe_proxy_server_request,
-            )
-
-        request_data.update(
-            await offload_token_count(_failure_fields_to_lift)(
-                request_data,
-                provider_billed=_provider_billed_the_failure(original_exception),
-                dispatched_call_type=dispatched_call_type,
-                route_call_type=_call_type_for_route(user_api_key_dict.request_route),
-                answered_without_an_image=is_answer_without_an_image(original_exception),
-            )
+            route=route,
+            dispatched_call_type=dispatched_call_type,
+            reply_logs_success=reply_logs_success,
+            logging_safe_proxy_server_request=logging_safe_proxy_server_request,
         )
+        billing: Final = logging_obj.failure_log_held_for if isinstance(logging_obj, Logging) else None
+        if billing is None:
+            await log_failure(request_data)
+        else:
+            ProxyLogging._log_failure_once_billed(
+                billing,
+                partial(
+                    ProxyLogging._log_and_bill_held_failure,
+                    dict(request_data),  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request dict
+                    log_failure,
+                    original_exception,
+                    user_api_key_dict,
+                    dispatched_call_type,
+                ),
+            )
 
-        # Remove before callbacks iterate — not serialisable
-        request_data.pop("litellm_logging_obj", None)
+        await ProxyLogging._lift_failure_fields(
+            request_data, original_exception, user_api_key_dict, dispatched_call_type
+        )
 
         redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
 
-        callbacks: Final = litellm.callbacks
+        callbacks: Final = litellm.callbacks if billing is None else _callbacks_answering_a_held_failure()
         run: Final[HookRun[Exception]] = HookRun(response=original_exception)
         if not ProxyLogging.callback_capabilities().has_v2:
             for callback in callbacks:
@@ -4913,6 +4908,89 @@ class ProxyLogging:
             call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
         )
         return run.transformed
+
+    async def _log_failure(
+        self,
+        request_data: dict[str, object],  # mutable-ok: same request-payload shape as post_call_failure_hook's
+        *,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        error_type: ProxyErrorTypes | None,
+        route: str | None,
+        dispatched_call_type: str | None,
+        reply_logs_success: bool,
+        logging_safe_proxy_server_request: Mapping[str, object] | None,
+    ) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging) and logging_obj.prepared_cost is not None:
+            await self._dispatch_proxy_only_failure_handlers(logging_obj, original_exception)
+        elif not reply_logs_success and self._is_proxy_only_llm_api_error(
+            original_exception=original_exception,
+            error_type=error_type,
+            route=user_api_key_dict.request_route,
+            team_id=user_api_key_dict.team_id,
+            stream_refused=_is_refused_stream(logging_obj),
+        ):
+            await self._handle_logging_proxy_only_error(
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+                route=route,
+                original_exception=original_exception,
+                error_type=error_type,
+                dispatched_call_type=dispatched_call_type,
+                logging_safe_proxy_server_request=logging_safe_proxy_server_request,
+            )
+
+    @staticmethod
+    async def _lift_failure_fields(
+        request_data: dict[str, object],  # mutable-ok: same request-payload shape as post_call_failure_hook's
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        dispatched_call_type: str | None,
+    ) -> None:
+        request_data.update(
+            await offload_token_count(_failure_fields_to_lift)(
+                request_data,
+                provider_billed=_provider_billed_the_failure(original_exception),
+                dispatched_call_type=dispatched_call_type,
+                route_call_type=_call_type_for_route(user_api_key_dict.request_route),
+                answered_without_an_image=is_answer_without_an_image(original_exception),
+            )
+        )
+        # Remove before callbacks iterate — not serialisable
+        request_data.pop("litellm_logging_obj", None)
+
+    @staticmethod
+    def _log_failure_once_billed(billing: "asyncio.Future[None]", log_and_bill: Callable[[], Awaitable[None]]) -> None:
+        GracefulShutdownManager.drain_like_a_request(
+            spawn_logging_task(
+                asyncio.get_running_loop(),
+                ProxyLogging._after_billing(billing, log_and_bill),
+                task_name="Refused stream failure log",
+            )
+        )
+
+    @staticmethod
+    async def _after_billing(billing: "asyncio.Future[None]", log_and_bill: Callable[[], Awaitable[None]]) -> None:
+        await asyncio.wait((billing,))
+        ProxyLogging._warn_if_billing_failed(billing)
+        await log_and_bill()
+
+    @staticmethod
+    async def _log_and_bill_held_failure(
+        request_data: dict[str, object],  # mutable-ok: a copy the spend loggers stamp the failure row on
+        log_failure: Callable[[dict[str, object]], Awaitable[None]],  # mutable-ok: _log_failure's request payload
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        dispatched_call_type: str | None,
+    ) -> None:
+        from litellm.proxy.hooks.proxy_track_cost_callback import bill_failure_on_spend_logs
+
+        await log_failure(request_data)
+        await ProxyLogging._lift_failure_fields(
+            request_data, original_exception, user_api_key_dict, dispatched_call_type
+        )
+        await bill_failure_on_spend_logs(user_api_key_dict, original_exception, request_data)
 
     async def _post_call_failure_one(
         self,
@@ -5819,24 +5897,7 @@ class ProxyLogging:
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
-            await ProxyLogging._bill_refused_stream(
-                request_data,
-                served_chunks,
-                unlogged_billing,
-                partial(
-                    ProxyLogging._fail_then_free_slot,
-                    partial(
-                        self.post_call_failure_hook,  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
-                        request_data=request_data,
-                        original_exception=e,
-                        user_api_key_dict=user_api_key_dict,
-                    ),
-                    self.arelease_request_parallel_slot,
-                ),
-                billing_waits_for_the_provider=read_tap is not None
-                and unlogged_billing is not None
-                and _generates_past_a_disconnect(request_data.get("litellm_logging_obj")),
-            )
+            ProxyLogging._bill_refused_stream(request_data, served_chunks, unlogged_billing)
             raise
 
         # Fire deferred logging AFTER all guardrail end-of-stream blocks
@@ -6110,8 +6171,11 @@ class ProxyLogging:
     @staticmethod
     async def _record_served_stream_output(request_data: Mapping[str, object], served_chunks: Sequence[object]) -> None:
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(logging_obj, Logging):
-            return
+        if isinstance(logging_obj, Logging):
+            await ProxyLogging._record_served_output(logging_obj, served_chunks)
+
+    @staticmethod
+    async def _record_served_output(logging_obj: Logging, served_chunks: Sequence[object]) -> None:
         texts: Final = await offload_token_count(served_stream_output_texts)(served_chunks)
         record_served_output_texts(logging_obj.model_call_details, texts)
 
@@ -6247,59 +6311,30 @@ class ProxyLogging:
         return True
 
     @staticmethod
-    async def _bill_refused_stream(
+    def _bill_refused_stream(
         request_data: Mapping[str, object],
         served_chunks: Sequence[object],
         unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
-        fail_request: Callable[[], Awaitable[HTTPException | None]],
-        *,
-        billing_waits_for_the_provider: bool,
     ) -> None:
-        """Record what a refused stream served and bill what the provider sent that no parked response accounts for.
-        A provider that keeps generating past a disconnect is read to its end to be billed, so the client hears the
-        refusal right away and its failure log runs detached once the billing ends, too late for a failure hook to
-        change the answer. Any other refusal is billed first, so its failure hook still answers the client.
-        A client disconnect meanwhile detaches the failure log too. A billing failure is logged and never replaces
-        the refusal."""
-        billing: Final = asyncio.ensure_future(
-            ProxyLogging._record_refused_stream(request_data, served_chunks, unlogged_billing)
-        )
-        if billing_waits_for_the_provider and ProxyLogging._report_refused_stream_after_billing(
-            request_data, billing, fail_request
-        ):
-            return
-        try:
-            await asyncio.wait((billing,))
-        except asyncio.CancelledError:
-            ProxyLogging._report_refused_stream_after_billing(request_data, billing, fail_request)
-            raise
-        ProxyLogging._warn_if_billing_failed(billing)
-
-    @staticmethod
-    def _report_refused_stream_after_billing(
-        request_data: Mapping[str, object],
-        billing: "asyncio.Future[None]",
-        fail_request: Callable[[], Awaitable[HTTPException | None]],
-    ) -> bool:
+        """Start recording what a refused stream served and billing what the provider sent that no parked response
+        accounts for. Billing a provider that keeps generating past the refusal waits for its last token, so the
+        failure hook answers the client meanwhile and holds the failure log and spend row until the billing ends."""
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        if not isinstance(logging_obj, Logging) or not logging_obj.detach_stream_failure_report():
-            return False
-        ProxyLogging._detach_failure_report(
-            asyncio.ensure_future(ProxyLogging._fail_refused_stream_after_billing(billing, fail_request))
-        )
-        return True
+        if isinstance(logging_obj, Logging):
+            logging_obj.hold_failure_log_for(
+                asyncio.ensure_future(ProxyLogging._record_refused_stream(logging_obj, served_chunks, unlogged_billing))
+            )
 
     @staticmethod
     async def _record_refused_stream(
-        request_data: Mapping[str, object],
+        logging_obj: Logging,
         served_chunks: Sequence[object],
         unlogged_billing: "Callable[[Logging], Awaitable[None]] | None",
     ) -> None:
-        logging_obj: Final = request_data.get("litellm_logging_obj")
         try:
-            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+            await ProxyLogging._record_served_output(logging_obj, served_chunks)
         finally:
-            if unlogged_billing is not None and isinstance(logging_obj, Logging):
+            if unlogged_billing is not None:
                 await unlogged_billing(logging_obj)
 
     @staticmethod
@@ -6347,14 +6382,6 @@ class ProxyLogging:
         )
 
     @staticmethod
-    async def _fail_refused_stream_after_billing(
-        billing: "asyncio.Future[None]", fail_request: Callable[[], Awaitable[HTTPException | None]]
-    ) -> HTTPException | None:
-        await asyncio.wait((billing,))
-        ProxyLogging._warn_if_billing_failed(billing)
-        return await fail_request()
-
-    @staticmethod
     def _warn_if_billing_failed(billing: "asyncio.Future[None]") -> None:
         billing_error: Final = None if billing.cancelled() else billing.exception()
         if billing_error is not None:
@@ -6391,15 +6418,6 @@ class ProxyLogging:
     async def _finish_detached_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:
         await asyncio.wait((reported,))
         reported.result()
-
-    @staticmethod
-    async def _fail_then_free_slot(
-        fail_request: Callable[[], Awaitable[HTTPException | None]], free_slot: Callable[[], Awaitable[None]]
-    ) -> HTTPException | None:
-        try:
-            return await fail_request()
-        finally:
-            await free_slot()
 
     async def arelease_max_parallel_requests(
         self,

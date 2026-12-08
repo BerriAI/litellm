@@ -1420,6 +1420,12 @@ async def bill_failure_on_spend_logs(
     await bill_failure_in_rust(user_api_key_dict, exception, request_data)
 
 
+def bills_failures_on_spend_logs(callback: object) -> bool:
+    from litellm.proxy.hooks.rust_spend_logger import is_rust_spend_logger
+
+    return isinstance(callback, _ProxyDBLogger) or is_rust_spend_logger(callback)
+
+
 class HealthProbeFailureBiller(CustomLogger):
     def __init__(self, bill: FailureBilling = bill_failure_on_spend_logs) -> None:
         super().__init__()

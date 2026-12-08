@@ -1401,7 +1401,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._sync_success_scheduled: bool = False
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
         self._stream_failure_claimed: bool = False
-        self._stream_failure_report_detached: bool = False
+        self._failure_log_held_for: asyncio.Future[None] | None = None
         self._stream_success_refused: bool = False
         self._refusal_closes_stream: bool = False
         self._refused_stream_relayed: tuple[bytes, ...] = ()
@@ -3779,17 +3779,14 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed = True
         return True
 
-    def detach_stream_failure_report(self) -> bool:
-        """Claim the stream's failure report for a task that outlives the client stream, which then frees the
-        request's parallel slot when it ends."""
-        if not self.claim_stream_failure_report():
-            return False
-        self._stream_failure_report_detached = True
-        return True
+    def hold_failure_log_for(self, billing: "asyncio.Future[None]") -> None:
+        """The failure hook answers the client right away but logs the failure and writes its spend row only once
+        ``billing`` ends, so the row carries every token the provider charges for."""
+        self._failure_log_held_for = billing
 
     @property
-    def stream_failure_report_detached(self) -> bool:
-        return self._stream_failure_report_detached
+    def failure_log_held_for(self) -> "asyncio.Future[None] | None":
+        return self._failure_log_held_for
 
     def refuse_stream_success(self, *, closes_stream: bool = False) -> None:
         """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
