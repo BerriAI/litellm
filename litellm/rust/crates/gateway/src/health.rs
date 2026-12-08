@@ -20,7 +20,7 @@ async fn health_readiness(State(database): State<Option<Pools>>) -> Json<Value> 
         Some(pools) => {
             let check = litellm_db::health_check(pools);
             match litellm_db::within(Some(DATABASE_CHECK_TIMEOUT), check).await {
-                Ok(()) => "connected",
+                Ok(_) => "connected",
                 Err(_) => "disconnected",
             }
         }

@@ -1428,55 +1428,36 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         messages: Final = request_data.get("messages", None)
         if not isinstance(messages, list):
             return
-        tasks: Final = list[Awaitable[str]]()
-        task_mappings: list[MessageTextSlot] = []
 
-        for msg_idx, m in enumerate(messages):
-            content = m.get("content", None)
-            if content is None:
-                continue
-            if isinstance(content, str):
-                tasks.append(
-                    self.check_pii(
-                        text=content,
-                        output_parse_pii=output_parse_pii,
-                        presidio_config=presidio_config,
-                        request_data=request_data,
-                    )
+        def indexed_texts() -> Iterator[tuple[MessageTextSlot, str]]:
+            for msg_idx, message in enumerate(messages):
+                content = message.get("content", None)
+                if isinstance(content, str):
+                    yield (msg_idx, None), content
+                elif isinstance(content, list):
+                    for content_idx, part in enumerate(content):
+                        text = part.get("text", None)
+                        if text is not None:
+                            yield (msg_idx, content_idx), text
+                    for content_idx, style in message_speech_styles(message):
+                        yield (msg_idx, content_idx, "style"), style
+
+        slots_and_texts: Final = tuple(indexed_texts())
+        responses: Final = await asyncio.gather(
+            *(
+                self.check_pii(
+                    text=text,
+                    output_parse_pii=output_parse_pii,
+                    presidio_config=presidio_config,
+                    request_data=request_data,
                 )
-                task_mappings.append((msg_idx, None))
-            elif isinstance(content, list):
-                for content_idx, c in enumerate(content):
-                    text_str = c.get("text", None)
-                    if text_str is None:
-                        continue
-                    tasks.append(
-                        self.check_pii(
-                            text=text_str,
-                            output_parse_pii=output_parse_pii,
-                            presidio_config=presidio_config,
-                            request_data=request_data,
-                        )
-                    )
-                    task_mappings.append((msg_idx, int(content_idx)))
-                styles = message_speech_styles(m)
-                tasks.extend(
-                    self.check_pii(
-                        text=style,
-                        output_parse_pii=output_parse_pii,
-                        presidio_config=presidio_config,
-                        request_data=request_data,
-                    )
-                    for _, style in styles
-                )
-                task_mappings.extend((msg_idx, content_idx, "style") for content_idx, _ in styles)
+                for _, text in slots_and_texts
+            )
+        )
 
-        responses: Final = await asyncio.gather(*tasks)
-
-        for task_idx, r in enumerate(responses):
-            mapping = task_mappings[task_idx]
-            msg_idx = cast(int, mapping[0])
-            content_idx_optional = cast(int | None, mapping[1])
+        for (mapping, _), r in zip(slots_and_texts, responses, strict=True):
+            msg_idx = mapping[0]
+            content_idx_optional = mapping[1]
             content = messages[msg_idx].get("content", None)
             if content is None:
                 continue
