@@ -192,6 +192,23 @@ async def test_org_scoped_user_search_refuses_an_invite_outside_the_inviters_org
 
 
 @pytest.mark.asyncio
+async def test_org_scoped_invite_is_refused_when_an_insider_copies_the_address_of_an_account_outside(monkeypatch):
+    users = {
+        "owner": {"orgs": ["org-1"]},
+        "impostor": {"user_email": "stranger@example.com", "orgs": ["org-1"]},
+        "stranger": {"user_email": "stranger@example.com", "orgs": ["org-2"]},
+    }
+    prisma = fake_prisma(users)
+    prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    with fake_s3(monkeypatch):
+        with pytest.raises(ArtifactError, match="exactly one gateway user"):
+            await _publish(prisma, share_with=["stranger@example.com"])
+
+    assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
 async def test_share_with_rejects_values_that_are_not_emails(monkeypatch):
     with fake_s3(monkeypatch) as objects:
         with pytest.raises(ArtifactError, match="must be email addresses: not-an-email"):

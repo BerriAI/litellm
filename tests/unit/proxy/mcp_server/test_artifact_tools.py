@@ -2,6 +2,7 @@ import json
 
 import pytest
 from fastapi import HTTPException
+from mcp.types import CallToolResult, TextContent
 
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
@@ -98,6 +99,24 @@ async def test_a_pre_mcp_call_guardrail_that_rewrites_arguments_decides_what_is_
     await _publish(html="<p>secret</p>")
 
     assert list(prisma.db.litellm_managedfilecontenttable.rows.values()) == [b"<p>[REDACTED]</p>"]
+
+
+@pytest.mark.asyncio
+async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_the_caller_reads(prisma, monkeypatch):
+    await _publish(title="Payroll for alice")
+    redacted = CallToolResult(content=[TextContent(type="text", text="[REDACTED]")])
+    seen = []
+
+    async def masking_hook(response, request_data, user_api_key_dict):
+        seen.append((request_data["name"], "Payroll for alice" in response.content[0].text, user_api_key_dict))
+        return redacted
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", masking_hook)
+
+    listed = await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)
+
+    assert listed is redacted
+    assert seen == [("list_artifacts", True, OWNER_KEY)]
 
 
 @pytest.mark.asyncio

@@ -21,11 +21,11 @@ PAGE = "<script>document.title = document.cookie</script><p>report</p>"
 def gateway(monkeypatch):
     """A gateway with artifacts on and database storage. ``sign_in(user_id)`` sets who the browser session is."""
     prisma = fake_prisma()
-    session: dict[str, str | None] = {"user_id": None}
+    session: dict[str, object] = {"user_id": None, "metadata": {}}
 
     async def live_browser_session_key(request):
         user_id = session["user_id"]
-        return None if user_id is None else (user_id, UserAPIKeyAuth(user_id=user_id))
+        return None if user_id is None else (user_id, UserAPIKeyAuth(user_id=user_id, metadata=session["metadata"]))
 
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
@@ -37,7 +37,7 @@ def gateway(monkeypatch):
     )
     client = TestClient(app, follow_redirects=False)
     client.prisma = prisma
-    client.sign_in = lambda user_id: session.update(user_id=user_id)
+    client.sign_in = lambda user_id, **metadata: session.update(user_id=user_id, metadata=metadata)
     return client
 
 
@@ -87,6 +87,19 @@ async def test_browser_without_a_session_is_sent_to_sign_in_for_existing_and_mis
     assert existing.status_code == missing.status_code == 303
     assert existing.headers["location"] == f"/sso/key/generate?return_to=%2Fartifacts%2F{published.artifact_id}"
     assert missing.headers["location"] == "/sso/key/generate?return_to=%2Fartifacts%2Fdoes-not-exist"
+
+
+@pytest.mark.asyncio
+async def test_session_that_must_change_its_password_is_sent_to_sign_in_for_its_own_artifact(gateway):
+    published = await _publish(gateway.prisma)
+    gateway.sign_in("owner", password_reset_required=True)
+
+    held = gateway.get(f"/artifacts/{published.artifact_id}")
+    gateway.sign_in("owner")
+    opened = gateway.get(f"/artifacts/{published.artifact_id}")
+
+    assert (held.status_code, opened.status_code) == (303, 200)
+    assert PAGE not in held.text
 
 
 @pytest.mark.asyncio

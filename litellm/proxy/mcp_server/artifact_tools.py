@@ -214,6 +214,25 @@ async def _apply_pre_mcp_call_guardrails(
     )
 
 
+async def _apply_post_mcp_call_guardrails(
+    name: str, arguments: Mapping[str, object], result: CallToolResult, user_api_key_auth: UserAPIKeyAuth
+) -> CallToolResult:
+    """Run the gateway's ``post_mcp_call`` guardrails over an artifact tool result, as an upstream tool result
+    gets, so a rule can redact the titles, descriptions and invited addresses a listing returns."""
+    from litellm.proxy.mcp_server.operations import (
+        _run_post_mcp_call_guardrails,  # pyright: ignore[reportPrivateUsage]  # the one result path every MCP dispatch route shares
+    )
+
+    return await _run_post_mcp_call_guardrails(
+        result=result,
+        litellm_logging_obj=None,
+        original_auth=user_api_key_auth,
+        guardrail_auth=None,
+        request_data={"name": name, "arguments": dict(arguments), "mcp_server_name": ARTIFACT_SERVER_NAME},
+        server_guardrails=(),
+    )
+
+
 async def dispatch_artifact_tool(
     name: str, arguments: Mapping[str, object] | None, user_api_key_auth: UserAPIKeyAuth | None
 ) -> CallToolResult | None:
@@ -231,7 +250,7 @@ async def dispatch_artifact_tool(
         return _result("Artifacts need a connected database", is_error=True)
     guarded_arguments: Final = await _apply_pre_mcp_call_guardrails(name, arguments or {}, user_api_key_auth)
     try:
-        return await _run(name, guarded_arguments, prisma_client, settings, user_api_key_auth)
+        result: Final = await _run(name, guarded_arguments, prisma_client, settings, user_api_key_auth)
     except ValidationError as error:
         problems: Final = "; ".join(
             f"{'.'.join(str(part) for part in problem['loc'])}: {problem['msg']}" for problem in error.errors()
@@ -239,3 +258,4 @@ async def dispatch_artifact_tool(
         return _result(f"Invalid arguments for {name}: {problems}", is_error=True)
     except ArtifactError as error:
         return _result(str(error), is_error=True)
+    return await _apply_post_mcp_call_guardrails(name, guarded_arguments, result, user_api_key_auth)

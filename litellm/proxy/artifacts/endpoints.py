@@ -25,6 +25,7 @@ from litellm.proxy.artifacts.service import (
     ArtifactSharingUpdate,
     ArtifactSummary,
 )
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 if TYPE_CHECKING:
@@ -58,7 +59,8 @@ async def _viewer(request: Request, prisma_client: "PrismaClient") -> Viewer:
     from litellm.proxy.mcp_server.byok_oauth_endpoints import live_browser_session_key
 
     session: Final = await live_browser_session_key(request)
-    if session is None:
+    # A session that must change its password first is held to the password routes everywhere else too.
+    if session is None or RouteChecks.password_reset_required(session[1]):
         return ANONYMOUS
     return await service.viewer_for_user(prisma_client, session[0])
 

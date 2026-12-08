@@ -37,6 +37,7 @@ from litellm.proxy.artifacts.access import (
     normalize_email,
 )
 from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
@@ -276,10 +277,7 @@ def _summary(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> Arti
 
 
 _INVITED_USERS_SQL: Final = """
-SELECT invited.user_id, invited.user_email
-FROM "LiteLLM_UserTable" AS invited
-WHERE lower(invited.user_email) = ANY($1::text[])
-  AND (
+SELECT invited.user_id, invited.user_email, (
     $2::text IS NULL
     OR EXISTS (
       SELECT 1
@@ -287,7 +285,9 @@ WHERE lower(invited.user_email) = ANY($1::text[])
       JOIN "LiteLLM_OrganizationMembership" AS mine ON mine.organization_id = theirs.organization_id
       WHERE theirs.user_id = invited.user_id AND mine.user_id = $2
     )
-  )
+  ) AS invitable
+FROM "LiteLLM_UserTable" AS invited
+WHERE lower(invited.user_email) = ANY($1::text[])
 LIMIT $3
 """
 
@@ -297,6 +297,7 @@ class _InvitedUser(BaseModel):
 
     user_id: str
     user_email: str
+    invitable: bool
 
 
 _INVITED_USERS: Final = TypeAdapter(tuple[_InvitedUser, ...])
@@ -316,7 +317,9 @@ async def _inviter_limited_to_own_orgs(viewer: Viewer) -> str | None:
 async def _invited_user_ids(prisma_client: "PrismaClient", emails: Sequence[str], viewer: Viewer) -> tuple[str, ...]:
     """Bind each invited address to the one account holding it now. Access is then checked against the user id, so
     someone who later edits their own profile email to an invited address gains nothing. The match is an equality
-    on ``lower(user_email)``, which the table indexes and which takes ``_`` and ``%`` in an address literally."""
+    on ``lower(user_email)``, which the table indexes and which takes ``_`` and ``%`` in an address literally.
+    Holders are counted across the whole gateway before the organization limit applies, so an account inside the
+    inviter's organizations that copies the address of one outside them makes the address unusable, not theirs."""
     if not emails:
         return ()
     async with prisma_client.tx() as tx:
@@ -326,7 +329,8 @@ async def _invited_user_ids(prisma_client: "PrismaClient", emails: Sequence[str]
             )
         )
     holders: Final = Counter(normalize_email(user.user_email) for user in users)
-    unusable: Final = [email for email in emails if holders[email] != 1]
+    invitable: Final = {normalize_email(user.user_email) for user in users if user.invitable}
+    unusable: Final = [email for email in emails if holders[email] != 1 or email not in invitable]
     if unusable:
         raise ArtifactError(
             "share_with needs addresses that belong to exactly one gateway user who has signed in: "
@@ -560,11 +564,17 @@ async def forget_users(
     if not user_ids:
         return
     table: Final = _table(prisma_client)
-    while owned := await table.find_many(where={"user_id": {"in": list(user_ids)}}, take=MAX_LISTED_ARTIFACTS):
-        _ = await table.delete_many(where={"artifact_id": {"in": [row.artifact_id for row in owned]}})
-        for row in owned:
-            if settings is not None or row.storage_url.startswith(LITELLM_DB_STORAGE_URL_PREFIX):
-                await _discard(row.storage_url, settings or ArtifactSettings(), prisma_client)
+    for start in range(0, len(user_ids), IN_LIST_CHUNK_SIZE):
+        batch = list(user_ids[start : start + IN_LIST_CHUNK_SIZE])
+        owners = {"user_id": {"in": batch}}  # bounded-ok: one IN_LIST_CHUNK_SIZE batch of user ids
+        while owned := await table.find_many(where=owners, take=MAX_LISTED_ARTIFACTS):
+            artifact_ids = [row.artifact_id for row in owned]
+            _ = await table.delete_many(
+                where={"artifact_id": {"in": artifact_ids}}  # bounded-ok: at most MAX_LISTED_ARTIFACTS rows
+            )
+            for row in owned:
+                if settings is not None or row.storage_url.startswith(LITELLM_DB_STORAGE_URL_PREFIX):
+                    await _discard(row.storage_url, settings or ArtifactSettings(), prisma_client)
     # One statement filters each array in place, so an invite the owner withdraws meanwhile is not written back.
     async with prisma_client.tx() as tx:
         _ = await tx.execute_raw(_WITHDRAW_INVITES_SQL, list(user_ids))

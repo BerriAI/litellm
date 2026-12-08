@@ -123,10 +123,13 @@ class FakeTransaction:
         emails, inviter, limit = args
         orgs = self.users.get(inviter, {}).get("orgs", ())
         return [
-            {"user_id": user_id, "user_email": user["user_email"]}
+            {
+                "user_id": user_id,
+                "user_email": user["user_email"],
+                "invitable": inviter is None or bool(set(orgs) & set(user.get("orgs", ()))),
+            }
             for user_id, user in self.users.items()
             if str(user.get("user_email", "")).lower() in emails
-            and (inviter is None or set(orgs) & set(user.get("orgs", ())))
         ][:limit]
 
     async def execute_raw(self, _query, user_ids):
