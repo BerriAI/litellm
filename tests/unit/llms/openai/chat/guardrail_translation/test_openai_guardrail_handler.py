@@ -2420,3 +2420,18 @@ class TestContentFilterReadsLoadedToolNames:
             {"type": "tool_reference", "tool_name": "fig_lookup"},
         ]
         assert "persimmon" not in json.dumps(data["messages"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", [ContentFilterAction.BLOCK, ContentFilterAction.MASK])
+    async def test_a_matched_name_of_a_defined_tool_keeps_its_reference(self, action: ContentFilterAction) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="filter-persimmon", blocked_words=[BlockedWord(keyword="persimmon", action=action)]
+        )
+        data: Final = {
+            **_tool_search_turn_loading("persimmon_lookup"),
+            "tools": [{"type": "function", "function": {"name": "persimmon_lookup", "parameters": {"type": "object"}}}],
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"] == _tool_search_turn_loading("persimmon_lookup")["messages"]

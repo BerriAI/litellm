@@ -38,6 +38,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_chat_stream_usage,
+    declared_tool_names,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -51,6 +52,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_fingerprint,
     stream_item_items,
     unappliable_request_rewrite,
+    undeclared_tool_reference_text,
 )
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import (
@@ -120,6 +122,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
         scan_only_tool_results: Final = effective_scan_only_tool_results_for_guardrail(guardrail_to_apply)
 
+        declared_tools: Final = declared_tool_names(data)
         texts_to_check: Final[list[str]] = []
         images_to_check: Final[list[str]] = []
         tool_calls_to_check: Final[list[ChatCompletionToolParam]] = []
@@ -136,6 +139,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 tool_calls_to_check=tool_calls_to_check,
                 text_task_mappings=text_task_mappings,
                 tool_call_task_mappings=tool_call_task_mappings,
+                declared_tools=declared_tools,
                 skip_system_message=skip_system,
                 skip_tool_message=skip_tool,
                 scan_only_tool_results=scan_only_tool_results,
@@ -224,7 +228,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         elif (
             not images_to_check
             and not guardrail_to_apply.records_own_guardrail_information
-            and (not_run_reason := self._not_run_reason(messages)) is not None
+            and (not_run_reason := self._not_run_reason(messages, declared_tools)) is not None
         ):
             guardrail_to_apply.add_standard_logging_guardrail_information_to_request_data(
                 guardrail_json_response=not_run_reason,
@@ -242,6 +246,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     def _not_run_reason(
         self,
         messages: Sequence[Mapping[str, object]],
+        declared_tools: frozenset[str],
     ) -> str | None:
         """Why nothing was scanned, or None when the only unscoped content is images, which this handler never scans."""
         texts: Final[list[str]] = []  # mutable-ok: filled by _extract_inputs
@@ -256,6 +261,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 tool_calls_to_check=tool_calls,
                 text_task_mappings=[],
                 tool_call_task_mappings=[],
+                declared_tools=declared_tools,
             )
         if texts or tool_calls:
             return "no scannable content after message scoping"
@@ -284,6 +290,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         tool_calls_to_check: list[ChatCompletionToolParam],
         text_task_mappings: list[tuple[int, int | None]],
         tool_call_task_mappings: list[tuple[int, int]],
+        declared_tools: frozenset[str],
         skip_system_message: bool = False,
         skip_tool_message: bool = False,
         scan_only_tool_results: bool = False,
@@ -316,7 +323,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     if text_str is not None:
                         texts_to_check.append(text_str)
                         text_task_mappings.append((msg_idx, int(content_idx)))
-                    elif (reference_text := tool_reference_text(_content_part(message, content_idx))) is not None:
+                    elif (
+                        reference_text := undeclared_tool_reference_text(
+                            _content_part(message, content_idx), declared_tools
+                        )
+                    ) is not None:
                         texts_to_check.append(reference_text)
                         text_task_mappings.append((msg_idx, int(content_idx)))
 

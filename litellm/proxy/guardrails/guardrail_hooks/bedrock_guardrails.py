@@ -43,10 +43,12 @@ from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    declared_tool_names,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
     scoped_structured_message_indices,
+    undeclared_tool_reference_text,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
 from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
@@ -666,13 +668,18 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         return None
 
     @staticmethod
-    def _count_message_texts(message: AllMessageValues) -> int:
+    def _count_message_texts(message: AllMessageValues, declared_tools: frozenset[str]) -> int:
         """Count the text segments the guardrail translation layer extracts from a message."""
         content: Final = message.get("content")
         if isinstance(content, str):
             return 1
         if isinstance(content, list):
-            return sum(1 for item in content if isinstance(item, dict) and item.get("text") is not None)
+            return sum(
+                1
+                for item in content
+                if isinstance(item, dict)
+                and (item.get("text") is not None or undeclared_tool_reference_text(item, declared_tools) is not None)
+            )
         return 0
 
     def _locate_message_texts_slice(
@@ -680,6 +687,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         structured_messages: list[AllMessageValues],
         target_index: int,
         texts: list[str],
+        declared_tools: frozenset[str],
     ) -> tuple[int, int] | None:
         """
         Map one message's text segments to their (offset, length) slice in the
@@ -692,7 +700,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         total = 0
         target_count = 0
         for index, message in enumerate(structured_messages):
-            count = self._count_message_texts(message)
+            count = self._count_message_texts(message, declared_tools)
             if index < target_index:
                 offset += count
             elif index == target_index:
@@ -764,7 +772,8 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
         selected_message: Final = structured_messages[latest_user_index]
-        if self._count_message_texts(selected_message) == 0:
+        declared_tools: Final = declared_tool_names(request_data)
+        if self._count_message_texts(selected_message, declared_tools) == 0:
             verbose_proxy_logger.debug(
                 "Bedrock Guardrail: latest user message has no text content, skipping INPUT scan"
             )
@@ -776,6 +785,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 structured_messages=structured_messages,
                 target_index=latest_user_index,
                 texts=texts,
+                declared_tools=declared_tools,
             ),
             scanned_role_subset=True,
         )

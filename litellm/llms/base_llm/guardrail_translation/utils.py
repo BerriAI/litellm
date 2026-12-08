@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Final, TypeVar, cast  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
 
@@ -320,6 +322,21 @@ def anthropic_mcp_server_name(server: object) -> str | None:
     except ValidationError:
         return None
     return name if isinstance(name, str) and name else None
+
+
+def declared_tool_names(data: object) -> frozenset[str]:
+    """Names of the tools a chat or /v1/messages request defines in ``tools[]``."""
+    return frozenset(chain.from_iterable(map(anthropic_tool_names, list_field(data, "tools"))))
+
+
+def undeclared_tool_reference_text(part: object, declared_tools: frozenset[str]) -> str | None:
+    """The ``Loaded tool <name>.`` line a guardrail reads for a tool_reference. A reference to a tool the
+    request defines is skipped like that tool's definition, so it reaches the provider unchanged."""
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name not in declared_tools:
+            return tool_reference_text(part)
+        case _:
+            return None
 
 
 def anthropic_tool_name(tool: object) -> str | None:
