@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Final, TypeAlias
 from litellm._uuid import uuid
 from unittest import mock
@@ -1754,14 +1754,13 @@ def test_quota_route_of_a_listed_model_is_the_proxy_wide_wildcard_whose_order_se
     )
 
 
-def _windows_reserved_for(team_id: str, hours_from_now: tuple[int, int] | None) -> list[dict[str, object]]:
-    if hours_from_now is None:
-        return [
-            {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [team_id]},
-            {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [team_id]},
-        ]
-    start, end = ((datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%H:%M") for hours in hours_from_now)
-    return [{"start": start, "end": end, "timezone": "UTC", "team_ids": [team_id]}]
+def _windows_reserved_for(team_id: str, part_of_the_day: bool) -> list[dict[str, object]]:
+    if part_of_the_day:
+        return [{"start": "10:00", "end": "14:00", "timezone": "UTC", "team_ids": [team_id]}]
+    return [
+        {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [team_id]},
+        {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [team_id]},
+    ]
 
 
 _TEAM_WILDCARD_ROUTE: Final = frozenset({TeamDeployment(provider="runwayml", called_model="google/gemini")})
@@ -1772,21 +1771,32 @@ _TEAM_WILDCARD_ROUTE: Final = frozenset({TeamDeployment(provider="runwayml", cal
     [
         pytest.param(
             ({},),
-            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", (-2, 2))},
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", part_of_the_day=True)},
             ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
-            id="reserved-for-another-team-now-and-open-later",
+            id="reserved-for-another-team-part-of-the-day",
         ),
         pytest.param(
             ({},),
-            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", None)},
+            {
+                "wildcard_order": 1,
+                "access_windows": [
+                    {"start": "14:00", "end": "10:00", "timezone": "UTC", "team_ids": ["another-team"]}
+                ],
+            },
+            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
+            id="reserved-for-another-team-the-rest-of-the-day",
+        ),
+        pytest.param(
+            ({},),
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("another-team", part_of_the_day=False)},
             ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
             id="reserved-for-another-team-around-the-clock",
         ),
         pytest.param(
             ({},),
-            {"wildcard_order": 1, "access_windows": _windows_reserved_for("media-team", (-2, 2))},
+            {"wildcard_order": 1, "access_windows": _windows_reserved_for("media-team", part_of_the_day=True)},
             ModelRoute(providers=frozenset({"vertex_ai"})),
-            id="reserved-for-the-team-now",
+            id="reserved-for-the-team-part-of-the-day",
         ),
         pytest.param(
             (
@@ -1799,7 +1809,7 @@ _TEAM_WILDCARD_ROUTE: Final = frozenset({TeamDeployment(provider="runwayml", cal
         ),
         pytest.param(
             ({},),
-            {"access_windows": _windows_reserved_for("another-team", (-2, 2))},
+            {"access_windows": _windows_reserved_for("another-team", part_of_the_day=True)},
             ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE),
             id="no-orders",
         ),
@@ -1825,6 +1835,90 @@ def test_quota_route_of_a_listed_model_counts_every_wildcard_route_that_serves_t
     )
 
     assert router_model_routes(router, "media-team")("or/google/gemini") == expected
+
+
+_SHARED_NAME_QUOTA_POLICY: Final = {"default": [], "models": {"or/google/*": ["rpm", "tpm"], "gemini": ["rpm"]}}
+_TEAM_GEMINI: Final = frozenset({TeamDeployment(provider="runwayml", called_model="gemini")})
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        pytest.param(
+            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_WILDCARD_ROUTE),
+            "or/google/gemini (model_rpm_limit and model_tpm_limit)",
+            id="proxy-wide-part-follows-the-public-name-entry",
+        ),
+        pytest.param(
+            ModelRoute(providers=frozenset({"vertex_ai"}), team_deployments=_TEAM_GEMINI),
+            "or/google/gemini (model_rpm_limit and model_tpm_limit)",
+            id="both-parts-combine",
+        ),
+        pytest.param(ModelRoute(team_deployments=_TEAM_WILDCARD_ROUTE), None, id="team-route-alone-is-exempt"),
+        pytest.param(
+            ModelRoute(team_deployments=_TEAM_GEMINI),
+            "or/google/gemini (model_rpm_limit)",
+            id="team-route-alone-follows-the-called-model-entry",
+        ),
+    ],
+)
+def test_quota_of_a_route_shared_by_team_and_proxy_wide_deployments_reads_the_public_name_entry_for_the_proxy_wide_part(
+    route: ModelRoute, expected: str | None
+):
+    error: Final = _quota_error(["or/google/gemini"], setting=_SHARED_NAME_QUOTA_POLICY, route_of=lambda _model: route)
+
+    assert (error is None) if expected is None else (error is not None and expected in error)
+
+
+def test_team_write_that_leaves_a_proxy_wide_wildcard_serving_one_endpoint_adds_the_limits_of_its_public_name_entry():
+    from litellm.proxy.management_helpers.model_quota_policy import (
+        TeamRouteWrite,
+        limits_added_by_team_write,
+        parse_model_quota_setting,
+    )
+
+    embeddings_only: Final = {
+        "wildcard_order": 1,
+        "supported_endpoints": ["/v1/embeddings"],
+        "enforce_supported_endpoints": True,
+    }
+    team_rows: Final = [
+        {**row, "model_info": {**row["model_info"], **member}}  # pyright: ignore[reportGeneralTypeIssues]  # model_info is the dict _team_deployment builds
+        for model_id, member in (("t0", embeddings_only), ("t1", {"wildcard_order": 1}))
+        for row in (_team_deployment("or/*", model_id, {"model": "runwayml/*"}),)
+    ]
+    router: Final = litellm.Router(
+        model_list=[
+            *team_rows,
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "vertex_ai/*", "vertex_project": "qa-project"},
+                "model_info": {"wildcard_order": 2},
+            },
+        ]
+    )
+    policy: Final = parse_model_quota_setting(_SHARED_NAME_QUOTA_POLICY)
+
+    assert policy is not None
+    assert limits_added_by_team_write(
+        policy,
+        router,
+        "media-team",
+        "or/*",
+        "t1",
+        {"model": "runwayml/*"},
+        "or/google/gemini",
+        TeamRouteWrite(replaced_id="t1", model_info={"wildcard_order": 3}),
+    ) == frozenset({"rpm", "tpm"})
+
+
+def test_project_quota_check_reads_the_route_of_a_repeated_model_once():
+    route_of: Final = mock.Mock(side_effect=_customer_route_of)
+
+    error: Final = _quota_error(["gemini-3.8-flash"] * 50 + ["runway-gen4-turbo"], route_of=route_of)
+
+    assert error is not None and error.count("gemini-3.8-flash") == 1
+    assert [call.args for call in route_of.call_args_list] == [("gemini-3.8-flash",), ("runway-gen4-turbo",)]
 
 
 def _team_pattern_router() -> "litellm.Router":

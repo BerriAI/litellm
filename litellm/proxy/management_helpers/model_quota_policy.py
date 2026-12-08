@@ -12,6 +12,7 @@ import litellm
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.access_windows import (
     filter_reserved_deployments,
+    is_reserved_for_other_teams_at_some_time,
     without_deployments_reserved_around_the_clock,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import (
@@ -125,15 +126,17 @@ def required_limits(policy: ModelQuotaPolicy, model: str, route: ModelRoute) -> 
     """A model entry (exact name, then the most specific `*` pattern) wins over the providers of the
     model's deployments, which win over the default. A model served by several providers needs every
     limit any of them requires. A team picks its model's public name, so a team deployment matches
-    model entries by the model it calls instead."""
-    entry: Final = None if route.team_deployments else _model_entry(policy.models, model)
-    if entry is not None:
-        return entry
-    if not route.providers and not route.team_deployments:
-        return policy.default
+    model entries by the model it calls instead, next to the proxy-wide deployments of the same route."""
+    entry: Final = _model_entry(policy.models, model)
+    if not route.team_deployments and (entry is not None or not route.providers):
+        return policy.default if entry is None else entry
+    proxy_wide: Final = (
+        (_provider_limits(policy, provider) for provider in route.providers)
+        if entry is None
+        else ((entry,) if route.providers else ())
+    )
     return frozenset[QuotaLimit]().union(
-        *(_team_deployment_limits(policy, deployment) for deployment in route.team_deployments),
-        *(_provider_limits(policy, provider) for provider in route.providers),
+        *(_team_deployment_limits(policy, deployment) for deployment in route.team_deployments), *proxy_wide
     )
 
 
@@ -209,7 +212,8 @@ def _named_deployments(llm_router: "Router", model: str, team_id: str | None) ->
 
 def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -> Sequence[Mapping[str, object]]:
     """The deployments ``model`` reaches. For a team `*` route, also the proxy-wide `*` deployments whose
-    ``wildcard_order`` serves the team on some endpoint or once an access window ends."""
+    ``wildcard_order`` serves the team on some endpoint or once an access window ends, and the team's own
+    while a window withholds the proxy-wide ones ahead of it."""
     target: Final = llm_router.registry().resolve(model)
     named: Final = _named_deployments(llm_router, target, team_id)
     if named:
@@ -218,8 +222,10 @@ def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -
         target, source="wildcard", team_id=team_id, allowed_models=(target,)
     )
     team_route: Final = tuple(deployment for deployment in served if _is_team_deployment(deployment))
-    if team_id is None or not team_route:
+    if team_id is None:
         return served
+    if not team_route:
+        return (*_team_route_while_reserved_for_other_teams(llm_router, target, team_id, served), *served)
     proxy_wide: Final = _proxy_wide_route_for_team(llm_router, team_id, (target,))
     listed: Final = frozenset(_deployment_id(deployment) for deployment in served)
     return (
@@ -229,6 +235,20 @@ def _routed_deployments(llm_router: "Router", model: str, team_id: str | None) -
             for deployment in chain.from_iterable(_proxy_wide_route_by_endpoint(team_id, proxy_wide, team_route))
             if _deployment_id(deployment) not in listed
         }.values(),
+    )
+
+
+def _team_route_while_reserved_for_other_teams(
+    llm_router: "Router", target: str, team_id: str, served: Sequence[Mapping[str, object]]
+) -> Sequence[Mapping[str, object]]:
+    """The team's own `*` route for ``target`` when an access window withholds a proxy-wide deployment ahead of
+    it from the team for part of the day, since the team route serves while that window is active."""
+    if not any(is_reserved_for_other_teams_at_some_time(deployment, team_id) for deployment in served):
+        return ()
+    return tuple(
+        deployment
+        for deployment in llm_router.registry().deployments(target, source="wildcard", team_id=team_id)
+        if _is_team_deployment(deployment)
     )
 
 

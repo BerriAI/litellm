@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Final, Generic, TypeVar
 from zoneinfo import ZoneInfo
 
@@ -76,27 +76,37 @@ def filter_reserved_deployments(
     )
 
 
-_MINUTES_PER_DAY: Final = 24 * 60
+def _moment_window_ends(window: ModelAccessWindow, now: datetime) -> datetime:
+    zone: Final = ZoneInfo(window.timezone)
+    return datetime.combine(now.astimezone(zone).date(), window.end, tzinfo=zone)
 
 
-def _is_open_to_team_within_a_day(deployment: Mapping[str, object], request_team_id: str | None, now: datetime) -> bool:
+def _windows_of(deployment: Mapping[str, object]) -> tuple[ModelAccessWindow, ...]:
     model_info: Final = as_str_mapping(deployment.get("model_info"))
-    windows: Final = parse_access_windows(model_info) if model_info is not None else ()
-    withholding: Final = tuple(
-        window for window in windows if request_team_id is None or request_team_id not in window.team_ids
-    )
-    admitting: Final = tuple(window for window in windows if window not in withholding)
-    return any(
-        not any(is_window_active(window, moment) for window in withholding)
-        or any(is_window_active(window, moment) for window in admitting)
-        for moment in (now + timedelta(minutes=minute) for minute in range(_MINUTES_PER_DAY))
+    return parse_access_windows(model_info) if model_info is not None else ()
+
+
+def is_reserved_for_other_teams_at_some_time(deployment: Mapping[str, object], request_team_id: str | None) -> bool:
+    return any(request_team_id is None or request_team_id not in window.team_ids for window in _windows_of(deployment))
+
+
+def _is_open_to_team_at_some_time(deployment: Mapping[str, object], request_team_id: str | None, now: datetime) -> bool:
+    """Whether the windows ever let the team in: one of them admits it, or the ones that withhold the deployment
+    leave a gap, which can only open at the moment one of them ends."""
+    windows: Final = _windows_of(deployment)
+    if request_team_id is not None and any(request_team_id in window.team_ids for window in windows):
+        return True
+    aware: Final = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    return not windows or any(
+        not any(is_window_active(window, moment) for window in windows)
+        for moment in (_moment_window_ends(window, aware) for window in windows)
     )
 
 
 def without_deployments_reserved_around_the_clock(
     deployments: Sequence[_DeploymentT], request_team_id: str | None, now: datetime
 ) -> tuple[_DeploymentT, ...]:
-    """The deployments whose access windows admit the team at some minute of the day starting at ``now``."""
+    """The deployments whose access windows admit the team at some time of day, ``now`` fixing the date."""
     return tuple(
-        deployment for deployment in deployments if _is_open_to_team_within_a_day(deployment, request_team_id, now)
+        deployment for deployment in deployments if _is_open_to_team_at_some_time(deployment, request_team_id, now)
     )
