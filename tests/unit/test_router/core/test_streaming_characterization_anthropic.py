@@ -758,8 +758,22 @@ async def test_a_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse
 
 @pytest.mark.parametrize(
     "retry_keepalive",
-    [b"id: 7\n" + PING, b": note\n" + PING, DATA_ONLY_PING, b"retry: 3000\n\n", b"id: 7\n\n"],
-    ids=["ping-id-line-first", "ping-comment-line-first", "ping-data-only", "retry-field-only", "id-field-only"],
+    [
+        b"id: 7\n" + PING,
+        b": note\n" + PING,
+        DATA_ONLY_PING,
+        b"retry: 3000\n\n",
+        b"id: 7\n\n",
+        b"event: message_start\n\n",
+    ],
+    ids=[
+        "ping-id-line-first",
+        "ping-comment-line-first",
+        "ping-data-only",
+        "retry-field-only",
+        "id-field-only",
+        "start-event-line-without-data",
+    ],
 )
 @pytest.mark.parametrize(
     "retry_event_lines", [b"event: message_start\n", b""], ids=["start-with-event-line", "start-data-only"]
