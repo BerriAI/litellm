@@ -313,6 +313,7 @@ _COUNTED_LITELLM_PARAMS: Final = (
     "previous_response_id",
     "conversation",
     "truncation",
+    "instructions",
 )
 
 

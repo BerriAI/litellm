@@ -240,6 +240,19 @@ def preserves_system_instructions(request_params: Mapping[str, object]) -> bool:
     return bool(sent["conversation"]) or sent["truncation"] == "auto"
 
 
+def caller_instructions(request_params: Mapping[str, object]) -> str | None:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) or {}
+    instructions: Final = extra_body.get("instructions", request_params.get("instructions"))
+    return instructions if isinstance(instructions, str) else None
+
+
+def sent_instructions(system_instructions: str | None, request_params: Mapping[str, object]) -> str | None:
+    caller: Final = caller_instructions(request_params)
+    if system_instructions is None:
+        return caller
+    return f"{system_instructions}\n{caller}" if caller else system_instructions
+
+
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
     "`previous_response_id` is not supported on the Messages API. Continue a stored response on the "
     "Responses API (`/v1/responses`), or send the earlier turns in `messages`."
@@ -661,12 +674,9 @@ def _build_responses_kwargs(
     )
 
     caller_extra_body: Final = as_str_mapping(forwarded_kwargs.get("extra_body")) or {}
-    caller_instructions: Final = caller_extra_body.get("instructions", forwarded_kwargs.get("instructions"))
     system_instructions: Final = responses_kwargs.get("instructions")
-    if isinstance(system_instructions, str) and isinstance(caller_instructions, str):
-        combined_instructions: Final = (
-            f"{system_instructions}\n{caller_instructions}" if caller_instructions else system_instructions
-        )
+    if isinstance(system_instructions, str) and caller_instructions(forwarded_kwargs) is not None:
+        combined_instructions: Final = sent_instructions(system_instructions, forwarded_kwargs)
         responses_kwargs["instructions"] = combined_instructions
         if "instructions" in caller_extra_body:
             responses_kwargs["extra_body"] = {**caller_extra_body, "instructions": combined_instructions}

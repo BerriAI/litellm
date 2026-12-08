@@ -20,6 +20,22 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
 
 COUNT_URL: Final = "https://api.openai.com/v1/responses/input_tokens"
+GENERATED_RESPONSE: Final = {
+    "id": "resp_null_override",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6.2-sol",
+    "output": [
+        {
+            "id": "msg_null_override",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "QA_OK", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+}
 
 
 @pytest.mark.asyncio
@@ -48,25 +64,7 @@ async def test_count_explicit_null_overrides_match_routed_generation(
     messages: Final = [{"role": "user", "content": "hi"}]
     with respx.mock:
         generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "id": "resp_null_override",
-                    "object": "response",
-                    "created_at": 1,
-                    "status": "completed",
-                    "model": "gpt-6.2-sol",
-                    "output": [
-                        {
-                            "id": "msg_null_override",
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": "QA_OK", "annotations": []}],
-                        }
-                    ],
-                    "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
-                },
-            )
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
         )
         await router.aanthropic_messages(
             model="qa-null", max_tokens=64, system="Be brief.", messages=messages, **requested
@@ -96,6 +94,65 @@ async def test_count_explicit_null_overrides_match_routed_generation(
     }
     assert deployment is not None
     assert deployment["litellm_params"] == {**params, **requested}
+
+
+CALLER_RULES: Final = "Caller rule: answer in plain words."
+DEPLOYMENT_RULES: Final = "Deployment rule: keep every reply short."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "requested", "system"),
+    [
+        ({}, {"instructions": CALLER_RULES}, "Be brief."),
+        ({}, {"instructions": CALLER_RULES, "store": False}, "Be brief."),
+        ({}, {"extra_body": {"instructions": CALLER_RULES}}, "Be brief."),
+        ({}, {"instructions": CALLER_RULES, "truncation": "auto"}, "Be brief."),
+        ({}, {"extra_body": {"instructions": CALLER_RULES, "truncation": "auto"}}, "Be brief."),
+        ({}, {"instructions": CALLER_RULES, "conversation": "conv_old"}, "Be brief."),
+        ({}, {"instructions": "", "truncation": "auto"}, "Be brief."),
+        ({}, {"instructions": CALLER_RULES}, None),
+        ({"instructions": DEPLOYMENT_RULES}, {}, "Be brief."),
+        ({"instructions": DEPLOYMENT_RULES, "truncation": "auto"}, {}, "Be brief."),
+        ({"instructions": DEPLOYMENT_RULES}, {"instructions": CALLER_RULES, "truncation": "auto"}, "Be brief."),
+        ({"instructions": DEPLOYMENT_RULES}, {}, None),
+    ],
+)
+async def test_count_sends_the_instructions_routed_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: Mapping[str, object],
+    requested: Mapping[str, JsonValue],
+    system: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    params: Final = {"model": "openai/gpt-6.2-sol", "api_key": "sk-test", **configured}
+    router: Final = litellm.Router(model_list=[{"model_name": "qa-rules", "litellm_params": params}], num_retries=0)
+    messages: Final = [{"role": "user", "content": "hi"}]
+    system_kwargs: Final = {} if system is None else {"system": system}
+    with respx.mock:
+        generation: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=GENERATED_RESPONSE)
+        )
+        await router.aanthropic_messages(
+            model="qa-rules", max_tokens=64, messages=messages, **system_kwargs, **requested
+        )
+        generated: Final = json.loads(generation.calls.last.request.content)
+        deployment: Final = _deployment_with_request_drop_settings(
+            {"litellm_params": params}, _count_tokens_body_options(requested, False)["request_litellm_params"]
+        )
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=messages,
+            contents=None,
+            deployment=deployment,
+            request_model="openai/gpt-6.2-sol",
+            system=system,
+            messages_format="anthropic",
+        )
+    counted: Final = json.loads(route.calls.last.request.content)
+    assert generated.get("instructions") is not None
+    assert (counted.get("instructions"), counted["input"]) == (generated.get("instructions"), generated["input"])
 
 
 async def _count(monkeypatch: pytest.MonkeyPatch, response: httpx.Response) -> TokenCountResponse | None:

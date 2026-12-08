@@ -15736,6 +15736,7 @@ def _deployment_with_request_drop_settings(
             "previous_response_id",
             "conversation",
             "truncation",
+            "instructions",
         )
         if name in sent_params
     }

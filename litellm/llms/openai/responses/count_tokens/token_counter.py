@@ -21,6 +21,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import deployment_drops_
 from litellm.llms.anthropic.messages.responses_adapters.handler import (
     count_messages_as_sent,
     preserves_system_instructions,
+    sent_instructions,
 )
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
@@ -125,14 +126,17 @@ class OpenAITokenCounter(BaseTokenCounter):
     ) -> ResponsesCountRequestParts:
         match messages_format:
             case "anthropic":
-                return OpenAICountTokensConfig.anthropic_messages_to_responses_input(
-                    model=model_to_use,
-                    messages=messages,
-                    system=system,
-                    tools=tools,
-                    output_format=output_format,
-                    preserve_system_instructions=preserves_system_instructions(request_params),
+                sent_input, system_instructions, sent_tools, text = (
+                    OpenAICountTokensConfig.anthropic_messages_to_responses_input(
+                        model=model_to_use,
+                        messages=messages,
+                        system=system,
+                        tools=tools,
+                        output_format=output_format,
+                        preserve_system_instructions=preserves_system_instructions(request_params),
+                    )
                 )
+                return sent_input, sent_instructions(system_instructions, request_params), sent_tools, text
             case "openai":
                 input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
                     [dict(message) for message in messages]
