@@ -149,6 +149,9 @@ def transcribe_supported_operations() -> frozenset[str]:
 
 
 def transcribe_cost_per_second() -> float | None:
+    from litellm.utils import refresh_scheduled_pricing
+
+    refresh_scheduled_pricing()
     try:
         return _PricedCostMapEntry.model_validate(litellm.model_cost.get(TRANSCRIBE_PRICED_MODEL)).input_cost_per_second
     except ValidationError:

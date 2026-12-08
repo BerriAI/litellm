@@ -127,6 +127,7 @@ from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
     get_service_tier_timeout,
 )
+from litellm.litellm_core_utils.scheduled_pricing import ScheduleCheckedCache
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
@@ -416,6 +417,7 @@ from litellm.utils import (
     lookup_model_info_for_registration,
     pricing_with_overrides,
     provider_rejectable_params,
+    refresh_scheduled_pricing,
     set_live_deployment_replay,
 )
 from litellm.vector_stores.search_query import store_search_params
@@ -533,6 +535,7 @@ _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 
 _ALIAS_PARAMS_NEVER_FORWARDED: Final = frozenset({"model", "api_base", "api_key", "api_version"})
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
+_EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 _CLAUDE_CODE_SESSION_ID_RE: Final = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _CLAUDE_CODE_SESSION_ROUTER_TTL_SECONDS: Final = 3600
 CLAUDE_CODE_SESSION_ROUTER_BINDING_TARGET: Final = "claude_code_session_router_binding"
@@ -1561,8 +1564,20 @@ class Router:
         # ``id()``-reuse risk after GC). See
         # ``litellm.proxy.auth.auth_checks._is_model_cost_zero``.
         self._zero_cost_cache: dict[str, bool] = {}
-        self.cached_deployment_model_info = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(
-            self.get_deployment_model_info
+        self._scheduled_pricing_version: int = refresh_scheduled_pricing()
+        uncached_deployment_info: Final = self.get_deployment_model_info
+
+        @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+        def deployment_info(schedule_version: int, model_id: str, model_name: str) -> ModelInfo | None:
+            return uncached_deployment_info(model_id, model_name)
+
+        self.cached_deployment_model_info = ScheduleCheckedCache(
+            deployment_info,
+            deployment_info.cache_clear,
+            deployment_info.cache_info,
+            deployment_info.cache_parameters,
+            uncached_deployment_info,
+            self.refresh_scheduled_price_caches,
         )
         self._ptu_share_teams = lru_cache(maxsize=1)(self._collect_ptu_share_teams)
         self._cached_team_ptu_ceiling = lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)(self._resolve_team_ptu_ceiling)
@@ -4669,6 +4684,11 @@ class Router:
             deployment=deployment, forwarded_keys=kwargs.pop(_ALIAS_MARKER_FORWARDED_PARAMS_KWARG, ())
         ):
             kwargs.pop(key, None)
+        if kwargs.pop(_EFFORT_NONE_TIER_PIN_KWARG, False):
+            Router._drop_clear_thinking_edits_the_deployment_cannot_keep(
+                cast(DeploymentTypedDict, deployment),  # cast-ok: selection returns a router deployment
+                cast(MutableMapping[str, object], kwargs),  # cast-ok: kwargs keys are param names
+            )
         self._merge_tools_from_deployment(deployment=deployment, kwargs=kwargs, defaults=self.default_litellm_params)
 
         model_info = deployment.get("model_info", {}).copy()
@@ -12144,6 +12164,7 @@ class Router:
         """
         from litellm.utils import cost_map_omits_token_price, update_dictionary
 
+        refresh_scheduled_pricing()
         model_info: ModelInfo | None = None
         custom_model_info: dict | None = None
         litellm_model_name_model_info: ModelInfo | None = None
@@ -12487,6 +12508,7 @@ class Router:
         - ModelGroupInfo if able to construct a model group
         - None if error constructing model group info or hidden model group (unless include_hidden)
         """
+        refresh_scheduled_pricing()
         ## Check if model group alias
         if model_group in self.model_group_alias:
             item: Final = self.model_group_alias[model_group]
@@ -12628,7 +12650,7 @@ class Router:
         return total_itpm, total_otpm
 
     @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-    def _cached_get_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
+    def _cached_get_model_group_info(self, model_group: str, schedule_version: int = 0) -> ModelGroupInfo | None:
         """
         Cached version of get_model_group_info, uses @lru_cache wrapper
 
@@ -12637,10 +12659,10 @@ class Router:
         return self.get_model_group_info(model_group)
 
     def cached_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
-        return self._cached_get_model_group_info(model_group)
+        return self._cached_get_model_group_info(model_group, self.refresh_scheduled_price_caches())
 
     async def get_remaining_model_group_usage(self, model_group: str) -> dict[str, int]:
-        model_group_info: Final = self._cached_get_model_group_info(model_group)
+        model_group_info: Final = self.cached_model_group_info(model_group)
 
         returned_dict: Final[dict[str, int]] = {}
 
@@ -13502,6 +13524,19 @@ class Router:
             for deployment in self.get_model_list(model_name=model_name, team_id=team_id) or ()
             if isinstance(litellm_model := deployment.get("litellm_params", {}).get("model"), str) and litellm_model
         )
+
+    def get_zero_cost_cache(self) -> dict[str, bool]:  # mutable-ok: auth memoizes decisions in this per-Router cache.
+        self.refresh_scheduled_price_caches()
+        return self._zero_cost_cache
+
+    def refresh_scheduled_price_caches(self) -> int:
+        version: Final = refresh_scheduled_pricing()
+        if version != self._scheduled_pricing_version:
+            # Requests already checking an older price must write to the old cache.
+            self._zero_cost_cache = {}
+            self._invalidate_model_group_info_cache()
+            self._scheduled_pricing_version = version
+        return version
 
     def _invalidate_model_group_info_cache(self) -> None:
         """Invalidate the cached model group info.
@@ -14802,7 +14837,7 @@ class Router:
         self,
         model: str,
         tier_litellm_params: Mapping[str, object] | None,
-        request_kwargs: dict,
+        request_kwargs: dict[str, object],
         responses_call: bool,
     ) -> bool:
         """Apply a routing strategy's per-tier litellm_params on top of the request and report
@@ -14816,6 +14851,8 @@ class Router:
         )
         self._drop_client_carriers_a_tier_pin_supersedes(request_kwargs, surface_tier_params)
         request_kwargs.update(surface_tier_params)
+        if surface_tier_params.get("reasoning_effort") == "none":
+            request_kwargs.update(((_EFFORT_NONE_TIER_PIN_KWARG, True),))
         return not OUTPUT_TOKEN_CEILING_PARAMS.isdisjoint(surface_tier_params)
 
     @staticmethod
@@ -14846,6 +14883,31 @@ class Router:
         for carrier in OUTPUT_TOKEN_CEILING_PARAMS:
             request_kwargs.pop(carrier, None)
         request_kwargs.update(callers_ceiling)
+
+    @staticmethod
+    def _drop_clear_thinking_edits_the_deployment_cannot_keep(
+        deployment: DeploymentTypedDict,
+        kwargs: MutableMapping[str, object],  # mutable-ok: removes the edit from the attempt's request in place
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            drop_clear_thinking_edits,
+            effort_none_pin_drops_clear_thinking_edits,
+        )
+
+        try:
+            model, custom_llm_provider = Router._capability_model_and_provider(
+                deployment["litellm_params"], deployment["model_name"]
+            )
+        except Exception:  # noqa: BLE001  # best-effort lookup: an unresolvable provider has no edit rules to apply
+            return
+        if effort_none_pin_drops_clear_thinking_edits(
+            model, custom_llm_provider, kwargs, kwargs.get("max_tokens")
+        ) and drop_clear_thinking_edits(kwargs):
+            verbose_router_logger.warning(
+                "litellm.router.py: removed the clear_thinking context-management edit for model=%s because its "
+                "tier pins reasoning_effort=none and this deployment does not think under that pin",
+                model,
+            )
 
     @staticmethod
     def _drop_client_carriers_a_tier_pin_supersedes(
