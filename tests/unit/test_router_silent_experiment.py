@@ -1088,6 +1088,74 @@ async def test_generic_silent_model_does_not_run_mcp(
 
 
 @pytest.mark.asyncio
+async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_and_guardrail_charge(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, recording_logger: _RecordingLogger
+) -> None:
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache())
+    routes: Final = {
+        name: respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+        for name in ("primary", "shadow")
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": "fake-key",
+                    **extra,
+                },
+            }
+            for name, extra in (
+                ("primary", {"silent_model": "shadow"}),
+                ("shadow", {"extra_body": {"store": True, "top_p": 0.5}}),
+            )
+        ],
+        num_retries=0,
+    )
+    guardrail_charge: Final = [{"guardrail_name": "billed-once"}]
+
+    _ = await router.aresponses(
+        model="primary",
+        input="hello",
+        store=False,
+        cache_key="caller-key",
+        caching=True,
+        litellm_metadata={"standard_logging_guardrail_information": guardrail_charge},
+    )
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+    await _wait_for_all_successes(recording_logger, 2)
+    cached: Final = await router.aresponses(
+        model="primary", input="hello", store=False, cache_key="caller-key", caching=True
+    )
+
+    assert {name: route.call_count for name, route in routes.items()} == {"primary": 1, "shadow": 1}
+    assert cached.output[0].content[0].text == "primary"
+    assert json.loads(routes["shadow"].calls.last.request.content) == {
+        "model": "gpt-4o-mini",
+        "input": "hello",
+        "store": False,
+        "stream": False,
+        "top_p": 0.5,
+    }
+    assert {
+        call["standard_logging_object"]["model_group"]: call["litellm_params"]["metadata"].get(
+            "standard_logging_guardrail_information"
+        )
+        for call in recording_logger.success_kwargs[:2]
+    } == {"primary": guardrail_charge, "shadow": None}
+
+
+@pytest.mark.asyncio
 async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

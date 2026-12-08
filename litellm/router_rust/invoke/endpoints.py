@@ -1564,7 +1564,11 @@ def _generic_shadow_extras(
             if headers
             else {}
         ),
-        **({"extra_body": without(body, "stream")} if body else {}),
+        **(
+            {"extra_body": without(body, "stream", *(("store",) if kwargs.get("store") is False else ()))}
+            if body
+            else {}
+        ),
     }
 
 
@@ -1585,10 +1589,12 @@ def _generic_silent_snapshot(
     )
     metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
     metadata.pop("litellm_parent_otel_span", None)
+    metadata.pop("standard_logging_guardrail_information", None)
     metadata["is_silent_experiment"] = True
     return {
         **without(
             copied,
+            "cache_key",
             "litellm_call_id",
             "litellm_logging_obj",
             "standard_logging_object",
