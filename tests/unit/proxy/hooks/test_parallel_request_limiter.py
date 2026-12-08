@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Final
 
 import pytest
+from opentelemetry.trace import Span
 
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -108,6 +109,59 @@ async def test_native_websocket_keeps_its_key_slot_across_minute_rollover() -> N
     current_bucket: Final = await cache.async_get_cache(f"{identity.api_key}::{FIRST_MINUTE_OF_FEBRUARY}::request_count")
     assert old_bucket == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
     assert current_bucket == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+
+
+class _PausedSocketCallbackCache(DualCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.callback_read = asyncio.Event()
+        self.resume_callback = asyncio.Event()
+
+    async def async_get_cache(
+        self, key: str, parent_otel_span: Span | None = None, local_only: bool = False, **kwargs: object
+    ) -> object:
+        value: Final[object] = await super().async_get_cache(key, parent_otel_span, local_only, **kwargs)
+        task: Final = asyncio.current_task()
+        if task is not None and task.get_name() == "websocket-spend-callback":
+            self.callback_read.set()
+            await self.resume_callback.wait()
+        return value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ("success", "failure"))
+async def test_tokenless_socket_callback_cannot_restore_a_released_slot(outcome: str) -> None:
+    cache: Final = _PausedSocketCallbackCache()
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=_frozen_clock)
+    identity: Final = UserAPIKeyAuth(api_key="test-soniox-key", max_parallel_requests=1)
+    token: Final = legacy_websocket_slot_id.set("first-socket")
+    try:
+        await handler.async_pre_call_hook(identity, cache, {}, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token)
+    callback: Final = handler.async_log_success_event if outcome == "success" else handler.async_log_failure_event
+    kwargs: Final = {
+        "call_type": "pass_through_endpoint",
+        "litellm_params": {"metadata": {"user_api_key": identity.api_key}},
+        "passthrough_logging_payload": {"request_method": "WEBSOCKET"},
+        "exception": RuntimeError("upstream closed"),
+    }
+    logging_task: Final = asyncio.create_task(
+        callback(kwargs, Usage(total_tokens=0), FROZEN_INSTANT, FROZEN_INSTANT),
+        name="websocket-spend-callback",
+    )
+    cache_read: Final = asyncio.create_task(cache.callback_read.wait())
+    try:
+        await asyncio.wait((logging_task, cache_read), return_when=asyncio.FIRST_COMPLETED)
+        await handler.async_release_admitted_max_parallel_requests(identity)
+    finally:
+        cache.resume_callback.set()
+        cache_read.cancel()
+        await asyncio.gather(cache_read, return_exceptions=True)
+        await logging_task
+
+    bucket: Final = f"{identity.api_key}::{LAST_MINUTE_OF_JANUARY}::request_count"
+    assert await cache.async_get_cache(bucket) == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
 
 
 @pytest.mark.asyncio

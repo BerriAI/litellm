@@ -726,6 +726,13 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)
         try:
             self.print_verbose("INSIDE parallel request limiter ASYNC SUCCESS LOGGING")
+            total_tokens: Final = _response_total_tokens(
+                kwargs,  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                response_obj,
+            )
+            # The socket releases its own slot. A tokenless callback must not write a stale slot count.
+            if total_tokens == 0 and _is_websocket_passthrough_row(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                return
             released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             uncounted_minute_requests: Final = _request_count_for_an_uncounted_minute(
                 kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
@@ -768,11 +775,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 )
 
             precise_minute: Final = _precise_minute(self._clock())
-
-            total_tokens: Final = _response_total_tokens(
-                kwargs,  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
-                response_obj,
-            )
 
             # ------------
             # Update usage - API Key
@@ -929,6 +931,8 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     async def async_log_failure_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
         try:
             self.print_verbose("Inside Max Parallel Request Failure Hook")
+            if _is_websocket_passthrough_row(kwargs):  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                return
             litellm_parent_otel_span: Final[Span | None] = get_parent_otel_span_from_kwargs(kwargs=kwargs)
             _metadata: Final = kwargs["litellm_params"].get("metadata", {}) or {}
             released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
