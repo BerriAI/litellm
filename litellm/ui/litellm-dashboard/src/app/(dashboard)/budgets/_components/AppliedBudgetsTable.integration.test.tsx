@@ -32,17 +32,23 @@ const row = (overrides: Record<string, unknown>) => ({
   ...overrides,
 });
 
-const ROWS = [
-  row({ entity_type: "customer", entity_id: "acme", entity_name: "Acme", budget_id: "free-tier", max_budget: 5 }),
-  row({ entity_type: "key", entity_id: "hashed-key", entity_name: "ci-key", max_budget: 40, spend: 10 }),
-  row({
-    entity_type: "team_member",
-    entity_id: "jo:platform",
-    entity_name: "jo",
-    parent_id: "platform",
-    budget_id: "member",
-  }),
-];
+const CUSTOMER = {
+  entity_type: "customer",
+  entity_id: "acme",
+  entity_name: "Acme",
+  budget_id: "free-tier",
+  max_budget: 5,
+} as const;
+const KEY = { entity_type: "key", entity_id: "hashed-key", entity_name: "ci-key", max_budget: 40, spend: 10 } as const;
+const TEAM_MEMBER = {
+  entity_type: "team_member",
+  entity_id: "jo:platform",
+  entity_name: "jo",
+  parent_id: "platform",
+  budget_id: "member",
+} as const;
+
+const ROWS = [row(CUSTOMER), row(KEY), row(TEAM_MEMBER)];
 
 type Query = Record<string, string | number>;
 const listQueries = (): Query[] =>

@@ -37,23 +37,25 @@ export const useAppliedBudgetList = (): ResourceListResult<AppliedBudget> => {
     [accessToken],
   );
 
-  return useResourceList<AppliedBudget>({
+  const options = {
     queryKey: appliedBudgetKeys.lists(),
     fetchPage,
     serializeFilters: serializeAppliedBudgetFilters,
     defaultSorting: DEFAULT_SORTING,
     defaultPageSize: 50,
     enabled: Boolean(accessToken),
-  });
+  };
+  return useResourceList<AppliedBudget>(options);
 };
 
 export const useAppliedBudgetCounts = () => {
   const { accessToken } = useAuthorized();
-  return useQuery({
+  const options = {
     queryKey: [...appliedBudgetKeys.all, "counts"],
-    queryFn: ({ signal }) =>
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
       apiClient.get<AppliedBudgetCounts>(`${APPLIED_BUDGETS_PATH}/counts`, { accessToken, signal }),
     enabled: Boolean(accessToken),
-    select: (data) => data.counts,
-  });
+    select: (data: AppliedBudgetCounts) => data.counts,
+  };
+  return useQuery(options);
 };
