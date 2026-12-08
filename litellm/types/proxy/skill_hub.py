@@ -1,8 +1,9 @@
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, ModelWrapValidatorHandler, SecretStr, ValidationError, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from litellm.models.skill_submission import SubmissionOperation, SubmissionStatus
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -74,14 +75,50 @@ class SkillHubRegistration(SkillHubUpload):
 
 
 class ImportSkillRequest(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
-    url: str = Field(description="Public skills.sh skill URL or GitHub repository URL")
+    @model_validator(mode="wrap")
+    @classmethod
+    def _redact_errors(
+        cls, value: object, handler: ModelWrapValidatorHandler["ImportSkillRequest"]
+    ) -> "ImportSkillRequest":
+        try:
+            return handler(value)
+        except ValidationError as exc:
+            errors: Final = [
+                InitErrorDetails(
+                    type=PydanticCustomError("import_skill", "{message}", {"message": error["msg"]}),
+                    loc=error["loc"],
+                    input=None,
+                )
+                for error in exc.errors(include_input=False, include_context=False)
+            ]
+            raise ValidationError.from_exception_data(cls.__name__, errors) from None
+
+    url: str = Field(
+        description="HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or another Git host URL"
+    )
     skill: str | None = Field(None, description="Skill name to select when a repository contains several skills")
     ref: str = Field("HEAD", description="Git commit, tag or branch to import")
     path: str | None = Field(None, description="Repository-relative skill directory")
     version: str | None = Field(None, description="Semantic version, or omit/null to start at 1.0.0")
     metadata: SkillHubUpload | None = Field(None, description="Optional registry name and metadata overrides")
+    access_token: SecretStr | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+        description=(
+            "Read-only personal access token used only for this import. GitHub receives a Bearer token. "
+            "GitLab receives PRIVATE-TOKEN. The token is not stored and is not returned."
+        ),
+    )
+    git_host: Literal["github", "gitlab"] | None = Field(
+        default=None,
+        description=(
+            "Archive API for a host other than github.com or gitlab.com. github selects GitHub Enterprise. "
+            "gitlab selects GitLab. Other hosts default to gitlab."
+        ),
+    )
 
 
 class SkillHubMetadata(LiteLLMBaseModel):

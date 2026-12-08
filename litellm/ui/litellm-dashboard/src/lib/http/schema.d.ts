@@ -17074,7 +17074,16 @@ export interface paths {
         put?: never;
         /**
          * Import Skill
-         * @description Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.
+         * @description Import a skill snapshot, or register a source reference.
+         *
+         *     Public github.com, gitlab.com, and skills.sh repositories can be copied without a token. A private
+         *     repository needs access_token, a read-only personal access token. GitHub and GitHub Enterprise, when
+         *     git_host is github, receive it as a Bearer token. GitLab.com and any other host receive it as a GitLab
+         *     PRIVATE-TOKEN, including a corporate GitLab. The token is used for this download only. LiteLLM stores the
+         *     skill snapshot and does not store, log, or return the token. Give the token read access to that repository
+         *     and nothing else. When the host is on a private network, add it to user_url_allowed_hosts in litellm_settings
+         *     or the proxy refuses the connection. SSH keys are not accepted on this route. Register an ssh URL only when
+         *     each client already has its own key, or import over HTTPS so clients download the stored copy.
          */
         post: operations["import_skill_skill_hub_skills_import_post"];
         delete?: never;
@@ -37735,6 +37744,16 @@ export interface components {
         };
         /** ImportSkillRequest */
         ImportSkillRequest: {
+            /**
+             * Access Token
+             * @description Read-only personal access token used only for this import. GitHub receives a Bearer token. GitLab receives PRIVATE-TOKEN. The token is not stored and is not returned.
+             */
+            access_token?: string | null;
+            /**
+             * Git Host
+             * @description Archive API for a host other than github.com or gitlab.com. github selects GitHub Enterprise. gitlab selects GitLab. Other hosts default to gitlab.
+             */
+            git_host?: ("github" | "gitlab") | null;
             /** @description Optional registry name and metadata overrides */
             metadata?: components["schemas"]["SkillHubUpload"] | null;
             /**
@@ -37755,7 +37774,7 @@ export interface components {
             skill?: string | null;
             /**
              * Url
-             * @description Public skills.sh skill URL or GitHub repository URL
+             * @description HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or another Git host URL
              */
             url: string;
             /**

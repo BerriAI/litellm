@@ -494,7 +494,17 @@ async def import_skill(
     caller: Annotated[UserAPIKeyAuth, Depends(archive_writer)],
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
 ) -> SkillHubMutationResponse:
-    """Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot."""
+    """Import a skill snapshot, or register a source reference.
+
+    Public github.com, gitlab.com, and skills.sh repositories can be copied without a token. A private
+    repository needs access_token, a read-only personal access token. GitHub and GitHub Enterprise, when
+    git_host is github, receive it as a Bearer token. GitLab.com and any other host receive it as a GitLab
+    PRIVATE-TOKEN, including a corporate GitLab. The token is used for this download only. LiteLLM stores the
+    skill snapshot and does not store, log, or return the token. Give the token read access to that repository
+    and nothing else. When the host is on a private network, add it to user_url_allowed_hosts in litellm_settings
+    or the proxy refuses the connection. SSH keys are not accepted on this route. Register an ssh URL only when
+    each client already has its own key, or import over HTTPS so clients download the stored copy.
+    """
     if isinstance(body, SkillHubRegistration):
         return await _register_reference(
             request,
@@ -504,10 +514,17 @@ async def import_skill(
             RegisterPluginRequest.model_validate(body.model_dump()),
         )
     store: Final = _require_store(uploads)
-    source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path)
+    source: Final = parse_skill_source(
+        body.url,
+        skill=body.skill,
+        ref=body.ref,
+        path=body.path,
+        git_host=body.git_host,
+        has_token=body.access_token is not None,
+    )
     if isinstance(source, SkillImportError):
         raise HTTPException(source.status, source.message)
-    content: Final = await fetch_skill_source(source, client)
+    content: Final = await fetch_skill_source(source, client, body.access_token)
     if isinstance(content, SkillImportError):
         raise HTTPException(content.status, content.message)
     archive: Final = await asyncio.to_thread(select_imported_skill, content, source)

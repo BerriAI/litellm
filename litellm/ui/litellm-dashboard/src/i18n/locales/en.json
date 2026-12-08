@@ -2061,7 +2061,9 @@
       },
       "hints": {
         "archive": "Choose a ZIP from your computer, up to 10 MiB. Include SKILL.md at the root or inside one skill folder, along with any supporting files. The skill will use the same visibility settings as skills added by URL.",
-        "sourceUrl": "Link to a Git repository, a skill folder, or a ZIP archive containing SKILL.md and any supporting files. For private repositories, use an SSH clone URL with access configured in your agent.",
+        "sourceUrl": "Link to a Git repository, a skill folder, or a ZIP archive containing SKILL.md and any supporting files. For a private repository, store a copy with a read-only access token. An SSH clone URL is only a reference for clients that already have their own key.",
+        "repositoryToken": "Paste a read-only personal access token. GitHub tokens need repository contents access. GitLab tokens, including a corporate GitLab, need read_repository. LiteLLM uses the token for this copy and does not store or show it again. Create a new token for a later update. If the host is on a private network, add it to user_url_allowed_hosts in litellm_settings before importing.",
+        "gitHost": "Choose GitHub Enterprise when the host is GitHub. Other hosts, including a corporate GitLab, use the GitLab archive API.",
         "subPath": "Optional directory within the repository, such as skills/my-skill.",
         "skill": "Match the name inside SKILL.md. If you also select a path, both must match. Clear this field to select by path only.",
         "skillFromUrl": "This skills.sh URL supplies the skill name. Change the URL to select a different skill.",
@@ -2100,7 +2102,8 @@
         "zipTooLarge": "The ZIP file must be 10 MiB or smaller",
         "urlRequired": "Please enter a repository or zip archive URL",
         "browserRefRequired": "Enter the full Git ref from this URL, including any slashes, to confirm where the repository path starts",
-        "importUrlInvalid": "Use a public GitHub repository, tree or SKILL.md URL, or a skills.sh skill URL. Check the ref and remove query parameters and fragments.",
+        "importUrlInvalid": "Use an HTTPS GitHub, GitLab, skills.sh, or other Git host URL. Check the ref and remove query parameters, fragments, and embedded credentials.",
+        "tokenInvalid": "Enter one read-only token with no spaces, or leave the field empty for a public repository.",
         "subPathInvalid": "Subfolder must be a relative path like skills/my-skill (letters, numbers, dots, hyphens, underscores)",
         "sha256Invalid": "SHA-256 must be a 64-character hex digest",
         "nameRequired": "Please enter skill name",
@@ -2141,7 +2144,13 @@
         "path": "Path (optional)",
         "domain": "Domain (optional)",
         "namespace": "Namespace (optional)",
-        "keywords": "Tags (optional)"
+        "keywords": "Tags (optional)",
+        "repositoryToken": "Repository access token (optional)",
+        "gitHost": "Git host"
+      },
+      "gitHosts": {
+        "gitlab": "GitLab",
+        "github": "GitHub Enterprise"
       },
       "uploadHint": "Choose a ZIP up to 10 MiB containing SKILL.md. Its frontmatter supplies the skill name and description. For a legacy ZIP without frontmatter, enter a registry name below.",
       "replacementHint": "The replacement SKILL.md updates its default description. Custom descriptions and other metadata are preserved.",
@@ -2150,8 +2159,8 @@
         "register": "Use the external source",
         "import": "Store a copy in LiteLLM"
       },
-      "urlStorageHint": "Store public GitHub or skills.sh content in LiteLLM, or let clients install from an external repository or archive. skills.sh links require a stored copy.",
-      "importHint": "Store a portable skill from public GitHub or skills.sh for downloads and installation across supported agents. Use a selector or path for repositories with several skills. Browser URLs supply their revision; repository URLs use HEAD unless you set a ref.",
+      "urlStorageHint": "Store a copy from GitHub, GitLab, skills.sh, or another Git host, or let clients install from an external repository or archive. Private copies need a read-only token. skills.sh links require a stored copy.",
+      "importHint": "Store a portable skill so clients download it from LiteLLM instead of cloning the repository. Public GitHub, GitLab, and skills.sh need no token. A private or self-hosted repository needs a read-only token in the field below. Use a selector or path when a repository contains several skills. Browser URLs supply their revision. Repository URLs use HEAD unless you set a ref.",
       "registerHint": "Register a Git repository, subfolder, or HTTPS ZIP for clients to install. LiteLLM stores the reference without downloading its contents.",
       "replaceHint": "Replace the published source with this reference. This removes the current managed archive and portable descriptor when published. Previous versions remain available.",
       "registryName": "Registry name",

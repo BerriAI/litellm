@@ -62437,6 +62437,36 @@
         "ImportSkillRequest": {
           "additionalProperties": false,
           "properties": {
+            "access_token": {
+              "anyOf": [
+                {
+                  "format": "password",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Read-only personal access token used only for this import. GitHub receives a Bearer token. GitLab receives PRIVATE-TOKEN. The token is not stored and is not returned.",
+              "title": "Access Token"
+            },
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Archive API for a host other than github.com or gitlab.com. github selects GitHub Enterprise. gitlab selects GitLab. Other hosts default to gitlab.",
+              "title": "Git Host"
+            },
             "metadata": {
               "anyOf": [
                 {
@@ -62479,7 +62509,7 @@
               "title": "Skill"
             },
             "url": {
-              "description": "Public skills.sh skill URL or GitHub repository URL",
+              "description": "HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or another Git host URL",
               "title": "Url",
               "type": "string"
             },
@@ -64462,7 +64492,7 @@
       },
       "/skill-hub/skills/import": {
         "post": {
-          "description": "Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.",
+          "description": "Import a skill snapshot, or register a source reference.\n\nPublic github.com, gitlab.com, and skills.sh repositories can be copied without a token. A private\nrepository needs access_token, a read-only personal access token. GitHub and GitHub Enterprise, when\ngit_host is github, receive it as a Bearer token. GitLab.com and any other host receive it as a GitLab\nPRIVATE-TOKEN, including a corporate GitLab. The token is used for this download only. LiteLLM stores the\nskill snapshot and does not store, log, or return the token. Give the token read access to that repository\nand nothing else. When the host is on a private network, add it to user_url_allowed_hosts in litellm_settings\nor the proxy refuses the connection. SSH keys are not accepted on this route. Register an ssh URL only when\neach client already has its own key, or import over HTTPS so clients download the stored copy.",
           "operationId": "import_skill_skill_hub_skills_import_post",
           "requestBody": {
             "content": {

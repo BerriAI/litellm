@@ -9,7 +9,7 @@ import {
   skillFormValues,
 } from "./skillForm";
 import type { SkillHubSkill } from "./types";
-import { availableSkillUrlModes } from "./helpers";
+import { availableSkillUrlModes, importHostChoice } from "./helpers";
 
 const skill: SkillHubSkill = {
   id: "skill-1",
@@ -150,10 +150,11 @@ describe("skill form validation", () => {
     "https://www.skills.sh:8443",
     "https://user@github.com",
     "http://github.com",
-    "https://gitlab.com",
-    "https://git.example.test",
   ])("offers only external references for %s", (origin) =>
     expect(availableSkillUrlModes(`${origin}/example/repo`)).toEqual(["register"]),
+  );
+  it.each(["https://gitlab.com", "https://git.example.test"])("can store a copy from %s", (origin) =>
+    expect(availableSkillUrlModes(`${origin}/example/repo`)).toEqual(["register", "import"]),
   );
   it.each(["github.com", "skills.sh"])("normalizes %s through validation and request serialization", (host) => {
     const url = `https://${host}/example/repo${host === "skills.sh" ? "/review" : ""}`;
@@ -193,7 +194,6 @@ describe("skill form validation", () => {
     ["https://skills.sh/example/repo", "main"],
     ["https://skills.sh/example/repo/review?ref=other", "main"],
     ["https://skills.sh/example/repo/%ZZ", "main"],
-    ["https://gitlab.com/example/repo", "main"],
   ])("rejects conflicting or unsupported import selection %s", (url, ref) => {
     const input = { ...values, mode: "import" as const, url, ref };
     expect(skillFormSchema().safeParse(input).error?.issues).toContainEqual(expect.objectContaining({ path: ["url"] }));
@@ -227,6 +227,33 @@ describe("skill form validation", () => {
     const validated = schema.parse({ ...input, sha256: ` ${values.sha256} ` });
     const payload = published ? buildSkillUpdate(validated, published) : buildSkillRegistration(validated);
     expect(payload?.source).toEqual({ source: "archive", url: input.url, sha256: values.sha256 });
+  });
+
+  it("sends a private repository token in the body and keeps it out of the URL", () => {
+    const token = "github_pat_UnitSecretValue12";
+    const url = "https://gitlab.com/example/repo";
+    const draft = {
+      ...values,
+      mode: "import" as const,
+      url,
+      ref: "main",
+      path: "skills/review",
+      repositoryToken: ` ${token} `,
+    };
+    const payload = buildSkillImport(skillFormSchema().parse(draft));
+    expect(payload).toMatchObject({ url, ref: "main", path: "skills/review", access_token: token });
+    expect(payload?.url).not.toContain(token);
+    expect(JSON.stringify({ ...payload, access_token: undefined })).not.toContain(token);
+    expect(importHostChoice(url)).toBe("gitlab");
+    const enterprise = "https://git.example.test/group/repo";
+    const hosted = skillFormSchema().parse({ ...draft, url: enterprise, gitHost: "github" as const });
+    expect(buildSkillImport(hosted)).toMatchObject({ url: enterprise, access_token: token, git_host: "github" });
+    expect(buildSkillImport({ ...hosted, gitHost: "" })).toMatchObject({ git_host: "gitlab" });
+    expect(buildSkillImport({ ...draft, repositoryToken: "" })?.access_token).toBeUndefined();
+    expect(skillFormSchema().safeParse({ ...draft, repositoryToken: "bad token" }).error?.issues).toContainEqual(
+      expect.objectContaining({ path: ["repositoryToken"] }),
+    );
+    expect(buildSkillImport({ ...draft, repositoryToken: "bad token" })).toBeNull();
   });
 
   it.each(["upload", "import", "register"] as const)("requires registry and author names for %s metadata", (mode) => {

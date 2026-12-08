@@ -92,7 +92,7 @@ describe("AddPluginForm", () => {
   it("switches unsupported import hosts to references and preserves source drafts", async () => {
     openImport();
     change("Registry name (optional)", "review");
-    const repository = "https://gitlab.com/team/repo";
+    const repository = "https://github.com:8443/team/repo";
     const archive = "https://artifacts.example.test/skill.zip";
     change("Source URL", repository);
     expect(screen.getByRole("radio", { name: "Use the external source" })).toBeChecked();
@@ -113,6 +113,24 @@ describe("AddPluginForm", () => {
       expect(importSkill).toHaveBeenCalledWith("sk-test", {
         name: "review",
         source: { source: "archive", url: archive },
+      }),
+    );
+  });
+
+  it("sends a read-only token for a private repository without putting it in the URL", async () => {
+    const token = "gitlab_pat_UnitSecretValue12";
+    openImport("https://gitlab.com/team/private-skills");
+    expect(screen.getByLabelText("Repository access token (optional)")).toHaveAttribute("type", "password");
+    expect(screen.queryByRole("radio", { name: "GitLab" })).not.toBeInTheDocument();
+    change("Repository access token (optional)", token);
+    change("Source URL", "https://git.example.test/team/private-skills");
+    fireEvent.click(screen.getByRole("radio", { name: "GitHub Enterprise" }));
+    submit();
+    await waitFor(() =>
+      expect(importSkill).toHaveBeenCalledWith("sk-test", {
+        url: "https://git.example.test/team/private-skills",
+        access_token: token,
+        git_host: "github",
       }),
     );
   });
