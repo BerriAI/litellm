@@ -729,6 +729,7 @@ class Cache:
         return (
             not self.is_semantic_cache()
             and "cache_key" not in request_kwargs
+            and self.get_preset_cache_key_from_kwargs(**request_kwargs) is None
             and "get_cache_key" not in vars(self)
             and type(self).get_cache_key is Cache.get_cache_key
         )

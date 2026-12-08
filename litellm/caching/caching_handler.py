@@ -53,6 +53,7 @@ from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, EMBEDDING_CACHE_FORMAT_VERSION, CachedEmbedding
 from litellm.types.integrations.custom_logger import converted_stream_requested
+from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import ChatCompletionFileObject, ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
@@ -125,6 +126,27 @@ class CachingHandlerResponse(LiteLLMBaseModel):
 
 in_memory_cache_obj: Final = InMemoryCache()
 _CACHE_READS: Final = TypeAdapter(tuple[object, ...])
+
+
+_REQUEST_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+
+
+def _prompt_is_filled_after_the_cache_lookup(
+    logging_obj: "LiteLLMLoggingObj", model: str, request_kwargs: Mapping[str, object]
+) -> bool:
+    if prompt_management_applied(request_kwargs):
+        return False
+    raw_tools: Final = request_kwargs.get("tools")
+    try:
+        tools: Final = None if raw_tools is None else _REQUEST_TOOLS.validate_python(raw_tools)
+    except ValidationError:
+        return True
+    prompt_id: Final = request_kwargs.get("prompt_id")
+    return logging_obj.should_run_prompt_management_hooks(
+        non_default_params={**request_kwargs, "model": model},
+        prompt_id=prompt_id if isinstance(prompt_id, str) else None,
+        tools=tools,
+    )
 
 
 def _missed_input_indexes(cached_result: object) -> tuple[int, ...]:
@@ -1742,7 +1764,9 @@ class LLMCachingHandler:
             litellm_params["preset_cache_key"] = (
                 self.preset_cache_key or litellm.cache.get_preset_cache_key_from_kwargs(**request_kwargs)
             )
-            litellm_params["cache_key_derived_from_request"] = litellm.cache.derives_key_from_request(request_kwargs)
+            litellm_params["cache_key_derived_from_request"] = litellm.cache.derives_key_from_request(
+                request_kwargs
+            ) and not _prompt_is_filled_after_the_cache_lookup(logging_obj, model, request_kwargs)
         else:
             litellm_params["preset_cache_key"] = None
 

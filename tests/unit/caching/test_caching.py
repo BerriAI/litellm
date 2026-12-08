@@ -385,11 +385,22 @@ def _cache_with_a_custom_key_function() -> Cache:
         (lambda: Cache(type=LiteLLMCacheType.LOCAL), {}, True),
         (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": "shared"}, False),
         (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"cache_key": None}, False),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"litellm_params": {"preset_cache_key": "shared"}}, False),
+        (lambda: Cache(type=LiteLLMCacheType.LOCAL), {"litellm_params": {}}, True),
         (_cache_with_a_custom_key_function, {}, False),
         (lambda: _CacheWithItsOwnKeys(type=LiteLLMCacheType.LOCAL), {}, False),
         (_semantic_cache, {}, False),
     ],
-    ids=["own-hash", "caller-key", "caller-none-key", "custom-key-function", "subclass-key", "semantic"],
+    ids=[
+        "own-hash",
+        "caller-key",
+        "caller-none-key",
+        "caller-preset-key",
+        "caller-litellm-params-without-key",
+        "custom-key-function",
+        "subclass-key",
+        "semantic",
+    ],
 )
 def test_only_litellms_exact_hash_derives_the_cache_key_from_the_request(
     make_cache: Callable[[], Cache], request_kwargs: Mapping[str, object], derived: bool
