@@ -1729,8 +1729,19 @@ def _regional_twins(prices: CostMap) -> Iterator[tuple[str, str]]:
             yield key, f"tencent/{key.removeprefix('tencent/ap-guangzhou/')}"
 
 
+def _price_parts(entry: Mapping[str, JsonValue]) -> tuple[tuple[str, Mapping[str, JsonValue]], ...]:
+    tiers: Final = entry.get("tiered_pricing")
+    tier_parts: Final = tuple(enumerate(tiers)) if isinstance(tiers, list) else ()
+    return (("", entry), *((f"tier {index} ", tier) for index, tier in tier_parts if isinstance(tier, dict)))
+
+
+def _part_cache_fields(entry: Mapping[str, JsonValue]) -> Iterator[str]:
+    for prefix, part in _price_parts(entry):
+        yield from (prefix + field for field in part if "cache" in field and field.endswith("_cost"))
+
+
 def _cache_fields(entry: Mapping[str, JsonValue]) -> frozenset[str]:
-    return frozenset(field for field in entry if "cache" in field and field.endswith("_cost"))
+    return frozenset(_part_cache_fields(entry))
 
 
 def test_regional_rows_price_every_cache_field_their_default_region_prices(prices: CostMap) -> None:
@@ -1744,8 +1755,11 @@ def test_regional_rows_price_every_cache_field_their_default_region_prices(price
 
 def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: CostMap) -> None:
     def over(entry: Mapping[str, JsonValue]) -> bool:
-        cache_read: Final = entry.get("cache_read_input_token_cost")
-        input_rate: Final = entry.get("input_cost_per_token")
-        return isinstance(cache_read, float) and isinstance(input_rate, float) and cache_read > input_rate
+        def part_over(part: Mapping[str, JsonValue]) -> bool:
+            cache_read: Final = part.get("cache_read_input_token_cost")
+            input_rate: Final = part.get("input_cost_per_token")
+            return isinstance(cache_read, float) and isinstance(input_rate, float) and cache_read > input_rate
+
+        return any(part_over(part) for _, part in _price_parts(entry))
 
     assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []

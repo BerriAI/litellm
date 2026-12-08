@@ -19465,6 +19465,7 @@
         "supports_tool_choice": true
     },
     "dashscope/glm-5.3-prime": {
+        "cache_read_input_token_cost": 5.6e-07,
         "input_cost_per_token": 2.8e-06,
         "litellm_provider": "dashscope",
         "max_input_tokens": 1048576,
@@ -19492,6 +19493,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_video_input": true,
         "supports_vision": true
     },
     "dashscope/kimi-k3": {
@@ -19505,13 +19507,13 @@
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
-        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": true
     },
     "dashscope/kimi-k3.1-pro": {
         "cache_creation_input_token_cost": 2e-06,
@@ -19524,7 +19526,7 @@
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1e-05,
-        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -19581,6 +19583,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -19623,6 +19626,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -20572,6 +20576,7 @@
     },
     "dashscope/qwen3.7-max-2026-05-20": {
         "cache_creation_input_token_cost": 3.125e-06,
+        "cache_read_input_token_cost": 5e-07,
         "explicit_cache_read_input_token_cost": 2.5e-07,
         "input_cost_per_token": 2.5e-06,
         "litellm_provider": "dashscope",
@@ -21359,6 +21364,7 @@
         "supports_tool_choice": true
     },
     "qwencloud/glm-5.3-prime": {
+        "cache_read_input_token_cost": 5.6e-07,
         "input_cost_per_token": 2.8e-06,
         "litellm_provider": "qwencloud",
         "max_input_tokens": 1048576,
@@ -21386,6 +21392,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_video_input": true,
         "supports_vision": true
     },
     "qwencloud/kimi-k3": {
@@ -21399,13 +21406,13 @@
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
-        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": true
     },
     "qwencloud/kimi-k3.1-pro": {
         "cache_creation_input_token_cost": 2e-06,
@@ -21418,7 +21425,7 @@
         "max_output_tokens": 1048576,
         "mode": "chat",
         "output_cost_per_token": 1e-05,
-        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -21475,6 +21482,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -21517,6 +21525,7 @@
         "mode": "chat",
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
+        "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
@@ -22466,6 +22475,7 @@
     },
     "qwencloud/qwen3.7-max-2026-05-20": {
         "cache_creation_input_token_cost": 3.125e-06,
+        "cache_read_input_token_cost": 5e-07,
         "explicit_cache_read_input_token_cost": 2.5e-07,
         "input_cost_per_token": 2.5e-06,
         "litellm_provider": "qwencloud",
@@ -22976,7 +22986,7 @@
     },
     "qwen_ai_platform/deepseek-v4-flash-0731": {
         "cache_read_input_token_cost": 4.4e-08,
-        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 4.4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1000000,
@@ -22989,7 +22999,6 @@
             "output_cost_per_token": 6.6e-07
         },
         "output_cost_per_token": 1.32e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -23055,6 +23064,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_video_input": true,
         "supports_vision": true
     },
     "qwen_ai_platform/kimi-k3.1-pro": {
@@ -23091,7 +23101,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": true
     },
     "qwen_ai_platform/kimi-k2.6": {
         "cache_read_input_token_cost": 1.7878e-07,
@@ -23107,6 +23117,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_video_input": true,
         "supports_vision": true
     },
     "qwen_ai_platform/kimi-k2.5": {
@@ -23123,6 +23134,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true,
+        "supports_video_input": true,
         "supports_vision": true
     },
     "qwen_ai_platform/qwen-coder": {
@@ -23138,7 +23150,7 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-flash": {
-        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
@@ -23198,7 +23210,7 @@
     },
     "qwen_ai_platform/qwen-max": {
         "cache_read_input_token_cost": 3.2e-07,
-        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.6e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 30720,
@@ -23211,7 +23223,7 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus": {
-        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
@@ -23433,7 +23445,7 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3-coder-flash": {
-        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 65536,
@@ -23726,80 +23738,80 @@
         ]
     },
     "qwen_ai_platform/qwen3-next-80b-a3b-instruct": {
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 262144,
         "max_output_tokens": 65536,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3-next-80b-a3b-thinking": {
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 262144,
         "max_output_tokens": 65536,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3-vl-235b-a22b-instruct": {
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 131072,
         "max_output_tokens": 32768,
         "mode": "chat",
         "output_cost_per_token": 1.6e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-235b-a22b-thinking": {
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 131072,
         "max_output_tokens": 32768,
         "mode": "chat",
         "output_cost_per_token": 4e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-32b-instruct": {
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.6e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 131072,
         "max_output_tokens": 32768,
         "mode": "chat",
         "output_cost_per_token": 6.4e-07,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-32b-thinking": {
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.6e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 131072,
         "max_output_tokens": 32768,
         "mode": "chat",
         "output_cost_per_token": 2.87e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-plus": {
-        "comment": "China (Beijing) endpoint row. It mirrors the international (Singapore) prices until official Beijing USD prices are sourced.",
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 260096,
         "max_output_tokens": 32768,
@@ -23937,13 +23949,13 @@
     "qwen_ai_platform/qwen3.8-flash": {
         "cache_creation_input_token_cost": 2e-07,
         "cache_read_input_token_cost": 1.6e-08,
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 4.7e-07,
-        "source": "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -23955,13 +23967,13 @@
     },
     "qwen_ai_platform/qwen3.8-omni-flash": {
         "cache_read_input_token_cost": 1.6e-08,
+        "comment": "Singapore International prices copied from the dashscope row. Official China (Beijing) prices differ and are not applied here yet.",
         "input_cost_per_token": 1.5e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 4.7e-07,
-        "source": "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/model-pricing",
         "supports_audio_input": true,
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -71882,6 +71894,7 @@
     },
     "tencent/hy4-flash": {
         "cache_read_input_token_cost": 3e-09,
+        "comment": "List rates. The 50% Hy4 flash promotion ended on 2026-11-30 at 12:00:00 Beijing time.",
         "input_cost_per_token": 7e-08,
         "input_cost_per_token_cache_hit": 3e-09,
         "litellm_provider": "tencent",
