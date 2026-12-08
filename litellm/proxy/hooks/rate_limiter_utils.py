@@ -4,7 +4,7 @@ Shared utility functions for rate limiter hooks.
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
@@ -27,7 +27,7 @@ _SESSION_LIMIT_OWNER: Final[ContextVar[str | None]] = ContextVar("session_limit_
 
 
 @contextmanager
-def isolated_session_limits(auth: "UserAPIKeyAuth") -> Iterator[None]:
+def isolated_session_limits(auth: "UserAPIKeyAuth") -> Generator[None]:
     """Scope session counters to the authenticated WebSocket identity without changing its trace ID."""
     customer: Final = auth.customer_hierarchy
     owner: Final = (
