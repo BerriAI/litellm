@@ -290,6 +290,18 @@ def test_speed_reaches_google_only_where_the_route_row_offers_fast_mode(local_mo
     }
 
 
+def test_a_retiring_route_row_names_a_successor_on_this_route(local_model_cost_map: None) -> None:
+    successors: Final = {
+        name: row["successor_model"]
+        for name, row in litellm.model_cost.items()
+        if name.startswith("anthropic_google_cloud/") and "successor_model" in row
+    }
+
+    assert {name: litellm.model_cost[successor]["litellm_provider"] for name, successor in successors.items()} == (
+        dict.fromkeys(successors, "anthropic_google_cloud")
+    )
+
+
 class _UpstreamEventStream(httpx.SyncByteStream, httpx.AsyncByteStream):
     def __init__(self) -> None:
         self.closed = False

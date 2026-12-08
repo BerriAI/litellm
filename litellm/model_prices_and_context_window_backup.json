@@ -131412,7 +131412,7 @@
         "supports_output_config": true,
         "prompt_cache_min_tokens": 4096,
         "source": "https://platform.claude.com/docs/en/about-claude/pricing",
-        "successor_model": "claude-opus-5-5"
+        "successor_model": "anthropic_google_cloud/claude-opus-5-5"
     },
     "anthropic_google_cloud/claude-sonnet-5-5": {
         "supports_between_tools_thinking": true,
