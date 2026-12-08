@@ -63,6 +63,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     batch_cost_already_charged,
     batch_cost_poller_is_active,
     batch_cost_poller_owns_unmanaged_batch,
+    cost_poller_accounts_for_managed_batch,
     created_batch_endpoint,
     decode_model_from_file_id,
     encode_batch_response_ids,
@@ -213,7 +214,7 @@ async def _batch_cost_reported_elsewhere(
     counterpart_ids: Final = () if counterpart_id is None else (counterpart_id,)
     if unified_batch_id:
         return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
-    if counterpart_id is not None and batch_cost_poller_is_active():
+    if counterpart_id is not None and await cost_poller_accounts_for_managed_batch(batch_id, prisma_client):
         return True
     return await batch_charged_under_any_id(
         batch_id,
@@ -225,10 +226,7 @@ async def _batch_cost_reported_elsewhere(
 
 async def _model_encoded_batch_cost_reported_elsewhere(batch_id: str, prisma_client: PrismaClient | None) -> bool:
     raw_batch_id: Final = get_original_file_id(batch_id)
-    if (
-        batch_cost_poller_is_active()
-        and await managed_batch_counterpart_id(raw_batch_id, False, prisma_client) is not None
-    ):
+    if await cost_poller_accounts_for_managed_batch(raw_batch_id, prisma_client):
         return True
     return await batch_cost_already_charged(batch_id, (raw_batch_id,), prisma_client)
 

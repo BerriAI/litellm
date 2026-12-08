@@ -569,6 +569,12 @@ class CheckBatchCost:
 
         return deployment_id, unified_object_id
 
+    def accounts_for_managed_batch_cost(self, job: "ManagedObjectRow") -> bool:
+        polls_its_id: Final = self.tracks_unmanaged_batch_cost or job.unified_object_id.startswith(
+            MANAGED_UNIFIED_ID_B64_PREFIX
+        )
+        return polls_its_id and (job.batch_processed or job.status not in UNPOLLED_BATCH_STATUSES)
+
     def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
         if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
             return False
