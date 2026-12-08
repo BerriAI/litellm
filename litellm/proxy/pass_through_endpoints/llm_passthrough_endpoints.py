@@ -3603,7 +3603,7 @@ def caller_headers_without_litellm_secrets(
     presented_credential: str | None = None,
 ) -> Mapping[str, str]:
     presented: Final = None if presented_credential is None else _normalize_credential_value(presented_credential)
-    incoming: Final = cast(Mapping[str, str], safe_get_request_headers(request))
+    incoming: Final = cast(Mapping[str, str], safe_get_request_headers(request))  # cast-ok: Starlette header strings
     dropped_by_name: Final = never_forwarded.union(
         (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
     )
