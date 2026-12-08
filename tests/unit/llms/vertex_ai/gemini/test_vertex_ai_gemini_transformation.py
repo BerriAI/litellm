@@ -375,6 +375,7 @@ def _original_detail_messages(surface: str, role: str) -> list[AllMessageValues]
         ("gemini", "responses", "user"),
         ("vertex_ai", "responses", "user"),
         ("gemini", "responses", "tool"),
+        ("vertex_ai", "responses", "tool"),
     ],
 )
 def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str, surface: str, role: str) -> None:
@@ -3861,10 +3862,14 @@ def test_convert_tool_response_with_url_image(content_type: str, nested: bool) -
         custom_llm_provider="vertex_ai", model="gemini-3.8-flash",
     )
     inline: Final = {"inline_data": {"data": base64.b64encode(WHITE_PNG).decode(), "mime_type": "image/png"}}
+    sent: Final = (
+        {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}
+        if content_type in ("input_image", "image_url")
+        else inline
+    )
     response: Final = {"name": "type_text_at", "response": {"url": "https://example.com"}}
     assert result == (
-        [{"function_response": {**response, "parts": [inline]}}] if nested else
-        [{"function_response": response}, {**inline, "media_resolution": {"level": "MEDIA_RESOLUTION_HIGH"}}]
+        [{"function_response": {**response, "parts": [sent]}}] if nested else [{"function_response": response}, sent]
     )
 
 

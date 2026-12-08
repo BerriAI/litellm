@@ -175,6 +175,15 @@ def _may_be_image_part(part: PartType) -> bool:
     return not mime_type or mime_type.startswith("image/")
 
 
+def size_gemini_image_part(
+    part: PartType, detail: str | None, model: str | None, custom_llm_provider: str | None
+) -> PartType:
+    resolution: Final = _convert_detail_to_media_resolution_enum("ultra_high" if detail == "original" else detail)
+    if resolution is None or not _may_be_image_part(part):
+        return part
+    return _apply_gemini_metadata(part, model, resolution, None, custom_llm_provider)
+
+
 _HONORED_IN_VERTEX_USER_MESSAGES: Final = frozenset({"detail", "video_metadata"})
 
 
@@ -738,13 +747,8 @@ def encode_gemini_media_source(
         custom_llm_provider=custom_llm_provider,
         max_download_bytes=source.max_download_bytes,
     )
-    sized_part: Final = (
-        _apply_gemini_metadata(part, model, {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}, None, custom_llm_provider)
-        if source.detail == "original" and _may_be_image_part(part)
-        else part
-    )
     return {
-        **sized_part,
+        **size_gemini_image_part(part, source.detail, model, custom_llm_provider),
         **encode_gemini_file_inspection_metadata(
             document_metadata=source.document_metadata,
             spreadsheet_metadata=source.spreadsheet_metadata,

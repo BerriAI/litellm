@@ -3194,7 +3194,8 @@ def test_drop_params_keeps_the_offsets_vertex_honors_on_tool_result_media_beside
     ]
 
 
-def test_gemini_tool_result_image_carries_its_detail_into_the_function_response() -> None:
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(custom_llm_provider: str) -> None:
     delivered: Final = convert_to_gemini_tool_call_result(
         {
             "role": "tool",
@@ -3202,7 +3203,7 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
             "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}],
         },
         None,
-        custom_llm_provider="gemini",
+        custom_llm_provider=custom_llm_provider,
         model="gemini-3.8-flash",
     )
 

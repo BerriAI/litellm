@@ -1753,6 +1753,7 @@ def _gemini_tool_media_part(
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
     from litellm.llms.vertex_ai.gemini.transformation import (
         encode_gemini_media_source,
+        size_gemini_image_part,
         vertex_supported_media_source,
     )
 
@@ -1809,8 +1810,13 @@ def _gemini_tool_media_part(
             or (inline_only and kept_source.url.startswith(("http://", "https://")))
             else kept_source
         )
-        part: Final = encode_gemini_media_source(
-            encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+        part: Final = size_gemini_image_part(
+            encode_gemini_media_source(
+                encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            ),
+            checked_source.detail,
+            model,
+            custom_llm_provider,
         )
         if vertex_nested and "file_data" in part and not part["file_data"].get("mime_type"):
             raise litellm.BadRequestError(
