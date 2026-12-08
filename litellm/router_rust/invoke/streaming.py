@@ -1522,16 +1522,20 @@ def _opens_message_start(chunk: object) -> bool:
     )
 
 
-def _opens_message_start_in_any_spelling(chunk: object) -> bool:
-    if isinstance(chunk, (bytes, bytearray)):
-        return _sse_frame_type(bytes(chunk)) == "message_start"
-    return _opens_message_start(chunk)
+_NO_SSE_EVENT: Final = ""
+_KEEPALIVE_FRAME_TYPES: Final = frozenset(("ping", _NO_SSE_EVENT))
 
 
-def _is_keepalive_in_any_spelling(chunk: object) -> bool:
+def _dispatches_no_sse_event(frame: bytes) -> bool:
+    return all(line.partition(b":")[0] != b"data" for line in frame.splitlines())
+
+
+def _awaited_frame_type(chunk: object) -> str | None:
     if isinstance(chunk, (bytes, bytearray)):
-        return _is_sse_comment_frame(chunk) or _sse_frame_type(bytes(chunk)) == "ping"
-    return _is_keepalive_frame(chunk)
+        return _NO_SSE_EVENT if _dispatches_no_sse_event(bytes(chunk)) else _sse_frame_type(bytes(chunk))
+    if _opens_message_start(chunk):
+        return "message_start"
+    return "ping" if _is_keepalive_frame(chunk) else None
 
 
 def _message_start_id(chunk: object) -> str | None:
@@ -1973,9 +1977,9 @@ async def _anthropic_yield_recovered(
     try:
         async for frame in frames:
             wrapper.follow_source_attribution()
-            repeats_message_start = awaiting_repeat and _opens_message_start_in_any_spelling(frame)
-            awaiting_repeat = awaiting_repeat and _is_keepalive_in_any_spelling(frame)
-            if not repeats_message_start:
+            frame_type = _awaited_frame_type(frame) if awaiting_repeat else None
+            awaiting_repeat = frame_type in _KEEPALIVE_FRAME_TYPES
+            if frame_type != "message_start":
                 yield frame
     finally:
         with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
