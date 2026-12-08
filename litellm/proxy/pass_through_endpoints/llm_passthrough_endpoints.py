@@ -681,22 +681,13 @@ async def _enforce_gemini_passthrough_file_ownership(
     return hook if isinstance(hook, _ProviderFileListGuard) and lists_files else None
 
 
-def _decoded_and_normalized_forms(forms: frozenset[str]) -> frozenset[str]:
-    return forms | frozenset(unquote(form) for form in forms) | frozenset(posixpath.normpath(form) for form in forms)
-
-
 def _is_batch_create(method: str, path: str) -> bool | None:
     if method.upper() != "POST":
         return False
-    raw_path: Final = re.split("[?#]", path, 1)[0]
-    if _fully_decoded_path(raw_path) is None:
+    decoded_path: Final = _fully_decoded_path(re.split("[?#]", path, 1)[0])
+    if decoded_path is None:
         return None
-    reachable_forms: Final = reduce(
-        lambda forms, _: _decoded_and_normalized_forms(forms),
-        range(2 * _MAX_PATH_DECODE_ROUNDS),
-        frozenset((raw_path,)),
-    )
-    return any(form.lower().endswith("/batches") for form in reachable_forms)
+    return "batches" in re.split(r"[/\\]", decoded_path.lower())
 
 
 async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:

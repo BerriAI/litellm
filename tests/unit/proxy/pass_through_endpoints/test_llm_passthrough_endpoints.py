@@ -1610,6 +1610,8 @@ async def _create_batch_through_azure_model_group(
         "azgroup/openai/%62atches/a%2Fb/..",
         "openai/deployments/azgroup/%62atches/a%2Fb/..",
         "/azgroup/openai/%62atches/a%2Fb/..",
+        "/azgroup/openai/v1/batches//..",
+        "azgroup/openai/batches/x/y/../..",
         "/batches/azgroup/..",
         "/batches/openai/deployments/azgroup/../../..",
     ],
