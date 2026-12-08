@@ -4478,6 +4478,10 @@ _AZURE_GROK_4_3: Final = "azure_ai/grok-4.3"
 _VERTEX_GROK_4_3: Final = "vertex_ai/xai/grok-4.3"
 _MANTLE_GROK_4_3: Final = "bedrock_mantle/xai.grok-4.3"
 _PERPLEXITY_GROK_4_3: Final = "perplexity/xai/grok-4.3"
+_BEDROCK_GROK_4_6: Final = "bedrock/us.xai.grok-4.6"
+_BEDROCK_GLOBAL_GROK_4_6: Final = "bedrock/converse/global.xai.grok-4.6"
+_BEDROCK_KIMI_K2_5: Final = "bedrock/moonshotai.kimi-k2.5"
+_BEDROCK_DEEPSEEK_R1: Final = "bedrock/us.deepseek.r1-v1:0"
 _NATIVE_RESPONSES_BASE: Final = {
     _AZURE_GROK_4_1: "https://unused.services.ai.azure.com/models",
     _AZURE_GROK_4_1_NON_REASONING: "https://unused.services.ai.azure.com/models",
@@ -4517,7 +4521,9 @@ def checked_in_cost_map() -> None:
 # xAI grok-4.3 on 2026-10-29, usage.prompt_tokens that POST /v1/chat/completions billed through DeepSeek's API on
 # 2026-10-30, and usage.input_tokens that POST /v1/messages billed through xAI grok-4.3-latest, Kyma grok-4.3, Azure AI
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
-# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21
+# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, and the same sum plus
+# cache_creation_input_tokens that POST /v1/messages billed through Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and
+# us.deepseek.r1-v1:0 on 2026-12-08
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4572,6 +4578,10 @@ def checked_in_cost_map() -> None:
         (_VERTEX_GROK_4_3, None, (_FILL_FORM,), 688),
         (_VERTEX_GROK_4_3, _WEATHER_SYSTEM, (_GET_WEATHER,), 455),
         (_MANTLE_GROK_4_3, None, (), 37),
+        (_BEDROCK_GROK_4_6, None, (), 38),
+        (_BEDROCK_GROK_4_6, _WEATHER_SYSTEM, (), 52),
+        (_BEDROCK_KIMI_K2_5, None, (), 34),
+        (_BEDROCK_DEEPSEEK_R1, None, (), 12),
     ],
 )
 async def test_local_estimate_matches_the_billed_prompt_with_the_shipped_framing(
@@ -4753,8 +4763,10 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
 
 # usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3, and POST /v1/responses through
 # Perplexity xai/grok-4.3 and Azure AI Foundry grok-4-1-fast-non-reasoning, on 2026-11-17 for the input "What is the
-# weather in Paris?" with these tools. Each host bills more hidden tokens per tool as the schema grows, so one flat
-# tool framing per host lands from 0 to 175 tokens over these bills on Mantle, 102 on Perplexity and 74 on Azure
+# weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and moonshotai.kimi-k2.5
+# on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and cache_creation_input_tokens. Each host bills
+# more hidden tokens per tool as the schema grows, so one flat tool framing per host lands from 0 to 175 tokens over
+# these bills on Mantle, 102 on Perplexity, 74 on Azure, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4772,6 +4784,21 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
         (_AZURE_GROK_4_1_NON_REASONING, True, _THREE_TOOLS, 276, 80),
         (_AZURE_GROK_4_1_NON_REASONING, True, (_FILL_FORM,), 371, 80),
         (_AZURE_GROK_4_1_NON_REASONING, True, _DEPLOYMENT_TOOLS, 614, 80),
+        (_BEDROCK_GROK_4_6, False, (_GET_WEATHER,), 124, 30),
+        (_BEDROCK_GROK_4_6, False, _THREE_TOOLS, 246, 30),
+        (_BEDROCK_GROK_4_6, False, (_FILL_FORM,), 371, 30),
+        (_BEDROCK_GROK_4_6, False, _DEPLOYMENT_TOOLS, 626, 30),
+        (_BEDROCK_GROK_4_6, False, _get_weather_copies(20), 1228, 30),
+        (_BEDROCK_GROK_4_6, True, _THREE_TOOLS, 246, 30),
+        (_BEDROCK_GLOBAL_GROK_4_6, False, (_GET_WEATHER,), 123, 30),
+        (_BEDROCK_GLOBAL_GROK_4_6, False, _DEPLOYMENT_TOOLS, 619, 30),
+        (_BEDROCK_GLOBAL_GROK_4_6, False, _get_weather_copies(20), 1208, 30),
+        (_BEDROCK_KIMI_K2_5, False, (_GET_WEATHER,), 81, 60),
+        (_BEDROCK_KIMI_K2_5, False, _THREE_TOOLS, 148, 60),
+        (_BEDROCK_KIMI_K2_5, False, (_FILL_FORM,), 226, 60),
+        (_BEDROCK_KIMI_K2_5, False, _DEPLOYMENT_TOOLS, 371, 60),
+        (_BEDROCK_KIMI_K2_5, False, _get_weather_copies(20), 710, 60),
+        (_BEDROCK_KIMI_K2_5, True, _THREE_TOOLS, 148, 60),
     ],
 )
 async def test_a_host_whose_tool_prompt_grows_with_the_schema_counts_at_or_a_bounded_amount_over_the_bill(
@@ -4808,6 +4835,82 @@ async def test_the_govcloud_mantle_grok_row_counts_like_the_commercial_row(
     assert await _count_with_router(monkeypatch, govcloud, tools, False) == await _count_with_router(
         monkeypatch, commercial, tools, False
     )
+
+
+# usage.input_tokens plus cache_read_input_tokens that POST /v1/messages billed on 2026-12-08 for the user turn "What is
+# the weather in Paris?", while Bedrock CountTokens answered 400 "The provided model doesn't support counting tokens."
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "billed_prompt_tokens"),
+    [(_BEDROCK_GLOBAL_GROK_4_6, 38), (_BEDROCK_KIMI_K2_5, 34), (_BEDROCK_DEEPSEEK_R1, 12)],
+)
+async def test_a_bedrock_model_count_tokens_refuses_counts_the_billed_prompt_locally(
+    monkeypatch: pytest.MonkeyPatch, model: str, billed_prompt_tokens: int
+):
+    counter: Final = _ScriptedCounter({model.removeprefix("bedrock/"): _provider_reply(model, status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(model_list=[{"model_name": "billed", "litellm_params": {"model": model}}]),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, sent: (counter, sent, "bedrock")
+    )
+
+    counted: Final = await count_request_tokens(
+        request=TokenCountRequest(model="billed", messages=[{"role": "user", "content": "What is the weather in Paris?"}]),
+        call_endpoint=True,
+    )
+
+    assert counted.count_source == "local_estimate"
+    assert 0 <= counted.total_tokens - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_id", "measured"),
+    [
+        ("xai.grok-4.6", _BEDROCK_GROK_4_6),
+        ("moonshotai.kimi-k2.5", _BEDROCK_KIMI_K2_5),
+        ("deepseek.r1-v1:0", _BEDROCK_DEEPSEEK_R1),
+    ],
+)
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,)])
+async def test_every_bedrock_row_of_a_model_counts_like_the_row_it_was_measured_on(
+    monkeypatch: pytest.MonkeyPatch, model_id: str, measured: str, tools: tuple[dict[str, object], ...]
+):
+    rows: Final = tuple(
+        row if "/" in row else f"bedrock/converse/{row}" for row in litellm.model_cost if row.endswith(model_id)
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "_get_provider_token_counter",
+        lambda deployment, sent: (_ScriptedCounter({sent: _provider_reply(sent, status_code=400)}), sent, "bedrock"),
+    )
+
+    async def count(model: str) -> int:
+        monkeypatch.setattr(
+            litellm.proxy.proxy_server,
+            "llm_router",
+            Router(model_list=[{"model_name": "counted", "litellm_params": {"model": model}}]),
+        )
+        counted: Final = await count_request_tokens(
+            request=TokenCountRequest(
+                model="counted",
+                messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+                tools=list(tools) or None,
+            ),
+            call_endpoint=True,
+        )
+        return counted.total_tokens
+
+    expected: Final = await count(measured)
+    counted: Final = {row: await count(row) for row in rows}
+
+    assert len(rows) > 1
+    assert counted == dict.fromkeys(rows, expected)
 
 
 # POST /v1/responses billed the same usage.input_tokens with strict unset and false on 2026-10-29, 283 for one tool
