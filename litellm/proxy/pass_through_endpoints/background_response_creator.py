@@ -291,24 +291,25 @@ class PrismaBackgroundResponseCreatorStore:
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
 
     async def register(self, creator: BackgroundResponseCreator, poll_lease_expires_at: datetime) -> None:
-        new_row: Final = _NewCreatorRow(
-            response_id=creator.response_id,
-            upstream_url=creator.upstream_url,
-            create_context=_json(creator.context.model_dump(mode="json")),
-            poll_lease_expires_at=poll_lease_expires_at,
-        )
         await self._query(
-            lambda table: table.create(data=new_row),
+            lambda table: table.create(
+                data=_NewCreatorRow(
+                    response_id=creator.response_id,
+                    upstream_url=creator.upstream_url,
+                    create_context=_json(creator.context.model_dump(mode="json")),
+                    poll_lease_expires_at=poll_lease_expires_at,
+                )
+            ),
             None,
             f"record the creator of background response {creator.response_id}, so a read bills its reader",
         )
 
     async def creator(self, response_id: str) -> BackgroundResponseCreator | CreatorLookupFailed | None:
-        from prisma.errors import TableNotFoundError  # noqa: PLC0415  # local import: prisma may be ungenerated at load
-
         table: Final = self.table()
         if table is None:
             return None
+        from prisma.errors import TableNotFoundError  # noqa: PLC0415  # local import: prisma may be ungenerated at load
+
         try:
             row: Final = await asyncio.wait_for(
                 table.find_unique(where=_CreatorKey(response_id=response_id)), timeout=self.timeout_seconds

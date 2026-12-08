@@ -159,6 +159,9 @@
  "VIDEO_COST_REQUEST_ID_SUFFIX": [
   "_video_cost"
  ],
+ "BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX": [
+  "_background_cost"
+ ],
  "VIDEO_STATUS_CALL_TYPES": [
   "avideo_status",
   "video_status"

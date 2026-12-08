@@ -5035,6 +5035,33 @@ async def test_update_database_charges_a_batch_only_from_the_retrieve_that_wrote
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("existing", "charged"),
+    [
+        (None, True),
+        (SimpleNamespace(call_type="pass_through_endpoint", status="success", spend=0.25), False),
+    ],
+    ids=["first_read_owns_the_row", "an_older_proxy_already_charged_it"],
+)
+async def test_update_database_charges_a_background_response_only_from_the_read_that_wrote_its_cost_row(
+    existing: object, charged: bool
+):
+    db_writer = DBSpendUpdateWriter()
+    db_writer._batch_database_updates = AsyncMock()
+    prisma = _spend_logs_prisma(1 if existing is None else 0, existing)
+    payload = {
+        **_minimal_spend_payload(),
+        "request_id": "resp_abc_background_cost",
+        "call_type": "pass_through_endpoint",
+        "status": "success",
+    }
+
+    assert await _update_database_with(db_writer, prisma, payload) is charged
+
+    assert db_writer._batch_database_updates.await_count == (1 if charged else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("taken_over", "charged"),
     [(1, True), (0, False)],
     ids=["this_retrieve_takes_it_over", "another_one_got_there_first"],

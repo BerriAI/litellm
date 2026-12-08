@@ -11,9 +11,9 @@ use litellm_python_compat::{Value, json, number, pydantic};
 use serde::{Deserialize, Serialize};
 
 use crate::consts::{
-    ACCOUNTING_FIELDS, ACCOUNTING_METADATA_FIELDS, BATCH_COST_REQUEST_ID_SUFFIX,
-    GUARDRAIL_ACCOUNTING_FIELDS, GUARDRAIL_METADATA_FIELDS, VIDEO_COST_REQUEST_ID_SUFFIX,
-    VIDEO_STATUS_CALL_TYPES,
+    ACCOUNTING_FIELDS, ACCOUNTING_METADATA_FIELDS, BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+    BATCH_COST_REQUEST_ID_SUFFIX, GUARDRAIL_ACCOUNTING_FIELDS, GUARDRAIL_METADATA_FIELDS,
+    VIDEO_COST_REQUEST_ID_SUFFIX, VIDEO_STATUS_CALL_TYPES,
 };
 use crate::py::{
     Dict, SafeJsonOptions, as_str, big_to_f64, entries, get, get_or_none, lookup,
@@ -211,14 +211,17 @@ fn integer(value: i64) -> Value {
 }
 
 impl SpendLogRow {
-    /// `_is_settle_once_cost_row(payload)`: a successful poll that carries a batch's or a video's
-    /// cost, which is charged once by the first poll that sees it.
+    /// `_is_settle_once_cost_row(payload)`: a successful poll that carries a batch's, a video's, or a
+    /// pass-through background response's cost, which is charged once by the first poll that sees it.
     pub fn settles_once(&self) -> bool {
         if self.status != SpendLogStatus::Success {
             return false;
         }
         match self.call_type.as_str() {
             "aretrieve_batch" => self.request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
+            "pass_through_endpoint" => self
+                .request_id
+                .ends_with(BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX),
             kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
                 self.request_id.ends_with(VIDEO_COST_REQUEST_ID_SUFFIX)
             }

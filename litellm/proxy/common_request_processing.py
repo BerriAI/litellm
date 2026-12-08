@@ -90,6 +90,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     get_hidden_params_dict,
 )
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
+from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX
 from litellm.litellm_core_utils.bug_report import (
     allowlisted,
     bug_report_notice,
@@ -123,7 +124,10 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
-from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.internal_call_metadata import (
+    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+    is_unbilled_non_inference_call_from_params,
+)
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
@@ -420,6 +424,7 @@ from litellm.types.utils import (
     StandardLoggingPayloadErrorInformation,
     Usage,
 )
+from litellm.types.videos.utils import VIDEO_COST_REQUEST_ID_SUFFIX
 
 # Datadog streaming spans are a no-op when ddtrace is not enabled, but the
 # ``with tracer.trace(...)`` context manager still allocates a NullSpan and
@@ -473,8 +478,19 @@ def _guardrail_entries_for_headers(
     return tuple(entry for index, entry in enumerate(entries) if entry not in entries[:index])
 
 
+_SETTLE_ONCE_COST_ROW_SUFFIXES: Final = (
+    BATCH_COST_REQUEST_ID_SUFFIX,
+    VIDEO_COST_REQUEST_ID_SUFFIX,
+    BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
+)
+
+
 def resolve_litellm_call_id(client_call_id: str | None) -> str:
-    if client_call_id is not None and 0 < len(client_call_id) <= MAX_LITELLM_CALL_ID_LENGTH:
+    if (
+        client_call_id is not None
+        and 0 < len(client_call_id) <= MAX_LITELLM_CALL_ID_LENGTH
+        and not client_call_id.endswith(_SETTLE_ONCE_COST_ROW_SUFFIXES)
+    ):
         return client_call_id
     return str(uuid.uuid4())
 

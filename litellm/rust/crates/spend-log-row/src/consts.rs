@@ -139,6 +139,9 @@ pub(crate) const BATCH_COST_REQUEST_ID_SUFFIX: &str = "_batch_cost";
 /// `VIDEO_COST_REQUEST_ID_SUFFIX` from `types/videos/utils.py`.
 pub(crate) const VIDEO_COST_REQUEST_ID_SUFFIX: &str = "_video_cost";
 
+/// `BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX` from `litellm_core_utils/internal_call_metadata.py`.
+pub(crate) const BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: &str = "_background_cost";
+
 /// `VIDEO_STATUS_CALL_TYPES` from `types/videos/utils.py`.
 pub const VIDEO_STATUS_CALL_TYPES: [&str; 2] = ["video_status", "avideo_status"];
 
@@ -367,6 +370,10 @@ mod tests {
     #[case::batch_trace_call_types("_BATCH_TRACE_CALL_TYPES", &BATCH_TRACE_CALL_TYPES)]
     #[case::batch_cost_suffix("BATCH_COST_REQUEST_ID_SUFFIX", &[BATCH_COST_REQUEST_ID_SUFFIX])]
     #[case::video_cost_suffix("VIDEO_COST_REQUEST_ID_SUFFIX", &[VIDEO_COST_REQUEST_ID_SUFFIX])]
+    #[case::background_response_cost_suffix(
+        "BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX",
+        &[BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX]
+    )]
     #[case::video_status_call_types("VIDEO_STATUS_CALL_TYPES", &VIDEO_STATUS_CALL_TYPES)]
     #[case::sensitive_patterns("_REQUEST_BODY_CREDENTIAL_MASKER", &SENSITIVE_PATTERNS)]
     #[case::tool_input_block_types("_TOOL_INPUT_BLOCK_TYPES", &TOOL_INPUT_BLOCK_TYPES)]
