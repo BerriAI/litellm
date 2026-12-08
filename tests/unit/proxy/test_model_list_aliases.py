@@ -619,3 +619,72 @@ async def test_model_group_info_for_one_group_offers_listing_callbacks_only_the_
     assert list(rows) == [model_group]
     assert set(chain.from_iterable(recorder.offered)) == offered
     assert rows[model_group] == (await _model_group_rows(caller))[model_group]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["mine", "legacy"])
+@pytest.mark.parametrize("gate", [None, _ListingGate, _V2ListingGate])
+async def test_model_group_info_for_a_name_that_reaches_a_router_alias_agrees_with_the_full_listing(
+    router: Router,
+    monkeypatch: pytest.MonkeyPatch,
+    gate: type[_ListingGate | _V2ListingGate] | None,
+    model_group: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [] if gate is None else [gate(frozenset({"gpt-4.1"}))])
+    ProxyLogging._callback_capabilities_cache.clear()
+    caller: Final = UserAPIKeyAuth(
+        api_key="sk-test",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        models=["gpt-4.1-mini", "gpt-4.1", "legacy"],
+        aliases={"mine": "legacy"},
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert (model_group in rows) == (gate is None)
+    assert await _model_group_rows(caller, model_group=model_group) == {
+        name: row for name, row in rows.items() if name == model_group
+    }
+
+
+@pytest.fixture
+def shared_name_router(monkeypatch: pytest.MonkeyPatch) -> Router:
+    shared_name_router = Router(
+        model_list=[
+            _deployment(
+                "model_name_team1_abc",
+                model="anthropic/claude-sonnet-4-5",
+                team_id="team1",
+                team_public_model_name="shared",
+            ),
+            _deployment("shared"),
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", shared_name_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", shared_name_router.model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    return shared_name_router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("models", [["model_name_team1_abc", "shared"], ["shared", "model_name_team1_abc"]])
+@pytest.mark.parametrize(("team_id", "provider"), [(None, "openai"), ("team1", "anthropic")])
+async def test_model_group_info_describes_a_name_shared_by_a_global_and_a_team_model_as_the_caller_reaches_it(
+    shared_name_router: Router, models: list[str], team_id: str | None, provider: str
+) -> None:
+    caller: Final = UserAPIKeyAuth(
+        api_key="sk-test",
+        user_id="u",
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        team_id=team_id,
+        team_models=models if team_id else [],
+        models=models,
+    )
+
+    rows: Final = await _model_group_rows(caller)
+
+    assert rows["shared"]["providers"] == [provider]
+    assert await _model_group_rows(caller, model_group="shared") == {"shared": rows["shared"]}

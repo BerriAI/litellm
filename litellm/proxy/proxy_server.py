@@ -20142,13 +20142,10 @@ async def model_group_info(
 
 
 def _names_a_model_group_row_reads(model_group: str, aliases: CallerAliases, router_aliases: object) -> frozenset[str]:
+    dispatched: Final = dispatched_model(model_group, aliases)
     return frozenset(
         name
-        for name in (
-            model_group,
-            dispatched_model(model_group, aliases),
-            resolve_model_group_alias(router_aliases, model_group),
-        )
+        for name in (model_group, dispatched, resolve_model_group_alias(router_aliases, dispatched))
         if name is not None
     )
 
