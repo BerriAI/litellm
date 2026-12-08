@@ -109,6 +109,7 @@ from litellm.types.utils import (
     CallTypes,
     CostBreakdown,
     Delta,
+    FailureLoggedCost,
     GenericStreamingChunk,
     ImageResponse,
     ImageUsage,
@@ -17130,6 +17131,112 @@ async def test_an_image_served_after_a_billed_failure_sums_the_tokens_of_both_at
     logged: Final = logging_obj.model_call_details["standard_logging_object"]
     assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (1009, 514, 1523)
     assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (1009, 514, 1523)
+
+
+_BLOCKED_ATTEMPT: Final = litellm.BadRequestError(
+    message="Content blocked: keyword 'banana' detected", model="gpt-4o-mini", llm_provider="openai"
+)
+_SERVED_AFTER_A_FAILURE: Final = ModelResponse(
+    model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+)
+_CUT_STREAM_PARTIAL: Final = Usage(prompt_tokens=40, completion_tokens=60, total_tokens=100)
+
+
+def _gpt_4o_mini_attempt(call_type: str, *, stream: bool) -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=time.time(),
+        litellm_call_id="retried-attempt",
+        function_id="retried-attempt",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini", user="", optional_params={}, litellm_params={"metadata": {}}, custom_llm_provider="openai"
+    )
+    return logging_obj
+
+
+async def _log_async_failure(logging_obj: LitellmLogging) -> None:
+    await logging_obj.async_failure_handler(_BLOCKED_ATTEMPT, "")
+
+
+async def _log_sync_failure(logging_obj: LitellmLogging) -> None:
+    logging_obj.failure_handler(_BLOCKED_ATTEMPT, "")
+
+
+async def _log_only_the_sync_run_of_an_async_failure(logging_obj: LitellmLogging) -> None:
+    logging_obj.failure_handler(_BLOCKED_ATTEMPT, "", for_async_request=True)
+
+
+async def _log_no_failure(logging_obj: LitellmLogging) -> None:
+    return None
+
+
+async def _carry_a_failed_attempt(
+    logging_obj: LitellmLogging, log_failure: Callable[[LitellmLogging], Awaitable[None]]
+) -> None:
+    logging_obj.record_served_rounds_for_failure((_FAILED_ATTEMPT,))
+    await log_failure(logging_obj)
+    logging_obj.carry_failed_attempt_usage()
+
+
+def _tokens_logged_on_failure(logging_obj: LitellmLogging) -> int:
+    logged: Final = logging_obj.model_call_details["failure_logged_cost_billed_on_success"]
+    assert isinstance(logged, FailureLoggedCost)
+    return logged.total_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "log_failure", "tokens_counted_on_failure"),
+    [
+        pytest.param("acompletion", _log_async_failure, _FAILED_ATTEMPT[0].total_tokens, id="async_failure_log"),
+        pytest.param("completion", _log_sync_failure, _FAILED_ATTEMPT[0].total_tokens, id="sync_failure_log"),
+        pytest.param("acompletion", _log_only_the_sync_run_of_an_async_failure, 0, id="sync_run_of_an_async_failure"),
+        pytest.param("acompletion", _log_no_failure, 0, id="no_failure_log"),
+    ],
+)
+async def test_a_retried_success_names_the_tokens_its_carried_attempt_already_logged_on_failure(
+    call_type: str, log_failure: Callable[[LitellmLogging], Awaitable[None]], tokens_counted_on_failure: int
+) -> None:
+    logging_obj: Final = _gpt_4o_mini_attempt(call_type, stream=False)
+    await _carry_a_failed_attempt(logging_obj, log_failure)
+    now: Final = datetime.datetime.now()
+
+    await logging_obj.async_success_handler(_SERVED_AFTER_A_FAILURE, now, now)
+
+    assert _tokens_logged_on_failure(logging_obj) == tokens_counted_on_failure
+    assert logging_obj.model_call_details["standard_logging_object"]["total_tokens"] == (
+        _SERVED_AFTER_A_FAILURE.usage.total_tokens + _FAILED_ATTEMPT[0].total_tokens
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("log_failure", "tokens_counted_on_failure"),
+    [
+        pytest.param(None, _CUT_STREAM_PARTIAL.total_tokens, id="partial_alone"),
+        pytest.param(
+            _log_async_failure,
+            _CUT_STREAM_PARTIAL.total_tokens + _FAILED_ATTEMPT[0].total_tokens,
+            id="partial_after_a_failure_logged_attempt",
+        ),
+    ],
+)
+async def test_a_continued_stream_names_its_cut_partials_tokens_as_already_logged_on_failure(
+    log_failure: Callable[[LitellmLogging], Awaitable[None]] | None, tokens_counted_on_failure: int
+) -> None:
+    logging_obj: Final = _gpt_4o_mini_attempt("acompletion", stream=True)
+    if log_failure is not None:
+        await _carry_a_failed_attempt(logging_obj, log_failure)
+    logging_obj.record_continued_partial(_CUT_STREAM_PARTIAL, 0.0004, "chatcmpl-cut-stream")
+    now: Final = datetime.datetime.now()
+
+    await logging_obj.async_success_handler(_SERVED_AFTER_A_FAILURE, now, now)
+
+    assert _tokens_logged_on_failure(logging_obj) == tokens_counted_on_failure
 
 
 def test_standard_logging_payload_reports_the_per_call_prices_the_request_was_billed_from() -> None:

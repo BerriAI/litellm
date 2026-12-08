@@ -25,18 +25,18 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
-from litellm.llms.gemini.empty_image_response import (
-    billed_deployment_tokens,
-    is_answer_without_an_image,
-    tokens_of_image_answers_billed_on_failure,
-)
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.redis.stores.router_usage import (
     ROUTER_USAGE_TARGET,
     CounterIncrement,
     RouterUsage,
     UsageCounter,
 )
-from litellm.router_utils.router_callbacks.track_deployment_metrics import get_counted_usage_tokens
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    billed_deployment_tokens,
+    get_counted_usage_tokens,
+    tokens_counted_on_failure,
+)
 from litellm.types.router import RouterErrors
 from litellm.types.utils import LiteLLMPydanticObjectBase, StandardLoggingPayload
 from litellm.utils import get_utc_datetime, print_verbose
@@ -349,7 +349,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
                 id = str(id)
 
             total_tokens: Final = standard_logging_object.get("total_tokens")
-            own_tokens: Final = max(0, total_tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+            own_tokens: Final = max(0, total_tokens - tokens_counted_on_failure(kwargs))
 
             # ------------
             # Setup values
@@ -390,7 +390,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             total_tokens: Final = standard_logging_object.get("total_tokens")
             if model_group is None or not isinstance(model_id, (str, int)):
                 return
-            own_tokens: Final = max(0, total_tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+            own_tokens: Final = max(0, total_tokens - tokens_counted_on_failure(kwargs))
             counted_tokens: Final = get_counted_usage_tokens(
                 _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {},
                 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
@@ -433,8 +433,14 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         billed: Final = billed_deployment_tokens(kwargs)
         if billed is None:
             return
+        counted_tokens: Final = get_counted_usage_tokens(
+            _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {},
+            USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
+        )
         await self.async_increment_tpm(
-            deployment_id=billed.deployment_id, deployment_name=billed.deployment_name, tokens=billed.tokens
+            deployment_id=billed.deployment_id,
+            deployment_name=billed.deployment_name,
+            tokens=billed.tokens if counted_tokens is None else max(0, billed.tokens - counted_tokens),
         )
 
     @with_service_target(ROUTER_USAGE_TARGET)

@@ -1,14 +1,20 @@
 import asyncio
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Final
 
 import pytest
+import time_machine
 
 from litellm import Router, token_counter
+from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.core_helpers import subscript
 from litellm.redis.stores.router_usage import UsageCounter
+from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
 from litellm.utils import get_utc_datetime
+from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
 MODEL_GROUP: Final = "lowest-tpm-router"
@@ -208,3 +214,60 @@ def test_usage_based_routing_v1_rejects_a_deployment_that_reached_its_recorded_r
     router: Final = _router_with_recorded_rpm(recorded=RPM_LIMIT, enable_pre_call_checks=enable_pre_call_checks)
     with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
         router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
+
+
+@pytest.fixture
+def frozen_minute() -> Iterator[None]:
+    with time_machine.travel(datetime(2026, 7, 15, 10, 17, 30), tick=False):
+        yield
+
+
+def _billed_failure(deployment_id: str, total_tokens: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": MODEL_GROUP, "deployment": "gpt-4o"}},
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": MODEL_GROUP,
+            "model_id": deployment_id,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limit", "billed_tokens", "picked"),
+    [
+        pytest.param({"tpm": 300}, 299, HIGH_USAGE_DEPLOYMENT_ID, id="billed_tokens_use_up_the_tpm"),
+        pytest.param({"rpm": 1}, 1, HIGH_USAGE_DEPLOYMENT_ID, id="billed_request_uses_up_the_rpm"),
+        pytest.param({"rpm": 1}, 0, LOW_USAGE_DEPLOYMENT_ID, id="unbilled_failure_counts_nothing"),
+    ],
+)
+async def test_usage_based_routing_v1_counts_a_billed_failure_toward_the_deployment_limits(
+    use_async: bool, limit: dict[str, int], billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestTPMLoggingHandler(router_cache=DualCache())
+    handler.log_success_event(
+        kwargs={
+            "litellm_params": {"metadata": {"model_group": MODEL_GROUP}, "model_info": {"id": HIGH_USAGE_DEPLOYMENT_ID}}
+        },
+        response_obj={"usage": {"total_tokens": 1000}},
+        start_time=None,
+        end_time=None,
+    )
+    failure: Final = _billed_failure(LOW_USAGE_DEPLOYMENT_ID, billed_tokens)
+
+    if use_async:
+        await handler.async_log_failure_event(failure, None, None, None)
+    else:
+        handler.log_failure_event(failure, None, None, None)
+
+    chosen: Final = handler.get_available_deployments(
+        model_group=MODEL_GROUP,
+        healthy_deployments=[{**_deployment(LOW_USAGE_DEPLOYMENT_ID), **limit}, _deployment(HIGH_USAGE_DEPLOYMENT_ID)],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert subscript(subscript(chosen, "model_info"), "id") == picked

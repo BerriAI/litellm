@@ -24,11 +24,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.gemini.empty_image_response import (
-    billed_deployment_tokens,
-    is_answer_without_an_image,
-    tokens_of_image_answers_billed_on_failure,
-)
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, CounterIncrement, RouterUsage, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     async_io_token_pre_call_check,
@@ -40,6 +36,10 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     io_token_pre_call_check,
     io_token_reconcile_success,
     io_token_refund_failure,
+)
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    billed_deployment_tokens,
+    tokens_counted_on_failure,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.responses.streaming_websocket import ResponsesClientWebSocket
@@ -512,14 +512,12 @@ class ModelRateLimitingCheck(CustomLogger):
         self._increment(tpd, tokens, RoutingArgs.daily_ttl)
 
     def _count_success_tokens(self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int) -> None:
-        self._count_tokens(kwargs, model_id, model, max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs)))
+        self._count_tokens(kwargs, model_id, model, max(0, tokens - tokens_counted_on_failure(kwargs)))
 
     async def _async_count_success_tokens(
         self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int
     ) -> None:
-        await self._async_count_tokens(
-            kwargs, model_id, model, max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs))
-        )
+        await self._async_count_tokens(kwargs, model_id, model, max(0, tokens - tokens_counted_on_failure(kwargs)))
 
     async def _async_count_tokens(self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int) -> None:
         tpm, tpd = self._token_counters(kwargs, model_id, model)

@@ -1,7 +1,10 @@
 import asyncio, copy, importlib, os, time
+from collections.abc import Iterator
 from datetime import datetime
+from typing import Final
 
 import pytest
+import time_machine
 
 import litellm
 from litellm.caching.caching import DualCache
@@ -9,6 +12,7 @@ from litellm.router_strategy.lowest_cost import LowestCostLoggingHandler
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 DEPLOYMENT_ID = "9876"
 COST_KEY = "cost_map:gpt-5.5-pool"
@@ -104,6 +108,73 @@ async def test_async_log_success_event_counts_a_response_with_no_completion_toke
     )
 
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
+
+
+PRICIER_DEPLOYMENT_ID: Final = "pricier"
+
+
+@pytest.fixture
+def frozen_minute() -> Iterator[None]:
+    with time_machine.travel(datetime(2026, 7, 15, 10, 17, 30), tick=False):
+        yield
+
+
+def _priced_deployment(deployment_id: str, cost_per_token: float, limit: dict[str, int]) -> dict[str, object]:
+    return {
+        "model_name": "gpt-5.5-pool",
+        "litellm_params": {
+            "model": f"azure/{deployment_id}",
+            "input_cost_per_token": cost_per_token,
+            "output_cost_per_token": cost_per_token,
+            **limit,
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _failure(total_tokens: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": "gpt-5.5-pool", "deployment": f"azure/{DEPLOYMENT_ID}"}},
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": "gpt-5.5-pool",
+            "model_id": DEPLOYMENT_ID,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limit", "billed_tokens", "picked"),
+    [
+        pytest.param({"tpm": 150}, 149, PRICIER_DEPLOYMENT_ID, id="billed_tokens_use_up_the_tpm"),
+        pytest.param({"rpm": 1}, 1, PRICIER_DEPLOYMENT_ID, id="billed_request_uses_up_the_rpm"),
+        pytest.param({"rpm": 1}, 0, DEPLOYMENT_ID, id="unbilled_failure_counts_nothing"),
+    ],
+)
+async def test_cost_based_routing_counts_a_billed_failure_toward_the_deployment_limits(
+    use_async: bool, limit: dict[str, int], billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestCostLoggingHandler(router_cache=DualCache())
+
+    if use_async:
+        await handler.async_log_failure_event(_failure(billed_tokens), None, None, None)
+    else:
+        handler.log_failure_event(_failure(billed_tokens), None, None, None)
+
+    chosen: Final = await handler.async_get_available_deployments(
+        model_group="gpt-5.5-pool",
+        healthy_deployments=[
+            _priced_deployment(DEPLOYMENT_ID, 0.000001, limit),
+            _priced_deployment(PRICIER_DEPLOYMENT_ID, 0.00001, {}),
+        ],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert chosen["model_info"]["id"] == picked
 
 
 @pytest.fixture()

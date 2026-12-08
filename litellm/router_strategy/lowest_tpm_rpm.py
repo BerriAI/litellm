@@ -10,16 +10,36 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
-from litellm.litellm_core_utils.core_helpers import require_get, subscript
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get, subscript
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.router_strategy.lowest_tpm_rpm_v2 import deployment_tpm_limit
+from litellm.router_utils.router_callbacks.track_deployment_metrics import billed_deployment_tokens
 from litellm.types.utils import LiteLLMPydanticObjectBase
 from litellm.utils import print_verbose
 
 
 class RoutingArgs(LiteLLMPydanticObjectBase):
     ttl: int = 1 * 60  # 1min (RPM/TPM expire key)
+
+
+def _with_added(counts: object, deployment_id: str, amount: int) -> Mapping[str, object]:
+    current: Final = as_str_mapping(counts) or {}
+    previous: Final = current.get(deployment_id, 0)
+    return {**current, deployment_id: (previous if isinstance(previous, (int, float)) else 0) + amount}
+
+
+def _cached(cache: DualCache, key: str) -> object:
+    return cache.get_cache(key=key)
+
+
+async def _async_cached(cache: DualCache, key: str) -> object:
+    return await cache.async_get_cache(key=key)
+
+
+def _usage_keys(model_group: str) -> tuple[str, str]:
+    current_minute: Final = datetime.now().strftime("%H-%M")
+    return f"{model_group}:tpm:{current_minute}", f"{model_group}:rpm:{current_minute}"
 
 
 class LowestTPMLoggingHandler(CustomLogger):
@@ -58,28 +78,7 @@ class LowestTPMLoggingHandler(CustomLogger):
 
                 total_tokens: Final = response_obj["usage"]["total_tokens"]
 
-                # ------------
-                # Setup values
-                # ------------
-                current_minute: Final = datetime.now().strftime("%H-%M")
-                tpm_key: Final = f"{model_group}:tpm:{current_minute}"
-                rpm_key: Final = f"{model_group}:rpm:{current_minute}"
-
-                # ------------
-                # Update usage
-                # ------------
-
-                ## TPM
-                request_count_dict = self.router_cache.get_cache(key=tpm_key) or {}
-                request_count_dict[id] = request_count_dict.get(id, 0) + total_tokens
-
-                self.router_cache.set_cache(key=tpm_key, value=request_count_dict, ttl=self.routing_args.ttl)
-
-                ## RPM
-                request_count_dict = self.router_cache.get_cache(key=rpm_key) or {}
-                request_count_dict[id] = request_count_dict.get(id, 0) + 1
-
-                self.router_cache.set_cache(key=rpm_key, value=request_count_dict, ttl=self.routing_args.ttl)
+                self._count_usage(f"{model_group}", f"{id}", total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -121,33 +120,7 @@ class LowestTPMLoggingHandler(CustomLogger):
                     return
                 total_tokens: Final = response_obj["usage"]["total_tokens"]
 
-                # ------------
-                # Setup values
-                # ------------
-                current_minute: Final = datetime.now().strftime("%H-%M")
-                tpm_key: Final = f"{model_group}:tpm:{current_minute}"
-                rpm_key: Final = f"{model_group}:rpm:{current_minute}"
-
-                # ------------
-                # Update usage
-                # ------------
-                # update cache
-
-                ## TPM
-                request_count_dict = await self.router_cache.async_get_cache(key=tpm_key) or {}
-                request_count_dict[id] = request_count_dict.get(id, 0) + total_tokens
-
-                await self.router_cache.async_set_cache(
-                    key=tpm_key, value=request_count_dict, ttl=self.routing_args.ttl
-                )
-
-                ## RPM
-                request_count_dict = await self.router_cache.async_get_cache(key=rpm_key) or {}
-                request_count_dict[id] = request_count_dict.get(id, 0) + 1
-
-                await self.router_cache.async_set_cache(
-                    key=rpm_key, value=request_count_dict, ttl=self.routing_args.ttl
-                )
+                await self._async_count_usage(f"{model_group}", f"{id}", total_tokens)
 
                 ### TESTING ###
                 if self.test_flag:
@@ -157,6 +130,50 @@ class LowestTPMLoggingHandler(CustomLogger):
                 "litellm.router_strategy.lowest_tpm_rpm.py::async_log_success_event(): Exception occured - %s", e
             )
             verbose_router_logger.debug(traceback.format_exc())
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        billed: Final = billed_deployment_tokens(kwargs)
+        if billed is None or billed.model_group is None:
+            return
+        self._count_usage(billed.model_group, billed.deployment_id, billed.tokens)
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        billed: Final = billed_deployment_tokens(kwargs)
+        if billed is None or billed.model_group is None:
+            return
+        await self._async_count_usage(billed.model_group, billed.deployment_id, billed.tokens)
+
+    def _count_usage(self, model_group: str, deployment_id: str, tokens: int) -> None:
+        tpm_key, rpm_key = _usage_keys(model_group)
+        self.router_cache.set_cache(
+            key=tpm_key,
+            value=_with_added(_cached(self.router_cache, tpm_key), deployment_id, tokens),
+            ttl=self.routing_args.ttl,
+        )
+        self.router_cache.set_cache(
+            key=rpm_key,
+            value=_with_added(_cached(self.router_cache, rpm_key), deployment_id, 1),
+            ttl=self.routing_args.ttl,
+        )
+
+    async def _async_count_usage(self, model_group: str, deployment_id: str, tokens: int) -> None:
+        tpm_key, rpm_key = _usage_keys(model_group)
+        await self.router_cache.async_set_cache(
+            key=tpm_key,
+            value=_with_added(await _async_cached(self.router_cache, tpm_key), deployment_id, tokens),
+            ttl=self.routing_args.ttl,
+        )
+        await self.router_cache.async_set_cache(
+            key=rpm_key,
+            value=_with_added(await _async_cached(self.router_cache, rpm_key), deployment_id, 1),
+            ttl=self.routing_args.ttl,
+        )
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_get_available_deployments(
