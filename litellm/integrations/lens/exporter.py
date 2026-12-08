@@ -273,11 +273,15 @@ class LensExporter(CustomLogger):
                 self._drop(1)
                 self._log_failure(record.value)
                 return
+            redacted: Final = _without_error_text(exported, kwargs) if managed_collection_active() else None
+            started_without_capture: Final = policy.admission is not None and not self.captures_messages(
+                policy.admission.message_content
+            )
             self.enqueue(
-                record,
+                redacted if redacted is not None and started_without_capture else record,
                 policy.owner_id,
                 policy.subject,
-                _without_error_text(exported, kwargs) if managed_collection_active() else None,
+                redacted,
             )
         except ValidationError as error:
             self._drop(1)

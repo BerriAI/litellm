@@ -335,8 +335,8 @@ def test_agent_spans_are_retried_later_when_lens_cannot_be_reached(client: TestC
     ("mode", "sender", "status", "reaches_lens", "policy_reads"),
     (
         pytest.param(None, "anyone", 200, True, 0, id="never-configured"),
-        pytest.param("everyone", "anyone", 200, True, 1, id="everyone"),
-        pytest.param("selected", "enrolled", 200, True, 1, id="selected-enrolled"),
+        pytest.param("everyone", "anyone", 200, True, 2, id="everyone"),
+        pytest.param("selected", "enrolled", 200, True, 2, id="selected-enrolled"),
         pytest.param("selected", "anyone", 200, False, 1, id="selected-not-enrolled"),
         pytest.param("paused", "enrolled", 200, False, 0, id="paused"),
     ),

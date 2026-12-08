@@ -131,10 +131,10 @@ FROM jsonb_to_recordset($1::jsonb) AS s(idx int, key_id text, user_id text, team
                                          key_rule boolean, team_rule boolean)
 LEFT JOIN "LiteLLM_Config" c ON c.param_name='lens_gateway_collection'
 LEFT JOIN "LiteLLM_VerificationToken" k ON k.token=s.key_id
-LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(k.user_id,s.user_id)
-LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=COALESCE(s.billing_team_id,k.team_id,s.team_id)
+LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(s.user_id,k.user_id)
+LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=COALESCE(s.billing_team_id,s.team_id,k.team_id)
 LEFT JOIN "LiteLLM_OrganizationTable" o ON o.organization_id=CASE WHEN s.billing_team_id IS NOT NULL
- THEN t.organization_id ELSE COALESCE(k.organization_id,t.organization_id,s.org_id,u.organization_id) END
+ THEN t.organization_id ELSE COALESCE(s.org_id,k.organization_id,t.organization_id,u.organization_id) END
 """
 
 

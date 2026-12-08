@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
 
@@ -11,6 +12,7 @@ from litellm.integrations.lens.policy import collection_state, managed_collectio
 from litellm.integrations.lens.proxy.tracing_runtime import manage_tracing
 from litellm.integrations.lens.remote import LensConnection
 from litellm.proxy import proxy_server
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from tests.unit.integrations.lens.collection_database import CollectionDatabase
 
 
@@ -56,3 +58,43 @@ async def test_a_gateway_without_a_database_keeps_its_existing_exports_and_no_co
 
     async with manage_tracing(enabled=True, client_factory=_lens):
         assert collection_state() is None and not managed_collection_active() and _trace_loggers() == []
+
+
+@pytest.mark.asyncio
+async def test_traces_still_queued_at_shutdown_are_delivered_under_the_saved_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_LENS_URL", "http://lens.test")
+    monkeypatch.setenv("LITELLM_LENS_SERVICE_TOKEN", "test-service-token-with-32-characters")
+    database: Final = CollectionDatabase("everyone", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=database))
+    trace_posts: Final[list[httpx.Request]] = []
+
+    def lens(connection: LensConnection) -> httpx.AsyncClient:
+        def receive(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/traces":
+                trace_posts.append(request)
+            return httpx.Response(200 if request.url.path == "/v1/traces" else 204)
+
+        return httpx.AsyncClient(base_url=connection.url, transport=httpx.MockTransport(receive))
+
+    at: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    async with manage_tracing(enabled=True, client_factory=lens):
+        (trace_logger,) = _trace_loggers()
+        await trace_logger.async_log_success_event(
+            {
+                "call_type": "acompletion",
+                "api_call_start_time": at,
+                "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(user_id="owner")}},
+                "standard_logging_object": {
+                    "id": "queued-at-shutdown",
+                    "model": "test-model",
+                    "call_type": "acompletion",
+                },
+            },
+            None,
+            at,
+            at,
+        )
+
+    assert (len(trace_posts), trace_logger.spans_sent, trace_logger.spans_dropped) == (1, 1, 0)

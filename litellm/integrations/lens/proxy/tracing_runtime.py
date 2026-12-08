@@ -101,10 +101,10 @@ async def _manage_collection(client: httpx.AsyncClient) -> AsyncGenerator[None, 
         state.start()
         yield None
     finally:
-        del proxy_server.app.state.lens_collection
         await state.aclose()
         litellm.logging_callback_manager.remove_callback_from_all_lists(trace_logger)
         await trace_logger.aclose()
+        del proxy_server.app.state.lens_collection
 
 
 @asynccontextmanager

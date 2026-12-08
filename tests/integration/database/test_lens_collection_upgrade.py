@@ -128,6 +128,9 @@ async def test_stored_rules_decide_collection_the_same_way_before_and_after_an_a
         assert await _effective(db, "rotated-away", key_rule=True) == (True, "key")
         assert await _effective(db, "rotated-away", team_id="deleted-team", team_rule=True) == (True, "team")
         assert await _effective(db, "key", key_rule=True, team_rule=True) == (False, "team")
+        assert await _effective(db, "legacy-on-key") == (False, "gateway")
+        assert await _effective(db, "legacy-on-key", team_id="team") == (False, "team")
+        assert await _effective(db, "key", user_id="excluded") == (False, "excluded")
 
         saved: Final = await update_collection(db, CollectionSettings(mode="everyone", message_content=True))
         assert saved == await read_collection_settings(db) == CollectionSettings(mode="everyone", message_content=True)

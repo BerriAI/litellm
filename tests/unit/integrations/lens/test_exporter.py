@@ -746,17 +746,20 @@ async def test_a_call_whose_server_policy_is_off_stays_off_on_a_configured_gatew
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "capture", "error_text"),
+    ("mode", "capture", "captured_at_start", "error_text"),
     (
-        ("everyone", False, ""),
-        ("everyone", True, "provider rejected: please summarize my medical history"),
-        (None, False, "provider rejected: please summarize my medical history"),
+        ("everyone", False, None, ""),
+        ("everyone", True, None, "provider rejected: please summarize my medical history"),
+        ("everyone", True, True, "provider rejected: please summarize my medical history"),
+        ("everyone", True, False, ""),
+        (None, False, None, "provider rejected: please summarize my medical history"),
     ),
-    ids=("capture-off", "capture-on", "never-configured"),
+    ids=("capture-off", "capture-on", "on-since-start", "turned-on-while-running", "never-configured"),
 )
 async def test_provider_error_text_reaches_lens_only_when_message_capture_allows_it(
     mode: CollectionMode | None,
     capture: bool,
+    captured_at_start: bool | None,
     error_text: str,
     collection_database: Callable[..., CollectionDatabase],
     monkeypatch: pytest.MonkeyPatch,
@@ -770,7 +773,10 @@ async def test_provider_error_text_reaches_lens_only_when_message_capture_allows
         received.extend(json.loads(request.content))
         return httpx.Response(204)
 
-    failed: Final = _request_by("owner", "failed-request")
+    caller: Final = UserAPIKeyAuth(user_id="owner", team_id="team")
+    if captured_at_start is not None:
+        caller.record_lens_admission(CollectionSnapshot(paused=False, message_content=captured_at_start))
+    failed: Final[dict[str, object]] = {"litellm_params": {"metadata": {"user_api_key_auth": caller}}}
     failed["standard_logging_object"] = {
         "id": "failed-request",
         "status": "failure",

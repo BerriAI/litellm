@@ -149,6 +149,8 @@ def _discarded(content_type: str | None) -> Response:
 
 
 async def _managed_upload_refusal(auth: UserAPIKeyAuth, content_type: str | None) -> Response | None:
+    if upload_paused():
+        return _discarded(content_type)
     async with _UPLOAD_POLICY_READS.current():
         allowed: Final = await lens_export_allowed(lens_policy_for_auth(auth))
     if allowed is None:
@@ -162,8 +164,11 @@ async def _forward_to_lens(
     content_type: Final = request.headers.get("content-type")
     if tracing is None:
         return _otlp_error(content_type, 501, "Agent tracing is not enabled on this gateway.")
-    managed: Final = managed_collection_active()
-    if upload_paused() if managed else not await lens_export_allowed(lens_policy_for_auth(auth)):
+    if managed_collection_active():
+        early: Final = await _managed_upload_refusal(auth, content_type)
+        if early is not None:
+            return early
+    elif not await lens_export_allowed(lens_policy_for_auth(auth)):
         return _discarded(content_type)
     owner: Final = {
         "x-litellm-api-key-hash": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
