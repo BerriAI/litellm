@@ -1450,6 +1450,7 @@
     },
     "duckduckgo": {
       "display_name": "DuckDuckGo (`duckduckgo`)",
+      "url": "https://docs.litellm.ai/docs/search",
       "endpoints": {
         "chat_completions": false,
         "responses": false,
@@ -1475,6 +1476,7 @@
     },
     "e2b": {
       "display_name": "E2B (`e2b`)",
+      "url": "https://docs.litellm.ai/docs/sandbox#e2b",
       "endpoints": {
         "chat_completions": false,
         "responses": false,
@@ -5098,6 +5100,7 @@
     },
     "pg_vector": {
       "display_name": "PG Vector (`pg_vector`)",
+      "url": "https://docs.litellm.ai/docs/completion/knowledgebase#pg-vector",
       "endpoints": {
         "chat_completions": false,
         "responses": false,
@@ -5820,7 +5823,7 @@
       "display_name": "OpenAI Chat Completions API",
       "leftnav_label": "/chat/completions",
       "provider_json_field": "chat_completions",
-      "url": "https://docs.litellm.ai/docs/chat_completions"
+      "url": "https://docs.litellm.ai/docs/completion/input"
     },
     "container_files": {
       "docs_label": "container_files",
@@ -5963,7 +5966,7 @@
       "display_name": "Code Execution Sandbox API",
       "leftnav_label": "/sandbox",
       "provider_json_field": "sandbox",
-      "url": "https://docs.litellm.ai/docs/providers/e2b"
+      "url": "https://docs.litellm.ai/docs/sandbox"
     },
     "search": {
       "docs_label": "search",

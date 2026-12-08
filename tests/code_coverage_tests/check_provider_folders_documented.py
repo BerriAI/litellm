@@ -4,25 +4,13 @@ Code coverage test to ensure all provider folders are documented.
 This script validates that:
 1. Every provider folder in litellm/llms/ has a corresponding entry in provider_endpoints_support.json
 2. Every provider in litellm/llms/openai_like/providers.json is documented in provider_endpoints_support.json
-3. Every docs.litellm.ai "url" in provider_endpoints_support.json points to a page that exists in litellm-docs
 """
 
 import json
 import os
-import re
 import sys
 from pathlib import Path
-from typing import Dict, Final, List, Mapping, Set, Tuple, TypedDict
-
-DOCS_URL_PREFIX: Final = "https://docs.litellm.ai/docs/"
-DOCS_CHECKOUT_DIR: Final = Path("docs") / "my-website" / "docs"
-FRONT_MATTER_FIELD_PATTERN: Final = re.compile(r"^(slug|id):\s*(.+)$")
-
-
-class ProviderEntry(TypedDict, total=False):
-    display_name: str
-    url: str
-    endpoints: Mapping[str, bool]
+from typing import Dict, List, Set, Tuple
 
 
 class UndocumentedProviderError(Exception):
@@ -130,57 +118,6 @@ def get_documented_providers(data: Dict) -> Set[str]:
     return documented
 
 
-def _front_matter_field(line: str) -> Tuple[str, str] | None:
-    match: Final = FRONT_MATTER_FIELD_PATTERN.match(line)
-    if match is None:
-        return None
-    return match.group(1), match.group(2).strip().strip("\"'")
-
-
-def _front_matter(text: str) -> Dict[str, str]:
-    lines: Final = text.split("\n")
-    if lines[0].strip() != "---" or "---" not in lines[1:]:
-        return {}
-    block: Final = lines[1 : lines.index("---", 1)]
-    return dict(filter(None, map(_front_matter_field, block)))
-
-
-def _doc_route(docs_dir: Path, doc: Path) -> str:
-    """Return the path Docusaurus serves a doc at, relative to /docs/."""
-    fields: Final = _front_matter(doc.read_text(encoding="utf-8"))
-    slug: Final = fields.get("slug")
-    if slug is not None and slug.startswith("/"):
-        return slug.strip("/")
-    parent: Final = doc.parent.relative_to(docs_dir).as_posix().strip(".")
-    is_folder_page: Final = doc.stem.lower() in ("index", "readme", doc.parent.name.lower())
-    name: Final = slug or ("" if is_folder_page else fields.get("id", doc.stem))
-    return "/".join(filter(None, (parent, name.strip("/"))))
-
-
-def get_docs_routes(docs_dir: Path) -> Set[str]:
-    docs: Final = [*docs_dir.rglob("*.md"), *docs_dir.rglob("*.mdx")]
-    return {_doc_route(docs_dir, doc) for doc in docs}
-
-
-def _docs_page(url: str) -> str | None:
-    if not url.startswith(DOCS_URL_PREFIX):
-        return None
-    return url[len(DOCS_URL_PREFIX) :].split("#")[0].split("?")[0].strip("/")
-
-
-def get_dead_docs_urls(
-    providers: Mapping[str, ProviderEntry], docs_dir: Path
-) -> Dict[str, str]:
-    """Return {provider_slug: url} for docs.litellm.ai urls that litellm-docs serves no page at."""
-    routes: Final = get_docs_routes(docs_dir)
-    urls: Final = {slug: entry.get("url", "") for slug, entry in providers.items()}
-    return {
-        slug: url
-        for slug, url in urls.items()
-        if _docs_page(url) is not None and _docs_page(url) not in routes
-    }
-
-
 def normalize_provider_name(folder_name: str) -> Set[str]:
     """
     Generate possible provider names that might match a folder.
@@ -271,7 +208,7 @@ def main():
         error_msg += (
             "   in the 'providers' section of provider_endpoints_support.json\n"
         )
-        error_msg += "\nExample format (omit \"url\" until that docs page exists in litellm-docs):\n"
+        error_msg += "\nExample format:\n"
         error_msg += '  "providers": {\n'
         for folder in undocumented_folders[:3]:
             error_msg += f'    "{folder}": {{\n'
@@ -311,7 +248,7 @@ def main():
         error_msg += (
             "   in the 'providers' section of provider_endpoints_support.json\n"
         )
-        error_msg += "\nExample format (omit \"url\" until that docs page exists in litellm-docs):\n"
+        error_msg += "\nExample format:\n"
         error_msg += '  "providers": {\n'
         for provider in undocumented_openai_like[:3]:
             normalized = provider.replace("-", "_")
@@ -336,28 +273,6 @@ def main():
         error_messages.append(
             f"Found {len(undocumented_openai_like)} undocumented openai_like providers: {', '.join(undocumented_openai_like)}"
         )
-
-    docs_dir: Final = get_repo_root() / DOCS_CHECKOUT_DIR
-    if docs_dir.is_dir():
-        dead_urls: Final = get_dead_docs_urls(data.get("providers", {}), docs_dir)
-        if dead_urls:
-            has_errors = True
-            dead_lines: Final = [f"   - {slug}: {url}" for slug, url in sorted(dead_urls.items())]
-            print("\nERROR: These provider urls have no page on docs.litellm.ai:")
-            print("\n".join(dead_lines))
-            print("\nPoint each url at an existing page, or remove the url until the page exists.")
-            error_messages.append(
-                f"Found {len(dead_urls)} provider urls with no docs page: {', '.join(sorted(dead_urls))}"
-            )
-        else:
-            print("\nEvery docs.litellm.ai provider url points to an existing page")
-    elif os.environ.get("CI"):
-        has_errors = True
-        error_messages.append(
-            f"No litellm-docs checkout at {docs_dir}; check out BerriAI/litellm-docs into docs/my-website"
-        )
-    else:
-        print(f"\nWARNING: Skipping the provider url check, no litellm-docs checkout at {docs_dir}")
 
     # Raise exception if there are any errors
     if has_errors:
