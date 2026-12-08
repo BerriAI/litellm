@@ -290,16 +290,18 @@ class MistralConfig(OpenAIGPTConfig):
         drop_params: bool,
     ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
-        supported_for_model: Final = frozenset(self.get_supported_openai_params(model))
         params: Final = cast(Mapping[str, object], non_default_params)  # cast-ok: untyped request params
         has_orphan_top_logprobs: Final = (
-            "top_logprobs" in supported_for_model and "top_logprobs" in params and params.get("logprobs") is not True
+            self.custom_llm_provider == "mistral" and "top_logprobs" in params and params.get("logprobs") is not True
         )
         if has_orphan_top_logprobs and not drops_unsupported_params(drop_params):
             raise self._orphan_top_logprobs_error(model)
-        supported_params: Final = (
-            supported_for_model - {"top_logprobs"} if has_orphan_top_logprobs else supported_for_model
-        )
+        supported_params: Final = frozenset(
+            (
+                *self.get_supported_openai_params(model),
+                *(_LOGPROBS_PARAMS if self.custom_llm_provider == "mistral" else ()),
+            )
+        ) - ({"top_logprobs"} if has_orphan_top_logprobs else frozenset())
         reasoning_level: Final = (
             _public_reasoning_level(self._reasoning_level_to_send(model, requested, drop_params))
             if "reasoning_effort" in requested

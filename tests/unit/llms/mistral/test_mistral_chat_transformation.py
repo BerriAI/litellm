@@ -2071,6 +2071,16 @@ def test_logprobs_are_sent_for_a_model_that_returns_them(
     assert {param: sent.get(param) for param in _LOGPROBS} == _LOGPROBS
 
 
+def test_logprobs_are_sent_for_a_deployment_whose_base_model_returns_them(logprobs_capabilities: None) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="without-logprobs", custom_llm_provider="mistral", base_model="mistral/with-logprobs", **_LOGPROBS
+    )
+
+    assert {param: sent.get(param) for param in _LOGPROBS} == _LOGPROBS
+
+
 @pytest.mark.parametrize(
     ("model", "requested"),
     [
