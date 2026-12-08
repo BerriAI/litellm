@@ -104,9 +104,7 @@ describe("MCPConnect with LITELLM_UI_API_DOC_BASE_URL", () => {
       expect(snippetLines(/"server_url":/)).toContain('"server_url": "http://internal.example.com/mcp",'),
     );
     await user.click(screen.getByRole("tab", { name: "LiteLLM Proxy" }));
-    expect(snippetLines(/curl --location/)).toContain(
-      "curl --location 'http://internal.example.com/v1/responses' \\",
-    );
+    expect(snippetLines(/curl --location/)).toContain("curl --location 'http://internal.example.com/v1/responses' \\");
   });
 
   it("keeps the OpenAI snippet pointed at the OpenAI API", async () => {
