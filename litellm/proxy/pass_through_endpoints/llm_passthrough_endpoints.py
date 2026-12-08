@@ -4964,6 +4964,9 @@ def _soniox_auth_seconds_remaining(auth: UserAPIKeyAuth, now: datetime) -> float
     return earliest - now.timestamp() if earliest is not None else None
 
 
+_SONIOX_SETUP_MAX_BYTES: Final = 16 * 1024
+
+
 async def _prepare_soniox_session(
     websocket: WebSocket, api_key: str, model: str, rate: float, auth: UserAPIKeyAuth, lease_deadline: float | None
 ) -> SonioxPassthroughSession | None:
@@ -4982,8 +4985,11 @@ async def _prepare_soniox_session(
             return None
         config: Final = message.get("text")
         if isinstance(config, str):
-            if websocket_message_exceeds_limit(config, max_bytes):
-                await websocket.close(code=1009, reason="Soniox setup exceeds the configured request size limit")
+            setup_max_bytes: Final = (
+                min(max_bytes, _SONIOX_SETUP_MAX_BYTES) if max_bytes is not None else _SONIOX_SETUP_MAX_BYTES
+            )
+            if websocket_message_exceeds_limit(config, setup_max_bytes):
+                await websocket.close(code=1009, reason="Soniox setup exceeds the request size limit")
                 return None
             auth_deadline: Final = (
                 asyncio.get_running_loop().time() + auth_remaining if auth_remaining is not None else None

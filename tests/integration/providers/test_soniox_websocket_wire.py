@@ -751,11 +751,10 @@ deployment_filter = SonioxDeploymentFilter()
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
                     pytest.fail("A key for a team that requires trace IDs upgraded without a trace")
             assert missing_trace.value.response.status_code == 403
-            oversized: Final = json.dumps(
-                {"model": "stt-rt-v5", "client_reference_id": "é" * 600_000}, ensure_ascii=False
-            )
+            valid_setup: Final = '{"model":"stt-rt-v5"}'
+            oversized: Final = valid_setup + " " * (16 * 1024)
             async with asyncio.timeout(20):
-                for setup, close_code in (("invalid", 1008), (oversized, 1009), ('{"model":"stt-rt-v5"}', 1000)):
+                for setup, close_code in (("invalid", 1008), (oversized, 1009), (valid_setup, 1000)):
                     async with connect(endpoint, additional_headers=first_headers) as waiting:
                         await waiting.send(setup)
                         if close_code == 1000:
