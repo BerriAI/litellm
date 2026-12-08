@@ -1520,8 +1520,8 @@ class _EndpointPort:
     def resolve_alias(self, model: str) -> str | None:
         return self._core._hosted._core_get_model_from_alias(model)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
 
-    def group_deployments(self, model_name: str) -> Sequence[Mapping[str, object]] | None:
-        return self._core._hosted._core_get_model_list(model_name=model_name)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
+    def group_deployments(self, model_name: str, team_id: str | None = None) -> Sequence[Mapping[str, object]] | None:
+        return self._core._hosted._core_get_model_list(model_name=model_name, team_id=team_id)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
 
     def group_members(self, model_name: str) -> Sequence[tuple[object, object]] | None:
         return self._core._hosted._group_members(model_name)  # pyright: ignore[reportPrivateUsage]  # see the class docstring

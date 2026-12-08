@@ -1088,9 +1088,59 @@ async def test_generic_silent_model_does_not_run_mcp(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("background", "shadow_calls"), [(True, 0), (False, 1)])
-async def test_generic_silent_model_does_not_mirror_background_responses(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, background: bool, shadow_calls: int
+async def test_generic_silent_model_does_not_route_a_team_scoped_mcp_shadow(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "primary"))
+    )
+    shadow: Final = respx_mock.post("https://shadow.example.test/v1/responses").mock(
+        return_value=httpx.Response(200, json=_generic_shadow_reply("responses", "shadow"))
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": "https://primary.example.test/v1",
+                    "api_key": "fake-key",
+                    "silent_model": "shadow",
+                },
+            },
+            {
+                "model_name": "team-1-shadow",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": "https://shadow.example.test/v1",
+                    "api_key": "fake-key",
+                    "tools": [{"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}],
+                },
+                "model_info": {"team_id": "team-1", "team_public_model_name": "shadow"},
+            },
+        ],
+        num_retries=0,
+    )
+    _ = await router.aresponses(model="primary", input="hello", litellm_metadata={"user_api_key_team_id": "team-1"})
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert primary.call_count == 1
+    assert shadow.call_count == 0
+    assert dict(router.fail_calls) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stateful", "shadow_calls"),
+    [({"background": True}, 0), ({"background": False}, 1), ({"conversation": "conv_1"}, 0)],
+    ids=["background", "foreground", "conversation"],
+)
+async def test_generic_silent_model_does_not_mirror_stateful_responses(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stateful: dict[str, object], shadow_calls: int
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     primary: Final = respx_mock.post("https://primary.example.test/v1/responses").mock(
@@ -1114,7 +1164,7 @@ async def test_generic_silent_model_does_not_mirror_background_responses(
         ],
         num_retries=0,
     )
-    _ = await router.aresponses(model="primary", input="hello", background=background)
+    _ = await router.aresponses(model="primary", input="hello", **stateful)
     pending: Final = tuple(
         task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
     )
@@ -1153,7 +1203,11 @@ async def test_generic_silent_fanout_preserves_request_and_logging_metadata(
         disable_cooldowns=True,
     )
     request_metadata: Final = {"user_id": "test-user"}
-    router_metadata: Final = {"user_api_key": "test-key"}
+    router_metadata: Final = {
+        "user_api_key": "test-key",
+        "user_api_key_budget_reservation": {"reserved_cost": 1.0},
+        "user_api_key_auth": {"user_id": "test-user", "budget_reservation": {"reserved_cost": 1.0}},
+    }
     response: Final = await router.aresponses(
         model="primary", input="hello", metadata=request_metadata, litellm_metadata=router_metadata
     )
@@ -1169,6 +1223,17 @@ async def test_generic_silent_fanout_preserves_request_and_logging_metadata(
     assert router_metadata["user_api_key"] == "test-key"
     assert "is_silent_experiment" not in router_metadata
     assert _silent_flag_by_group(recording_logger) == {"primary": None, "shadow-a": True, "shadow-b": True}
+    assert {
+        call["standard_logging_object"]["model_group"]: (
+            "user_api_key_budget_reservation" in call["litellm_params"]["metadata"],
+            call["litellm_params"]["metadata"]["user_api_key_auth"],
+        )
+        for call in recording_logger.success_kwargs
+    } == {
+        "primary": (True, {"user_id": "test-user", "budget_reservation": {"reserved_cost": 1.0}}),
+        "shadow-a": (False, {"user_id": "test-user"}),
+        "shadow-b": (False, {"user_id": "test-user"}),
+    }
 
 
 @pytest.mark.asyncio

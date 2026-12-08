@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     without,
 )
+from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
 from litellm.litellm_core_utils.routing_common_utils import without_router_only_kwargs
 from litellm.responses.input_items_query import INPUT_ITEMS_QUERY_KEYS
 from litellm.responses.retrieve_stream_query import without_retrieve_stream_defaults
@@ -132,8 +133,8 @@ class EndpointCore(Protocol):
 
     def resolve_alias(self, model: str) -> str | None: ...
 
-    def group_deployments(self, model_name: str) -> Sequence[Mapping[str, object]] | None:
-        """``_core_get_model_list(model_name=...)`` on the host registry."""
+    def group_deployments(self, model_name: str, team_id: str | None = None) -> Sequence[Mapping[str, object]] | None:
+        """``_core_get_model_list(model_name=..., team_id=...)`` on the host registry."""
         ...
 
     def group_members(self, model_name: str) -> Sequence[tuple[object, object]] | None: ...
@@ -1508,6 +1509,7 @@ _GENERIC_MIRROR_BODY_OVERRIDES: Final = _GENERIC_MIRROR_UPSTREAM_OVERRIDES.union
     _GENERIC_MIRROR_PRIMARY_ONLY,
     (
         "background",
+        "conversation",
         "cookie",
         "extra_body",
         "model",
@@ -1528,6 +1530,13 @@ def _has_mcp_config(params: Mapping[str, object]) -> bool:
         return False
     validated: Final = _SILENT_TOOL_LIST_ADAPTER.validate_python(tools)
     return any(as_dict(tool).get("type") == "mcp" for tool in validated)
+
+
+def _request_team_id(kwargs: Mapping[str, object]) -> str | None:
+    team_ids: Final = (
+        as_dict(kwargs.get(field)).get("user_api_key_team_id") for field in ("litellm_metadata", "metadata")
+    )
+    return next((team_id for team_id in team_ids if isinstance(team_id, str)), None)
 
 
 def _configures_mcp(*configured: Mapping[str, object]) -> bool:
@@ -1581,7 +1590,7 @@ def _generic_silent_snapshot(
     copied: Final = as_dict(
         independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
     )
-    metadata: Final = as_dict(copied.get("litellm_metadata"))
+    metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
     metadata.pop("litellm_parent_otel_span", None)
     metadata["is_silent_experiment"] = True
     return {
@@ -1606,7 +1615,7 @@ async def _run_generic_silent(core: EndpointCore, plan: Plan, target: str, kwarg
         with mirrored_call():
             await core.drive(plan, {**kwargs, "model": target})
     except Exception as error:  # noqa: BLE001  # a background mirror must not fail the primary request
-        verbose_router_logger.error("Silent experiment failed for model %s: %s", target, error)
+        verbose_router_logger.error("Silent experiment failed for model %s: %s", target, type(error).__name__)
 
 
 def _start_generic_silent_experiments(
@@ -1622,7 +1631,7 @@ def _start_generic_silent_experiments(
         return
     if _has_mcp_config(kwargs) or _configures_mcp(deployment_params, core.shaping.default_litellm_params):
         return
-    if kwargs.get("background"):
+    if kwargs.get("background") or kwargs.get("conversation"):
         return
     # Caller credentials and destination overrides belong to the primary deployment.
     if any(kwargs.get(key) is not None for key in _GENERIC_MIRROR_UPSTREAM_OVERRIDES):
@@ -1635,7 +1644,10 @@ def _start_generic_silent_experiments(
         target
         for target in _silent_targets(deployment_params.get("silent_model"))
         if not _configures_mcp(
-            *(as_dict(deployment.get("litellm_params")) for deployment in core.group_deployments(target) or ())
+            *(
+                as_dict(deployment.get("litellm_params"))
+                for deployment in core.group_deployments(target, _request_team_id(kwargs)) or ()
+            )
         )
     )
     if not targets:
