@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from typing import Final, Literal
 
 from pydantic import TypeAdapter
@@ -40,6 +41,10 @@ class BudgetManager:
         self.project_name = project_name
         self.api_base = api_base or "https://api.litellm.ai"
         self.headers = headers or {"Content-Type": "application/json"}
+        self._save_lock: Final = threading.Lock()
+        self._publish_lock: Final = threading.Lock()
+        self._latest_snapshot = 0
+        self._persisted_snapshot = 0
         ## load the data or init the initial dictionaries
         self.load_data()
 
@@ -216,22 +221,39 @@ class BudgetManager:
                 self.reset_on_duration(user)
 
     def _save_data_thread(self):
-        thread: Final = threading.Thread(target=self.save_data)  # [Non-Blocking]: saves data without blocking execution
+        snapshot: Final = self._take_snapshot()
+        thread: Final = threading.Thread(target=self._persist_snapshot, args=snapshot)  # [Non-Blocking]
         thread.start()
 
     def save_data(self):
-        if self.client_type == "local":
-            import json
+        return self._persist_snapshot(*self._take_snapshot())
 
-            # save the user dict
-            with open("user_cost.json", "w") as json_file:
-                json.dump(self.user_dict, json_file, indent=4)  # Indent for pretty formatting
+    def _take_snapshot(self) -> tuple[int, str]:
+        with self._save_lock:
+            self._latest_snapshot += 1
+            return self._latest_snapshot, json.dumps(self.user_dict, indent=4)
+
+    def _persist_snapshot(self, generation: int, payload: str) -> object:
+        if self.client_type == "local":
+            staged: Final = f"user_cost.json.{uuid.uuid4().hex}.tmp"
+            with open(staged, "w") as json_file:
+                json_file.write(payload)
+            with self._save_lock:
+                if generation < self._persisted_snapshot:
+                    os.remove(staged)
+                else:
+                    os.replace(staged, "user_cost.json")
+                    self._persisted_snapshot = generation
             return {"status": "success"}
         elif self.client_type == "hosted":
-            url: Final = self.api_base + "/set_budget"
-            data: Final[dict[str, object]] = {
-                "project_name": self.project_name,
-                "user_dict": self.user_dict,
-            }
-            response: Final = litellm.module_level_client.post(url, headers=self.headers, json=data)
+            with self._publish_lock:
+                if generation < self._persisted_snapshot:
+                    return {"status": "success"}
+                url: Final = self.api_base + "/set_budget"
+                data: Final[dict[str, object]] = {
+                    "project_name": self.project_name,
+                    "user_dict": json.loads(payload),
+                }
+                response: Final = litellm.module_level_client.post(url, headers=self.headers, json=data)
+                self._persisted_snapshot = generation
             return _BUDGET_SERVER_REPLY.validate_python(response.json())
