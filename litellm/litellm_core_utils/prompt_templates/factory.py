@@ -2519,6 +2519,15 @@ def missing_tool_result_message(tool_call_id: str, tool_name: str | None) -> Cha
     )
 
 
+def _tool_call_id_and_name(tool_call: object) -> tuple[str | None, str | None]:
+    tool_call_id: Final = message_field(tool_call, "id")
+    tool_name: Final = message_field(message_field(tool_call, "function"), "name")
+    return (
+        tool_call_id if isinstance(tool_call_id, str) else None,
+        tool_name if isinstance(tool_name, str) else None,
+    )
+
+
 def _add_missing_tool_results(
     current_message: AllMessageValues,
     messages: Sequence[AllMessageValues],
@@ -2541,16 +2550,11 @@ def _add_missing_tool_results(
     if not tool_calls or len(cast(list, tool_calls)) == 0:
         return ([current_message], 0)
 
-    # Collect all tool_call_ids from this assistant message
-    expected_tool_call_ids: Final = set[str]()
-    for tool_call in cast(list, tool_calls):
-        tool_call_id = None
-        if isinstance(tool_call, dict):
-            tool_call_id = tool_call.get("id")
-        else:
-            tool_call_id = getattr(tool_call, "id", None)
-        if tool_call_id:
-            expected_tool_call_ids.add(tool_call_id)
+    ids_and_names: Final = tuple(_tool_call_id_and_name(tool_call) for tool_call in parts_of(tool_calls))
+    tool_names_by_id: Final = MappingProxyType(
+        {tool_call_id: tool_name for tool_call_id, tool_name in reversed(ids_and_names) if tool_call_id}
+    )
+    expected_tool_call_ids: Final = tool_names_by_id.keys()
 
     # Collect actual tool result messages that follow this assistant message
     found_tool_call_ids: Final = set[str]()
@@ -2587,31 +2591,10 @@ def _add_missing_tool_results(
         result_messages.extend(actual_tool_results)
 
         # Then add dummy tool results for missing ones
-        for tool_call_id in missing_tool_call_ids:
-            tool_name = "unknown_tool"
-            for tool_call in cast(list, tool_calls):
-                tc_id = None
-                if isinstance(tool_call, dict):
-                    tc_id = tool_call.get("id")
-                else:
-                    tc_id = getattr(tool_call, "id", None)
-
-                if tc_id == tool_call_id:
-                    if isinstance(tool_call, dict):
-                        function = tool_call.get("function", {})
-                        if isinstance(function, dict):
-                            tool_name = function.get("name", "unknown_tool")
-                        else:
-                            tool_name = getattr(function, "name", "unknown_tool")
-                    else:
-                        function = getattr(tool_call, "function", None)
-                        if function:
-                            tool_name = getattr(function, "name", "unknown_tool")
-                    break
-
-            result_messages.append(
-                missing_tool_result_message(tool_call_id, tool_name if isinstance(tool_name, str) else None)
-            )
+        result_messages.extend(
+            missing_tool_result_message(tool_call_id, tool_names_by_id[tool_call_id])
+            for tool_call_id in missing_tool_call_ids
+        )
 
         # Return the messages and the number of original messages to skip
         return (result_messages, len(actual_tool_results))
