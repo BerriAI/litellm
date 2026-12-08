@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from bisect import bisect_left
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, repeat
@@ -14,6 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
+    DEFAULT_MAX_RECURSE_DEPTH,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
@@ -635,6 +636,11 @@ _OWNER_SCOPED_QUERY: Final = """
     ORDER BY "endTime" ASC;
 """
 
+
+class _ReadSpendLogs(Protocol):
+    def __call__(self, query: str, *args: object) -> Awaitable[Sequence[Mapping[str, object]]]: ...
+
+
 _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
     same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
 )
@@ -642,6 +648,18 @@ _SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
 _PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
     same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
 )
+
+
+async def _spend_logs_back_to_the_root(
+    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...], depth: int = 0
+) -> Sequence[Mapping[str, object]]:
+    """A turn whose lookup missed stored only the turn it continued, so its path is completed from that turn's own."""
+    spend_logs: Final = _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+    first_turns_path: Final = _stored_previous_response_ids(spend_logs[0]) if spend_logs else None
+    path_from_the_root: Final = tuple(dict.fromkeys((*(first_turns_path or ()), *path)))
+    if len(path_from_the_root) == len(path) or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return spend_logs
+    return await _spend_logs_back_to_the_root(read_spend_logs, request_ids, path_from_the_root, depth + 1)
 
 
 class ResponsesSessionHandler:
@@ -732,7 +750,7 @@ class ResponsesSessionHandler:
                     )
                 )
                 if all_spend_logs
-                else None
+                else _referenced_request_ids(previous_response_id, client_response_ids)
             ),
         )
 
@@ -1083,7 +1101,7 @@ class ResponsesSessionHandler:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
-                _in_path_order(await read_spend_logs(_PATH_QUERY, request_ids, list(path)), path)
+                await _spend_logs_back_to_the_root(read_spend_logs, request_ids, path)
                 if path is not None
                 else await read_spend_logs(_SESSION_QUERY, request_ids)
             )

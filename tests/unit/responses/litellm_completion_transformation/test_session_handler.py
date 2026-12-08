@@ -1517,21 +1517,40 @@ async def test_the_replayed_turns_become_the_next_turns_path_to_the_root():
     assert session["previous_response_ids"] == ("root", "b2")
 
 
-@pytest.mark.asyncio
-async def test_a_turn_whose_lookup_finds_no_turns_stores_no_path_so_its_follow_ups_read_the_whole_session(
-    instant_session_lookup_retries: None,
-):
-    """An empty path would cut every later turn off from the turns this one continued once their rows are written."""
+async def _path_stored_by_a_turn_whose_lookup_missed(previous_response_id: str) -> Mapping[str, object]:
     fake_prisma_client: Final = _FakePrismaClient(results=[])
     fake_prisma_client.db = _SqliteBackedPrismaDB([])
-
     with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
         session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
-            "not-written-yet"
+            previous_response_id
         )
-
     assert session["messages"] == []
-    assert session.get("previous_response_ids") is None
+    return _stored_path(*session["previous_response_ids"])
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_of_turns_whose_lookups_missed_still_replay_every_ancestor_and_no_other_branch(
+    instant_session_lookup_retries: None,
+):
+    """Each miss turn was sent before the turn it continues was logged, and got a session of its own."""
+    sqlite_db: Final = _SqliteBackedPrismaDB(
+        [
+            ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
+            ("logged", "key", "first-session", "2026-01-01T00:00:02", "", ""),
+            ("missed-once", "key", "second-session", "2026-01-01T00:00:03", "", ""),
+            ("missed-twice", "key", "third-session", "2026-01-01T00:00:04", "", ""),
+            ("other-branch", "key", "third-session", "2026-01-01T00:00:05", "", ""),
+        ],
+        metadata={
+            "root": _stored_path(),
+            "logged": _stored_path("root"),
+            "missed-once": await _path_stored_by_a_turn_whose_lookup_missed("logged"),
+            "missed-twice": await _path_stored_by_a_turn_whose_lookup_missed("missed-once"),
+            "other-branch": _stored_path("missed-twice"),
+        },
+    )
+
+    assert await _history_request_ids(sqlite_db, "missed-twice") == ["root", "logged", "missed-once", "missed-twice"]
 
 
 @pytest.mark.asyncio
