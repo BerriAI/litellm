@@ -10239,6 +10239,47 @@ async def test_microsoft_login_asks_for_offline_access_only_while_an_id_jag_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("environment", "asks_offline_access"),
+    [
+        ({"MICROSOFT_CLIENT_SECRET": "ms-secret"}, True),
+        ({"MICROSOFT_CLIENT_AUTH_METHOD": "managed_identity", "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID": "worker"}, False),
+        (
+            {
+                "MICROSOFT_CLIENT_SECRET": "left-over-secret",
+                "MICROSOFT_CLIENT_AUTH_METHOD": "managed_identity",
+                "MICROSOFT_MANAGED_IDENTITY_CLIENT_ID": "worker",
+            },
+            False,
+        ),
+    ],
+)
+async def test_microsoft_login_asks_for_offline_access_only_when_the_refresher_can_use_it(
+    environment: Mapping[str, str], asks_offline_access: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delegated MCP refresher renews with the client secret only, so a federated sign-in must not
+    cost the employee an offline-access consent for a refresh token the proxy cannot redeem."""
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
+
+    for name in ("MICROSOFT_CLIENT_SECRET", "MICROSOFT_CLIENT_AUTH_METHOD", "MICROSOFT_AUTHORIZATION_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    response: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+        redirect_url="http://localhost:4000/sso/callback",
+        microsoft_client_id="ms-cid",
+        retention_enabled=AsyncMock(return_value=True),
+    )
+
+    assert response is not None
+    scope: Final = parse_qs(urlparse(response.headers["location"]).query)["scope"][0].split()
+    assert "openid" in scope
+    assert ("offline_access" in scope) is asks_offline_access
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "client_id_kwarg, environment, upstream_redirect",
     [
         (

@@ -3594,13 +3594,14 @@ class SSOAuthenticationHandler:
         # Microsoft SSO Auth
         elif microsoft_client_id is not None:
             microsoft_tenant: Final = os.getenv("MICROSOFT_TENANT", None)
+            microsoft_credential: Final = require_microsoft_sso_credential()
             microsoft_sso: Final = CustomMicrosoftSSO.with_credential(
-                credential=require_microsoft_sso_credential(),
+                credential=microsoft_credential,
                 client_id=microsoft_client_id,
                 tenant=microsoft_tenant,
                 redirect_uri=redirect_url,
                 extra_scope=MICROSOFT_REFRESH_TOKEN_SCOPE
-                if await login_asks_for_refresh_token(retention_enabled)
+                if microsoft_credential.secret is not None and await login_asks_for_refresh_token(retention_enabled)
                 else None,
             )
             with microsoft_sso:
