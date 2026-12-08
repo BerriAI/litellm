@@ -6,6 +6,7 @@ import types
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -297,7 +298,7 @@ async def test_async_register_script_namespaces_keys(namespace, raw_keys, expect
         result = await script(keys=raw_keys, args=[60])
 
     assert result == "ok"
-    registered_script.assert_awaited_once_with(keys=tuple(expected_keys), args=[60], client=None)
+    registered_script.assert_awaited_once_with(keys=tuple(expected_keys), args=[60], client=mock_redis_instance)
 
 
 # LIT-3298: rate limits tripped at ~40M instead of 80M. async_register_script
@@ -309,42 +310,44 @@ async def test_async_register_script_namespaces_keys(namespace, raw_keys, expect
 # lazily against the calling loop's client and cached per loop.
 
 
+def _script_client() -> MagicMock:
+    client: Final = MagicMock()
+    client.register_script = MagicMock(return_value=AsyncMock(return_value="ok"))
+    return client
+
+
 @pytest.mark.parametrize("namespace", [None, "litellm_sandbox"])
 def test_async_register_script_binds_per_event_loop(namespace, monkeypatch):
     monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
-    redis_cache = RedisCache(namespace=namespace)
+    redis_cache: Final = RedisCache(namespace=namespace)
+    unique_script: Final = "return 'lit3298'"
 
-    clients_built = []
+    # Two loops kept alive at once so their ids can't be recycled into one
+    # cache key. The buggy version reuses the first loop's bound object.
+    loop_a: Final = asyncio.new_event_loop()
+    loop_b: Final = asyncio.new_event_loop()
+    clients_by_loop: Final = MappingProxyType({loop_a: _script_client(), loop_b: _script_client()})
 
-    def make_client():
-        client = MagicMock()
-        client.register_script = MagicMock(return_value=AsyncMock(return_value="ok"))
-        clients_built.append(client)
-        return client
+    try:
+        with patch.object(
+            redis_cache,
+            "init_async_client",
+            side_effect=lambda: clients_by_loop[asyncio.get_running_loop()],
+        ) as init_async_client:
+            script: Final = redis_cache.async_register_script(unique_script)
 
-    unique_script = "return 'lit3298'"
+            # Registration is deferred: no client is touched until the script runs.
+            init_async_client.assert_not_called()
 
-    with patch.object(redis_cache, "init_async_client", side_effect=make_client):
-        script = redis_cache.async_register_script(unique_script)
-
-        # Registration is deferred: no client is touched until the script runs.
-        assert clients_built == []
-
-        # Two loops kept alive at once so their ids can't be recycled into one
-        # cache key. The buggy version reuses the first loop's bound object.
-        loop_a = asyncio.new_event_loop()
-        loop_b = asyncio.new_event_loop()
-        try:
-            result_a = loop_a.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
-            result_b = loop_b.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
-        finally:
-            loop_a.close()
-            loop_b.close()
+            result_a: Final = loop_a.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
+            result_b: Final = loop_b.run_until_complete(script(keys=["{k:v}:tokens"], args=[60]))
+    finally:
+        loop_a.close()
+        loop_b.close()
 
     assert result_a == "ok"
     assert result_b == "ok"
-    assert len(clients_built) == 2
-    for client in clients_built:
+    for client in clients_by_loop.values():
         client.register_script.assert_called_once_with(unique_script)
 
 
@@ -375,8 +378,8 @@ async def test_async_register_script_not_shared_across_namespaces(monkeypatch, r
         result_b = await script_b(keys=["k"], args=[])
 
     assert (result_a, result_b) == ("a", "b")
-    reg_a.assert_awaited_once_with(keys=("ns_a:k",), args=[], client=None)
-    reg_b.assert_awaited_once_with(keys=("ns_b:k",), args=[], client=None)
+    reg_a.assert_awaited_once_with(keys=("ns_a:k",), args=[], client=client_a)
+    reg_b.assert_awaited_once_with(keys=("ns_b:k",), args=[], client=client_b)
 
 
 @pytest.mark.asyncio
@@ -1189,8 +1192,9 @@ def test_prometheus_services_logger_starts_from_the_breakers_already_built(monke
     monkeypatch.setattr(litellm, "service_callback", ["prometheus_system"])
     gc.collect()
     ServiceLogging()
-    assert REGISTRY.get_sample_value("litellm_redis_circuit_breaker_state", {"state": "closed"}) == (
-        redis_breaker_state_counts()["closed"]
+    assert (
+        REGISTRY.get_sample_value("litellm_redis_circuit_breaker_state", {"state": "closed"})
+        == (redis_breaker_state_counts()["closed"])
     )
 
 
