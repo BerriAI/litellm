@@ -40,11 +40,13 @@ from ._models import (
     TrendAIProviderFailure,
     TrendAIRedactedPrompt,
     TrendAIRedactedResponse,
+    TrendAIRedactionFailure,
     TrendAIResponse,
     TrendAIScanResult,
+    TrendAITextWindow,
     TrendAIWindowScan,
 )
-from ._text import apply_window_redaction, utf8_windows
+from ._text import apply_window_redaction, combine_texts, split_combined_redaction, utf8_windows
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -52,7 +54,7 @@ if TYPE_CHECKING:
 GUARDRAIL_NAME: Final = SupportedGuardrailIntegrations.TRENDAI.value
 OPENAI_CHAT_COMPLETION_RESPONSE_V1: Final = "OpenAIChatCompletionResponseV1"
 SENSITIVE_DATA_ERROR_CODE: Final = "SensitiveDataDetected"
-MAX_CONCURRENT_SCANS: Final = 8
+MAX_SCAN_WINDOWS: Final = 64
 RESPONSE_CONTENT_CHUNK_SIZE_BYTES: Final = 49_500
 REQUEST_CONTENT_CHUNK_SIZE_BYTES: Final = 49_500
 TMV1_CLIENT_NAME: Final = "litellm"
@@ -62,6 +64,7 @@ _APPLY_GUARDRAILS_PATH: Final = "/applyGuardrails"
 _TREND_AI_SECURITY_PATH: Final = "/v3.0/aiSecurity"
 _RESPONSE_MODEL: Final = "guardrailed-response"
 _REDACTION_FAILED_MESSAGE: Final = "Trend AI Guard could not apply the requested redaction"
+_SCAN_LIMIT_EXCEEDED_MESSAGE: Final = "Trend AI Guard scan limit exceeded"
 _NO_ENTITIES: Final[Mapping[str, int]] = MappingProxyType({})
 
 
@@ -130,7 +133,8 @@ class TrendAIGuardrail(CustomGuardrail):
         self.request_content_chunk_size_bytes: int = request_content_chunk_size_bytes
         self.streaming_buffer_until_moderated: bool = streaming_buffer_until_moderated
         self.async_handler: _AsyncHTTPClient = async_handler or get_async_httpx_client(
-            llm_provider=httpxSpecialProvider.GuardrailCallback
+            llm_provider=httpxSpecialProvider.GuardrailCallback,
+            params={"follow_redirects": False},
         )
 
         super().__init__(  # pyright: ignore[reportUnknownMemberType]  # base constructor retains untyped extension kwargs
@@ -184,18 +188,24 @@ class TrendAIGuardrail(CustomGuardrail):
         texts: tuple[str, ...],
         request_data: dict[str, object],  # mutable-ok: CustomGuardrail hook contract is a plain dict
     ) -> GenericGuardrailAPIInputs:
-        if not any(text.strip() for text in texts):
+        combined: Final = combine_texts(texts, inputs.get("structured_messages"))
+        if not combined.content.strip():
             verbose_proxy_logger.debug("Trend AI Guard: no request text to scan")
             return inputs
         started_at: Final = time.time()
-        limiter: Final = asyncio.Semaphore(MAX_CONCURRENT_SCANS)
-        scans: Final = tuple(await asyncio.gather(*(self._scan_request_windows(text, limiter) for text in texts)))
-        all_scans: Final = tuple(chain.from_iterable(scans))
-        verdict: Final = _window_verdict(all_scans)
-        returned_redaction: Final = any(_is_redacting(scan.result) for scan in all_scans)
         skip_redaction: Final = self._is_during_call_request()
-        has_redaction: Final = returned_redaction and not skip_redaction
         event_type: Final = GuardrailEventHooks.during_call if skip_redaction else None
+        windows: Final = utf8_windows(
+            combined.content,
+            chunk_size_bytes=self.request_content_chunk_size_bytes,
+            overlap_chars=self.stream_overlap_size,
+        )
+        if len(windows) > MAX_SCAN_WINDOWS:
+            self._raise_scan_limit_exceeded(request_data, started_at, event_type=event_type)
+        scans: Final = await self._scan_windows(windows, _prompt_payload)
+        verdict: Final = _window_verdict(scans)
+        returned_redaction: Final = any(_is_redacting(scan.result) for scan in scans)
+        has_redaction: Final = returned_redaction and not skip_redaction
         if returned_redaction and skip_redaction:
             verbose_proxy_logger.warning(
                 "Trend AI Guard: skipping request redaction in during_call mode; use pre_call for request redaction"
@@ -204,15 +214,13 @@ class TrendAIGuardrail(CustomGuardrail):
             self._record_scan(verdict, request_data, started_at, event_type=event_type, redacted=has_redaction)
             self._enforce(verdict)
             return inputs
-        redacted_texts: Final = tuple(
-            _merge_request_redactions(text, text_scans) for text, text_scans in zip(texts, scans, strict=True)
-        )
-        merged_texts: Final = tuple(text for text in redacted_texts if text is not None)
-        if len(merged_texts) != len(texts):
+        redacted: Final = _merge_scans_redactions(combined.content, scans)
+        split: Final = None if redacted is None else split_combined_redaction(combined, redacted)
+        if split is None:
             self._raise_redaction_failure(request_data, started_at, event_type=None)
         self._record_scan(verdict, request_data, started_at, event_type=None, redacted=True)
         self._enforce(verdict)
-        return {**inputs, "texts": list(merged_texts)}
+        return {**inputs, "texts": list(split)}
 
     async def _apply_response_guardrail(
         self,
@@ -220,104 +228,91 @@ class TrendAIGuardrail(CustomGuardrail):
         texts: tuple[str, ...],
         request_data: dict[str, object],  # mutable-ok: CustomGuardrail hook contract is a plain dict
     ) -> GenericGuardrailAPIInputs:
-        if not any(text.strip() for text in texts):
+        combined: Final = combine_texts(texts)
+        if not combined.content.strip():
             verbose_proxy_logger.debug("Trend AI Guard: no response text to scan")
             return inputs
         model: Final = inputs.get("model") or _RESPONSE_MODEL
         started_at: Final = time.time()
-        limiter: Final = asyncio.Semaphore(MAX_CONCURRENT_SCANS)
-        scans: Final = tuple(
-            await asyncio.gather(*(self._scan_response_windows(text, model, limiter) for text in texts))
+        windows: Final = utf8_windows(
+            combined.content,
+            chunk_size_bytes=self.response_content_chunk_size_bytes,
+            overlap_chars=self.stream_overlap_size,
         )
-        all_scans: Final = tuple(chain.from_iterable(scans))
-        verdict: Final = _window_verdict(all_scans)
-        has_redaction: Final = any(_is_redacting(scan.result) for scan in all_scans)
+        if len(windows) > MAX_SCAN_WINDOWS:
+            self._raise_scan_limit_exceeded(request_data, started_at, event_type=None)
+        scans: Final = await self._scan_windows(
+            windows,
+            lambda window: _chat_completion_payload(window, model),
+            request_type=OPENAI_CHAT_COMPLETION_RESPONSE_V1,
+        )
+        verdict: Final = _window_verdict(scans)
+        has_redaction: Final = any(_is_redacting(scan.result) for scan in scans)
         if self._blocks_verdict(verdict) or not has_redaction:
             self._record_scan(verdict, request_data, started_at, event_type=None, redacted=has_redaction)
             self._enforce(verdict)
             return inputs
-        redacted_texts: Final = tuple(
-            _merge_window_redactions(text, text_scans) for text, text_scans in zip(texts, scans, strict=True)
-        )
-        merged_texts: Final = tuple(text for text in redacted_texts if text is not None)
-        if len(merged_texts) != len(texts):
+        redacted: Final = _merge_scans_redactions(combined.content, scans)
+        split: Final = None if redacted is None else split_combined_redaction(combined, redacted)
+        if split is None:
             self._raise_redaction_failure(request_data, started_at, event_type=None)
         self._record_scan(verdict, request_data, started_at, event_type=None, redacted=True)
         self._enforce(verdict)
         redacted_inputs: Final[GenericGuardrailAPIInputs] = {
             **inputs,
-            "texts": list(merged_texts),
+            "texts": list(split),
         }
         return redacted_inputs
 
-    async def _scan_request_windows(
-        self, prompt: str, limiter: asyncio.Semaphore | None = None
-    ) -> tuple[TrendAIWindowScan, ...]:
-        return await self._scan_text_windows(
-            prompt,
-            _prompt_payload,
-            chunk_size_bytes=self.request_content_chunk_size_bytes,
-            limiter=limiter,
-        )
-
-    async def _scan_response_windows(
-        self, content: str, model: str, limiter: asyncio.Semaphore | None = None
-    ) -> tuple[TrendAIWindowScan, ...]:
-        return await self._scan_text_windows(
-            content,
-            lambda window: _chat_completion_payload(window, model),
-            chunk_size_bytes=self.response_content_chunk_size_bytes,
-            request_type=OPENAI_CHAT_COMPLETION_RESPONSE_V1,
-            limiter=limiter,
-        )
-
-    async def _scan_text_windows(
+    async def _scan_windows(
         self,
-        content: str,
+        windows: Sequence[TrendAITextWindow],
         payload_builder: Callable[[str], Mapping[str, object]],
         *,
-        chunk_size_bytes: int,
         request_type: str | None = None,
-        limiter: asyncio.Semaphore | None = None,
     ) -> tuple[TrendAIWindowScan, ...]:
-        if not content.strip():
-            return ()
         return tuple(
             [
                 scan
-                async for scan in self._iter_text_window_scans(
-                    content,
+                async for scan in self._iter_window_scans(
+                    windows,
                     payload_builder,
-                    chunk_size_bytes=chunk_size_bytes,
                     request_type=request_type,
-                    limiter=limiter,
                 )
             ]
         )
 
-    async def _iter_text_window_scans(
+    async def _iter_window_scans(
         self,
-        content: str,
+        windows: Sequence[TrendAITextWindow],
         payload_builder: Callable[[str], Mapping[str, object]],
         *,
-        chunk_size_bytes: int,
         request_type: str | None = None,
-        limiter: asyncio.Semaphore | None = None,
     ) -> AsyncIterator[TrendAIWindowScan]:
-        """Scan ``content`` window by window, stopping at the first block or provider failure."""
-        for window in utf8_windows(
-            content,
-            chunk_size_bytes=chunk_size_bytes,
-            overlap_chars=self.stream_overlap_size,
-        ):
+        """Scan ``windows`` in order, stopping as soon as a verdict will block the request."""
+        for window in windows:
             result = await self._scan_payload(
                 payload_builder(window.text),
                 request_type=request_type,
-                limiter=limiter,
             )
             yield TrendAIWindowScan(window=window, result=result)
-            if not isinstance(result, TrendAIAllow):
+            if self._blocks_verdict(result):
                 return
+
+    def _raise_scan_limit_exceeded(
+        self,
+        request_data: dict[str, object],  # mutable-ok: CustomGuardrail hook contract is a plain dict
+        started_at: float,
+        *,
+        event_type: GuardrailEventHooks | None,
+    ) -> NoReturn:
+        self._record_failure(_SCAN_LIMIT_EXCEEDED_MESSAGE, request_data, started_at, event_type=event_type)
+        raise GuardrailRaisedException(
+            guardrail_name=self.guardrail_name,
+            message=_SCAN_LIMIT_EXCEEDED_MESSAGE,
+            should_wrap_with_default_message=False,
+            status_code=400,
+        )
 
     def _raise_redaction_failure(
         self,
@@ -338,7 +333,7 @@ class TrendAIGuardrail(CustomGuardrail):
         match result:
             case TrendAIAllow():
                 return False
-            case TrendAIBlock():
+            case TrendAIBlock() | TrendAIRedactionFailure():
                 return True
             case TrendAIProviderFailure():
                 return self.unreachable_fallback != "fail_open"
@@ -346,7 +341,7 @@ class TrendAIGuardrail(CustomGuardrail):
                 assert_never(result)
 
     def _enforce(self, result: TrendAIScanResult) -> str | None:
-        """Raise for a block or a fail-closed provider failure; otherwise return any redacted content."""
+        """Raise for a block, redaction failure, or fail-closed provider failure; else return redacted content."""
         match result:
             case TrendAIAllow(redacted_content=redacted_content):
                 return redacted_content
@@ -357,6 +352,13 @@ class TrendAIGuardrail(CustomGuardrail):
                     should_wrap_with_default_message=False,
                     status_code=status_code,
                     blocked_content=True,
+                )
+            case TrendAIRedactionFailure(reason=reason):
+                raise GuardrailRaisedException(
+                    guardrail_name=self.guardrail_name,
+                    message=reason,
+                    should_wrap_with_default_message=False,
+                    status_code=PROVIDER_UNAVAILABLE_STATUS,
                 )
             case TrendAIProviderFailure(reason=reason, status_code=status_code):
                 if self.unreachable_fallback == "fail_open":
@@ -414,6 +416,8 @@ class TrendAIGuardrail(CustomGuardrail):
                     started_at,
                     event_type=event_type,
                 )
+            case TrendAIRedactionFailure(reason=reason):
+                self._record_failure(reason, request_data, started_at, event_type=event_type)
             case TrendAIProviderFailure(reason=reason, status_code=status_code):
                 self._record(
                     MappingProxyType(
@@ -486,11 +490,14 @@ class TrendAIGuardrail(CustomGuardrail):
         self,
         payload: Mapping[str, object],
         request_type: str | None = None,
-        *,
-        limiter: asyncio.Semaphore | None = None,
     ) -> TrendAIScanResult:
         try:
-            response: Final = await self._post_scan(payload, request_type, limiter)
+            response: Final = await self.async_handler.post(
+                self.api_url,
+                json=dict(payload),
+                headers=dict(self._build_request_headers(request_type)),
+                timeout=self.timeout,
+            )
             response.raise_for_status()
             parsed: Final = TrendAIResponse.model_validate_json(response.content)
         except httpx.HTTPStatusError as error:
@@ -509,7 +516,7 @@ class TrendAIGuardrail(CustomGuardrail):
 
         redacted_content: Final = _extract_redacted_content(request_type, parsed)
         if parsed.redacted_request is not None and redacted_content is None:
-            return TrendAIProviderFailure(reason="Trend AI Guard returned an invalid redacted payload")
+            return TrendAIRedactionFailure(reason="Trend AI Guard returned an invalid redacted payload")
 
         entity_counts: Final = (
             tuple(
@@ -532,27 +539,6 @@ class TrendAIGuardrail(CustomGuardrail):
             masked_entity_count=entity_counts,
             detected_categories=detected_categories,
         )
-
-    async def _post_scan(
-        self,
-        payload: Mapping[str, object],
-        request_type: str | None,
-        limiter: asyncio.Semaphore | None,
-    ) -> httpx.Response:
-        if limiter is None:
-            return await self.async_handler.post(
-                self.api_url,
-                json=dict(payload),
-                headers=dict(self._build_request_headers(request_type)),
-                timeout=self.timeout,
-            )
-        async with limiter:
-            return await self.async_handler.post(
-                self.api_url,
-                json=dict(payload),
-                headers=dict(self._build_request_headers(request_type)),
-                timeout=self.timeout,
-            )
 
 
 def _parse_error_detail(content: bytes) -> TrendAIErrorDetail:
@@ -628,10 +614,15 @@ def _merge_detected_categories(additions: Sequence[tuple[str, float]]) -> tuple[
 
 
 def _window_verdict(scans: Sequence[TrendAIWindowScan]) -> TrendAIScanResult:
-    """Collapse window scans into one verdict: block wins over provider failure, else allow carrying merged findings."""
+    """Collapse window scans into one verdict: block > redaction failure > provider failure > allow."""
     block: Final = next((scan.result for scan in scans if isinstance(scan.result, TrendAIBlock)), None)
     if block is not None:
         return block
+    redaction_failure: Final = next(
+        (scan.result for scan in scans if isinstance(scan.result, TrendAIRedactionFailure)), None
+    )
+    if redaction_failure is not None:
+        return redaction_failure
     failure: Final = next((scan.result for scan in scans if isinstance(scan.result, TrendAIProviderFailure)), None)
     if failure is not None:
         return failure
@@ -647,7 +638,7 @@ def _window_verdict(scans: Sequence[TrendAIWindowScan]) -> TrendAIScanResult:
     )
 
 
-def _merge_request_redactions(content: str, scans: Sequence[TrendAIWindowScan]) -> str | None:
+def _merge_scans_redactions(content: str, scans: Sequence[TrendAIWindowScan]) -> str | None:
     """Return a single window's redaction directly, or fold overlapping windows positionally."""
     if len(scans) == 1 and isinstance(scans[0].result, TrendAIAllow) and scans[0].result.redacted_content is not None:
         return scans[0].result.redacted_content
@@ -702,12 +693,12 @@ def _extract_redacted_content(request_type: str | None, response: TrendAIRespons
     try:
         if request_type == OPENAI_CHAT_COMPLETION_RESPONSE_V1:
             parsed_response: Final = TrendAIRedactedResponse.model_validate(payload)
-            content: Final = " ".join(
+            contents: Final = tuple(
                 choice.message.content
                 for choice in parsed_response.choices
-                if choice.message is not None and choice.message.content
+                if choice.message is not None and choice.message.content is not None
             )
-            return content or None
-        return TrendAIRedactedPrompt.model_validate(payload).prompt or None
+            return " ".join(contents) if contents else None
+        return TrendAIRedactedPrompt.model_validate(payload).prompt
     except ValidationError:
         return None

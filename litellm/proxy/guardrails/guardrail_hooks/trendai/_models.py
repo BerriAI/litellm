@@ -136,13 +136,19 @@ class TrendAIBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class TrendAIRedactionFailure:
+    reason: str
+    kind: Literal["redaction_failure"] = "redaction_failure"
+
+
+@dataclass(frozen=True, slots=True)
 class TrendAIProviderFailure:
     reason: str
     status_code: int | None = None
     kind: Literal["provider_failure"] = "provider_failure"
 
 
-TrendAIScanResult: TypeAlias = TrendAIAllow | TrendAIBlock | TrendAIProviderFailure
+TrendAIScanResult: TypeAlias = TrendAIAllow | TrendAIBlock | TrendAIRedactionFailure | TrendAIProviderFailure
 
 
 @dataclass(frozen=True, slots=True)

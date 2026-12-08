@@ -29,7 +29,7 @@ from litellm.proxy.guardrails.guardrail_hooks.trendai._models import (
 )
 from litellm.proxy.guardrails.guardrail_hooks.trendai._text import utf8_windows
 from litellm.proxy.guardrails.guardrail_hooks.trendai.trendai import (
-    MAX_CONCURRENT_SCANS,
+    MAX_SCAN_WINDOWS,
     OPENAI_CHAT_COMPLETION_RESPONSE_V1,
     PLUGIN_VERSION,
 )
@@ -517,7 +517,7 @@ async def test_request_scans_every_message_and_writes_redactions_back() -> None:
             "request",
         )
 
-    assert sorted(scanned) == ["first turn a@b.com", "mail a@b.com now", "reply", "system prompt"]
+    assert scanned == ["system prompt\nfirst turn a@b.com\nreply\nmail a@b.com now"]
     assert result["texts"] == ["system prompt", "first turn [EMAIL]", "reply", "mail [EMAIL] now"]
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "success"
@@ -578,7 +578,7 @@ async def test_chat_completions_scans_and_redacts_every_role_including_multipart
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert len(scanned) == (6 if multipart else 4)
+    assert scanned == ["mail a@b.com\nprevious reply\nmail a@b.com\nmail a@b.com"]
     assert out["messages"] == [
         {"role": "user", "content": "mail [EMAIL]"},
         {"role": "assistant", "content": "previous reply"},
@@ -627,7 +627,8 @@ async def test_converse_redaction_preserves_native_field_positions(
             request_data, _guardrail(async_handler=client)
         )
 
-    assert sorted(scanned) == sorted(["lookup", *tool_input.values(), "mail a@b.com", tool_result, "a@b.com"])
+    expected_parts: Final = ["lookup", *tool_input.values(), "mail a@b.com", tool_result, "a@b.com"]
+    assert scanned == ["\n".join(expected_parts)]
     assert request_data["data"] == {
         "messages": [
             *original_history,
@@ -672,7 +673,7 @@ async def test_system_and_assistant_messages_without_user_turn_are_scanned() -> 
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert sorted(scanned) == ["Assistant a@b.com", "System a@b.com"]
+    assert scanned == ["System a@b.com\nAssistant a@b.com"]
     assert out["messages"] == [
         {"role": "system", "content": "System [EMAIL]"},
         {"role": "assistant", "content": "Assistant [EMAIL]"},
@@ -733,39 +734,166 @@ async def test_other_http_403_errors_remain_provider_failures(response: httpx.Re
 
 
 @pytest.mark.asyncio
-async def test_fail_open_still_masks_scanned_texts_when_another_text_fails() -> None:
-    respond, _ = _engine(fail_on="transient-error", redact={"a@b.com": "[EMAIL]"})
+async def test_fail_open_still_masks_later_window_when_earlier_window_fails() -> None:
+    respond, scanned = _engine(fail_on="transient-error", redact={"a@b.com": "[EMAIL]"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
+        guardrail: Final = _guardrail(
+            async_handler=client,
+            unreachable_fallback="fail_open",
+            request_content_chunk_size_bytes=16,
+            stream_overlap_size=0,
+        )
         result, request_data = await _apply(
             guardrail,
             {"texts": ["transient-error", "mail a@b.com"]},
             "request",
         )
 
+    assert scanned == ["transient-error\n", "mail a@b.com"]
     assert result["texts"] == ["transient-error", "mail [EMAIL]"]
     (record,) = _guardrail_records(request_data)
     assert record["guardrail_status"] == "guardrail_failed_to_respond"
 
 
 @pytest.mark.asyncio
-async def test_concurrent_request_scans_respect_max_concurrency_limit() -> None:
-    in_flight: Final[list[httpx.Request]] = []
-    peaks: Final[list[int]] = []
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        in_flight.append(request)
-        peaks.append(len(in_flight))
-        await asyncio.sleep(0)
-        in_flight.remove(request)
-        return httpx.Response(200, json={"action": "allow"})
-
-    texts: Final = [f"message {index}" for index in range(MAX_CONCURRENT_SCANS * 3)]
+async def test_multipart_text_split_across_parts_is_scanned_together_and_redacted_in_place() -> None:
+    respond, scanned = _engine(redact={"test@example.com": "*" * 16})
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        await _apply(_guardrail(async_handler=client), {"texts": texts}, "request")
+        out: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+            data={
+                "model": "gpt-5.4",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "test@"},
+                            {"type": "text", "text": "example.com"},
+                        ],
+                    }
+                ],
+                "metadata": {},
+            },
+            guardrail_to_apply=_guardrail(async_handler=client),
+        )
 
-    assert len(peaks) == MAX_CONCURRENT_SCANS * 3
-    assert max(peaks) == MAX_CONCURRENT_SCANS
+    assert scanned == ["test@example.com"]
+    assert out["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "*****"},
+                {"type": "text", "text": "***********"},
+            ],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_many_small_multipart_parts_are_combined_into_one_scan() -> None:
+    respond, scanned = _engine()
+    parts: Final = [{"type": "text", "text": "a" * 32} for _ in range(512)]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data={
+                "model": "gpt-5.4",
+                "messages": [{"role": "user", "content": parts}],
+                "metadata": {},
+            },
+            guardrail_to_apply=_guardrail(async_handler=client),
+        )
+
+    assert len(scanned) == 1
+    assert scanned[0] == "a" * (32 * 512)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.parametrize("unreachable_fallback", ["fail_closed", "fail_open"])
+async def test_payload_exceeding_max_scan_windows_is_rejected_without_scanning(
+    input_type: Literal["request", "response"],
+    unreachable_fallback: Literal["fail_closed", "fail_open"],
+) -> None:
+    respond, scanned = _engine()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        guardrail: Final = _guardrail(
+            async_handler=client,
+            unreachable_fallback=unreachable_fallback,
+            request_content_chunk_size_bytes=5,
+            response_content_chunk_size_bytes=5,
+            stream_overlap_size=0,
+        )
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        with pytest.raises(GuardrailRaisedException, match="scan limit exceeded") as raised:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["a" * (5 * (MAX_SCAN_WINDOWS + 1))]},
+                request_data=request_data,
+                input_type=input_type,
+            )
+
+    assert scanned == []
+    assert raised.value.status_code == 400
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_type", "redacted_payload"),
+    [
+        pytest.param("request", {"unexpected": 1}, id="request-missing-prompt"),
+        pytest.param("response", {"choices": []}, id="response-empty-choices"),
+    ],
+)
+async def test_unusable_redacted_payload_fails_closed_even_under_fail_open(
+    input_type: Literal["request", "response"],
+    redacted_payload: Mapping[str, object],
+) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"action": "allow", "redactedRequest": dict(redacted_payload)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
+        request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
+        with pytest.raises(GuardrailRaisedException, match="invalid redacted payload") as raised:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["sensitive text"]},
+                request_data=request_data,
+                input_type=input_type,
+            )
+
+    assert raised.value.status_code == 503
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_type", "redacted_payload"),
+    [
+        pytest.param("request", {"prompt": ""}, id="request-empty-prompt"),
+        pytest.param("response", {"choices": [{"message": {"content": ""}}]}, id="response-empty-content"),
+    ],
+)
+async def test_empty_string_redaction_is_preserved(
+    input_type: Literal["request", "response"],
+    redacted_payload: Mapping[str, object],
+) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"action": "allow", "redactedRequest": dict(redacted_payload)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        guardrail: Final = _guardrail(async_handler=client)
+        result, request_data = await _apply(guardrail, {"texts": ["secret"]}, input_type)
+
+    assert result["texts"] == [""]
+    (record,) = _guardrail_records(request_data)
+    assert record["guardrail_status"] == "success"
+    assert record["guardrail_response"] == {"action": "allow", "redacted": True}
+
+
+def test_default_http_client_disables_redirects() -> None:
+    guardrail: Final = _guardrail(async_handler=None)
+    assert getattr(guardrail.async_handler, "follow_redirects", None) is False
 
 
 @pytest.mark.asyncio
@@ -819,7 +947,12 @@ async def test_provider_failure_follows_fallback_policy_and_is_never_an_interven
 async def test_response_block_overrides_earlier_choice_provider_failure_under_fail_open() -> None:
     respond, scanned = _engine(fail_on="transient-error", block_on="forbidden")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        guardrail: Final = _guardrail(async_handler=client, unreachable_fallback="fail_open")
+        guardrail: Final = _guardrail(
+            async_handler=client,
+            unreachable_fallback="fail_open",
+            response_content_chunk_size_bytes=16,
+            stream_overlap_size=0,
+        )
         request_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: hook mutates metadata in place
         with pytest.raises(GuardrailRaisedException) as raised:
             await guardrail.apply_guardrail(
@@ -828,7 +961,7 @@ async def test_response_block_overrides_earlier_choice_provider_failure_under_fa
                 input_type="response",
             )
 
-    assert sorted(scanned) == ["forbidden", "transient-error"]
+    assert scanned == ["transient-error\n", "forbidden"]
     assert raised.value.status_code == 400
     assert raised.value.blocked_content is True
     (record,) = _guardrail_records(request_data)
@@ -904,7 +1037,7 @@ async def test_response_scans_every_choice() -> None:
             "response",
         )
 
-    assert scanned == ["first SECRET", "second SECRET"]
+    assert scanned == ["first SECRET\nsecond SECRET"]
     assert result["texts"] == ["first ******", "second ******"]
 
 
@@ -919,7 +1052,12 @@ async def test_unmergeable_response_redaction_blocks_instead_of_leaking() -> Non
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         request_data: dict[str, object] = {"metadata": {}}
         with pytest.raises(GuardrailRaisedException, match="redaction"):
-            await _guardrail(async_handler=client, unreachable_fallback="fail_open").apply_guardrail(
+            await _guardrail(
+                async_handler=client,
+                unreachable_fallback="fail_open",
+                response_content_chunk_size_bytes=10,
+                stream_overlap_size=2,
+            ).apply_guardrail(
                 inputs={"texts": ["a much longer sensitive response"]},
                 request_data=request_data,
                 input_type="response",
@@ -966,7 +1104,7 @@ async def test_responses_redaction_keeps_instructions_and_tool_items() -> None:
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert sorted(scanned) == ["a@b.com", "be terse", "mail a@b.com", "mail a@b.com"]
+    assert scanned == ["be terse\nmail a@b.com\na@b.com\nmail a@b.com"]
     assert out["instructions"] == "be terse"
     assert out["input"] == [
         {"role": "user", "content": "mail [EMAIL]"},
@@ -998,7 +1136,7 @@ async def test_anthropic_redaction_preserves_system_and_image_content() -> None:
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert sorted(scanned) == ["a@b.com", "be terse", "first a@b.com", "mail ", "reply"]
+    assert scanned == ["be terse\nfirst a@b.com\nreply\nmail a@b.com"]
     assert out["system"] == "be terse"
     assert out["messages"] == [
         {"role": "user", "content": "first [EMAIL]"},
@@ -1015,7 +1153,7 @@ async def test_anthropic_redaction_preserves_system_and_image_content() -> None:
     ("prompt", "expected", "expected_scanned"),
     [
         ("mail a@b.com", "mail [EMAIL]", ["mail a@b.com"]),
-        (["mail ", "a@b.com"], ["mail ", "[EMAIL]"], ["a@b.com", "mail "]),
+        (["mail ", "a@b.com"], ["mail ", "[EMAIL]"], ["mail \na@b.com"]),
     ],
 )
 async def test_text_completion_redaction_still_rewrites_the_prompt(
@@ -1028,7 +1166,7 @@ async def test_text_completion_redaction_still_rewrites_the_prompt(
             guardrail_to_apply=_guardrail(async_handler=client),
         )
 
-    assert sorted(scanned) == expected_scanned
+    assert scanned == expected_scanned
     assert out["prompt"] == expected
 
 
