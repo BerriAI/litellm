@@ -232,18 +232,22 @@ pub struct AwsAuthConfig {
     pub require_session_attribution: bool,
 }
 
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
 impl AwsAuthConfig {
     fn with_environment(self, env_lookup: &(dyn Fn(&str) -> Option<String> + Sync)) -> Self {
         Self {
             access_key_id: self
                 .access_key_id
-                .or_else(|| env_lookup(AWS_ACCESS_KEY_ID).map(SecretValue::new)),
+                .or_else(|| non_empty(env_lookup(AWS_ACCESS_KEY_ID)).map(SecretValue::new)),
             secret_access_key: self
                 .secret_access_key
-                .or_else(|| env_lookup(AWS_SECRET_ACCESS_KEY).map(SecretValue::new)),
+                .or_else(|| non_empty(env_lookup(AWS_SECRET_ACCESS_KEY)).map(SecretValue::new)),
             session_token: self
                 .session_token
-                .or_else(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new)),
+                .or_else(|| non_empty(env_lookup(AWS_SESSION_TOKEN)).map(SecretValue::new)),
             region_name: self.region_name.or_else(|| env_lookup(AWS_REGION_NAME)),
             session_name: self.session_name.or_else(|| env_lookup(AWS_SESSION_NAME)),
             profile_name: self.profile_name.or_else(|| env_lookup(AWS_PROFILE_NAME)),
@@ -262,13 +266,12 @@ impl AwsAuthConfig {
     }
 
     fn sts_region(&self, env_lookup: &(dyn Fn(&str) -> Option<String> + Sync)) -> Option<String> {
-        let present = |value: Option<String>| value.filter(|value| !value.is_empty());
         self.sts_endpoint
             .as_deref()
             .and_then(sts_endpoint_region)
-            .or_else(|| present(env_lookup(AWS_REGION)))
-            .or_else(|| present(env_lookup(AWS_DEFAULT_REGION)))
-            .or_else(|| present(self.region_name.clone()))
+            .or_else(|| non_empty(env_lookup(AWS_REGION)))
+            .or_else(|| non_empty(env_lookup(AWS_DEFAULT_REGION)))
+            .or_else(|| non_empty(self.region_name.clone()))
     }
 }
 
@@ -1629,6 +1632,45 @@ mod tests {
             classify_auth(config, &no_env),
             AwsAuthFlow::WebIdentity { .. }
         ));
+    }
+
+    #[rstest::rstest]
+    #[case::all_blank("", "", "", AwsAuthFlow::DefaultChain)]
+    #[case::blank_access_key_id("", "secret", "token", AwsAuthFlow::DefaultChain)]
+    #[case::blank_secret_access_key("access", "", "token", AwsAuthFlow::DefaultChain)]
+    #[case::blank_session_token(
+        "access",
+        "secret",
+        "",
+        AwsAuthFlow::StaticKeys {
+            access_key_id: "access".into(),
+            secret_access_key: "secret".into(),
+            region_name: "eu-west-1".into(),
+        }
+    )]
+    fn blank_ambient_credentials_count_as_unset(
+        #[case] access_key_id: &str,
+        #[case] secret_access_key: &str,
+        #[case] session_token: &str,
+        #[case] expected: AwsAuthFlow,
+    ) {
+        let environment = [
+            (AWS_ACCESS_KEY_ID, access_key_id),
+            (AWS_SECRET_ACCESS_KEY, secret_access_key),
+            (AWS_SESSION_TOKEN, session_token),
+        ];
+        let env = |key: &str| {
+            environment
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        };
+        let config = AwsAuthConfig {
+            region_name: Some("eu-west-1".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(classify_auth(config, &env), expected);
     }
 
     #[test]

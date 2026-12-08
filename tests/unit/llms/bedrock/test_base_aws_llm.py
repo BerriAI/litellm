@@ -14,12 +14,13 @@ from fastapi.testclient import TestClient
 
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
-from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.awsrequest import AWSPreparedRequest, AWSRequest, AWSResponse
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError, NoCredentialsError
@@ -112,6 +113,67 @@ def test_ambient_env_credentials_use_iam_cache_across_instances():
             base_a.get_credentials()
             base_b.get_credentials()
             mock_env.assert_called_once()
+
+
+def _blank_aws_env_with_shared_credentials_file(tmp_path: Path) -> Dict[str, str]:
+    credentials_file: Final = tmp_path / "credentials"
+    credentials_file.write_text("[default]\naws_access_key_id = AKIASHAREDFILE\naws_secret_access_key = shared-secret\n")
+    return {
+        **_os_environ_without_aws_keys(),
+        "AWS_ACCESS_KEY_ID": "",
+        "AWS_SECRET_ACCESS_KEY": "",
+        "AWS_SESSION_TOKEN": "",
+        "AWS_SHARED_CREDENTIALS_FILE": str(credentials_file),
+        "AWS_CONFIG_FILE": str(tmp_path / "config"),
+        "AWS_EC2_METADATA_DISABLED": "true",
+    }
+
+
+def test_blank_aws_credential_env_vars_fall_through_to_the_credential_chain(tmp_path: Path):
+    with patch.dict(os.environ, _blank_aws_env_with_shared_credentials_file(tmp_path), clear=True):
+        credentials: Final = BaseAWSLLM().get_credentials(aws_region_name="us-west-2")
+
+    assert credentials.get_frozen_credentials()[:2] == ("AKIASHAREDFILE", "shared-secret")
+
+
+@dataclass(frozen=True, slots=True)
+class _RawBody:
+    body: bytes
+
+    def stream(self, **_: object):
+        yield self.body
+
+
+def _assume_role_answer_naming_its_signer(request: AWSPreparedRequest, **_: object) -> AWSResponse:
+    match_: Final = re.search(r"Credential=([^/]*)/", str(request.headers["Authorization"]))
+    signer: Final = match_.group(1) if match_ else ""
+    body: Final = f"""<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleResult>
+    <Credentials>
+      <AccessKeyId>signed-by-{signer}</AccessKeyId>
+      <SecretAccessKey>assumed-secret</SecretAccessKey>
+      <SessionToken>assumed-token</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleResult>
+</AssumeRoleResponse>"""
+    return AWSResponse(request.url, 200, {}, _RawBody(body.encode()))
+
+
+def test_assume_role_with_blank_aws_credential_env_vars_signs_sts_with_the_credential_chain(tmp_path: Path):
+    with (
+        patch.dict(os.environ, _blank_aws_env_with_shared_credentials_file(tmp_path), clear=True),
+        patch.object(boto3, "DEFAULT_SESSION", None),
+    ):
+        boto3.setup_default_session()
+        boto3.DEFAULT_SESSION.events.register("before-send.sts", _assume_role_answer_naming_its_signer)
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name="arn:aws:iam::123456789012:role/bedrock-caller",
+            aws_session_name="litellm",
+            aws_region_name="us-west-2",
+        )
+
+    assert credentials.access_key == "signed-by-AKIASHAREDFILE"
 
 
 def test_static_access_key_path_boto3_session_constructed_once_when_cached():

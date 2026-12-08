@@ -69,6 +69,8 @@ _STS_REGION_FROM_ENDPOINT_PATTERN: Final = re.compile(
 
 SIGV4_COMPUTED_HEADERS: Final = frozenset({"authorization", "x-amz-date", "x-amz-security-token", "date"})
 
+_AWS_KEY_ENV_VARS: Final = frozenset({"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"})
+
 _AWS_SESSION_TAGS_ADAPTER: Final[TypeAdapter[tuple[AwsSessionTag, ...]]] = TypeAdapter(tuple[AwsSessionTag, ...])
 _AWS_REQUEST_PARAMS: Final = TypeAdapter(Mapping[str, object])
 
@@ -116,6 +118,13 @@ def _assume_role_params(
             return _AssumeRoleParams(
                 RoleArn=aws_role_name, RoleSessionName=aws_session_name, ExternalId=external_id, Tags=tags
             )
+
+
+def _ambient_aws_env(env_var: str) -> str | None:
+    value: Final = os.getenv(env_var)
+    if env_var in _AWS_KEY_ENV_VARS:
+        return value or None
+    return value
 
 
 def pop_aws_auth_params(
@@ -364,7 +373,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             aws_sts_endpoint,
             aws_external_id,
         ) = tuple(
-            value if value is not None else os.getenv(env_var)
+            value if value is not None else _ambient_aws_env(env_var)
             for value, env_var in (
                 (aws_access_key_id, "AWS_ACCESS_KEY_ID"),
                 (aws_secret_access_key, "AWS_SECRET_ACCESS_KEY"),
