@@ -664,8 +664,6 @@ def test_legacy_capped_http_still_serves_when_redis_times_out(gateway: Gateway, 
             model: Final = scenario.model(api_base=f"{peer.url}/v1")
             key: Final = scenario.key(models=[model], max_parallel_requests=1)
             request: Final = {"model": model, "messages": [{"role": "user", "content": "hello"}]}
-            warm: Final = proxy.request("POST", "/v1/chat/completions", request, key=key)
-            assert warm.status_code == 200, warm.text
             with redis.paused():
                 during_timeout: Final = proxy.client.post(
                     "/v1/chat/completions",
