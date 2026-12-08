@@ -647,9 +647,10 @@ def completion_cost(
                             e,
                         )
                 if isinstance(route, RerankRoute):
-                    rerank_billed_units = response_billed_units(completion_response)
-                    if rerank_billed_units is not None:
-                        completion_tokens = billed_search_units(rerank_billed_units)
+                    if isinstance(completion_response, RerankResponse):
+                        rerank_billed_units = response_billed_units(completion_response)
+                        if rerank_billed_units is not None:
+                            completion_tokens = billed_search_units(rerank_billed_units)
                 elif isinstance(route, ImageRoute) and isinstance(completion_response, ImageResponse):
                     return image_response_cost(
                         model=model,
