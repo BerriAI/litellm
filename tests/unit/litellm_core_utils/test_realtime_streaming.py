@@ -8630,6 +8630,37 @@ async def test_response_cancel_after_gemini_live_answered_a_question_with_nothin
 
 
 @pytest.mark.asyncio
+async def test_response_cancel_drops_the_gemini_live_answer_to_a_tool_result_sent_before_the_tool_turn_closed(
+    monkeypatch,
+):
+    """Gemini closes a tool call's turn with a bare turnComplete that can arrive after the client
+    already sent the tool result, and that late frame must not make a cancel miss the answer."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(
+        streaming,
+        json.dumps(
+            {"toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]}}
+        ),
+    )
+    await _relay_client_events(
+        streaming,
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_1", "output": '{"weather": "sunny"}'},
+        },
+    )
+    await _relay_gemini_frames(streaming, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    answer_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_answer) :]]
+    assert "response.output_audio.delta" not in answer_types, answer_types
+
+
+@pytest.mark.asyncio
 async def test_response_cancel_naming_an_older_gemini_live_response_leaves_the_current_one_playing(monkeypatch):
     streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
     streaming.logging_obj = _mock_logging()

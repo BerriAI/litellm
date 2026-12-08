@@ -194,6 +194,10 @@ def _parse_setup(session_configuration_request: str) -> BidiGenerateContentSetup
     return envelope.get("setup", empty_setup)
 
 
+def _has_function_call_item(item_chunks: Sequence[OpenAIRealtimeOutputItemDone] | None) -> bool:
+    return any(chunk.get("item", {}).get("type") == "function_call" for chunk in item_chunks or ())
+
+
 def _grounding_metadata_from_frame(frame: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     """Read ``serverContent.groundingMetadata`` off the frame that carries the turn's usage.
 
@@ -1957,13 +1961,15 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         )
         current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         current_item_chunks = realtime_response_transform_input["current_item_chunks"]
+        if (
+            current_response_id is None
+            and not _has_function_call_item(current_item_chunks)
+            and self._ends_turn_without_answer(as_str_mapping(server_frame.get("serverContent")) or {})
+        ):
+            self._awaiting_response = False
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
         returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
 
-        if current_response_id is None and self._ends_turn_without_answer(
-            as_str_mapping(server_frame.get("serverContent")) or {}
-        ):
-            self._awaiting_response = False
         server_content: Final = json_message.get("serverContent")
         if isinstance(server_content, dict):
             # Live Avatar video flows continuously, outside any turn: a video-only model
@@ -2298,9 +2304,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         self._pending_usage_metadata = json_message["usageMetadata"]
                     server_content_handled = True
                     continue
-                _has_pending_function_call = current_item_chunks and any(
-                    chunk.get("item", {}).get("type") == "function_call" for chunk in current_item_chunks
-                )
+                _has_pending_function_call = _has_function_call_item(current_item_chunks)
                 # A trailing bare turnComplete after a toolCall gets no empty response.done, so
                 # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
                 # turn, its usage is billed on the next response.done.
