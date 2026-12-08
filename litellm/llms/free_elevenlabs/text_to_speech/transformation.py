@@ -1,3 +1,4 @@
+import ipaddress
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import urlsplit
@@ -39,6 +40,57 @@ _OBJECT_LIST: Final = TypeAdapter(list[object])
 
 class FreeElevenLabsException(BaseLLMException):
     pass
+
+
+def _configured_api_base() -> str:
+    return get_secret_str("FREE_ELEVENLABS_API_BASE") or _DEFAULT_API_BASE
+
+
+def _origin(base: str) -> tuple[str, str, int] | None:
+    parts: Final = urlsplit(base)
+    try:
+        port: Final = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    scheme: Final = parts.scheme.lower()
+    return scheme, parts.hostname.lower(), port if port is not None else (443 if scheme == "https" else 80)
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _validated_api_base(model: str, base: str) -> str:
+    origin: Final = _origin(base)
+    if origin is None:
+        raise BadRequestError(
+            message="Free ElevenLabs api_base must be an http or https URL with a host",
+            model=model,
+            llm_provider=_PROVIDER,
+        )
+    scheme, hostname, _port = origin
+    if scheme == "http" and not _is_loopback_host(hostname):
+        raise BadRequestError(
+            message=(
+                "Free ElevenLabs api_base must use https for a remote host. "
+                "Cleartext http is only allowed for a loopback host"
+            ),
+            model=model,
+            llm_provider=_PROVIDER,
+        )
+    return base
+
+
+def _environment_key_applies(api_base: str | None) -> bool:
+    effective_origin: Final = _origin(api_base or _configured_api_base())
+    return effective_origin is not None and effective_origin == _origin(_configured_api_base())
 
 
 def _bare_model(model: str) -> str:
@@ -216,7 +268,10 @@ class FreeElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, str]:  # mutable-ok: the HTTP handler updates the returned headers
-        key: Final = api_key or get_secret_str("FREE_ELEVENLABS_API_KEY")
+        environment_key: Final = (
+            get_secret_str("FREE_ELEVENLABS_API_KEY") if _environment_key_applies(api_base) else None
+        )
+        key: Final = api_key or environment_key
         return {**headers, "Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
 
     def get_complete_url(
@@ -225,7 +280,7 @@ class FreeElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         api_base: str | None,
         litellm_params: dict[str, object],  # mutable-ok: signature fixed by BaseTextToSpeechConfig
     ) -> str:
-        base: Final = api_base or get_secret_str("FREE_ELEVENLABS_API_BASE") or _DEFAULT_API_BASE
+        base: Final = _validated_api_base(model, api_base or _configured_api_base())
         path: Final = urlsplit(base).path.rstrip("/")
         if path.endswith("/audio/speech"):
             return base.rstrip("/")
@@ -289,8 +344,13 @@ class FreeElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         status_code: int,
         headers: dict[str, str] | httpx.Headers,  # mutable-ok: signature fixed by BaseTextToSpeechConfig
     ) -> FreeElevenLabsException:
+        message: Final = (
+            f"Free ElevenLabs request failed with status {status_code}"
+            if status_code >= 500
+            else _detail_message(error_message)
+        )
         return FreeElevenLabsException(
             status_code=status_code,
-            message=_detail_message(error_message),
+            message=message,
             headers=headers,
         )

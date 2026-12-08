@@ -149,6 +149,78 @@ def test_speech_prefers_explicit_key_and_base_over_environment_variables(monkeyp
     assert route.calls[-1].request.headers["authorization"] == f"Bearer {_API_KEY}"
 
 
+@respx.mock
+def test_speech_withholds_the_environment_key_from_a_different_origin(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    route: Final = _audio_route("http://localhost:8888/v1/audio/speech")
+
+    _speak(api_base="http://localhost:8888/v1")
+
+    assert route.calls[-1].request.headers.get("authorization") is None
+
+
+@respx.mock
+def test_speech_sends_the_environment_key_to_the_configured_origin(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "http://localhost:9999/v1")
+    route: Final = _audio_route("http://localhost:9999/v1/audio/speech")
+
+    _speak(api_base="http://localhost:9999")
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer env-key"
+
+
+def test_speech_rejects_a_cleartext_remote_api_base():
+    with pytest.raises(litellm.BadRequestError, match="must use https for a remote host"):
+        _speak(api_base="http://tts.example.com/v1")
+
+
+def test_speech_rejects_a_cleartext_remote_environment_base(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "http://192.168.1.10:8790/v1")
+
+    with pytest.raises(litellm.BadRequestError, match="must use https for a remote host"):
+        _speak()
+
+
+@respx.mock
+def test_speech_accepts_an_https_remote_api_base():
+    route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
+
+    _speak(api_key=_API_KEY, api_base="https://tts.example.com/v1")
+
+    assert route.calls[-1].request.headers["authorization"] == f"Bearer {_API_KEY}"
+
+
+@respx.mock
+def test_speech_accepts_an_ipv6_loopback_api_base():
+    route: Final = _audio_route("http://[::1]:8790/v1/audio/speech")
+
+    _speak(api_base="http://[::1]:8790/v1")
+
+    assert route.called
+
+
+@respx.mock
+def test_speech_hides_upstream_failure_diagnostics_behind_a_generic_5xx_message():
+    respx.post(_URL).mock(
+        return_value=httpx.Response(
+            502,
+            json={
+                "detail": {
+                    "message": "all providers failed",
+                    "failures": ["edge: not configured (set EDGE_TTS_ENABLED)", "kokoro: free quota exhausted"],
+                }
+            },
+        )
+    )
+
+    with pytest.raises(litellm.BadGatewayError, match="Free ElevenLabs request failed with status 502") as error:
+        _speak()
+
+    assert "EDGE_TTS_ENABLED" not in str(error.value)
+    assert "quota exhausted" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("response_format", "content_type", "content"),
     [
@@ -288,7 +360,7 @@ _REJECTIONS: Final = (
             }
         },
         litellm.BadGatewayError,
-        "all providers failed: edge: not configured",
+        "Free ElevenLabs request failed with status 502",
     ),
 )
 
