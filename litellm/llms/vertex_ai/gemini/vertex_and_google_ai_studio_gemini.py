@@ -401,13 +401,29 @@ def _is_malformed_without_output(choice: object) -> bool:
     )
 
 
-def _malformed_without_output_error(response: ModelResponse, headers: httpx.Headers) -> VertexAIError | None:
+def malformed_without_output_message(response: ModelResponse) -> str | None:
     if not response.choices or not all(_is_malformed_without_output(choice) for choice in response.choices):
         return None
+    return f"Gemini finished with {_native_finish_reason(response.choices[0])} and returned no output"
+
+
+def _malformed_without_output_error(
+    response: ModelResponse, headers: httpx.Headers, response_id: object
+) -> VertexAIError | None:
+    message: Final = malformed_without_output_message(response)
+    if message is None:
+        return None
+    request_id: Final = headers.get("x-goog-request-id")
     return VertexAIError(
         status_code=500,
-        message=f"Gemini finished with {_native_finish_reason(response.choices[0])} and returned no output",
+        message=message,
         headers=headers,
+        body={
+            "message": message,
+            "native_finish_reason": _native_finish_reason(response.choices[0]),
+            **({"response_id": response_id} if isinstance(response_id, str) else {}),
+            **({"request_id": request_id} if request_id else {}),
+        },
     )
 
 
@@ -3954,7 +3970,7 @@ def _transform_long_decode_hops(
         else merged_usage
     )
     response: Final = merged if marked is merged_usage else merged.model_copy(update={"usage": marked})
-    failure: Final = _malformed_without_output_error(response, first_response.headers)
+    failure: Final = _malformed_without_output_error(response, first_response.headers, body.get("responseId"))
     if failure is None:
         return response
     logging_obj.record_assembled_response_for_failure(response)
