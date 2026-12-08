@@ -419,10 +419,7 @@ export function UserEditView({
               <FormField
                 control={form.control}
                 name="max_parallel_requests"
-                label={labelWithHint(
-                  t("users.editView.fields.maxParallelRequests"),
-                  t("users.editView.fields.rateLimitHint"),
-                )}
+                label={t("users.editView.fields.maxParallelRequests")}
               >
                 {({ ref, value, onChange, ...control }) => (
                   <Input
