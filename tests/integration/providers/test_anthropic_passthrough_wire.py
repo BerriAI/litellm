@@ -316,6 +316,25 @@ def test_credentialless_proxy_forwards_the_caller_anthropic_credential_and_never
         assert wire.drain() == ()
 
 
+def test_credentialless_proxy_filters_case_variant_gateway_authorization(
+    credentialless_proxy: Gateway, wire: Wire
+) -> None:
+    body: Final = {"model": _MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "auth header audit"}]}
+    with credentialless_proxy.scenario() as scenario:
+        key: Final = scenario.key()
+        response: Final = credentialless_proxy.client.post(
+            "/anthropic/v1/messages",
+            json=body,
+            headers={"x-litellm-api-key": key, "x-api-key": _API_KEY, "Authorization": f"BEARER {key}"},
+        )
+
+        assert response.status_code == 200, response.text
+        upstream: Final = _only_upstream_request(wire)
+        assert upstream.headers.get("x-api-key") == _API_KEY
+        assert "authorization" not in upstream.headers
+        assert "x-litellm-api-key" not in upstream.headers
+
+
 def test_anthropic_sdk_metadata_user_id_reaches_upstream(api_key_proxy: Gateway, wire: Wire) -> None:
     pytest.skip("BUG: /anthropic/v1/messages drops the native metadata.user_id field before forwarding upstream")
     with api_key_proxy.scenario() as scenario:

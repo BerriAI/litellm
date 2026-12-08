@@ -367,6 +367,7 @@ class CustomStreamWrapper:
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
 
         self._response_headers = _response_headers
+        self._response_cost_pending = False
         self.response_id: str | None = None
         self._ollama_response_ids = OllamaResponseIdNormalizer()
         self.received_model_id: str | None = None
@@ -2025,6 +2026,37 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True and not self.send_stream_usage:
             self._set_final_chunk_usage(chunk, estimate_unreported_usage=estimate_unreported_usage)
 
+    def defer_response_cost_to_stream_end(self) -> None:
+        self._response_cost_pending = True
+
+    def _final_response_cost_needs_pricing(self, complete_streaming_response: object) -> bool:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import reported_cost_is_priced_by_calculator
+
+        if not self._response_cost_pending:
+            return False
+        self._response_cost_pending = False
+        built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
+        if built_cost is not None:
+            self._hidden_params["response_cost"] = built_cost
+            return False
+        return not isinstance(complete_streaming_response, ModelResponse) or reported_cost_is_priced_by_calculator(
+            self.logging_obj
+        )
+
+    def _record_final_response_cost(self, complete_streaming_response: object) -> None:
+        if self._final_response_cost_needs_pricing(complete_streaming_response):
+            self._hidden_params["response_cost"] = self.logging_obj.response_cost_calculator(
+                result=complete_streaming_response
+            )
+
+    async def _async_record_final_response_cost(self, complete_streaming_response: object) -> None:
+        if not self._final_response_cost_needs_pricing(complete_streaming_response):
+            return
+        with anyio.CancelScope(shield=True):
+            self._hidden_params["response_cost"] = await asyncify(self.logging_obj.response_cost_calculator)(
+                result=complete_streaming_response
+            )
+
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
@@ -2149,6 +2181,7 @@ class CustomStreamWrapper:
                         getattr(complete_streaming_response, "usage"),
                     )
                     _stamp_served_service_tier(response, complete_streaming_response)
+                    self._record_final_response_cost(complete_streaming_response)
                     try:
                         _cache_copy = complete_streaming_response.model_copy(deep=True)
                         _log_copy = complete_streaming_response.model_copy(deep=True)
@@ -2414,6 +2447,7 @@ class CustomStreamWrapper:
                     getattr(complete_streaming_response, "usage"),
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
+                await self._async_record_final_response_cost(complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
