@@ -4738,8 +4738,16 @@ def _soniox_has_unsupported_content_controls() -> bool:
     )
 
 
+def _soniox_key_deadline(expires: str | datetime | None) -> float | None:
+    if expires is None:
+        return None
+    expiry: Final = datetime.fromisoformat(expires) if isinstance(expires, str) else expires
+    key_expiry: Final = expiry if expiry.tzinfo is not None else expiry.replace(tzinfo=timezone.utc)
+    return asyncio.get_running_loop().time() + (key_expiry - datetime.now(timezone.utc)).total_seconds()
+
+
 async def _prepare_soniox_session(
-    websocket: WebSocket, api_key: str, rate: float, expires: str | datetime | None, deadline: float | None
+    websocket: WebSocket, api_key: str, rate: float, expires: str | datetime | None, lease_deadline: float | None
 ) -> SonioxPassthroughSession | None:
     from litellm.proxy.proxy_server import configured_max_request_size_mb, premium_user
 
@@ -4750,19 +4758,18 @@ async def _prepare_soniox_session(
         message: Final[Mapping[str, object]] = await asyncio.wait_for(websocket.receive(), timeout=10)
         if message["type"] == "websocket.disconnect":
             return None
-        if expires is not None:
-            expiry: Final = datetime.fromisoformat(expires) if isinstance(expires, str) else expires
-            key_expiry: Final = expiry if expiry.tzinfo is not None else expiry.replace(tzinfo=timezone.utc)
-            if key_expiry <= datetime.now(timezone.utc):
-                await websocket.close(code=1008, reason="Virtual key expired before Soniox setup")
-                return None
+        key_deadline: Final = _soniox_key_deadline(expires)
+        if key_deadline is not None and key_deadline <= asyncio.get_running_loop().time():
+            await websocket.close(code=1008, reason="Virtual key expired before Soniox setup")
+            return None
         config: Final = message.get("text")
         if isinstance(config, str):
             if websocket_message_exceeds_limit(config, max_bytes):
                 await websocket.close(code=1009, reason="Soniox setup exceeds the configured request size limit")
                 return None
+            deadlines: Final = tuple(d for d in (key_deadline, lease_deadline) if d is not None)
             return SonioxPassthroughSession(
-                config, api_key, rate, max_client_message_bytes=max_bytes, deadline=deadline
+                config, api_key, rate, max_client_message_bytes=max_bytes, deadline=min(deadlines, default=None)
             )
     except WebSocketDisconnect:
         return None

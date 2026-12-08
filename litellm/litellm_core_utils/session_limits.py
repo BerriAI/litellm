@@ -59,6 +59,9 @@ def session_limit_cache_key(namespace: str, session_id: str, counter: str, auth:
 
 
 def snapshot_session_budget_counter(metadata: Mapping[str, object]) -> str | None:
+    settlement: Final = metadata.get(SESSION_BUDGET_SETTLEMENT_KEY)
+    if isinstance(settlement, SessionBudgetSettlement):
+        return settlement.cache_key
     session_id: Final = metadata.get("session_id")
     auth: Final = metadata.get("user_api_key_auth")
     if session_id is None or not isinstance(auth, UserAPIKeyAuth):

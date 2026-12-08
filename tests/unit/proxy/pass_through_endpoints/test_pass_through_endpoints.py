@@ -11733,6 +11733,31 @@ async def test_pass_through_request_leaves_cost_router_logger_working():
     assert not raised, f"cost router logger raised on the passthrough logging params: {raised[0].exc_info}"
 
 
+def test_passthrough_session_logging_keeps_the_counter_without_the_auth_object() -> None:
+    from litellm.litellm_core_utils.session_limits import session_limit_cache_key, snapshot_session_budget_counter
+
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key")
+    request: Final = MagicMock(spec=Request)
+    request.method = "GET"
+    request.url = httpx.URL("http://localhost/soniox")
+    request.headers = Headers({})
+    request.scope = {}
+
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=auth,
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={},
+        litellm_call_id="session-test",
+        websocket_session_id="trace",
+    )
+
+    metadata: Final = kwargs["litellm_params"]["metadata"]
+    assert "user_api_key_auth" not in metadata
+    assert snapshot_session_budget_counter(metadata) == session_limit_cache_key("session_budget", "trace", "spend", auth)
+
+
 @pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])
 def test_passthrough_client_cannot_forge_session_id_omission(client_metadata_key: str):
     """The omit marker is proxy-owned: only the pre-call policy may set it. A pass-through body that carries

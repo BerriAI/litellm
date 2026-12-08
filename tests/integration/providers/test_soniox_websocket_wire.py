@@ -473,7 +473,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
     async def soniox(upstream: ServerConnection) -> None:
         setup: Final = await upstream.recv()
         assert isinstance(setup, str)
-        if JSON_OBJECT.validate_json(setup).get("client_reference_id") == "frame-limit":
+        if JSON_OBJECT.validate_json(setup).get("client_reference_id") in ("frame-limit", "key-expiry"):
             await upstream.send(TRANSCRIPT)
             async for _ in upstream:
                 await upstream.send("Unexpected oversized frame")
@@ -659,7 +659,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             oversized: Final = json.dumps(
                 {"model": "stt-rt-v5", "client_reference_id": "é" * 600_000}, ensure_ascii=False
             )
-            async with asyncio.timeout(15):
+            async with asyncio.timeout(20):
                 for setup, close_code in (("invalid", 1008), (oversized, 1009), ('{"model":"stt-rt-v5"}', 1000)):
                     async with connect(endpoint, additional_headers=first_headers) as waiting:
                         with pytest.raises(InvalidStatus) as refused:
@@ -690,6 +690,14 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                         1008,
                         "Virtual key expired before Soniox setup",
                     )
+                active_key: Final = scenario.key(models=[MODEL], duration="3s")
+                async with connect(
+                    endpoint, additional_headers={"Authorization": f"Bearer {active_key}"}
+                ) as active:
+                    await active.send('{"model":"stt-rt-v5","client_reference_id":"key-expiry"}')
+                    assert await active.recv() == TRANSCRIPT
+                    await asyncio.wait_for(active.wait_closed(), timeout=5)
+                    assert (active.close_code, active.close_reason) == (1000, "Maximum session duration reached")
                 async with connect(
                     endpoint,
                     additional_headers={

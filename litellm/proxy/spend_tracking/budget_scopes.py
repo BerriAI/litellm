@@ -68,10 +68,13 @@ def scope_accounting_counters(kwargs: Mapping[str, object]) -> tuple["BudgetCoun
 
     params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
     for name in ("litellm_metadata", "metadata"):
-        metadata = as_str_mapping(params.get(name))
-        auth = metadata.get("user_api_key_auth") if metadata is not None else None
+        metadata = as_str_mapping(params.get(name)) or {}
+        auth = metadata.get("user_api_key_auth")
         if isinstance(auth, UserAPIKeyAuth):
             return tuple(counter.for_accounting() for counter in auth.budget_scope_counters)
+        counters = metadata.get("user_api_key_scope_counters")
+        if isinstance(counters, tuple):
+            return tuple(counter.for_accounting() for counter in counters if isinstance(counter, ScopeCounter))
     return ()
 
 

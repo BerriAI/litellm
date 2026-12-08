@@ -98,7 +98,12 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.session_limits import session_limit_metadata
+from litellm.litellm_core_utils.session_limits import (
+    SESSION_BUDGET_SETTLEMENT_KEY,
+    SessionBudgetSettlement,
+    session_limit_cache_key,
+    session_limit_metadata,
+)
 from litellm.litellm_core_utils.socket_logging import SocketLogging
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
@@ -270,6 +275,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
             "claude_subscription_usage",
             "routing_decision",
             SESSION_ID_INHERITED_METADATA_KEY,
+            SESSION_BUDGET_SETTLEMENT_KEY,
         )
         and (key != "model_info" or isinstance(value, Mapping))
     )
@@ -880,8 +886,13 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
             _metadata["agent_id"] = user_api_key_dict.agent_id
-        if _metadata.get("session_id") is not None:
-            _metadata["user_api_key_auth"] = LiteLLMProxyRequestSetup.auth_for_request_metadata(user_api_key_dict)
+        logged_session_id: Final = _metadata.get("session_id")
+        if logged_session_id is not None:
+            _metadata[SESSION_BUDGET_SETTLEMENT_KEY] = SessionBudgetSettlement(
+                session_limit_cache_key("session_budget", str(logged_session_id), "spend", user_api_key_dict)
+            )
+            if user_api_key_dict.budget_scope_counters:
+                _metadata["user_api_key_scope_counters"] = user_api_key_dict.budget_scope_counters
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
         # the post-call increment finds nothing and every passthrough request goes untracked and
@@ -3986,7 +3997,12 @@ async def websocket_passthrough_request(
             retain_legacy_parallel_slots(drains_after_disconnect=upstream_frame_kind is not None),
             upstream_connection as upstream_ws,
         ):
+            deadline: Final = None if configured_session is None else configured_session.deadline
             if configured_session is not None:
+                if deadline is not None and deadline <= asyncio.get_running_loop().time():
+                    await upstream_ws.close()
+                    await websocket.close(code=1000, reason="Maximum session duration reached")
+                    return
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
                 configured_session.started()
             verbose_proxy_logger.info(
@@ -4198,7 +4214,6 @@ async def websocket_passthrough_request(
             upstream_task: Final = asyncio.create_task(forward_upstream_to_client())
             tasks: Final = (client_task, upstream_task)
 
-            deadline: Final = None if configured_session is None else configured_session.deadline
             remaining: Final = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
             completed, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             session_expired: Final = not completed
