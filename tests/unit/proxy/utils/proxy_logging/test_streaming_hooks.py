@@ -1066,19 +1066,46 @@ class _StreamPasser(CustomGuardrail):
 
 
 class _FailingStreamHook(CustomLogger):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
     async def async_post_call_streaming_iterator_hook(
         self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
     ) -> AsyncGenerator[object, None]:
         async for chunk in response:
             if isinstance(chunk, bytes) and b"content_block_delta" in chunk:
-                raise HTTPException(status_code=503, detail="Downstream hook unavailable")
+                raise self.error
             yield chunk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked", (True, False), ids=("guardrail-block", "downstream-hook-error"))
+@pytest.mark.parametrize(
+    ("hook", "error_type", "metered"),
+    (
+        pytest.param(_StreamBlocker(), HTTPException, True, id="registered-guardrail-block"),
+        pytest.param(
+            _FailingStreamHook(GuardrailRaisedException(guardrail_name="output-policy", blocked_content=True)),
+            GuardrailRaisedException,
+            True,
+            id="custom-hook-policy-block",
+        ),
+        pytest.param(
+            _FailingStreamHook(HTTPException(status_code=400, detail="Invalid hook input")),
+            HTTPException,
+            False,
+            id="custom-hook-bad-request",
+        ),
+        pytest.param(
+            _FailingStreamHook(HTTPException(status_code=503, detail="Downstream hook unavailable")),
+            HTTPException,
+            False,
+            id="custom-hook-unavailable",
+        ),
+    ),
+)
 async def test_native_messages_only_meters_paid_guardrail_refusals(
-    proxy_logging, make_user_api_key_auth, monkeypatch, blocked: bool
+    proxy_logging, make_user_api_key_auth, monkeypatch, hook: CustomLogger, error_type: type[Exception], metered: bool
 ) -> None:
     failures: Final[list[object]] = []
     meters: Final[list[object]] = []
@@ -1099,12 +1126,11 @@ async def test_native_messages_only_meters_paid_guardrail_refusals(
         ) -> None:
             meters.append(kwargs["response_cost"])
 
-    hook: Final = _StreamBlocker() if blocked else _FailingStreamHook()
     monkeypatch.setattr(litellm, "callbacks", [hook, _StreamPasser("outer")])
     monkeypatch.setattr(litellm, "_async_success_callback", [_MeterRecorder()])
     monkeypatch.setattr(litellm, "_async_failure_callback", [_SpendRecorder()])
     auth: Final = make_user_api_key_auth(request_route="/v1/messages")
-    with pytest.raises(HTTPException) as caught:
+    with pytest.raises(error_type) as caught:
         await _drain_stream_chain(proxy_logging, auth, upstream, request_data)
 
     await proxy_logging.post_call_failure_hook(
@@ -1114,7 +1140,7 @@ async def test_native_messages_only_meters_paid_guardrail_refusals(
     )
     assert logging_obj.stream_success_refused
     assert len(failures) == 1 and isinstance(failures[0], (int, float)) and failures[0] > 0
-    assert meters == (failures if blocked else [])
+    assert meters == (failures if metered else [])
 
 
 @pytest.mark.asyncio
@@ -1219,6 +1245,72 @@ async def test_xecguard_native_messages_meters_policy_denial_only(
     assert failure.value.detail["error"].startswith(expected_error)
     assert logging_obj.model_call_details["response_cost"] > 0
     assert (billed_stream_failure_usage(logging_obj.model_call_details) is None) is scanner_timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scanner_removed", (True, False), ids=("technical-block", "intentional-block"))
+async def test_native_messages_pipeline_synthetic_block_meters_only_intentional_outcomes(
+    proxy_logging, make_user_api_key_auth, monkeypatch, scanner_removed: bool
+) -> None:
+    def scan(request: httpx.Request) -> httpx.Response:
+        if scanner_removed:
+            # Model a config reload between pipeline steps after the streamability check.
+            monkeypatch.setattr(litellm, "callbacks", [])
+        return httpx.Response(200, json={"decision": "SAFE"})
+
+    scanner: Final = XecGuardGuardrail(
+        guardrail_name="output-scanner",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+        api_key="unit",
+    )
+    pipeline: Final = GuardrailPipeline(
+        mode="post_call",
+        steps=[
+            PipelineStep(guardrail="output-scanner", on_pass="next"),
+            PipelineStep(guardrail="output-scanner", on_pass="block", on_error="block"),
+        ],
+    )
+    request_data: Final = {"metadata": {"_guardrail_pipelines": [("output-policy", pipeline)]}, "stream": True}
+    logging_obj, stream = _armed_native_messages_stream(
+        "missing-pipeline-guardrail",
+        request_data,
+        [],
+        upstream_events=(
+            *_NATIVE_MESSAGES_STREAM_EVENTS[:-1],
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+            _NATIVE_MESSAGES_STREAM_EVENTS[-1],
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [scanner])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(scan)) as client:
+        scanner.async_handler = AsyncHTTPHandler(client=client)
+        with pytest.raises(HTTPException) as failure:
+            await _drain_stream_chain(
+                proxy_logging, make_user_api_key_auth(request_route="/v1/messages"), stream, request_data
+            )
+
+    assert failure.value.status_code == 400
+    assert failure.value.detail == {
+        "error": {
+            "message": "Content blocked by guardrail pipeline 'output-policy'",
+            "type": "guardrail_pipeline_error",
+            "pipeline_context": {
+                "policy": "output-policy",
+                "step_results": [
+                    {"guardrail": "output-scanner", "outcome": "pass", "action": "next"},
+                    {
+                        "guardrail": "output-scanner",
+                        "outcome": "error" if scanner_removed else "pass",
+                        "action": "block",
+                    },
+                ],
+            },
+        },
+    }
+    assert logging_obj.stream_success_refused
+    assert logging_obj.model_call_details["response_cost"] > 0
+    assert (billed_stream_failure_usage(logging_obj.model_call_details) is None) is scanner_removed
 
 
 @pytest.mark.asyncio

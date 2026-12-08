@@ -3095,7 +3095,8 @@ class ProxyLogging:
                 }
             }
             refusal: Final = HTTPException(status_code=400, detail=error_detail)
-            ProxyLogging._mark_stream_guardrail_refusal(refusal)
+            if blocking_step is not None and blocking_step.outcome != "error":
+                ProxyLogging._mark_stream_guardrail_refusal(refusal)
             raise refusal
 
         if result.terminal_action == "modify_response":
