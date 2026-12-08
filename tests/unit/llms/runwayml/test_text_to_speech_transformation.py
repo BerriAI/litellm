@@ -266,3 +266,20 @@ def test_speech_on_the_runwayml_host_downloads_the_audio_without_resolving_its_h
     )
 
     assert speech.content == b"ID3runway-audio"
+
+
+@pytest.mark.asyncio
+async def test_async_speech_on_the_runwayml_host_downloads_the_audio_without_resolving_its_host_locally(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_local_dns(*_args: object, **_kwargs: object) -> None:
+        raise socket.gaierror("no local DNS behind an egress proxy")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_local_dns)
+    _mock_runwayml_task_on(respx_mock, "https://api.dev.runwayml.com")
+
+    speech: Final = await litellm.aspeech(
+        model="runwayml/eleven_multilingual_v2", input="Hello.", voice="alloy", api_key="rw-key"
+    )
+
+    assert speech.content == b"ID3runway-audio"
