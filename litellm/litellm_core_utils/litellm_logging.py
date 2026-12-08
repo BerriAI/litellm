@@ -62,6 +62,7 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
     REDACTED_BY_LITELLM,
@@ -1105,6 +1106,7 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
+    price_region: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
@@ -1359,6 +1361,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
         self._stream_success_claimed: bool = False
+        self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
         self._held_stream_failure: Exception | None = None
         self._stash_owed_on_success: bool = False
@@ -2894,11 +2897,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     optional_params=self.optional_params,
                     model=model_value,
                 ),
-                "region_name": _resolve_mantle_region_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=self.model_call_details.get("litellm_params"),
-                    model=model_value,
-                ),
+                "region_name": self.region_for_cost(cost_custom_llm_provider, model_value),
             }
         except Exception as e:  # error creating kwargs for cost calculation
             debug_info = StandardLoggingModelCostFailureDebugInformation(
@@ -3080,11 +3079,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=self.custom_pricing_for(result),
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-                model=model,
-            ),
+            region_name=self.region_for_cost(custom_llm_provider, model),
             litellm_logging_obj=self,
         )
         diagnostic: Final = (
@@ -3146,11 +3141,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=custom_pricing,
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-                model=model,
-            ),
+            region_name=self.region_for_cost(custom_llm_provider, model),
             litellm_logging_obj=self,
         )
         if pricing is None:
@@ -3173,6 +3164,17 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def set_price_region(self, region: str | None) -> None:
+        self.price_region = region
+
+    def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
+        mantle_region: Final = _resolve_mantle_region_for_cost(
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=self.model_call_details.get("litellm_params"),
+            model=model,
+        )
+        return mantle_region or (self.price_region if custom_llm_provider == "bedrock" else None)
 
     def _per_call_pricing(self, custom_pricing: bool) -> Mapping[str, object] | None:
         if not custom_pricing:
@@ -3755,6 +3757,15 @@ class Logging(LiteLLMLoggingBaseClass):
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
 
+    def track_stream_success_log(self, success_log: asyncio.Task[object]) -> None:
+        self._stream_success_log = success_log
+
+    async def stream_success_logged(self) -> None:
+        """A failure log rewrites the payload an in-flight success log is still delivering, so it waits for that
+        log first, bounded like any logging coroutine."""
+        if self._stream_success_log is not None:
+            await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
+
     def served_round(self, response: object) -> ServedRound | None:
         usage: Final = _billed_usage(response)
         if usage is None:
@@ -3936,6 +3947,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["completion_start_time"] = self.completion_start_time
 
     _update_completion_start_time = update_completion_start_time
+
+    def clear_completion_start_time(self) -> None:
+        self.completion_start_time = None
+        self.model_call_details["completion_start_time"] = None
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
         call_type: Final[object] = self.call_type

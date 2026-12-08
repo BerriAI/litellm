@@ -42,6 +42,7 @@ import httpx
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -303,7 +304,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             method,
             lambda: self.resolve_credentials(AwsAuthParams.model_validate(aws_params), aws_region_name, aws_params),
             "bedrock",
-            aws_region_name,
+            get_bedrock_host_region(url) or aws_region_name,
             url,
             body,
             {name: str(value) for name, value in self._filter_headers_for_aws_signature(headers).items()},

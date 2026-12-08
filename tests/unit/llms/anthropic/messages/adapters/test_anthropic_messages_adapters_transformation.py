@@ -6883,6 +6883,105 @@ async def test_openai_thinking_on_the_chat_adapter_replays_the_reasoning_its_res
     assert [item["encrypted_content"] for item in _sent_reasoning_items(route.calls[0].request)] == ["gAAA_same_org"]
 
 
+_CHAT_ONLY_HOST: Final = "https://chat-only-thinking.example"
+_CHAT_ONLY_MODEL: Final = "openai/deepseek-flash"
+_UNLISTED_MODEL: Final = "openai/house-thinker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    ("model", "api_base", "deployment_model_info", "served_by"),
+    [
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "chat/completions", id="pinned_to_chat"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"mode": "responses"}, "responses", id="pinned_to_responses"),
+        pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
+        pytest.param(
+            _CHAT_ONLY_MODEL, "https://api.openai.com/v1", {"mode": "chat"}, "responses", id="openai_hosted_pinned_to_chat"
+        ),
+        pytest.param(_UNLISTED_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="unlisted_name_pinned_to_chat"),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "deepseek-flash"},
+            "chat/completions",
+            id="unlisted_name_with_another_providers_base_model_pinned_to_chat",
+        ),
+        pytest.param(
+            "openai/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_behind_gateway_pinned_to_chat"
+        ),
+        pytest.param(
+            _CHAT_ONLY_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "gpt-5.5"},
+            "responses",
+            id="openai_base_model_behind_gateway_pinned_to_chat",
+        ),
+        pytest.param(
+            "openai/GPT-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_in_other_case_behind_gateway"
+        ),
+        pytest.param(
+            "openai/ft:o4-mini-2025-04-16:acme::abc123",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_fine_tune_behind_gateway",
+        ),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "azure/gpt-5.5"},
+            "responses",
+            id="openai_model_under_azures_name_as_base_model",
+        ),
+        pytest.param(
+            "openai/azure/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_azures_name"
+        ),
+        pytest.param(
+            "openai/openai.gpt-6-sol", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_under_bedrocks_name"
+        ),
+        pytest.param(
+            "openai/openrouter/openai/gpt-6.2-astra",
+            _CHAT_ONLY_HOST,
+            {"mode": "chat"},
+            "responses",
+            id="openai_model_under_a_routers_name",
+        ),
+    ],
+)
+async def test_openai_thinking_follows_the_mode_its_deployment_pins(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    api_base: str,
+    deployment_model_info: dict[str, object],
+    served_by: str,
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    routes: Final = {
+        "chat/completions": respx_mock.post(f"{api_base}/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BRIDGE_REPLY)
+        ),
+        "responses": respx_mock.post(f"{api_base}/responses").mock(
+            return_value=httpx.Response(200, json=_RETRY_REPLY)
+        ),
+    }
+
+    await litellm.anthropic.messages.acreate(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        max_tokens=2048,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        messages=[{"role": "user", "content": "Which city is colder?"}],
+        model_info=deployment_model_info,
+    )
+
+    assert {endpoint: route.call_count for endpoint, route in routes.items()} == {
+        endpoint: int(endpoint == served_by) for endpoint in routes
+    }
+
+
 def _responses_sse(events: Sequence[Mapping[str, object]]) -> bytes:
     return b"".join(
         f"event: {event['type']}\ndata: {json.dumps({**event, 'sequence_number': number})}\n\n".encode()
