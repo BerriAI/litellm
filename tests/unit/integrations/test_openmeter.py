@@ -563,6 +563,40 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
     assert lago_event["external_subscription_id"] == "end-user-1"
     assert lago_event["properties"] == {**usage, "response_cost": cost}
     openmeter_event: Final = bodies["openmeter.example"]
-    assert openmeter_event["id"] == "call-refused"
+    assert openmeter_event["id"] and openmeter_event["id"] != "call-refused"
     assert openmeter_event["subject"] == "end-user-1"
     assert openmeter_event["data"] == {**usage, "cost": cost}
+
+
+@pytest.mark.asyncio
+async def test_distinct_billed_refusals_with_the_same_call_id_have_distinct_customer_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
+    monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
+    monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
+    events: Final[list[dict[str, object]]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        events.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    logger: Final = OpenMeterLogger()
+    details: Final = {
+        "model": "claude-haiku-5-5",
+        "litellm_call_id": "shared-call-id",
+        "litellm_params": {"metadata": {"user_api_key_user_id": "key-owner"}},
+        "user": "",
+        "stream_success_refused": True,
+        "response_cost": 0.002,
+        "combined_usage_object": Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17),
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        logger.async_http_handler = AsyncHTTPHandler(client=client)
+        await logger.async_log_failure_event(details, None, CALL_TIME, CALL_TIME)
+        await logger.async_log_failure_event(details, None, CALL_TIME, CALL_TIME)
+
+    assert [event["subject"] for event in events] == ["key-owner", "key-owner"]
+    event_ids: Final = {event["id"] for event in events}
+    assert len(event_ids) == 2
+    assert "shared-call-id" not in event_ids

@@ -8,9 +8,14 @@ from typing import Final
 
 import httpx
 
-import litellm
-from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
+from litellm._uuid import uuid
+from litellm.integrations.additional_logging_utils import (
+    SupportsBillingEventGet,
+    billed_stream_failure_usage,
+    billing_event_usage,
+)
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -52,27 +57,14 @@ class OpenMeterLogger(CustomLogger):
         if len(missing_keys) > 0:
             raise Exception(f"Missing keys={missing_keys} in environment.")
 
-    def _common_logic(self, kwargs: dict, response_obj):
+    def _common_logic(self, kwargs: Mapping[str, object], response_obj: object) -> Mapping[str, object]:
+        if not isinstance(response_obj, SupportsBillingEventGet):
+            raise AttributeError("OpenMeter: response must support get()")
         call_id: Final = response_obj.get("id", kwargs.get("litellm_call_id"))
         dt: Final = get_utc_datetime().isoformat()
         cost: Final = kwargs.get("response_cost", None)
         model: Final = kwargs.get("model")
-        usage = {}
-        billed_usage: Final = billed_stream_failure_usage(kwargs)
-        if billed_usage is not None:
-            usage = {
-                "prompt_tokens": billed_usage.prompt_tokens,
-                "completion_tokens": billed_usage.completion_tokens,
-                "total_tokens": billed_usage.total_tokens,
-            }
-        elif (
-            isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
-        ) and hasattr(response_obj, "usage"):
-            usage = {
-                "prompt_tokens": response_obj["usage"].get("prompt_tokens", 0),
-                "completion_tokens": response_obj["usage"].get("completion_tokens", 0),
-                "total_tokens": response_obj["usage"].get("total_tokens"),
-            }
+        usage: Final = billing_event_usage(kwargs, response_obj)
 
         # OPENMETER_TRUST_REQUEST_USER (default "true"): when set to "false",
         # the request-supplied `user` field is ignored and the subject is
@@ -85,8 +77,8 @@ class OpenMeterLogger(CustomLogger):
         # If no user provided directly, try to get it from token user_id
         if user_param is None:
             # Check if user_id is available from the API key metadata
-            litellm_params: Final = kwargs.get("litellm_params", {})
-            metadata: Final = litellm_params.get("metadata", {})
+            litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+            metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
             user_api_key_user_id: Final = metadata.get("user_api_key_user_id", None)
 
             if user_api_key_user_id is not None:
@@ -133,16 +125,19 @@ class OpenMeterLogger(CustomLogger):
         except Exception as e:
             raise e
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         await self._send_event(kwargs, response_obj)
 
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         if billed_stream_failure_usage(kwargs) is not None:
-            await self._send_event(dict(kwargs), {})
+            event_kwargs: Final = {**kwargs, "user": None} if kwargs.get("user") == "" else kwargs
+            await self._send_event(event_kwargs, {"id": str(uuid.uuid4())})
 
-    async def _send_event(self, kwargs: dict[str, object], response_obj: object) -> None:
+    async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
         _url = os.getenv("OPENMETER_API_ENDPOINT", "https://openmeter.cloud")
         if _url.endswith("/"):
             _url += "api/v1/events"
