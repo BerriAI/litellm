@@ -2941,8 +2941,9 @@ class LiteLLMCompletionResponsesConfig:
                 if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
                     signed_call_id = signed_ids_by_assistant.get(prev_assistant_idx, {}).get(tool_call_id)
                     if signed_call_id is not None:
-                        answered: Final = _call_ids_with_a_tool_output(fixed_messages[prev_assistant_idx + 1 : i])
-                        if isinstance(message, dict) and signed_call_id not in answered:
+                        if isinstance(message, dict) and signed_call_id not in _call_ids_with_a_tool_output(
+                            fixed_messages[prev_assistant_idx + 1 : i]
+                        ):
                             cast(  # cast-ok: a tool message dict, renamed to the call it answers
                                 dict[str, object], message
                             )["tool_call_id"] = signed_call_id
