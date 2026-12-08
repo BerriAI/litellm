@@ -40,6 +40,12 @@ const workspaceParameters = [
   "signal",
   "view",
   "span_tab",
+  "experience",
+  "demo",
+  "prompt",
+  "prompt_version",
+  "prompt_view",
+  "prompt_tab",
 ] as const;
 
 const workspaceParsers = Object.fromEntries(workspaceParameters.map((key) => [key, parseAsString]));
