@@ -71,7 +71,11 @@ def with_canonical_authorization(
         custom_llm_provider == "hyperbolic" or JSONProviderRegistry.exists(custom_llm_provider or "")
     ):
         return headers
-    return {"Authorization" if name.lower() == "authorization" else name: value for name, value in headers.items()}
+    return {
+        "Authorization" if name.lower() == "authorization" else name: value
+        for name, value in headers.items()
+        if name == "Authorization" or name.lower() != "authorization" or "Authorization" not in headers
+    }
 
 
 def _sets_authorization(headers: Mapping[str, object] | None) -> bool:
