@@ -65,6 +65,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.responses.bridge_check import (
+    RESPONSES_WEB_SEARCH_PROVIDERS,
     bridge_reasoning_effort,
     chat_completion_ends_in_responses_api,
     str_keyed_mapping,
@@ -453,6 +454,8 @@ def _web_search_options_pass_the_param_check(
     additional_drop_params: Final = kwargs.get("additional_drop_params")
     if isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params:
         return False
+    if custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS:
+        return True
     if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
         return True
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)

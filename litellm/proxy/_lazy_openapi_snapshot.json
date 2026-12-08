@@ -29183,6 +29183,20 @@
               ],
               "title": "Annotations"
             },
+            "logprobs": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/OutputTextLogprob"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Logprobs"
+            },
             "text": {
               "anyOf": [
                 {
@@ -29212,6 +29226,96 @@
             "annotations"
           ],
           "title": "OutputText",
+          "type": "object"
+        },
+        "OutputTextLogprob": {
+          "additionalProperties": true,
+          "properties": {
+            "bytes": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Bytes"
+            },
+            "logprob": {
+              "title": "Logprob",
+              "type": "number"
+            },
+            "token": {
+              "title": "Token",
+              "type": "string"
+            },
+            "top_logprobs": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/OutputTextTopLogprob"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Top Logprobs"
+            }
+          },
+          "required": [
+            "token",
+            "logprob"
+          ],
+          "title": "OutputTextLogprob",
+          "type": "object"
+        },
+        "OutputTextTopLogprob": {
+          "additionalProperties": true,
+          "properties": {
+            "bytes": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Bytes"
+            },
+            "logprob": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Logprob"
+            },
+            "token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token"
+            }
+          },
+          "title": "OutputTextTopLogprob",
           "type": "object"
         },
         "OutputTokensDetails": {

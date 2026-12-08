@@ -57,7 +57,6 @@ from litellm.utils import (
     filter_out_litellm_params,
     get_litellm_params,
     get_optional_params,
-    peek_reasoning_summary_aliases,
     reasoning_effort_with_summary_alias,
     strip_reasoning_summary_aliases_from_optional_params,
 )
@@ -148,7 +147,6 @@ from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_h
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     model_group_from_metadata,
-    reasoning_effort_needs_allowing,
     resolve_chat_reasoning,
 )
 from litellm.litellm_core_utils.request_timeout_resolver import (
@@ -268,7 +266,6 @@ from ._logging import WarningLogger, verbose_logger
 from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
-    allowed_openai_param_names,
     as_str_mapping,
     drops_unsupported_params,
     joined,
@@ -1484,8 +1481,9 @@ from litellm.responses.bridge_check import (  # noqa: E402  # re-export at the o
     _resolve_openai_api_base as _resolve_openai_api_base,  # pyright: ignore[reportPrivateUsage]  # noqa: PLC0414  # re-export of moved helper
 )
 from litellm.responses.bridge_check import (
-    bridge_reasoning_effort,
+    bridge_allowed_params,
     drop_refused_extra_body_reasoning,
+    request_responses_api_bridge_check,
     serves_only_responses,
     settle_chat_reasoning_effort,
     str_keyed_mapping,
@@ -6573,6 +6571,20 @@ def completion(
 
         if dynamic_api_key is not None:
             api_key = dynamic_api_key
+        bridges_on_first_check: Final = responses_api_model_info.get("mode") == "responses"
+        if not bridges_on_first_check:
+            responses_api_model_info, model = request_responses_api_bridge_check(
+                {**routing_kwargs, **provider_params},
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                web_search_options=web_search_options,
+                tools=tools,
+                reasoning_effort=resolved_reasoning_effort,
+                reached_api_base=reached_api_base,
+                api_base=api_base,
+                deployment_model_info=deployment_model_info,
+                base_model=deployment_base_model,
+            )
         # check if user passed in any of the OpenAI optional params
         may_bridge_to_responses_api: Final = not skip_responses_api_bridge or serves_only_responses(
             model, custom_llm_provider
@@ -6580,16 +6592,13 @@ def completion(
         bridges_to_responses_api: Final = (
             responses_api_model_info.get("mode") == "responses" and may_bridge_to_responses_api
         )
-        allowed_openai_params: Final[list[str] | None] = (
-            [*allowed_openai_param_names(kwargs.get("allowed_openai_params")), "reasoning_effort"]
-            if bridges_to_responses_api
-            or reasoning_effort_needs_allowing(
-                chat_reasoning.effort,
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                base_model=base_model if isinstance(base_model, str) else None,
-            )
-            else kwargs.get("allowed_openai_params")
+        allowed_openai_params: Final = bridge_allowed_params(
+            kwargs.get("allowed_openai_params"),
+            bridges_to_responses_api=bridges_to_responses_api,
+            chat_reasoning_effort=chat_reasoning.effort,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            base_model=deployment_base_model,
         )
         optional_param_args: Final = {
             "functions": functions,
@@ -6883,44 +6892,18 @@ def completion(
                 ),
             )
 
-        ## RESPONSES API BRIDGE LOGIC ## - check if model has 'mode: responses' in litellm.model_cost map
-        # Only run the second bridge check if the first one didn't already
-        # detect responses mode (e.g. via the "responses/" prefix).  The second
-        # check handles cases like gpt-5.4+ with tools+reasoning_effort or
-        # reasoningSummary/reasoning_summary without tools (AI SDK) that the first
-        # (early) check doesn't cover.
-        _reasoning_summary_for_bridge: Final = peek_reasoning_summary_aliases(optional_params)
-        typed_deployment_model_info: Final = str_keyed_mapping(
-            cast(object, model_info)  # cast-ok: model_info is the untyped dict kwarg
-        )
-        if responses_api_model_info.get("mode") != "responses":
-            responses_api_model_info, model = responses_api_bridge_check(
+        ## RESPONSES API BRIDGE LOGIC ## - route the request over the Responses API when selected above
+        if (
+            not bridges_on_first_check
+            and bridges_to_responses_api
+            and custom_llm_provider == LlmProviders.AZURE_AI.value
+        ):
+            litellm.AzureAIStudioConfig.raise_if_base_model_bridge_would_drop_a_param(
+                optional_params,
                 model=model,
-                custom_llm_provider=custom_llm_provider,
-                web_search_options=web_search_options,
-                tools=tools,
-                reasoning_effort=bridge_reasoning_effort(
-                    resolved_reasoning_effort,
-                    optional_params.get("extra_body"),
-                    custom_llm_provider=custom_llm_provider,
-                    api_base=reached_api_base,
-                ),
-                reasoning_summary=_reasoning_summary_for_bridge,
-                api_base=api_base,
-                deployment_model_info=typed_deployment_model_info,
                 base_model=deployment_base_model,
+                drop_params=drop_unsupported_reasoning,
             )
-            if (
-                responses_api_model_info.get("mode") == "responses"
-                and may_bridge_to_responses_api
-                and custom_llm_provider == LlmProviders.AZURE_AI.value
-            ):
-                litellm.AzureAIStudioConfig.raise_if_base_model_bridge_would_drop_a_param(
-                    optional_params,
-                    model=model,
-                    base_model=deployment_base_model,
-                    drop_params=drop_unsupported_reasoning,
-                )
 
         # Use base_model (the true underlying model) for Azure model-type
         # detection when the deployment name differs from the model name.
@@ -6945,7 +6928,7 @@ def completion(
                 base_model=deployment_base_model,
                 api_base=api_base,
                 reached_api_base=reached_api_base,
-                deployment_model_info=typed_deployment_model_info,
+                deployment_model_info=deployment_model_info,
                 drop_params=drop_unsupported_reasoning,
             )
             reasoning_drop_warnings.log_unless_dropped_effort_sent(bridge_optional_params)
@@ -6985,7 +6968,7 @@ def completion(
             base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
             api_base=reached_api_base,
-            deployment_model_info=typed_deployment_model_info,
+            deployment_model_info=deployment_model_info,
             drop_params=drop_unsupported_reasoning,
             additional_drop_params=routing_kwargs.get("additional_drop_params"),
         )

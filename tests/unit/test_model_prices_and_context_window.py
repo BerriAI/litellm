@@ -532,6 +532,88 @@ def test_azure_rows_price_web_search_when_their_openai_model_does(prices: dict):
     assert missing == []
 
 
+# These models answered a /v1/responses call carrying the web_search tool with a web_search_call on 2026-12-03, or are
+# shut down and their page at https://developers.openai.com/api/docs/models/<id> lists web_search as a supported tool
+_MODELS_THAT_RUN_WEB_SEARCH: Final = (
+    "chat-latest",
+    "daybreak-blue-latest",
+    "daybreak-red-latest",
+    "ft:gpt-4.1-2025-04-14",
+    "ft:gpt-4.1-mini-2025-04-14",
+    "ft:gpt-4o-2024-08-06",
+    "ft:gpt-4o-2024-11-20",
+    "ft:gpt-4o-mini-2024-07-18",
+    "ft:o4-mini-2025-04-16",
+    "gpt-4.1",
+    "gpt-4.1-2025-04-14",
+    "gpt-4.1-mini",
+    "gpt-4.1-mini-2025-04-14",
+    "gpt-4o",
+    "gpt-4o-2024-05-13",
+    "gpt-4o-2024-08-06",
+    "gpt-4o-2024-11-20",
+    "gpt-4o-mini",
+    "gpt-4o-mini-2024-07-18",
+    "gpt-5-chat",
+    "gpt-5-chat-latest",
+    "gpt-5-codex",
+    "gpt-5.1-chat",
+    "gpt-5.1-chat-latest",
+    "gpt-5.1-codex",
+    "gpt-5.1-codex-2025-11-13",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-mini",
+    "gpt-5.1-codex-mini-2025-11-13",
+    "gpt-5.2-chat",
+    "gpt-5.2-chat-latest",
+    "gpt-5.2-codex",
+    "gpt-5.3-chat",
+    "gpt-5.3-chat-latest",
+    "gpt-5.4",
+    "gpt-5.4-2026-03-05",
+    "gpt-5.5-cyber",
+    "gpt-5.5-cyber-preview",
+    "gpt-5.6-cyber",
+    "gpt-6-cyber",
+    "gpt-6-rosalind",
+    "gpt-chat-latest",
+    "gpt-daybreak-blue-latest",
+    "gpt-daybreak-red-latest",
+    "model-router",
+    "o3-deep-research",
+    "o3-deep-research-2025-06-26",
+    "o4-mini-deep-research",
+    "o4-mini-deep-research-2025-06-26",
+)
+
+
+def _web_search_sibling_price(prices: Mapping[str, dict], provider: str) -> object:
+    return prices["azure/gpt-5.2" if provider == "azure" else "gpt-5.2"]["search_context_cost_per_query"]
+
+
+def _web_search_tool_price(row: Mapping[str, object]) -> object:
+    return row.get("web_search_tool_cost_per_query") or row.get("search_context_cost_per_query")
+
+
+@pytest.mark.parametrize("model", _MODELS_THAT_RUN_WEB_SEARCH)
+def test_rows_whose_model_runs_web_search_price_it_like_their_sibling_rows(prices: dict, model: str):
+    rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if isinstance(row, dict)
+        and row.get("litellm_provider") in ("openai", "azure")
+        and _AZURE_DEPLOYMENT_PREFIX.sub("", key) == model
+    }
+    assert rows
+    assert all(_web_search_sibling_price(prices, provider) for provider in ("openai", "azure"))
+    unpriced: Final = {
+        key: _web_search_tool_price(row)
+        for key, row in rows.items()
+        if _web_search_tool_price(row) != _web_search_sibling_price(prices, row["litellm_provider"])
+    }
+    assert unpriced == {}
+
+
 PRIORITY_SUFFIX: Final = "_priority"
 MIN_PRIORITY_MARKUP: Final = 1.0
 MAX_PRIORITY_MARKUP: Final = 5.0

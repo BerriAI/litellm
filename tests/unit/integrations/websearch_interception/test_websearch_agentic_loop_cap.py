@@ -2550,24 +2550,55 @@ async def test_responses_pinned_chat_completion_with_web_search_options_and_a_we
 
 
 @pytest.mark.asyncio
-async def test_responses_pinned_chat_completion_with_web_search_options_still_answers_400_when_nothing_allows_them(
+@pytest.mark.parametrize("drop_settings", [{}, {"drop_params": True}], ids=["no drop settings", "drop_params"])
+async def test_responses_pinned_chat_completion_bills_every_round_of_web_search_options_only_the_bridge_allows(
+    drop_settings: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     perplexity_search: respx.Route,
 ):
-    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    recorder: Final = _ModelSpendRowRecorder(rows_expected=_model_calls_in_a_turn_that_reaches_the_cap(1))
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), recorder]
+    )
     litellm.in_memory_llm_clients_cache.flush_cache()
-    responses_route: Final = respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
-        side_effect=_responses_reply_asking_for_searches_until(1)
+    respx_mock.post(f"{OPENAI_COMPATIBLE_API_BASE}/responses").mock(
+        side_effect=_responses_reply_asking_for_another_search_until_enough_results
+    )
+
+    await litellm.acompletion(
+        model="openai/responses/gpt-5.6",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        web_search_options={},
+        max_agentic_loops=1,
+        api_key="sk-test",
+        api_base=OPENAI_COMPATIBLE_API_BASE,
+        **drop_settings,
+    )
+    with suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(recorder.all_rows_logged.wait(), timeout=5)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert perplexity_search.call_count == 1
+    assert sum(recorder.prompt_tokens) == _every_round_input_tokens(1)
+
+
+@pytest.mark.asyncio
+async def test_chatgpt_chat_completion_with_web_search_options_still_answers_400_when_nothing_allows_them(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+    tmp_path: Path,
+):
+    responses_route: Final = _responses_route_for_a_signed_in_deployment(
+        "chatgpt/gpt-5.6", "https://chatgpt.com/backend-api/codex/responses", monkeypatch, respx_mock, tmp_path
     )
 
     with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
         await litellm.acompletion(
-            model="openai/responses/gpt-5.6",
+            model="chatgpt/gpt-5.6",
             messages=[{"role": "user", "content": "Who won the last World Cup?"}],
             web_search_options={},
-            api_key="sk-test",
-            api_base=OPENAI_COMPATIBLE_API_BASE,
         )
 
     assert responses_route.call_count == 0
@@ -2578,11 +2609,10 @@ async def test_responses_pinned_chat_completion_with_web_search_options_still_an
 @pytest.mark.parametrize(
     "drop_settings",
     [
-        {"drop_params": True},
         {"allowed_openai_params": ["web_search_options"], "additional_drop_params": ["web_search_options"]},
         {"allowed_openai_params": ["web_search_options"], "additional_drop_params": ("web_search_options",)},
     ],
-    ids=["drop_params", "additional_drop_params", "additional_drop_params tuple"],
+    ids=["additional_drop_params", "additional_drop_params tuple"],
 )
 async def test_responses_pinned_chat_completion_drops_web_search_options_the_deployment_drops_without_searching(
     drop_settings: dict[str, object],

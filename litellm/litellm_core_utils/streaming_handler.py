@@ -83,6 +83,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
+    ChoiceLogprobs,
     CompletionTokensDetailsWrapper,
     Delta,
     LlmProviders,
@@ -309,6 +310,10 @@ def _response_choice_index(response_obj: Mapping[str, object]) -> int:
     if isinstance(choice_index, int):
         return choice_index
     return _upstream_choice_index(response_obj.get("original_chunk"))
+
+
+def _carries_logprob_tokens(logprobs: object) -> bool:
+    return isinstance(logprobs, ChoiceLogprobs) and bool(logprobs.content or logprobs.refusal)
 
 
 def _carries_payload(choice: StreamingChoices) -> bool:
@@ -1464,6 +1469,7 @@ class CustomStreamWrapper:
             or (getattr(model_response.choices[0].delta, "reasoning_items", None) is not None)
             or getattr(model_response.choices[0].delta, "thinking_blocks", None)
             or getattr(model_response.choices[0].delta, "reasoning_details", None)
+            or (self.received_finish_reason is None and _carries_logprob_tokens(model_response.choices[0].logprobs))
         ):
             return True
         else:
@@ -1839,8 +1845,13 @@ class CustomStreamWrapper:
         ):
             _has_content: Final = bool(
                 chunk.choices
-                and chunk.choices[0].delta is not None
-                and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
+                and (
+                    (
+                        chunk.choices[0].delta is not None
+                        and (chunk.choices[0].delta.content or chunk.choices[0].delta.tool_calls)
+                    )
+                    or _carries_logprob_tokens(chunk.choices[0].logprobs)
+                )
             )
             if self.received_finish_reason is not None:
                 if not _has_content:

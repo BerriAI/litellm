@@ -107,6 +107,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     iter_items,
     json_contains,
+    lax_bool,
     normalize_drop_params,
     require_attributes,
     subscript,
@@ -4887,7 +4888,13 @@ def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
         if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
         else frozenset()
     )
-    return explicit_cache_read | flat_video_price
+    web_search_tool_price: Final[frozenset[str]] = (
+        frozenset({"web_search_tool_cost_per_query"})
+        if value.get("search_context_cost_per_query") is not None
+        and value.get("web_search_tool_cost_per_query") is None
+        else frozenset()
+    )
+    return explicit_cache_read | flat_video_price | web_search_tool_price
 
 
 def model_cost_registration_write(
@@ -6272,6 +6279,10 @@ def _deployment_reasoning_effort_levels(model_info: Mapping[str, object] | None)
     return deployment_reasoning_effort_levels(model_info)
 
 
+def _deployment_supports_logprobs(model_info: Mapping[str, object] | None) -> bool | None:
+    return None if model_info is None else lax_bool(model_info.get("supports_logprobs"))
+
+
 def _map_params_with_provider_config(
     provider_config: BaseConfig,
     *,
@@ -6609,6 +6620,7 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
+            deployment_supports_logprobs=_deployment_supports_logprobs(model_info),
         )
 
     elif custom_llm_provider == "gemini":
@@ -6618,6 +6630,7 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
+            deployment_supports_logprobs=_deployment_supports_logprobs(model_info),
         )
     elif custom_llm_provider == "vertex_ai_beta" or (custom_llm_provider == "vertex_ai" and "gemini" in model):
         optional_params = litellm.VertexGeminiConfig().map_openai_params(
@@ -6626,6 +6639,7 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
+            deployment_supports_logprobs=_deployment_supports_logprobs(model_info),
         )
     elif litellm.VertexAIAnthropicConfig.is_supported_model(model=model, custom_llm_provider=custom_llm_provider):
         optional_params = litellm.VertexAIAnthropicConfig().map_openai_params(
@@ -8511,6 +8525,7 @@ def _look_up_model_info(
                 supports_regex_lookaround=_model_info.get("supports_regex_lookaround", None),
                 supports_computer_use=_model_info.get("supports_computer_use", None),
                 search_context_cost_per_query=_model_info.get("search_context_cost_per_query", None),
+                web_search_tool_cost_per_query=_model_info.get("web_search_tool_cost_per_query"),
                 search_queries_cost_per_query=_model_info.get("search_queries_cost_per_query"),
                 web_search_billing_unit=_model_info.get("web_search_billing_unit", None),
                 search_free_requests=_model_info.get("search_free_requests", None),

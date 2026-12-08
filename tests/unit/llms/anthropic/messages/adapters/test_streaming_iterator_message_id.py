@@ -63,7 +63,7 @@ def _assert_start_and_provider_final_usage(
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
     }
-    assert final["usage"] == {"input_tokens": 3, "output_tokens": 4}
+    assert final["usage"] == {"input_tokens": 3, "output_tokens": 4, "output_tokens_details": {"thinking_tokens": 0}}
 
 
 @pytest.mark.parametrize("estimate_enabled", [None, False, True, "false"])

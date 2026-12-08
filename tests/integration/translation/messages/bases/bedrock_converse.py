@@ -48,7 +48,7 @@ CLAUDE_HAIKU_4_5_TEST_CASE: Final = TranslationTestCase(
         "role": "assistant",
         "model": "bedrock/converse/us.anthropic.claude-haiku-4-5-20251001-v1:0",
         "stop_sequence": None,
-        "usage": {"input_tokens": 17, "output_tokens": 5},
+        "usage": {"input_tokens": 17, "output_tokens": 5, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "text", "text": "Hello."}],
         "stop_reason": "end_turn",
         "stop_details": None,
@@ -93,7 +93,7 @@ CLAUDE_SONNET_4_6_TEST_CASE: Final = TranslationTestCase(
         "role": "assistant",
         "model": "bedrock/converse/us.anthropic.claude-sonnet-4-6",
         "stop_sequence": None,
-        "usage": {"input_tokens": 18, "output_tokens": 5},
+        "usage": {"input_tokens": 18, "output_tokens": 5, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "text", "text": "Hello!"}],
         "stop_reason": "end_turn",
         "stop_details": None,
@@ -139,7 +139,7 @@ CLAUDE_SONNET_5_TEST_CASE: Final = TranslationTestCase(
         "role": "assistant",
         "model": "bedrock/converse/us.anthropic.claude-sonnet-5",
         "stop_sequence": None,
-        "usage": {"input_tokens": 21, "output_tokens": 6},
+        "usage": {"input_tokens": 21, "output_tokens": 6, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "text", "text": "Hello."}],
         "stop_reason": "end_turn",
         "stop_details": None,
@@ -184,7 +184,7 @@ CLAUDE_OPUS_4_8_TEST_CASE: Final = TranslationTestCase(
         "role": "assistant",
         "model": "bedrock/converse/us.anthropic.claude-opus-4-8",
         "stop_sequence": None,
-        "usage": {"input_tokens": 21, "output_tokens": 6},
+        "usage": {"input_tokens": 21, "output_tokens": 6, "output_tokens_details": {"thinking_tokens": 0}},
         "content": [{"type": "text", "text": "Hello."}],
         "stop_reason": "end_turn",
         "stop_details": None,
@@ -278,7 +278,12 @@ CLAUDE_HAIKU_5_5_TEST_CASE: Final = TranslationTestCase(
         **BEDROCK_CONVERSE_MESSAGES_RESPONSE,
         "id": ANY,
         "model": "bedrock/converse/us.anthropic.claude-haiku-5-5",
-        "usage": {"input_tokens": 4, "output_tokens": 297, "cache_creation_input_tokens": 853},
+        "usage": {
+            "input_tokens": 4,
+            "output_tokens": 297,
+            "cache_creation_input_tokens": 853,
+            "output_tokens_details": {"thinking_tokens": 147},
+        },
         "content": [
             {
                 "type": "thinking",
@@ -404,7 +409,12 @@ CLAUDE_SONNET_5_5_TEST_CASE: Final = TranslationTestCase(
         **BEDROCK_CONVERSE_MESSAGES_RESPONSE,
         "id": ANY,
         "model": "bedrock/converse/us.anthropic.claude-sonnet-5-5",
-        "usage": {"input_tokens": 4, "output_tokens": 430, "cache_creation_input_tokens": 853},
+        "usage": {
+            "input_tokens": 4,
+            "output_tokens": 430,
+            "cache_creation_input_tokens": 853,
+            "output_tokens_details": {"thinking_tokens": 155},
+        },
         "content": [
             {
                 "type": "thinking",
@@ -505,7 +515,12 @@ CLAUDE_OPUS_5_5_TEST_CASE: Final = TranslationTestCase(
         **BEDROCK_CONVERSE_MESSAGES_RESPONSE,
         "id": ANY,
         "model": "bedrock/converse/us.anthropic.claude-opus-5-5",
-        "usage": {"input_tokens": 4, "output_tokens": 190, "cache_creation_input_tokens": 853},
+        "usage": {
+            "input_tokens": 4,
+            "output_tokens": 190,
+            "cache_creation_input_tokens": 853,
+            "output_tokens_details": {"thinking_tokens": 35},
+        },
         "content": [
             {
                 "type": "thinking",
@@ -616,7 +631,12 @@ CLAUDE_FABLE_5_1_TEST_CASE: Final = TranslationTestCase(
         **BEDROCK_CONVERSE_MESSAGES_RESPONSE,
         "id": ANY,
         "model": "bedrock/converse/us.anthropic.claude-fable-5-1",
-        "usage": {"input_tokens": 4, "output_tokens": 125, "cache_creation_input_tokens": 873},
+        "usage": {
+            "input_tokens": 4,
+            "output_tokens": 125,
+            "cache_creation_input_tokens": 873,
+            "output_tokens_details": {"thinking_tokens": 0},
+        },
         "content": [
             {
                 "type": "text",

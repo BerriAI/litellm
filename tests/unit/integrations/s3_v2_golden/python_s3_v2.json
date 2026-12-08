@@ -713,7 +713,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -808,7 +812,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {
@@ -1242,7 +1251,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -1337,7 +1350,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
@@ -1733,7 +1751,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -1828,7 +1850,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
@@ -2224,7 +2251,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -2319,7 +2350,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
@@ -2715,7 +2751,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -2810,7 +2850,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
@@ -3208,7 +3253,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -3303,7 +3352,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
@@ -3699,7 +3753,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -3794,7 +3852,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
@@ -5456,7 +5519,11 @@
       "regional_processing_uplift_multiplier_eu": null,
       "regional_processing_uplift_multiplier_us": null,
       "rpm": null,
-      "search_context_cost_per_query": null,
+      "search_context_cost_per_query": {
+        "search_context_size_high": 0.025,
+        "search_context_size_low": 0.025,
+        "search_context_size_medium": 0.025
+      },
       "search_free_requests": null,
       "search_queries_cost_per_query": null,
       "supported_audio_formats": null,
@@ -5551,7 +5618,12 @@
       "tpm": null,
       "uses_embed_content": null,
       "vertex_ai_audio_api": null,
-      "web_search_billing_unit": null
+      "web_search_billing_unit": null,
+      "web_search_tool_cost_per_query": {
+        "search_context_size_high": 0.01,
+        "search_context_size_low": 0.01,
+        "search_context_size_medium": 0.01
+      }
      }
     },
     "model_parameters": {},
