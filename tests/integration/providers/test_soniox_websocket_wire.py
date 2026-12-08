@@ -126,7 +126,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
             proxy.scenario() as scenario,
         ):
-            scenario.model(name=MODEL, model=MODEL)
+            scenario.model(name=MODEL, model=MODEL, api_key=None, api_base=None)
             other: Final = scenario.model()
             restricted: Final = scenario.key(models=[other])
             aliased: Final = scenario.key(models=[other], aliases={MODEL: other})
@@ -238,7 +238,7 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
             owned_proxy(base, tmp_path, provider_env) as proxy,
             proxy.scenario() as scenario,
         ):
-            scenario.model(name=MODEL, model=MODEL)
+            scenario.model(name=MODEL, model=MODEL, api_key=None, api_base=None)
             key: Final = scenario.key(
                 models=[MODEL], metadata={"tags": ["soniox-rpm"], "tag_rpm_limit": {"soniox-rpm": 1}}
             )
@@ -351,20 +351,12 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers=first_headers):
                     pytest.fail("A key outside the reserving team opened a Soniox socket")
             assert reserved.value.response.status_code == 403
-            matching_id: Final = uuid4().hex
-            proxy.post(
-                "/model/new",
-                {
-                    "model_name": MODEL,
-                    "litellm_params": {
-                        "model": MODEL,
-                        "api_base": provider_env["SONIOX_REALTIME_API_BASE"],
-                        "api_key": "os.environ/SONIOX_API_KEY",
-                    },
-                    "model_info": {"id": matching_id},
-                },
+            scenario.model(
+                name=MODEL,
+                model=MODEL,
+                api_base=provider_env["SONIOX_REALTIME_API_BASE"],
+                api_key="os.environ/SONIOX_API_KEY",
             )
-            scenario.cleanups.callback(scenario.delete_model, matching_id)
             for overrides in (
                 {"api_base": f"ws://127.0.0.1:{port}/regional-transcription"},
                 {"api_key": "<deployment credential>"},

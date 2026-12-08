@@ -4612,17 +4612,21 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
 
 
 def _soniox_deployment_matches_upstream(deployment: DeploymentTypedDict, target: str, api_key: str) -> bool:
-    params: Final = deployment["litellm_params"]
+    params: Final[Mapping[str, object]] = deployment["litellm_params"]
     if params.get("litellm_credential_name") is not None:
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:
+        if not isinstance(configured_key, str):
+            return False
         key: Final = get_secret_str(configured_key) if configured_key.startswith("os.environ/") else configured_key
         if key is None or not hmac.compare_digest(key.encode(), api_key.encode()):
             return False
     configured_base: Final = params.get("api_base")
     if configured_base is None:
         return True
+    if not isinstance(configured_base, str):
+        return False
     base: Final = get_secret_str(configured_base) if configured_base.startswith("os.environ/") else configured_base
     try:
         return base is not None and soniox_passthrough_url(base) == target
