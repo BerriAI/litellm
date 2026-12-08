@@ -63,6 +63,7 @@ from litellm.constants import (
     KUBERNETES_POD_ROUTING_KEY,
     LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LOGGING_WORKER_CONCURRENCY,
     LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REALTIME_METERED_USAGE_KEY,
@@ -740,6 +741,19 @@ def _new_finished_batch_costs() -> _FinishedBatchCosts:
 
 
 finished_batch_costs: Final = _new_finished_batch_costs()
+_batch_pricing_slots: Final[weakref.WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]] = (
+    weakref.WeakValueDictionary()
+)
+
+
+async def _price_in_turn(price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchCostUsageResult:
+    """Pricing outlives the logging worker's per-callback deadline, so it gets its own cap at the worker's
+    concurrency instead of letting every distinct finished batch download its output at once."""
+    slots: Final = _batch_pricing_slots.setdefault(
+        asyncio.get_running_loop(), asyncio.Semaphore(LOGGING_WORKER_CONCURRENCY)
+    )
+    async with slots:
+        return await price()
 
 
 async def finished_batch_cost(key: str, price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchCostUsageResult:
@@ -750,7 +764,7 @@ async def finished_batch_cost(key: str, price: Callable[[], Awaitable[BatchCostU
         return copy.deepcopy(cached)
     if isinstance(cached, _BatchBeingPriced) and cached.pricing.get_loop() is asyncio.get_running_loop():
         return copy.deepcopy(await asyncio.shield(cached.pricing))
-    being_priced: Final = _BatchBeingPriced(asyncio.ensure_future(price()))
+    being_priced: Final = _BatchBeingPriced(asyncio.ensure_future(_price_in_turn(price)))
     finished_batch_costs.set_cache(key, being_priced)
     being_priced.pricing.add_done_callback(functools.partial(_keep_finished_batch_cost, key, being_priced))
     return copy.deepcopy(await asyncio.shield(being_priced.pricing))
