@@ -171,12 +171,10 @@ def split_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, objec
     return projection.content, projection.media
 
 
-_TPM_EMBEDDING_FILE_MIME_PREFIXES: Final = ("application/pdf", "video/")
-
-
 def _tpm_embedding_file(data_uri: str) -> tuple[Mapping[str, object], ...]:
     mime: Final = _data_uri_media_type(data_uri).strip().lower()
-    if not mime.startswith(_TPM_EMBEDDING_FILE_MIME_PREFIXES):
+    bare_mime: Final = mime.split(";", 1)[0].strip()
+    if bare_mime != "application/pdf" and not bare_mime.startswith("video/"):
         return ()
     return ({"type": "file", "file": {"file_data": data_uri, "format": mime}},)
 

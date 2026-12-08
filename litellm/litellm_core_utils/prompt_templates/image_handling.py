@@ -279,6 +279,7 @@ class DataUri:
 
 
 _URL_SURROUNDING_CHARS: Final = "".join(map(chr, range(0x21)))
+_LEADING_URL_SURROUNDING_CHARS: Final = re.compile(r"[\x00-\x20]*")
 
 
 def has_data_scheme(url: str) -> bool:
@@ -295,7 +296,8 @@ class DataUriHeader:
 
 def parse_data_uri_header(url: str) -> DataUriHeader | None:
     """What `parse_data_uri` reads, without copying the payload, for callers that only need the media type."""
-    start: Final = next((index for index, character in enumerate(url) if character > " "), len(url))
+    leading: Final = _LEADING_URL_SURROUNDING_CHARS.match(url)
+    start: Final = leading.end() if leading else 0
     comma: Final = url.find(",", start, start + MAX_DATA_URI_HEADER_CHARS + 1) if url.startswith("data:", start) else -1
     if comma < 0:
         return None

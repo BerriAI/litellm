@@ -144,3 +144,20 @@ def test_embedding_media_split_holds_at_most_one_copy_of_a_large_payload(mime: s
 
     assert media
     assert peak < 1.5 * len(uri)
+
+
+@pytest.mark.parametrize(
+    "uri, is_media",
+    [
+        ("data:application/pdf;base64,AAAA", True),
+        ("data:application/pdf;charset=utf-8;base64,AAAA", True),
+        ("data:video/mp4;base64,AAAA", True),
+        ("data:application/pdfx;base64,AAAA", False),
+        ("data:application/pdf-like;base64,AAAA", False),
+    ],
+)
+def test_embedding_estimate_counts_only_a_real_pdf_or_video_as_a_file(uri: str, is_media: bool) -> None:
+    projected, media = split_embedding_media_for_tpm(uri)
+
+    assert bool(media) is is_media
+    assert projected == ("" if is_media else uri)
