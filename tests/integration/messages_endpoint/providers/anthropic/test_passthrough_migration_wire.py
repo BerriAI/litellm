@@ -220,7 +220,7 @@ def test_passthrough_basic_completion_spend_row_v1_messages(gateway: Gateway) ->
         assert len(_provider_calls(wire)) == 1
         row: Final = _spend_row(f"msg_{marker}")
         _assert_usage_row(
-            row, "anthropic_messages", [f"{marker}-1", f"{marker}-2", "litellm:ai-tool:user-agent:python-httpx"]
+            row, "anthropic_messages", [f"{marker}-1", f"{marker}-2"]
         )
         assert row["end_user"] == f"end-user-{marker}", row
 
@@ -251,7 +251,7 @@ def test_passthrough_streaming_spend_row_v1_messages(gateway: Gateway) -> None:
         assert "hello stream" in text
         row: Final = _spend_row(f"msg_{marker}")
         _assert_usage_row(
-            row, "anthropic_messages", [f"{marker}-1", f"{marker}-2", "litellm:ai-tool:user-agent:python-httpx"]
+            row, "anthropic_messages", [f"{marker}-1", f"{marker}-2"]
         )
         assert row["end_user"] == f"end-user-{marker}", row
 

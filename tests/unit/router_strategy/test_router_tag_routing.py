@@ -488,69 +488,6 @@ def test_auth_metadata_does_not_turn_baggage_tags_into_routing_tags() -> None:
     assert tuple(get_routing_tags_from_request_kwargs(request_kwargs)) == ("region-b",)
 
 
-def test_a_system_tag_is_not_a_routing_tag() -> None:
-    from litellm.router_strategy.tag_based_routing import get_routing_tags_from_request_kwargs
-
-    request_kwargs: Final = {"metadata": {"tags": ["region-b", "litellm:ai-tool:claude-code"]}}
-
-    assert tuple(get_routing_tags_from_request_kwargs(request_kwargs)) == ("region-b",)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("caller_tags", "served_by"),
-    [([], "tagged-a"), (["&region:eu"], "tagged-a"), (["!region:us"], "tagged-a"), (["region:eu"], "tagged-a")],
-)
-async def test_a_system_tag_on_the_request_does_not_change_which_deployment_serves_it(
-    caller_tags: list[str], served_by: str
-) -> None:
-    router: Final = litellm.Router(
-        num_retries=0,
-        model_list=[
-            {
-                "model_name": "gpt-4",
-                "litellm_params": {"model": "gpt-4o", "api_key": "unused", "tags": ["region:eu"]},
-                "model_info": {"id": "tagged-a"},
-            },
-        ],
-        enable_tag_filtering=True,
-    )
-
-    response: Final = await router.acompletion(
-        model="gpt-4",
-        messages=[{"role": "user", "content": "hi"}],
-        metadata={"tags": [*caller_tags, "litellm:ai-tool:claude-code"]},
-        mock_response="hi",
-    )
-
-    assert response._hidden_params["model_id"] == served_by
-
-
-@pytest.mark.asyncio
-async def test_a_tag_refusal_names_the_caller_tags_and_not_the_system_tag() -> None:
-    router: Final = litellm.Router(
-        num_retries=0,
-        model_list=[
-            {
-                "model_name": "gpt-4",
-                "litellm_params": {"model": "gpt-4o", "api_key": "unused", "tags": ["region:eu"]},
-                "model_info": {"id": "tagged-a"},
-            },
-        ],
-        enable_tag_filtering=True,
-    )
-
-    with pytest.raises(Exception, match=RouterErrors.no_deployments_with_tag_routing.value) as exc_info:
-        await router.acompletion(
-            model="gpt-4",
-            messages=[{"role": "user", "content": "hi"}],
-            metadata={"tags": ["!region:eu", "litellm:ai-tool:claude-code"]},
-            mock_response="hi",
-        )
-
-    assert "tags=['!region:eu']" in str(exc_info.value)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tags", [["region-b"], ["&region-b"], ["!region-a"]])
 @pytest.mark.parametrize("inherited", [False, True])

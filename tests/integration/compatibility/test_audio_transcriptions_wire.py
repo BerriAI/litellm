@@ -443,7 +443,7 @@ def test_audio_transcription_applies_json_string_metadata_without_forwarding_it(
         assert isinstance(request_tags, list), rows
         assert tuple(
             value for value in request_tags if isinstance(value, str) and not value.startswith("User-Agent: ")
-        ) == (tag, "litellm:ai-tool:user-agent:python-httpx"), rows
+        ) == (tag,), rows
 
 
 @pytest.mark.parametrize("response_format", ("text", "srt", "vtt"))
@@ -549,7 +549,7 @@ def test_audio_transcription_applies_json_string_litellm_metadata_without_forwar
         assert isinstance(request_tags, list), rows
         assert tuple(
             value for value in request_tags if isinstance(value, str) and not value.startswith("User-Agent: ")
-        ) == (tag, "litellm:ai-tool:user-agent:python-httpx"), rows
+        ) == (tag,), rows
 
 
 @pytest.mark.parametrize("metadata_field", ("metadata", "litellm_metadata"))

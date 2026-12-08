@@ -35,7 +35,7 @@ def test_claude_code_and_codex_share_one_team_budget(gateway: Gateway, scenario:
             seconds=70,
         )
         assert stored[0]["ai_tool"] == "claude-code"
-        assert "litellm:ai-tool:claude-code" in str(stored[0]["request_tags"])
+        assert "litellm:ai-tool:claude-code" not in str(stored[0]["request_tags"])
         assert "litellm:ai-tool:cursor" not in str(stored[0]["request_tags"])
         assert "mine" in str(stored[0]["request_tags"])
         params: Final = {"scope_id": scope}
