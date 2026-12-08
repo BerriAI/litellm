@@ -451,8 +451,11 @@ class SonioxDeploymentFilter(CustomLogger):
         self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None
     ):
         auth = (request_kwargs or {}).get("metadata", {}).get("user_api_key_auth")
-        if getattr(auth, "key_alias", None) == "soniox-deployment-filtered":
+        key_alias = getattr(auth, "key_alias", None)
+        if key_alias == "soniox-deployment-filtered":
             return []
+        if key_alias == "soniox-deployment-budget":
+            raise ValueError("No deployments available - crossed budget")
         return healthy_deployments
 
 
@@ -749,11 +752,12 @@ deployment_filter = SonioxDeploymentFilter()
                     pytest.fail("The team requires a trace header that Soniox uses as its session ID")
             assert unsupported_trace.value.response.status_code == 403
 
-            denied_key: Final = scenario.key(models=[MODEL], key_alias="soniox-deployment-filtered")
-            with pytest.raises(InvalidStatus) as filtered:
-                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {denied_key}"}):
-                    pytest.fail("The Soniox deployment filter rejected this key")
-            assert filtered.value.response.status_code == 403
+            for key_alias in ("soniox-deployment-filtered", "soniox-deployment-budget"):
+                denied_key = scenario.key(models=[MODEL], key_alias=key_alias)
+                with pytest.raises(InvalidStatus) as filtered:
+                    async with connect(endpoint, additional_headers={"Authorization": f"Bearer {denied_key}"}):
+                        pytest.fail(f"The Soniox deployment filter rejected {key_alias}")
+                assert filtered.value.response.status_code == 403, key_alias
 
             async with connect(
                 endpoint, additional_headers={**team_auth, **traceparent, "x-litellm-trace-id": "wire"}

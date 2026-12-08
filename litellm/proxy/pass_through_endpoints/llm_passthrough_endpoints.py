@@ -4716,15 +4716,17 @@ async def _soniox_has_enabled_deployment(
         and _soniox_deployment_model_info(deployment).get("id") in allowed_ids
     )
     allowed_region: Final = auth.allowed_model_region
-    return (
-        bool(eligible)
-        and all(
-            (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
-            and _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
-            for deployment in eligible
-        )
-        and bool(await registry.filter_deployment_candidates(SONIOX_REALTIME_REGISTRY_KEY, eligible, request))
-    )
+    if not eligible or not all(
+        (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
+        and _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
+        for deployment in eligible
+    ):
+        return False
+    try:
+        return bool(await registry.filter_deployment_candidates(SONIOX_REALTIME_REGISTRY_KEY, eligible, request))
+    except ValueError:
+        # The router budget filter raises when every candidate is over budget.
+        return False
 
 
 def _soniox_has_unsupported_content_controls() -> bool:
