@@ -29,10 +29,11 @@ pub(crate) fn is_messages(request: &Parts) -> bool {
 }
 
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if !is_messages(request)
-        || root_path::Settings::from_environment(&admit.environment).auth_route(MESSAGES)
-            != MESSAGES
-    {
+    let path = request.uri.path();
+    // With `SERVER_ROOT_PATH=/v1`, both apps route `/v1/messages` as `/messages`.
+    let root_path_takes_off_v1 =
+        root_path::Settings::from_environment(&admit.environment).route(path) != path;
+    if !is_messages(request) || root_path_takes_off_v1 {
         return Some(Reason::new(Refused::Route, "unserved_route"));
     }
     if admit

@@ -371,6 +371,9 @@ const REGISTERED_ROUTES: &str = "  pass_through_endpoints: [{path: /external, ta
 #[case::integer_parameter(
     "  pass_through_endpoints: [{path: '/v1/{id:int}', target: https://upstream.invalid}]"
 )]
+#[case::pass_through_under_a_root_with_a_trailing_slash(
+    "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1/}"
+)]
 #[tokio::test]
 async fn a_master_key_callers_messages_request_is_answered_in_rust(#[case] settings: &str) {
     let (python, mut received) = python().await;
@@ -423,13 +426,6 @@ const NOPE: &str = r#"{"model":"nope","max_tokens":8,"messages":[{"role":"user",
 #[rstest]
 #[case::pass_through_under_the_server_root(
     "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1}",
-    "/v1/messages",
-    MASTER_KEY,
-    CLAUDE,
-    "python; reason=route"
-)]
-#[case::pass_through_auth_under_a_root_with_a_trailing_slash(
-    "  pass_through_endpoints: [{path: /messages, target: https://upstream.invalid}]\nenvironment_variables: {SERVER_ROOT_PATH: /v1/}",
     "/v1/messages",
     MASTER_KEY,
     CLAUDE,
