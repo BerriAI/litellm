@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from hashlib import sha256
 from types import MappingProxyType
@@ -8,18 +8,18 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from litellm.exceptions import BadRequestError
 from litellm.generation_3d import (
     acreate_3d_generation,
     adelete_3d_generation,
     aget_3d_generation,
-    aget_3d_generation_content,
+    download_3d_generation,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
-from litellm.router_api import deployment_usable_by_team
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
     GENERATION_3D_SETTLEMENT_ID,
@@ -105,14 +105,12 @@ def _secret(value: str | None) -> str | None:
     return value
 
 
-def _creation_deployment(model: str, llm_router: "Router", team: str | None) -> Deployment | None:
-    registry: Final = llm_router.registry()
-    team_model: Final = registry.resolve(model, kind="team_model", team_id=team) if team else None
-    return registry.deployments(team_model or model, source="first_in_group", team_id=team)
-
-
 async def _run_3d(
-    route: Route3D, data: Mapping[str, object], llm_router: "Router | None", auth: UserAPIKeyAuth | None
+    route: Route3D,
+    data: Mapping[str, object],
+    llm_router: "Router | None",
+    auth: UserAPIKeyAuth | None,
+    log_result: Callable[[Generation3D, _JobToken | None], None],
 ) -> Generation3D | Response:
     secret, owner = _signature_context(auth)
     if llm_router is None or auth is None:
@@ -122,9 +120,7 @@ async def _run_3d(
             {key: data[key] for key in Create3DRequest.model_fields if key in data}
         )
         await authorize_model_for_key(params.model, llm_router, auth)
-        deployment: Final = _creation_deployment(params.model, llm_router, auth.team_id)
-        if deployment is None or not deployment_usable_by_team(deployment, auth.team_id):
-            raise HTTPException(status_code=404, detail="3D generation model not found")
+        deployment: Final = Deployment.model_validate(await llm_router.select(params.model, dict(data)))
         deployment_id: Final = deployment.model_info.id
         if not deployment_id:
             raise HTTPException(status_code=503, detail="The 3D generation deployment has no ID")
@@ -167,17 +163,25 @@ async def _run_3d(
     await authorize_model_for_key(job.model, llm_router, auth)
     active: Final = llm_router.registry().deployment(job.deployment)
     upstream: Final = Generation3DId.decode(job.id)
-    if (
-        active is None
-        or not deployment_usable_by_team(active, auth.team_id)
-        or active.litellm_params.model != f"{upstream.provider}/{upstream.model}"
-    ):
+    if active is None or active.litellm_params.model != f"{upstream.provider}/{upstream.model}":
+        raise HTTPException(status_code=404, detail="3D generation deployment not found")
+    try:
+        eligible: Final = await llm_router.select(job.model, dict(data), kind="healthy")
+    except BadRequestError as exc:
+        raise HTTPException(status_code=404, detail="3D generation deployment not found") from exc
+    candidates: Final = (eligible,) if isinstance(eligible, Mapping) else eligible
+    if not any(Deployment.model_validate(candidate).model_info.id == job.deployment for candidate in candidates):
         raise HTTPException(status_code=404, detail="3D generation deployment not found")
     api_key: Final = _secret(active.litellm_params.api_key)
     api_base: Final = _secret(active.litellm_params.api_base)
     match route:
         case "aget_3d_generation_content":
-            content: Final = await aget_3d_generation_content(job.id, api_key=api_key, api_base=api_base)
+            content: Final = await download_3d_generation(
+                job.id,
+                api_key=api_key,
+                api_base=api_base,
+                on_complete=lambda status: log_result(status.model_copy(update={"id": generation_id}), job),
+            )
             return Response(
                 content=content,
                 media_type=_MEDIA_TYPES[upstream.output_format],
@@ -185,7 +189,9 @@ async def _run_3d(
             )
         case "aget_3d_generation":
             status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base)
-            return status.model_copy(update={"id": generation_id})
+            response_status: Final = status.model_copy(update={"id": generation_id})
+            log_result(response_status, job)
+            return response_status
         case "adelete_3d_generation":
             cancelled: Final = await adelete_3d_generation(job.id, api_key=api_key, api_base=api_base)
             return cancelled.model_copy(update={"id": generation_id})
@@ -194,15 +200,13 @@ async def _run_3d(
 async def dispatch_3d(
     route: Route3D, data: Mapping[str, object], llm_router: "Router | None", auth: UserAPIKeyAuth | None
 ) -> Generation3D | Response:
-    result: Final = await _run_3d(route, data, llm_router, auth)
-    if isinstance(result, Generation3D):
+    def log_result(result: Generation3D, job: _JobToken | None = None) -> None:
         logging: Final = request_logging_obj(data, route)
         provider, _, _ = result.model.partition("/")
         logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy logger takes untyped dicts
             litellm_params={}, optional_params={}, model=result.model, custom_llm_provider=provider
         )
-        if route == "aget_3d_generation" and result.status == "completed" and auth is not None:
-            job: Final = _job_token(result.id, auth)
+        if job is not None and result.status == "completed":
             upstream: Final = Generation3DId.decode(job.id)
             item: Final = f"{job.deployment}:{upstream.upstream_id}"
             logging.model_call_details[GENERATION_3D_SETTLEMENT_ID] = sha256(item.encode()).hexdigest()
@@ -214,6 +218,10 @@ async def dispatch_3d(
             False,
             False,
         )
+
+    result: Final = await _run_3d(route, data, llm_router, auth, log_result)
+    if isinstance(result, Generation3D) and route != "aget_3d_generation":
+        log_result(result)
     return result
 
 

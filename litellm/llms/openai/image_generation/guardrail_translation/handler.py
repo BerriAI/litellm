@@ -107,3 +107,42 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         """
         verbose_proxy_logger.debug("OpenAI Image Generation: Output processing not needed for image responses")
         return response
+
+
+class ImageTo3DGuardrailHandler(BaseTranslation):
+    async def process_input_messages(
+        self,
+        data: dict[str, object],  # mutable-ok: the translation and guardrail interfaces accept a dict
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> Mapping[str, object]:
+        prompt: Final = data.get("prompt")
+        image: Final = data.get("image")
+        model: Final = data.get("model")
+        guarded: Final = await guardrail_to_apply.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(
+                texts=[prompt] if isinstance(prompt, str) else [],
+                images=[image] if isinstance(image, str) else [],
+                model=model if isinstance(model, str) else None,
+            ),
+            request_data=data,
+            input_type="request",
+            logging_obj=litellm_logging_obj,
+        )
+        texts: Final = guarded.get("texts")
+        images: Final = guarded.get("images")
+        return {
+            **data,
+            **({"prompt": texts[0]} if texts and isinstance(prompt, str) else {}),
+            **({"image": images[0]} if images and isinstance(image, str) else {}),
+        }
+
+    async def process_output_response(
+        self,
+        response: object,
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
+        user_api_key_dict: "UserAPIKeyAuth | None" = None,
+        request_data: Mapping[str, object] | None = None,
+    ) -> object:
+        return response

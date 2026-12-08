@@ -550,7 +550,7 @@ def job_to_charge_once(
 ) -> ChargeOnceJob | None:
     """A finished batch or video reports its whole cost on every poll, so it is charged once per counter."""
     call_type: Final = kwargs.get("call_type")
-    if call_type == "aget_3d_generation":
+    if call_type in ("aget_3d_generation", "aget_3d_generation_content"):
         generation_id: Final = charged_3d_generation_id(kwargs, response_cost)
         return ChargeOnceJob(kind="3d_generation", job_id=generation_id) if generation_id is not None else None
     if not is_video_status_call_type(call_type):
@@ -568,7 +568,7 @@ def job_to_charge_once(
 
 
 def charged_3d_generation_id(kwargs: Mapping[str, object], response_cost: object) -> str | None:
-    if kwargs.get("call_type") != "aget_3d_generation":
+    if kwargs.get("call_type") not in ("aget_3d_generation", "aget_3d_generation_content"):
         return None
     if job_cost_of_poll(response_cost, kwargs.get("standard_logging_object")) <= 0:
         return None

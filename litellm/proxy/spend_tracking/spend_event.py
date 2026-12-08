@@ -225,7 +225,7 @@ def is_offloadable_success(response_obj: object, kwargs: ObjectMapping) -> bool:
         not isinstance(response_obj, _NOT_OFFLOADED_RESPONSE_TYPES)
         and not is_batch_retrieve_call_type(call_type)
         and not is_video_status_call_type(call_type)
-        and call_type != "aget_3d_generation"
+        and call_type not in ("aget_3d_generation", "aget_3d_generation_content")
         and kwargs.get(SETTLES_BACKGROUND_RESPONSE_KWARG) is not BackgroundResponseSettlement.SETTLES
     )
 

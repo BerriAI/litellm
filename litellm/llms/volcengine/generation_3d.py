@@ -1,8 +1,10 @@
-from collections.abc import Mapping
+from asyncio import to_thread
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
+from tempfile import TemporaryFile
 from time import time
-from typing import Final, Literal
+from typing import BinaryIO, Final, Literal
 from zipfile import BadZipFile, ZipFile
 
 import httpx
@@ -23,6 +25,7 @@ from litellm.types.generation_3d import (
 
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
+_ASSET_CHUNK_BYTES: Final = 64 * 1024
 
 
 class _Created(BaseModel):
@@ -202,11 +205,20 @@ class Ark3DConfig:
         return self._result(job, task.model_copy(update={"status": "cancelled"}) if task.status == "queued" else task)
 
     async def content(
-        self, client: httpx.AsyncClient, job: Generation3DId, api_base: str | None, api_key: str | None
+        self,
+        client: httpx.AsyncClient,
+        job: Generation3DId,
+        api_base: str | None,
+        api_key: str | None,
+        on_complete: Callable[[Generation3D], None] | None = None,
     ) -> bytes:
         url, key = self.credentials(api_base, api_key, job.model)
         task: Final = await self._get_task(client, job, url, key)
-        if task.status != "succeeded" or task.content is None:
+        if task.status != "succeeded":
+            raise self.upstream_error(job.model, "3D generation content is not ready", 409)
+        if on_complete is not None:
+            on_complete(self._result(job, task))
+        if task.content is None:
             raise self.upstream_error(job.model, "3D generation content is not ready", 409)
         download_url: Final = httpx.URL(task.content.file_url)
         trusted_host: Final = download_url.host.endswith((".volces.com", ".bytepluses.com"))
@@ -217,26 +229,27 @@ class Ark3DConfig:
         try:
             async with client.stream("GET", download_url, follow_redirects=False) as response:
                 response.raise_for_status()
-                with BytesIO() as archive:
-                    async for chunk in response.aiter_bytes():
+                with TemporaryFile(mode="w+b") as archive:
+                    async for chunk in response.aiter_bytes(chunk_size=_ASSET_CHUNK_BYTES):
                         if archive.tell() + len(chunk) > _MAX_ASSET_BYTES:
                             raise self.upstream_error(job.model, "Ark's 3D archive is too large")
                         _ = archive.write(chunk)
-                    return _model_from_archive(archive, job.output_format)
-        except (httpx.HTTPError, BadZipFile, ValueError, RuntimeError) as exc:
+                    return await to_thread(_model_from_archive, archive, job.output_format)
+        except (httpx.HTTPError, OSError, BadZipFile, ValueError, RuntimeError) as exc:
             raise self.upstream_error(job.model, "Could not read Ark's 3D output archive") from exc
 
 
-def _model_from_archive(archive: BytesIO, output_format: OutputFormat3D) -> bytes:
+def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
     with ZipFile(archive) as files:
         assets: Final = tuple(info for info in files.infolist() if info.filename.lower().endswith(f".{output_format}"))
         if len(assets) != 1 or assets[0].file_size > _MAX_ASSET_BYTES:
             raise ValueError("Expected one 3D model of the requested format")
-        with files.open(assets[0]) as model:
-            data: Final = model.read(_MAX_ASSET_BYTES + 1)
-            if len(data) > _MAX_ASSET_BYTES:
-                raise ValueError("The 3D model is too large")
-            return data
+        with files.open(assets[0]) as model, BytesIO() as data:
+            for chunk in iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""):
+                if data.tell() + len(chunk) > _MAX_ASSET_BYTES:
+                    raise ValueError("The 3D model is too large")
+                _ = data.write(chunk)
+            return data.getvalue()
 
 
 VOLCENGINE_3D: Final = Ark3DConfig(

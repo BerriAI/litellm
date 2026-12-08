@@ -1,7 +1,6 @@
 from typing import Final
 
 import pytest
-
 from integration._support.client import JSON_OBJECT, gateway_from_environment, string_value
 from integration._support.wire import Reply, Request, wire_server
 
@@ -35,7 +34,17 @@ def _ark(request: Request) -> Reply:
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
 def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) -> None:
     with gateway_from_environment() as gateway, gateway.scenario() as scenario, wire_server(_ark) as wire:
-        model: Final = scenario.model(model=f"{provider}/{_MODEL}", api_base=f"{wire.url}/api/v3")
+        reserved: Final = scenario.model(
+            model=f"{provider}/{_MODEL}",
+            api_base=f"{wire.url}/reserved",
+            model_info={
+                "access_windows": [
+                    {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["reserved-team"]},
+                    {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": ["reserved-team"]},
+                ]
+            },
+        )
+        model: Final = scenario.model(name=reserved, model=f"{provider}/{_MODEL}", api_base=f"{wire.url}/api/v3")
         owner: Final = scenario.key(models=[model])
         other_key: Final = scenario.key(models=[model])
         created: Final = gateway.post(

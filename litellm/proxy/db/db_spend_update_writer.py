@@ -236,7 +236,7 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
         return False
     if call_type == CallTypes.aretrieve_batch.value:
         return request_id.endswith(BATCH_COST_REQUEST_ID_SUFFIX)
-    if call_type == CallTypes.aget_3d_generation.value:
+    if call_type in (CallTypes.aget_3d_generation.value, CallTypes.aget_3d_generation_content.value):
         return request_id.endswith(GENERATION_3D_COST_SUFFIX)
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
 

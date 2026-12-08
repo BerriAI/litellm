@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Final
 
 import httpx
@@ -5,11 +6,18 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import run_async_function
+from litellm.llms.custom_httpx.http_handler import (
+    get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy transport options are untyped
+)
 from litellm.llms.volcengine.generation_3d import BYTEPLUS_3D, VOLCENGINE_3D, Ark3DConfig
 from litellm.types.generation_3d import Detail3D, Generation3D, Generation3DId, OutputFormat3D, Provider3D
 
 _DETAIL: Final[TypeAdapter[Detail3D]] = TypeAdapter(Detail3D)
 _FORMAT: Final[TypeAdapter[OutputFormat3D]] = TypeAdapter(OutputFormat3D)
+
+
+def _transport(provider: Provider3D, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
+    return get_async_httpx_client(provider, params={"timeout": timeout, "follow_redirects": False}).client
 
 
 def _config(provider: Provider3D) -> Ark3DConfig:
@@ -54,14 +62,17 @@ async def acreate_3d_generation(
         raise config.bad_request(
             name, "Use output_format glb, obj, usd, or usdz and detail low, medium, or high"
         ) from exc
-    if client is not None:
-        return await config.create(
-            client, name, image, prompt, file_format, subdivision, api_base, api_key, provider_kwargs
-        )
-    async with httpx.AsyncClient(timeout=timeout) as transport:
-        return await config.create(
-            transport, name, image, prompt, file_format, subdivision, api_base, api_key, provider_kwargs
-        )
+    return await config.create(
+        client or _transport(config.provider, timeout),
+        name,
+        image,
+        prompt,
+        file_format,
+        subdivision,
+        api_base,
+        api_key,
+        provider_kwargs,
+    )
 
 
 def create_3d_generation(
@@ -95,10 +106,7 @@ async def aget_3d_generation(
 ) -> Generation3D:
     job: Final = _job(generation_id)
     config: Final = _config(job.provider)
-    if client is not None:
-        return await config.get(client, job, api_base, api_key)
-    async with httpx.AsyncClient(timeout=timeout) as transport:
-        return await config.get(transport, job, api_base, api_key)
+    return await config.get(client or _transport(job.provider, timeout), job, api_base, api_key)
 
 
 def get_3d_generation(
@@ -122,12 +130,23 @@ async def aget_3d_generation_content(
     timeout: float | httpx.Timeout = 60,
     client: httpx.AsyncClient | None = None,
 ) -> bytes:
+    return await download_3d_generation(
+        generation_id, api_key=api_key, api_base=api_base, timeout=timeout, client=client
+    )
+
+
+async def download_3d_generation(
+    generation_id: str,
+    *,
+    api_key: str | None = None,
+    api_base: str | None = None,
+    timeout: float | httpx.Timeout = 60,
+    client: httpx.AsyncClient | None = None,
+    on_complete: Callable[[Generation3D], None] | None = None,
+) -> bytes:
     job: Final = _job(generation_id)
     config: Final = _config(job.provider)
-    if client is not None:
-        return await config.content(client, job, api_base, api_key)
-    async with httpx.AsyncClient(timeout=timeout) as transport:
-        return await config.content(transport, job, api_base, api_key)
+    return await config.content(client or _transport(job.provider, timeout), job, api_base, api_key, on_complete)
 
 
 def get_3d_generation_content(
@@ -153,10 +172,7 @@ async def adelete_3d_generation(
 ) -> Generation3D:
     job: Final = _job(generation_id)
     config: Final = _config(job.provider)
-    if client is not None:
-        return await config.delete(client, job, api_base, api_key)
-    async with httpx.AsyncClient(timeout=timeout) as transport:
-        return await config.delete(transport, job, api_base, api_key)
+    return await config.delete(client or _transport(job.provider, timeout), job, api_base, api_key)
 
 
 def delete_3d_generation(

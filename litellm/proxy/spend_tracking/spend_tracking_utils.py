@@ -453,7 +453,12 @@ def get_spend_logs_id(
     charged_3d: Final = charged_3d_generation_id(kwargs, response_cost)
     if charged_3d is not None:
         return f"{charged_3d}{GENERATION_3D_COST_SUFFIX}"
-    if call_type in ("acreate_3d_generation", "aget_3d_generation", "adelete_3d_generation"):
+    if call_type in (
+        "acreate_3d_generation",
+        "aget_3d_generation",
+        "aget_3d_generation_content",
+        "adelete_3d_generation",
+    ):
         unique_id: Final = kwargs.get("litellm_call_id")
         return unique_id if isinstance(unique_id, str) else None
     charged_video: Final = charged_video_id(call_type, kwargs, resolved_id, response_cost)
