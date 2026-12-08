@@ -553,9 +553,17 @@ async def acompletion_with_mcp(
             def __aiter__(self):
                 return self._custom_iterator
 
-            def record_streamed_usage_for_failure(self) -> bool:
+            @property
+            def _recording_stream(self) -> CustomStreamWrapper:
                 follow_up: Final = self._custom_iterator.follow_up_stream
-                return (self._original_wrapper if follow_up is None else follow_up).record_streamed_usage_for_failure()
+                return self._original_wrapper if follow_up is None else follow_up
+
+            @property
+            def has_streamed_usage_to_record(self) -> bool:
+                return self._recording_stream.has_streamed_usage_to_record
+
+            def record_streamed_usage_for_failure(self) -> bool:
+                return self._recording_stream.record_streamed_usage_for_failure()
 
             def __iter__(self):
                 # For synchronous iteration, create a sync wrapper

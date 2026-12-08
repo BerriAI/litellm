@@ -115,7 +115,7 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -140,7 +140,9 @@ from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unr
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_price_region,
     bedrock_route_for_request,
+    bedrock_served_endpoint,
     deployment_model_info,
     without_bedrock_native_output_opt_in,
     without_bedrock_route_prefix,
@@ -169,6 +171,7 @@ from litellm.types.utils import (
     BaseUrlRoutingHint,
     CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
+    ModelInfo,
     ModelResponseStream,
     ProviderRoutingHints,
     RawRequestTypedDict,
@@ -1311,7 +1314,7 @@ def _build_custom_pricing_entry(
     return entry
 
 
-def _get_router_deployment_id(kwargs: dict) -> str | None:
+def _get_router_deployment_id(kwargs: Mapping[str, object]) -> str | None:
     for metadata_key in ("litellm_metadata", "metadata"):
         metadata = kwargs.get(metadata_key) or {}
         if not isinstance(metadata, dict):
@@ -1374,6 +1377,44 @@ def register_custom_pricing_for_request(
         warning_display_name=shared_key,
         custom_llm_provider=custom_llm_provider,
     )
+
+
+def _scheduled_sdk_model_info(model: str, provider: str, kwargs: Mapping[str, object]) -> ModelInfo | None:
+    # The pricing override uses the shared token calculator. Dedicated provider
+    # calculators can bill citation tokens, request fees or provider-reported spend.
+    if provider not in ("openai", "vertex_ai", "vertex_ai_beta"):
+        return None
+    if _get_router_deployment_id(kwargs) is not None:
+        return None
+    if kwargs.get("output_cost_per_token") is None:
+        return None
+    model_info: Final = get_model_info(model=model, custom_llm_provider=provider)
+    if provider == "vertex_ai" and any(
+        price is not None and (key.endswith("_above_128k_tokens") or "_cost_per_character" in key)
+        for key, price in model_info.items()
+    ):
+        return None
+    tiers: Final = model_info.get("tiered_pricing") or []
+    if not any(tier.get("_registered_output_by_tier") for tier in tiers):
+        return None
+    # Keep normal tier billing, including cache and reasoning rates, while the
+    # request's own output rate overrides inherited exact service-tier text.
+    return {
+        **model_info,
+        "tiered_pricing": [
+            {
+                **tier,
+                "_registered_output_by_tier": {
+                    key: rate
+                    for key, rate in _MODEL_INFO_ADAPTER.validate_python(
+                        tier.get("_registered_output_by_tier") or {}
+                    ).items()
+                    if not key.startswith("output_cost_per_token_") or kwargs.get(key) is not None
+                },
+            }
+            for tier in tiers
+        ],
+    }
 
 
 def _dispatch_metadata(ctx: CompletionDispatchContext) -> Mapping[str, object] | None:
@@ -3184,8 +3225,15 @@ def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
     messages: Final = ctx.messages
     model = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
     provider_config: Final = ctx.provider_config
+    dispatched_params: Final = cast(  # cast-ok: CompletionDispatchContext declares optional_params as a bare dict
+        "dict[str, object]", ctx.optional_params
+    )
+    optional_params: Final = (
+        provider_config.with_extra_body_strict_tools(dispatched_params)
+        if isinstance(provider_config, litellm.CohereV2ChatConfig)
+        else dispatched_params
+    )
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -4367,6 +4415,19 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    additional_drop_params: Final = (
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
+        if ctx.kwargs.get("additional_drop_params") is not None
+        else None
+    )
+    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
+    price_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
+    price_region: Final = bedrock_price_region(
+        bedrock_route, model, bedrock_served_endpoint(bedrock_route, api_base, price_params), price_params
+    )
+    logging.set_price_region(price_region)
+    if price_region is not None:
+        set_hidden_param(model_response, "region_name", price_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
@@ -4385,12 +4446,6 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
-    additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
-        else None
-    )
-    bedrock_route: Final = bedrock_route_for_request(model, ctx.request_params, additional_drop_params)
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
@@ -5934,6 +5989,8 @@ def completion(
                 kwargs=kwargs,
                 model_info=model_info,
             )
+            request_fields: Final = cast(Mapping[str, object], kwargs)  # cast-ok: keyword names are strings
+            logging.scheduled_sdk_price_entry = _scheduled_sdk_model_info(model, custom_llm_provider, request_fields)
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict = {}
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
