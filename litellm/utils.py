@@ -10026,13 +10026,6 @@ _model_cache: Final = AvailableModelsCache()
 _FAILED_PROVIDER_LISTING_TTL_SECONDS: Final = 30
 
 
-def _json_provider_api_key_is_set(provider: str) -> bool:
-    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-
-    json_provider: Final = JSONProviderRegistry.get(provider)
-    return json_provider is not None and json_provider.api_key_env in os.environ
-
-
 def _provider_api_key_env_vars(provider: str) -> tuple[str, ...]:
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
@@ -10051,10 +10044,7 @@ def _infer_valid_provider_from_env_vars(
         provider
         for provider in litellm.provider_list
         if (not custom_llm_provider or provider == custom_llm_provider)
-        and (
-            any(name in environ_keys for name in _provider_api_key_env_vars(provider))
-            or _json_provider_api_key_is_set(provider)
-        )
+        and any(name in environ_keys for name in _provider_api_key_env_vars(provider))
     ]
 
 

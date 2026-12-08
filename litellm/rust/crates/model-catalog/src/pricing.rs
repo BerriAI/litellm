@@ -85,6 +85,7 @@ pub(crate) fn row_facts(fields: &Fields) -> RowFacts {
         },
         max_input_tokens: count("max_input_tokens"),
         max_output_tokens: count("max_output_tokens"),
+        min_billed_input_tokens: count("min_billed_input_tokens").unwrap_or(0),
         provider_entry: provider_entry(fields.get("provider_specific_entry")),
         declared: declared_price_keys(fields),
     }

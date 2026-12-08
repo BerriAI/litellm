@@ -14039,6 +14039,48 @@ def test_custom_rates_bill_the_deployment_minimum_over_the_cost_map_minimum(
     assert prompt_cost == pytest.approx(billed_prompt_tokens * 2e-6)
 
 
+@pytest.mark.parametrize(
+    ("input_tokens", "billed_input_tokens"), [(5, 1000), (1200, 1200)], ids=["short_prompt", "long_prompt"]
+)
+def test_an_anthropic_deployment_billing_minimum_bills_the_minimum_input_tokens(
+    _local_model_cost_map, input_tokens: int, billed_input_tokens: int
+) -> None:
+    from litellm import Router
+
+    model: Final = "claude-opus-5-5"
+    rates: Final = litellm.get_model_info(model=model, custom_llm_provider="anthropic")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-with-minimum",
+                "litellm_params": {"model": f"anthropic/{model}", "api_key": "provider-test-key"},
+                "model_info": {"min_billed_input_tokens": 1000},
+            }
+        ]
+    )
+    with respx.mock() as upstream:
+        upstream.post("https://api.anthropic.com/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_minimum",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "Paris"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": input_tokens, "output_tokens": 3},
+            },
+        )
+        response: Final = router.completion(
+            model="claude-with-minimum", messages=[{"role": "user", "content": "Capital of France?"}]
+        )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        billed_input_tokens * rates["input_cost_per_token"] + 3 * rates["output_cost_per_token"]
+    )
+
+
 _REPORTED_TOTAL: Final = 0.037
 
 
