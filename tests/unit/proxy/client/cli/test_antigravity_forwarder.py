@@ -114,14 +114,27 @@ def test_forwarder_uses_rotated_key_and_stops_when_the_login_expires():
 
 
 def test_forwarder_header_deadline_stops_reading_the_connection():
-    shutdown = Mock()
-    with patch.object(forwarder, "Timer") as timer:
-        timer.return_value.start.side_effect = lambda: timer.call_args.args[1]()
+    events = []
+
+    class ImmediateTimer:
+        def __init__(self, delay, callback):
+            self.delay = delay
+            self.callback = callback
+
+        def start(self):
+            events.append(("deadline", self.delay))
+            self.callback()
+
+        def cancel(self):
+            events.append(("cancel",))
+
+    def shutdown(direction):
+        events.append(("shutdown", direction))
+
+    with patch.object(forwarder, "Timer", ImmediateTimer):
         _exchange(b"", Mock(spec=httpx.Client), uuid4().hex, shutdown=shutdown)
 
-    assert timer.call_args.args[0] == 5
-    shutdown.assert_called_once_with(SHUT_RD)
-    timer.return_value.cancel.assert_called_once()
+    assert events == [("deadline", 5), ("shutdown", SHUT_RD), ("cancel",)]
 
 
 def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context():
