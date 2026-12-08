@@ -5518,6 +5518,18 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
         assert is_sso_provider_fully_configured() is True
 
+    @pytest.mark.parametrize(("secret", "ready"), [("ms-secret", True), ("", False)])
+    def test_empty_microsoft_auth_method_means_client_secret(
+        self, secret: str, ready: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "sso-app")
+        monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+        monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "")
+        monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", secret)
+        assert is_sso_provider_fully_configured() is ready
+
     @pytest.mark.parametrize("method", ["projected_token", "managed_identity", "unknown"])
     def test_federation_needs_the_selected_source_before_disabling_password_login(
         self, method: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

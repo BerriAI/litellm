@@ -10280,6 +10280,45 @@ async def test_microsoft_login_asks_for_offline_access_only_when_the_refresher_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "environment",
+    [
+        {"MICROSOFT_CLIENT_AUTH_METHOD": "", "MICROSOFT_CLIENT_SECRET": "ms-secret"},
+        {"MICROSOFT_CLIENT_SECRET": ""},
+        {"MICROSOFT_CLIENT_AUTH_METHOD": "client_secret", "MICROSOFT_CLIENT_SECRET": ""},
+    ],
+)
+async def test_empty_microsoft_auth_method_or_secret_keeps_secret_based_sign_in(
+    environment: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deployment templates render an unset value as an empty string. An empty method means the
+    default one, and a set-but-empty secret keeps reaching Entra as it did before federation."""
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, sso_readiness
+
+    for name in (
+        "GOOGLE_CLIENT_ID",
+        "GENERIC_CLIENT_ID",
+        "MICROSOFT_CLIENT_SECRET",
+        "MICROSOFT_CLIENT_AUTH_METHOD",
+        "MICROSOFT_AUTHORIZATION_ENDPOINT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-cid")
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    assert (await sso_readiness())["status"] == "healthy"
+    response: Final = await SSOAuthenticationHandler.get_sso_login_redirect(
+        redirect_url="http://localhost:4000/sso/callback",
+        microsoft_client_id="ms-cid",
+        retention_enabled=AsyncMock(return_value=False),
+    )
+    assert response is not None
+    assert response.headers["location"].startswith("https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "client_id_kwarg, environment, upstream_redirect",
     [
         (

@@ -2320,9 +2320,11 @@ def _is_google_ready() -> bool:
 
 
 def _is_microsoft_ready() -> bool:
+    credential: Final = microsoft_sso_credential()
     return (
         bool(os.getenv("MICROSOFT_CLIENT_ID"))
-        and not isinstance(microsoft_sso_credential(), str)
+        and not isinstance(credential, str)
+        and (credential.assertion_provider is not None or bool(credential.secret))
         and bool(os.getenv("MICROSOFT_TENANT"))
     )
 

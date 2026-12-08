@@ -32,10 +32,10 @@ def _managed_identity_assertion(client_id: str) -> str:
 
 
 def microsoft_sso_credential() -> MicrosoftSSOCredential | str:
-    match os.getenv("MICROSOFT_CLIENT_AUTH_METHOD", "client_secret"):
+    match os.getenv("MICROSOFT_CLIENT_AUTH_METHOD") or "client_secret":
         case "client_secret":
             secret: Final = os.getenv("MICROSOFT_CLIENT_SECRET")
-            return MicrosoftSSOCredential(secret=SecretStr(secret)) if secret else "MICROSOFT_CLIENT_SECRET"
+            return MicrosoftSSOCredential(secret=SecretStr(secret)) if secret is not None else "MICROSOFT_CLIENT_SECRET"
         case "projected_token":
             path: Final = os.getenv("AZURE_FEDERATED_TOKEN_FILE")
             if not path or not os.path.isfile(path) or not os.access(path, os.R_OK):
