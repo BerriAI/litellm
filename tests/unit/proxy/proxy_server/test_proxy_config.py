@@ -5997,11 +5997,14 @@ async def test_a_writer_that_cannot_answer_keeps_the_applied_environment_variabl
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("revision_test_environment")
-async def test_environment_variables_row_read_before_an_overlapping_newer_sync_is_not_applied_after_it():
+@pytest.mark.parametrize("has_older_row", [True, False], ids=["older-row", "missing-row"])
+async def test_environment_variables_row_read_before_an_overlapping_newer_sync_is_not_applied_after_it(
+    has_older_row: bool,
+) -> None:
     pc: Final = ProxyConfig()
     older_values: Final = {"REVISION_TEST_KEPT": "older", "REVISION_TEST_DB_ONLY": "removed-by-the-newer-row"}
     await _sync_environment_variables_row(pc, older_values, revision=5)
-    older_row: Final = _environment_variables_row(older_values, revision=5)
+    older_row: Final = _environment_variables_row(older_values, revision=5) if has_older_row else None
     newer_row: Final = _environment_variables_row({"REVISION_TEST_KEPT": "newer"}, revision=6)
     older_environment_row_read: Final = asyncio.Event()
     newer_sync_finished: Final = asyncio.Event()
@@ -6022,6 +6025,7 @@ async def test_environment_variables_row_read_before_an_overlapping_newer_sync_i
     await older_sync
 
     assert (os.environ.get("REVISION_TEST_KEPT"), os.environ.get("REVISION_TEST_DB_ONLY")) == ("newer", None)
+    assert dict(pc.environment_variables) == {"REVISION_TEST_KEPT": "newer"}
 
 
 @pytest.mark.asyncio

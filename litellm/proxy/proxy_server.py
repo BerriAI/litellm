@@ -8709,26 +8709,21 @@ class ProxyConfig:
         for section, response in zip(sections, responses):
             if section == "general_settings":
                 continue
-            if response is None:
-                self._settings_stores[section].apply_db_row(section, _EMPTY_SETTINGS_MAPPING)
-                continue
             param_value: JsonValue = getattr(response, "param_value", None)
-            if param_value is None:
-                self._settings_stores[section].apply_db_row(section, _EMPTY_SETTINGS_MAPPING)
-                continue
-
-            verbose_proxy_logger.debug(
-                "param_name=%s, param_value=%s",
-                section,
-                _redact_config_param_value_for_logging(section, param_value),
-            )
-            if section == "litellm_settings":
-                self._apply_litellm_settings_db_values(self._prepared_db_settings_values(section, param_value))
-            elif section == "environment_variables":
-                self._settings_stores[section].apply_db_row(section, _EMPTY_SETTINGS_MAPPING)
+            if param_value is not None:
+                verbose_proxy_logger.debug(
+                    "param_name=%s, param_value=%s",
+                    section,
+                    _redact_config_param_value_for_logging(section, param_value),
+                )
+            if section == "environment_variables":
                 await self._apply_db_environment_variables_row(
                     prisma_client, response, environment_before_db, environment_read
                 )
+            elif param_value is None:
+                self._settings_stores[section].apply_db_row(section, _EMPTY_SETTINGS_MAPPING)
+            elif section == "litellm_settings":
+                self._apply_litellm_settings_db_values(self._prepared_db_settings_values(section, param_value))
             else:
                 self._settings_stores[section].apply_db_row(
                     section,
@@ -8742,6 +8737,12 @@ class ProxyConfig:
     async def _apply_db_environment_variables_row(
         self, prisma_client: PrismaClient, row: object, environment_before_db: Mapping[str, str], read: int
     ) -> None:
+        if read < self._latest_applied_environment_read:
+            return
+        if getattr(row, "param_value", None) is None:
+            self._latest_applied_environment_read = read
+            self.environment_variables.apply_db_row("environment_variables", _EMPTY_SETTINGS_MAPPING)
+            return
         current: Final = await self._environment_row_not_behind_the_applied_one(prisma_client, row)
         if current is None:
             return
