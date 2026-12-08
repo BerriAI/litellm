@@ -3041,6 +3041,9 @@ async def _run_config_tool(
     seen: list[tuple[str | None, Mapping[str, str] | None]],  # mutable-ok: the handler records what it ran with
     granted: str | None,
     mcp_auth_header: str | None = None,
+    *,
+    tool_name: str = "tickets-export",
+    map_tool: bool = True,
 ) -> None:
 
     async def export() -> str:
@@ -3049,11 +3052,12 @@ async def _run_config_tool(
 
     server: Final = tickets_server()
     manager: Final = profile_manager(server, ProfileUpstream())
-    manager.tool_name_to_mcp_server_name_mapping["tickets-export"] = "tickets"
+    if map_tool:
+        manager.tool_name_to_mcp_server_name_mapping["tickets-export"] = "tickets"
     install_profile_manager(monkeypatch, manager)
     monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
     global_mcp_tool_registry.register_tool("tickets-export", "export", {}, export)
-    await call_tickets_tool("tickets-export", server, caller_granted(granted), mcp_auth_header=mcp_auth_header)
+    await call_tickets_tool(tool_name, server, caller_granted(granted), mcp_auth_header=mcp_auth_header)
 
 
 @pytest.mark.asyncio
@@ -3084,14 +3088,41 @@ async def test_a_config_tool_runs_with_the_callers_selected_credential(
 
 
 @pytest.mark.asyncio
-async def test_an_unusable_profile_never_runs_a_config_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("tool_name", "map_tool"),
+    [
+        pytest.param("tickets-export", True, id="direct-config-tool"),
+        pytest.param("tickets-tickets-export", False, id="legacy-fallback-config-tool"),
+    ],
+)
+async def test_an_unusable_profile_never_runs_a_config_tool(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, map_tool: bool
+) -> None:
     seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
 
     with pytest.raises(HTTPException) as unavailable:
-        await _run_config_tool(monkeypatch, seen, "ghost")
+        await _run_config_tool(monkeypatch, seen, "ghost", tool_name=tool_name, map_tool=map_tool)
 
     assert (unavailable.value.status_code, unavailable.value.detail) == (500, _GHOST_REFUSAL)
     assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_doubly_prefixed_legacy_config_tool_runs_with_the_callers_selected_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: Final[list[tuple[str | None, Mapping[str, str] | None]]] = []  # mutable-ok: records each run
+
+    await _run_config_tool(
+        monkeypatch,
+        seen,
+        "bots",
+        f"Bearer {CALLER_TOKEN}",
+        tool_name="tickets-tickets-export",
+        map_tool=False,
+    )
+
+    assert seen == [(None, {"Authorization": f"Bearer {BOTS_TOKEN}"})]
 
 
 @pytest.mark.asyncio
