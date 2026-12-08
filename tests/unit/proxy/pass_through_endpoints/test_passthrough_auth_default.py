@@ -132,3 +132,38 @@ def test_mapped_pass_through_route_authenticates_the_litellm_user_api_key_header
     request: Final = Request({"type": "http", "headers": [(b"litellm_user_api_key", b"sk-proxy")]})
 
     assert pass_through_key(request, route, None, "provider-key") == "sk-proxy"
+
+
+@pytest.mark.parametrize("include_subpath", [False, True])
+@pytest.mark.asyncio
+async def test_a_pass_through_on_a_built_in_path_leaves_that_path_to_the_built_in_authorization(
+    include_subpath: bool,
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    app: Final = FastAPI()
+    app.add_api_route("/built-in/admin/reset", lambda: {"built_in": True}, methods=["POST"])
+    endpoint: Final = PassThroughGenericEndpoint(
+        id="collides-with-built-in",
+        path="/built-in/admin/reset",
+        target="https://example.com",
+        auth=True,
+        include_subpath=include_subpath,
+    )
+
+    try:
+        await _register_pass_through_endpoint(endpoint=endpoint, app=app, premium_user=False, visited_endpoints=set())
+        classified: Final = (
+            RouteChecks.is_auth_enforced_pass_through_route("/built-in/admin/reset", "POST"),
+            RouteChecks.is_llm_api_route("/built-in/admin/reset"),
+            InitPassThroughEndpointHelpers.is_registered_pass_through_route("/built-in/admin/reset"),
+        )
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes("collides-with-built-in")
+        InitPassThroughEndpointHelpers.drop_llm_api_routes(
+            frozenset({"/built-in/admin/reset", "/built-in/admin/reset/*"})
+        )
+
+    assert classified == (False, False, False), classified
+    assert [route.path for route in app.routes if isinstance(route, APIRoute)] == ["/built-in/admin/reset"]

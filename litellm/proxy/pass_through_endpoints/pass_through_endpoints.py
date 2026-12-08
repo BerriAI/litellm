@@ -4350,6 +4350,9 @@ def _placed_ahead(routes: Sequence[BaseRoute], moving: BaseRoute, before: BaseRo
     return (*kept[:at], moving, *kept[at:])
 
 
+_DEFAULT_PASS_THROUGH_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
+
 class SafeRouteAdder:
     """
     Wrapper class for adding routes to FastAPI app.
@@ -4372,6 +4375,16 @@ class SafeRouteAdder:
         """True when a route the app itself defines already serves the path with one of the methods."""
         lazy_owned: Final = lazy_owned_routes(app)
         return any(id(route) not in lazy_owned for route in SafeRouteAdder._colliding_routes(app, path, methods))
+
+    @staticmethod
+    def served_by_builtin_route(app: FastAPI, path: str, methods: Sequence[str] | None) -> bool:
+        """True when a handler that is not a pass-through endpoint keeps serving the path for one of the methods."""
+        lazy_owned: Final = lazy_owned_routes(app)
+        return any(
+            id(route) not in lazy_owned
+            and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True
+            for route in SafeRouteAdder._colliding_routes(app, path, methods or _DEFAULT_PASS_THROUGH_METHODS)
+        )
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -4485,6 +4498,11 @@ class InitPassThroughEndpointHelpers:
         preserve_trace_context: bool = False,
     ):
         """Add exact path route for pass-through endpoint"""
+        if SafeRouteAdder.served_by_builtin_route(app, path, methods):
+            verbose_proxy_logger.warning(
+                "Not registering pass-through endpoint %s, a built-in route already serves that path", path
+            )
+            return
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4572,6 +4590,14 @@ class InitPassThroughEndpointHelpers:
         preserve_trace_context: bool = False,
     ):
         """Add wildcard route for sub-paths"""
+        if SafeRouteAdder.served_by_builtin_route(app, path, methods) or SafeRouteAdder.served_by_builtin_route(
+            app, f"{path}/{{subpath:path}}", methods
+        ):
+            verbose_proxy_logger.warning(
+                "Not registering pass-through endpoint %s and its subpaths, a built-in route already serves that path",
+                path,
+            )
+            return
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4872,6 +4898,13 @@ async def _register_pass_through_endpoint(
     dependencies = None
     auth_enforced: Final = auth is not None and str(auth).lower() == "true"
 
+    methods: Final = endpoint_data.get("methods")
+    if SafeRouteAdder.served_by_builtin_route(app, path, methods):
+        verbose_proxy_logger.warning(
+            "Skipping pass-through endpoint %s, a built-in route already serves that path", path
+        )
+        return
+
     if auth_enforced:
         # Authentication on a pass-through endpoint used to be enterprise-only.
         # That left OSS with no safe configuration: auth=True raised at startup
@@ -4885,7 +4918,6 @@ async def _register_pass_through_endpoint(
         return
 
     guardrails: Final = endpoint_data.get("guardrails")
-    methods: Final = endpoint_data.get("methods")
     cost_per_request: Final = endpoint_data.get("cost_per_request")
     timeout: Final = endpoint_data.get("timeout")
 
