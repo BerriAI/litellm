@@ -1152,6 +1152,38 @@ def test_moyai_page_defaults_on_and_persists_admin_opt_out(gateway: Gateway, tmp
         assert object_value(saved["source"])["enable_moyai_ui"] == "db"
 
 
+def test_refused_default_user_settings_save_preserves_defaults_for_the_next_user(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    limits: Final = {"max_budget": 10, "tpm_limit": 1000, "rpm_limit": 10}
+    config: Final = tmp_path / "user-defaults.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "model_list": [],
+                "litellm_settings": {"default_internal_user_params": {"user_role": "internal_user", **limits}},
+                "router_settings": {"redis_host": "os.environ/REDIS_HOST", "redis_port": "os.environ/REDIS_PORT"},
+                "general_settings": {
+                    "master_key": gateway.key,
+                    "store_model_in_db": True,
+                    "coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
+                },
+            }
+        )
+    )
+    with owned_proxy(gateway, tmp_path, {}, config=config, workers=2) as proxy:
+        refused: Final = proxy.request(
+            "PATCH", "/update/internal_user_settings", {"user_role": "internal_user", "max_budget": 20}
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["detail"]["keys"] == ["default_internal_user_params"]
+        created: Final = proxy.request("POST", "/user/new", {"auto_create_key": False})
+        assert created.status_code == 200, created.text
+        assert created.extensions["network_stream"] is refused.extensions["network_stream"]
+        user: Final = object_value(created.json())
+        assert {field: user[field] for field in limits} == limits
+
+
 def test_default_team_settings_preserve_member_caps_on_save_and_restart(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = tmp_path / "default-team-settings.yaml"
     config.write_text(
