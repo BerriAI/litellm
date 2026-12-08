@@ -416,6 +416,8 @@ class PassThroughStreamingHandler:
             return
         custom_llm_provider: Final = _custom_llm_provider_of(litellm_logging_obj)
         if FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, custom_llm_provider):
+            if response.request.method != "POST":
+                return
             GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
                 async_coroutine=passthrough_success_handler_obj.register_fal_ai_job(
                     create_request=response.request,
