@@ -15,13 +15,17 @@ _HYPERBOLIC_INFERENCE_PATHS: Final = {"api.hyperbolic.ai": "/inference/v1", "api
 def _resolve_api_base_and_key(api_base: str | None, api_key: str | None) -> tuple[str, str | None] | ValueError:
     # Hyperbolic is openai compatible, we just need to set the api_base
     env_api_base: Final = get_secret_str("HYPERBOLIC_API_BASE")
-    resolved_api_base: Final = (
+    given_api_base: Final = (
         api_base or env_api_base or "https://api.hyperbolic.ai/inference/v1"  # Default Hyperbolic API base URL
     )
-    parsed: Final = urlparse(resolved_api_base if "://" in resolved_api_base else f"https://{resolved_api_base}")
+    parsed: Final = urlparse(given_api_base if "://" in given_api_base else f"https://{given_api_base}")
     inference_path: Final = _HYPERBOLIC_INFERENCE_PATHS.get(unquote(parsed.hostname or "").lower().rstrip("."))
     if inference_path is not None and parsed.scheme.lower() != "https":
         return ValueError("Hyperbolic api_base must use https")
+    # a scheme-less Hyperbolic base is sent as the https URL that was validated, so a client base_url cannot re-resolve it
+    resolved_api_base: Final = (
+        f"https://{given_api_base}" if inference_path is not None and "://" not in given_api_base else given_api_base
+    )
     uses_stored_key: Final = _is_trusted_api_base(
         resolved_api_base, env_api_base, parsed.hostname, parsed.port, parsed.path, inference_path
     )
@@ -72,17 +76,17 @@ class HyperbolicChatConfig(OpenAILikeChatConfig):
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None
     ) -> tuple[str | None, str | None]:
-        return self.get_openai_compatible_provider_info(api_base, api_key)
+        resolved: Final = _resolve_api_base_and_key(api_base, api_key)
+        if isinstance(resolved, ValueError):
+            raise resolved
+        return resolved
 
     def get_openai_compatible_provider_info(
         self,
         api_base: str | None,
         api_key: str | None,
     ) -> tuple[str | None, str | None]:
-        resolved: Final = _resolve_api_base_and_key(api_base, api_key)
-        if isinstance(resolved, ValueError):
-            raise resolved
-        return resolved
+        return self._get_openai_compatible_provider_info(api_base, api_key)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """

@@ -309,14 +309,16 @@ def test_hyperbolic_completion_with_authorization_header_sends_only_that_header(
 
 @pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])
 @pytest.mark.parametrize(
-    "api_base",
+    ("api_base", "sent_api_base"),
     [
-        "https://api.hyperbolic.ai:443/inference/v1",
-        "https://API.hyperbolic.ai/inference/v1/",
-        "api.hyperbolic.ai/inference/v1",
+        ("https://api.hyperbolic.ai:443/inference/v1", "https://api.hyperbolic.ai:443/inference/v1"),
+        ("https://API.hyperbolic.ai/inference/v1/", "https://API.hyperbolic.ai/inference/v1/"),
+        ("api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.ai/inference/v1"),
     ],
 )
-def test_get_llm_provider_hyperbolic_equivalent_api_base_uses_stored_key(monkeypatch, model, api_base):
+def test_get_llm_provider_hyperbolic_equivalent_api_base_uses_stored_key(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str, sent_api_base: str
+) -> None:
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
     _, provider, api_key, resolved = get_llm_provider(model=model, api_base=api_base)
-    assert (provider, api_key, resolved) == ("hyperbolic", "hyperbolic-env-key", api_base)
+    assert (provider, api_key, resolved) == ("hyperbolic", "hyperbolic-env-key", sent_api_base)

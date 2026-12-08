@@ -441,7 +441,7 @@ def _get_llm_provider(
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
                     elif endpoint in ("https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.xyz/v1"):
                         custom_llm_provider = "hyperbolic"
-                        _, dynamic_api_key = litellm.HyperbolicChatConfig().get_openai_compatible_provider_info(
+                        api_base, dynamic_api_key = litellm.HyperbolicChatConfig().get_openai_compatible_provider_info(
                             api_base, api_key
                         )
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
