@@ -895,6 +895,7 @@ async def get_filtered_server_tools(
 ) -> tuple[ListToolsResult, ServerOutcome]:
     from mcp.types import ListToolsResult
 
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
@@ -959,11 +960,12 @@ async def get_filtered_server_tools(
         tools: Final = page.tools
         filtered_tools = filter_tools_by_allowed_tools(tools, server)
 
-        filtered_tools = await filter_tools_by_key_team_permissions(
-            tools=filtered_tools,
-            server_id=server.server_id,
-            user_api_key_auth=user_api_key_auth,
-        )
+        with CatalogEntitlements.without_snapshot():
+            filtered_tools = await filter_tools_by_key_team_permissions(
+                tools=filtered_tools,
+                server_id=server.server_id,
+                user_api_key_auth=user_api_key_auth,
+            )
 
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
         from litellm.proxy.mcp_server.utils import strip_known_server_prefix

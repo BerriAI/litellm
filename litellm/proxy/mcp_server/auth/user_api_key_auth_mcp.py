@@ -685,6 +685,15 @@ class CatalogEntitlements:
         finally:
             _catalog_entitlements.reset(token)
 
+    @staticmethod
+    @contextmanager
+    def without_snapshot() -> Generator[None]:
+        token: Final = _catalog_entitlements.set(None)
+        try:
+            yield
+        finally:
+            _catalog_entitlements.reset(token)
+
 
 _catalog_entitlements: Final[ContextVar[CatalogEntitlements | None]] = ContextVar(
     "mcp_catalog_entitlements", default=None

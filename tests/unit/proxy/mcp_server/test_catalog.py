@@ -26,7 +26,7 @@ from mcp.types import (
 from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server import catalog
 from litellm.proxy.mcp_server import operations as mcp_operations
@@ -209,6 +209,76 @@ async def test_catalog_refresh_keeps_selected_toolset_with_current_grants_and_co
         assert tuple(sorted(tool.name for tool in result.tools)) == expected
     assert caller.model_dump() == before
     assert original.object_permission == grants
+
+
+@pytest.mark.asyncio
+async def test_catalog_filters_tools_using_team_policy_after_upstream_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    server_ids: Final = ("alpha", "beta")
+    initial: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="list-policy",
+        mcp_servers=list(server_ids),
+        mcp_tool_permissions={server_id: ["read", "write"] for server_id in server_ids},
+    )
+    updated: Final = initial.model_copy(
+        update={"mcp_tool_permissions": {server_id: ["read"] for server_id in server_ids}}
+    )
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    stores.key.rows["list-key"] = {"token": "list-key", "team_id": "listing-team"}
+    team: Final = LiteLLM_TeamTable(team_id="listing-team", object_permission_id=initial.object_permission_id)
+    stores.team.rows[team.team_id] = team
+    stores.object_permission.seed(initial.object_permission_id, initial)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
+
+    async def upstream(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(405)
+        message: Final = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx2.Response(202)
+        if message["method"] == "initialize":
+            return httpx2.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {
+                        "protocolVersion": message["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "bench", "version": "1"},
+                    },
+                },
+            )
+        assert message["method"] == "tools/list"
+        stores.object_permission.seed(initial.object_permission_id, updated)
+        return httpx2.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("read", "write")],
+                },
+            },
+        )
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(upstream))
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    for server_id in server_ids:
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=server_id, url="https://tools.test/mcp", transport=MCPTransport.http
+        )
+    caller: Final = UserAPIKeyAuth(api_key="list-key", team_id=team.team_id)
+    caller.via_virtual_key = True
+    context: Final = mcp_operations.prepare_context(user_api_key_auth=caller)
+    result: Final = await catalog.list_gateway_catalog(context, ListToolsRequest(), log_list_tools_to_spendlogs=False)
+
+    assert isinstance(result, ListToolsResult)
+    assert tuple(sorted(tool.name for tool in result.tools)) == ("alpha-read", "beta-read")
 
 
 def page(name: str, cursor: str | None = None, revision: str = "stable") -> ListToolsResult:
