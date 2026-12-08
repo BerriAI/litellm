@@ -4,9 +4,10 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Final, List, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,16 +15,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from mcp.types import CallToolResult, ListToolsResult, TextContent
 from mcp.types import Tool as MCPTool
 
 # Import required modules
 import litellm
-from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError
+from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langfuse.langfuse import langfuse_trace_id, langfuse_trace_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server import mcp_server_manager
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing, ServerListOk
 from litellm.proxy.utils import _estimate_dispatched_failure_usage, _failure_fields_to_lift
@@ -3788,3 +3791,152 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert [(row["response_cost"], row["cache_hit"]) for row in both_cached.logged] == [(0.0, True)]
     assert client.usage is not None
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
+
+
+_STREAM_REFUSALS: Final = (
+    HTTPException(status_code=400, detail="refused after the last chunk"),
+    BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+)
+_STREAMED_ROUNDS: Final = ((_ROUND_ONE_BODY, _ROUND_TWO_BODY), (_ROUND_TWO_BODY,))
+_STREAMED_ROUNDS_IDS: Final = ("after_a_tool_round", "without_a_tool_round")
+
+
+class _RefusesAfterTheLastChunk(CustomLogger):
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__()
+        self._refusal: Final = refusal
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            yield chunk
+        raise self._refusal
+
+
+def _bridged_messages_logging_obj(recorder: _RoundRecorder, call_id: str) -> Logging:
+    return Logging(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+
+
+def _item_events(index: int, item: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    added: Final = {"type": "response.output_item.added", "output_index": index, "item": item}
+    done: Final = {"type": "response.output_item.done", "output_index": index, "item": item}
+    match item:
+        case {"type": "function_call", "id": str() as item_id, "arguments": str() as arguments}:
+            streamed: Final = {"output_index": index, "item_id": item_id}
+            return (
+                {**added, "item": {**item, "arguments": ""}},
+                {"type": "response.function_call_arguments.delta", **streamed, "delta": arguments},
+                {"type": "response.function_call_arguments.done", **streamed, "arguments": arguments},
+                done,
+            )
+        case _:
+            return added, done
+
+
+def _streamed_with_argument_deltas(body: Mapping[str, object]) -> httpx.Response:
+    completed: Final = json.loads(json.dumps(body, default=dict))
+    opened: Final = {**completed, "status": "in_progress", "output": [], "usage": None}
+    events: Final = (
+        {"type": "response.created", "response": opened},
+        {"type": "response.in_progress", "response": opened},
+        *chain.from_iterable(_item_events(index, item) for index, item in enumerate(completed["output"])),
+        {"type": "response.completed", "response": completed},
+    )
+    return httpx.Response(
+        200,
+        content=_sse(tuple({**event, "sequence_number": number} for number, event in enumerate(events))),
+        headers=SSE_HEADERS,
+    )
+
+
+def _usage_of(bodies: Sequence[Mapping[str, object]]) -> tuple[int, int]:
+    usages: Final = tuple(cast(Mapping[str, int], body["usage"]) for body in bodies)
+    return sum(usage["input_tokens"] for usage in usages), sum(usage["output_tokens"] for usage in usages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", _STREAM_REFUSALS, ids=("http_exception", "presidio_blocked_entity"))
+@pytest.mark.parametrize("bodies", _STREAMED_ROUNDS, ids=_STREAMED_ROUNDS_IDS)
+async def test_bridged_messages_stream_auto_execute_refused_after_its_last_chunk_is_billed_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    bodies: tuple[Mapping[str, object], ...],
+    refusal: Exception,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import (
+        AnthropicResponsesStreamWrapper,
+    )
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_RefusesAfterTheLastChunk(refusal)])
+    _serve_responses(respx_mock, monkeypatch, tuple(_streamed_with_argument_deltas(body) for body in bodies))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _bridged_messages_logging_obj(recorder, "mcp-bridged-messages-refused-after-last-chunk")
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
+    request_data: Final = {"model": "litellm-qa-bridged-mcp", "litellm_logging_obj": logging_obj}
+
+    with _echo_tool_served("PING"):
+        guarded: Final = proxy_logging.async_post_call_streaming_iterator_hook(
+            response=AnthropicResponsesStreamWrapper(
+                responses_stream=await _open_stream_auto_execute(logging_obj),
+                model="gpt-5.6",
+                litellm_logging_obj=logging_obj,
+            ).async_anthropic_sse_wrapper(),
+            user_api_key_dict=user_api_key_dict,
+            request_data=request_data,
+        )
+        with pytest.raises(type(refusal)) as raised:
+            _ = [chunk async for chunk in guarded]
+    await proxy_logging.post_call_failure_hook(
+        request_data=request_data, original_exception=raised.value, user_api_key_dict=user_api_key_dict
+    )
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+
+    assert [(row["prompt_tokens"], row["completion_tokens"]) for row in recorder.logged] == [_usage_of(bodies)]
+    assert recorder.logged[0]["response_cost"] == pytest.approx(sum(_round_cost(body) for body in bodies))
+    assert [row["response_cost"] for row in recorder.failed] == [0.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bodies", _STREAMED_ROUNDS, ids=_STREAMED_ROUNDS_IDS)
+async def test_stream_auto_execute_refused_before_its_success_log_is_released_logs_no_success(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, bodies: tuple[Mapping[str, object], ...]
+) -> None:
+    from litellm.responses.mcp.stream_round_billing import StreamedRoundBilling
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    _serve_responses(respx_mock, monkeypatch, tuple(_streamed(body) for body in bodies))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-refused-before-release")
+    success_dispatch_leaks: Final = frozenset(
+        f"coroutine '{dispatch.__code__.co_qualname}' was never awaited"
+        for dispatch in (
+            Logging.dispatch_success_handlers,
+            StreamedRoundBilling._log_success,
+            StreamedRoundBilling._run_parked,
+        )
+    )
+    logging_obj.refuse_stream_success()
+
+    with _echo_tool_served("PING"), warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        events: Final = await _drain(await _open_stream_auto_execute(logging_obj))
+        await drain_logging_tasks()
+        gc.collect()
+
+    assert _output_types(_final_response(events).output)[-1] == "message"
+    assert recorder.logged == ()
+    assert [str(warning.message) for warning in caught if str(warning.message) in success_dispatch_leaks] == []

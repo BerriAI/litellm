@@ -339,8 +339,13 @@ class StreamedRoundBilling:
             setattr(self._logging_obj, PARKED_DISPATCH, parked)
             return
         setattr(self._logging_obj, DISPATCH_RELEASE, None)
-        spawn_logging_task(
-            asyncio.get_running_loop(), self._run_parked(*parked), task_name="Responses MCP stream success logging"
+        if not self._logging_obj.claim_stream_success():
+            self._close(parked)
+            return
+        self._logging_obj.track_stream_success_log(
+            spawn_logging_task(
+                asyncio.get_running_loop(), self._run_parked(*parked), task_name="Responses MCP stream success logging"
+            )
         )
 
     def _disarm(self) -> None:
