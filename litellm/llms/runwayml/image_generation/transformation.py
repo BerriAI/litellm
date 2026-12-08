@@ -17,6 +17,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
@@ -223,11 +224,21 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         else:
             raise ValueError(f"Unknown RunwayML task status: {status}")
 
+    @staticmethod
+    def _raise_for_poll_status(response: httpx.Response) -> None:
+        if not response.is_success:
+            raise BaseLLMException(
+                status_code=response.status_code,
+                message=response.text,
+                headers=response.headers,
+            )
+
     def _poll_task_sync(
         self,
         task_url: str,
         headers: dict[str, str],
         timeout_secs: float = 600,
+        ssl_verify: object = None,
     ) -> httpx.Response:
         """
         Poll RunwayML task until completion (sync).
@@ -239,13 +250,14 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             task_url: The task status URL to poll
             headers: Request headers (including auth)
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
+            ssl_verify: The deployment's TLS verification setting, as used to create the task
 
         Returns:
             Final response with completed task
         """
         from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
-        client: Final = get_httpx_client()
+        client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
         start_time: Final = time.time()
 
         verbose_logger.debug("Polling RunwayML task: %s", task_url)
@@ -255,7 +267,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
             # Poll the task status
             response = client.get(url=task_url, headers=headers)
-            response.raise_for_status()
+            self._raise_for_poll_status(response)
 
             response_data: _RunwayMLTask = _parse_runway_task(response)
 
@@ -273,6 +285,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         task_url: str,
         headers: dict[str, str],
         timeout_secs: float = 600,
+        ssl_verify: object = None,
     ) -> httpx.Response:
         """
         Poll RunwayML task until completion (async).
@@ -281,6 +294,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             task_url: The task status URL to poll
             headers: Request headers (including auth)
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
+            ssl_verify: The deployment's TLS verification setting, as used to create the task
 
         Returns:
             Final response with completed task
@@ -288,7 +302,9 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         import litellm
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
-        client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.RUNWAYML)
+        client: Final = get_async_httpx_client(
+            llm_provider=litellm.LlmProviders.RUNWAYML, params={"ssl_verify": ssl_verify}
+        )
         start_time: Final = time.time()
 
         verbose_logger.debug("Polling RunwayML task (async): %s", task_url)
@@ -298,7 +314,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
             # Poll the task status
             response = await client.get(url=task_url, headers=headers)
-            response.raise_for_status()
+            self._raise_for_poll_status(response)
 
             response_data: _RunwayMLTask = _parse_runway_task(response)
 
@@ -373,6 +389,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             task_url=self._task_url(api_base=litellm_params.get("api_base"), task_id=task_id),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
+            ssl_verify=litellm_params.get("ssl_verify"),
         )
 
         # Update response_data with polled result
@@ -437,6 +454,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             task_url=self._task_url(api_base=litellm_params.get("api_base"), task_id=task_id),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
+            ssl_verify=litellm_params.get("ssl_verify"),
         )
 
         # Update response_data with polled result

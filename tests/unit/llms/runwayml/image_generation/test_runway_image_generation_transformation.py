@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.runwayml.image_generation.transformation import RunwayMLImageGenerationConfig
 from litellm.types.utils import ImageResponse
 
@@ -186,3 +187,43 @@ def test_task_id_with_path_separators_cannot_leave_the_tasks_route(respx_mock):
     _poll_through_gateway(_task_created_through_gateway(task_id="../../admin/keys"))
 
     assert gateway.calls.last.request.url.raw_path == b"/runway/v1/tasks/..%2F..%2Fadmin%2Fkeys"
+
+
+SIGNED_STATUS_URL = "https://storage.example/tasks/task_1?signature=opaque"
+
+
+@pytest.mark.respx()
+def test_failed_poll_reports_the_upstream_status_without_the_redirect_destination(respx_mock):
+    respx_mock.get(f"{GATEWAY_BASE}/v1/tasks/task_1").respond(302, headers={"Location": SIGNED_STATUS_URL})
+    respx_mock.get(SIGNED_STATUS_URL).respond(403, json={"error": "expired"})
+
+    with pytest.raises(BaseLLMException) as raised:
+        _poll_through_gateway(_task_created_through_gateway())
+
+    assert raised.value.status_code == 403
+    assert raised.value.message == '{"error":"expired"}'
+    assert "storage.example" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx()
+async def test_async_failed_poll_reports_the_upstream_status_without_the_redirect_destination(respx_mock, monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.get(f"{GATEWAY_BASE}/v1/tasks/task_1").respond(302, headers={"Location": SIGNED_STATUS_URL})
+    respx_mock.get(SIGNED_STATUS_URL).respond(403, json={"error": "expired"})
+
+    with pytest.raises(BaseLLMException) as raised:
+        await RunwayMLImageGenerationConfig().async_transform_image_generation_response(
+            model="gen4_image",
+            raw_response=_task_created_through_gateway(),
+            model_response=ImageResponse(),
+            logging_obj=MagicMock(),
+            request_data={},
+            optional_params={},
+            litellm_params={"api_base": GATEWAY_BASE},
+            encoding=None,
+        )
+
+    assert raised.value.status_code == 403
+    assert raised.value.message == '{"error":"expired"}'
+    assert "storage.example" not in str(raised.value)
