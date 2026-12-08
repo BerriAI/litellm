@@ -174,6 +174,8 @@ def _agent_request_headers(
         **({"X-LiteLLM-Agent-Id": agent_id} if agent_id else {}),
         **(agent_extra_headers or {}),
     }
+    if any(name.lower() == "traceparent" for name in headers):
+        return headers
     try:
         from litellm.integrations.otel.plumbing.context import inject_trace_context
     except ImportError:

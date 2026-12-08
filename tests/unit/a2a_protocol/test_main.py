@@ -1217,10 +1217,12 @@ class MockA2AResponse:
     def model_dump(self, mode="json", exclude_none=True):
         return self._payload
 
+
 class MockA2AStreamingChunk(MockA2AResponse):
     def __init__(self, text: str, state: str):
         super().__init__(text=text)
         self._payload["result"]["status"] = {"state": state}
+
 
 class MockA2AClient:
     def __init__(self):
@@ -1237,6 +1239,7 @@ class MockA2AClient:
             message.parts.add().text = text
             yield event
 
+
 @pytest.fixture
 def mock_a2a_client(monkeypatch):
     import litellm.a2a_protocol.main as a2a_main
@@ -1247,6 +1250,7 @@ def mock_a2a_client(monkeypatch):
         return MockA2AClient()
 
     monkeypatch.setattr(a2a_main, "create_a2a_client", _fake_create_a2a_client)
+
 
 @pytest.mark.asyncio
 async def test_a2a_non_streaming(mock_a2a_client):
@@ -1273,6 +1277,7 @@ async def test_a2a_non_streaming(mock_a2a_client):
 
     assert response is not None
     print(f"\nNon-streaming response: {response}")
+
 
 @pytest.mark.asyncio
 async def test_a2a_streaming(mock_a2a_client):
@@ -1374,3 +1379,29 @@ async def test_agent_request_carries_the_callers_w3c_trace_context(
     assert recorder.rpc_requests[0]["traceparent"] == (
         f"00-{span_context.trace_id:032x}-{span_context.span_id:016x}-{span_context.trace_flags:02x}"
     )
+
+
+@pytest.mark.asyncio
+async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_carry(
+    isolated_client_cache: LLMClientCache,
+):
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.a2a_protocol import main as a2a_main
+
+    recorder: Final = await _seed_shared_a2a_client()
+    server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
+    forwarded: Final = {
+        "traceparent": f"00-{server_span.get_span_context().trace_id:032x}-1111222233334444-01",
+        "tracestate": "vendor=abc",
+    }
+
+    await a2a_main.asend_message(
+        request=_send_request("reply"),
+        api_base="http://127.0.0.1:9",
+        agent_extra_headers=forwarded,
+        metadata={"litellm_parent_otel_span": server_span},
+    )
+    server_span.end()
+
+    assert {name: recorder.rpc_requests[0][name] for name in forwarded} == forwarded
