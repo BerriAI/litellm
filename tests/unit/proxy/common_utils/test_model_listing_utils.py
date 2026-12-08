@@ -240,3 +240,19 @@ def test_team_public_name_uses_the_same_scope_at_list_and_request():
     )["shared"]
     assert claude_code_requested_group(shown, router, "team-a") == "shared"
     assert claude_code_requested_group(shown, router, "team-b") is None
+
+
+def test_alias_listing_entries_deduplicates_by_response_id() -> None:
+    entries = [
+        ("gpt-4o-mini", "gpt-4o-mini"),
+        ("gpt-4o", "gpt-4o"),
+        ("gpt-4o-mini", "gpt-4o-mini-other"),
+    ]
+    aliases = _caller(None, {"fast": "gpt-4o-mini"})
+    deployed = frozenset({"gpt-4o-mini", "gpt-4o"})
+
+    assert alias_listing_entries(entries, aliases, deployed) == (
+        ("gpt-4o-mini", "gpt-4o-mini"),
+        ("gpt-4o", "gpt-4o"),
+        ("fast", "gpt-4o-mini"),
+    )

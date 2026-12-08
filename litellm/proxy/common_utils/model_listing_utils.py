@@ -325,11 +325,14 @@ def alias_listing_entries(
     sends it to when the caller may call that model through it, so the row describes the
     model that answers."""
     layers: Final = _alias_layers(aliases)
-    lookup_by_response: Final = MappingProxyType(dict(entries))
+    unique_entries: Final[dict[str, str]] = {}
+    for response_id, lookup_id in entries:
+        unique_entries.setdefault(response_id, lookup_id)
+    lookup_by_response: Final = MappingProxyType(unique_entries)
     lookup_ids: Final = frozenset(lookup_by_response.values())
     retargeted: Final = tuple(
         (response_id, _listed_lookup_id(response_id, lookup_id, layers, lookup_by_response, lookup_ids, deployed))
-        for response_id, lookup_id in entries
+        for response_id, lookup_id in unique_entries.items()
     )
     added: Final = tuple(
         (alias, lookup_id)
@@ -480,8 +483,6 @@ class TeamModelNameTranslator:
         access-group keys).
         """
         internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
-        if not internal_to_public:
-            return [(name, name) for name in model_names]
         return list(TeamModelNameTranslator._response_to_lookup_map(model_names, internal_to_public).items())
 
     @staticmethod
