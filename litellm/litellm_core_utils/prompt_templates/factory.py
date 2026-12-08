@@ -2036,7 +2036,6 @@ def convert_to_gemini_tool_call_result(
 
 _TOOL_USE_ID_FALLBACK: Final = "tool_use_id"
 _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_-]")
-_BEDROCK_TOOL_USE_ID_INVALID_CHARS: Final = re.compile(r"[^a-zA-Z0-9_.:-]")
 _TOOL_CALL_ID_MAX_LEN: Final = 64
 _TOOL_CALL_ID_HASH_LEN: Final = 8
 _BEDROCK_TOOL_USE_ID_MAX_LEN: Final = _TOOL_CALL_ID_MAX_LEN
@@ -2060,11 +2059,11 @@ def _callers_tool_use_id(tool_use_id: object) -> str:
 
 def _sanitize_bedrock_tool_use_id(tool_use_id: str) -> str:
     """
-    Bedrock Converse requires toolUseId to match [a-zA-Z0-9_.:-]+ and be at most 64 chars.
-    Ids that need rewriting get a short hash of the original appended so two ids that only
-    differ in a replaced char or past the cut still map to distinct values.
+    Bedrock Converse caps toolUseId at 64 chars, and Claude behind it also rejects the dots and colons
+    Bedrock allows, so every model gets Claude's ^[a-zA-Z0-9_-]+$. Ids that need rewriting get a short hash
+    of the original appended so two ids that only differ in a replaced char or past the cut stay distinct.
     """
-    sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _BEDROCK_TOOL_USE_ID_INVALID_CHARS)
+    sanitized: Final = _replace_invalid_tool_use_id_chars(tool_use_id, _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS)
     if sanitized == tool_use_id and len(sanitized) <= _BEDROCK_TOOL_USE_ID_MAX_LEN:
         return sanitized
     digest: Final = hashlib.sha256(tool_use_id.encode()).hexdigest()[:_BEDROCK_TOOL_USE_ID_HASH_LEN]

@@ -5733,7 +5733,7 @@ def test_bedrock_tool_call_invoke_empty_arguments():
     assert result[0]["toolUse"]["input"] == {}
 
 
-_BEDROCK_TOOL_USE_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
+_BEDROCK_TOOL_USE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 @pytest.mark.parametrize(
@@ -5749,7 +5749,7 @@ _BEDROCK_TOOL_USE_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
 def test_bedrock_tool_use_id_is_sanitized_consistently_for_invoke_and_result(tool_call_id):
     """
     Regression test for https://github.com/BerriAI/litellm/issues/34239: client-minted
-    tool_call ids longer than 64 chars or with chars outside [a-zA-Z0-9_.:-] made Bedrock
+    tool_call ids longer than 64 chars or with chars outside [a-zA-Z0-9_-] made Bedrock
     return a 400. The invoke and result paths must produce the same valid toolUseId so the
     toolUse/toolResult pair still correlates.
     """
@@ -5772,9 +5772,9 @@ def test_bedrock_tool_use_id_is_sanitized_consistently_for_invoke_and_result(too
 
 def test_bedrock_tool_use_id_valid_ids_pass_through_unchanged():
     result = _convert_to_bedrock_tool_call_result(
-        {"tool_call_id": "tooluse_Ab.c:1-2_3", "role": "tool", "name": "f", "content": "ok"}
+        {"tool_call_id": "tooluse_Abc1-2_3", "role": "tool", "name": "f", "content": "ok"}
     )
-    assert result["toolResult"]["toolUseId"] == "tooluse_Ab.c:1-2_3"
+    assert result["toolResult"]["toolUseId"] == "tooluse_Abc1-2_3"
 
 
 def test_bedrock_tool_use_id_truncation_keeps_distinct_ids_distinct():
@@ -11279,8 +11279,9 @@ _UNSPLIT_TURN_REUSING_CALL_1 = (
 )
 
 
-async def _bedrock_converse_messages(messages: list[dict[str, object]], use_async: bool) -> list[dict[str, object]]:
-    model = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+async def _bedrock_converse_messages(
+    messages: list[dict[str, object]], use_async: bool, model: str = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+) -> list[dict[str, object]]:
     if use_async:
         return await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, model, "bedrock")
     return _bedrock_converse_messages_pt(messages, model, "bedrock")
@@ -11383,6 +11384,67 @@ async def test_bedrock_converse_messages_pt_answers_a_split_call_repeated_in_one
     _, assistant, tool_results = await _bedrock_converse_messages(list(_CALL_1_REPEATED_IN_ONE_TURN), use_async)
 
     assert set(_bedrock_results_by_id(tool_results)) == set(_bedrock_tool_use_ids(assistant))
+
+
+_DOTTED_CLIENT_IDS_HISTORY: Final = (
+    {"role": "user", "content": "Read a.txt and b.txt, then list /c and /d"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "functions.read_file:0",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+            },
+            {
+                "id": "functions.read_file.0",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "b.txt"}'},
+            },
+            {
+                "id": "call.2",
+                "type": "function",
+                "function": {"name": "ls", "arguments": '{"path": "/c"}{"path": "/d"}'},
+            },
+        ],
+    },
+    {"role": "tool", "tool_call_id": "functions.read_file:0", "content": "alpha"},
+    {"role": "tool", "tool_call_id": "functions.read_file.0", "content": "beta"},
+    {"role": "tool", "tool_call_id": "call.2", "content": "c.txt"},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic.claude-sonnet-5-5",
+        "us.anthropic.claude-sonnet-5-5",
+        "us-east-1/us.anthropic.claude-sonnet-5-5",
+        "amazon.nova-2-lite-v1:0",
+    ],
+)
+async def test_bedrock_converse_messages_pt_gives_tool_use_ids_claude_accepts_to_every_model(
+    model: str, use_async: bool
+):
+    _, assistant, tool_results = await _bedrock_converse_messages(list(_DOTTED_CLIENT_IDS_HISTORY), use_async, model)
+
+    paths_by_id: Final = {
+        block["toolUse"]["toolUseId"]: block["toolUse"]["input"]["path"]
+        for block in assistant["content"]
+        if "toolUse" in block
+    }
+    results_by_id: Final = _bedrock_results_by_id(tool_results)
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool_use_id) for tool_use_id in paths_by_id)
+    assert results_by_id.keys() == paths_by_id.keys()
+    assert {path: results_by_id[tool_use_id] for tool_use_id, path in paths_by_id.items()} == {
+        "a.txt": [{"text": "alpha"}],
+        "b.txt": [{"text": "beta"}],
+        "/c": [{"text": "c.txt"}],
+        "/d": [{"text": "c.txt"}],
+    }
 
 
 def test_anthropic_messages_pt_answers_a_split_call_with_an_unsanitized_id_repeated_in_one_turn():
