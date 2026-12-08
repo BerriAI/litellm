@@ -120,6 +120,9 @@ try:
     from litellm_enterprise.enterprise_callbacks.send_emails.sendgrid_email import (
         SendGridEmailLogger,
     )
+    from litellm_enterprise.enterprise_callbacks.send_emails.ses_email import (
+        SESEmailLogger,
+    )
     from litellm_enterprise.enterprise_callbacks.send_emails.smtp_email import (
         SMTPEmailLogger,
     )
@@ -128,6 +131,7 @@ except ImportError:
     SendGridEmailLogger = None
     SMTPEmailLogger = None
     ResendEmailLogger = None
+    SESEmailLogger = None
 
 try:
     import backoff
@@ -520,7 +524,7 @@ def print_verbose(print_statement: object):
 def _get_email_logger_class():
     """
     Determine which email logger class to use based on environment variables.
-    Priority: SendGrid > Resend > SMTP > BaseEmailLogger (fallback)
+    Priority: SendGrid > Resend > SMTP > SES > BaseEmailLogger (fallback)
 
     Returns:
         The email logger class to use, or None if BaseEmailLogger is not available
@@ -539,6 +543,10 @@ def _get_email_logger_class():
     # Check for SMTP configuration
     if SMTPEmailLogger is not None and os.getenv("SMTP_HOST"):
         return SMTPEmailLogger
+
+    # Check for AWS SES configuration
+    if SESEmailLogger is not None and os.getenv("AWS_SES_SENDER_EMAIL"):
+        return SESEmailLogger
 
     # Fallback to BaseEmailLogger (though it won't actually send emails)
     return BaseEmailLogger
