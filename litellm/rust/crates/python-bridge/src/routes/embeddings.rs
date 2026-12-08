@@ -41,7 +41,7 @@ mod tests {
             let locals = PyDict::new(py);
             py.run(
                 c"from types import SimpleNamespace
-call = SimpleNamespace(args=(), kwargs={'model':'test-model','input':'hello'}, base={})",
+call = SimpleNamespace(args=(), kwargs={'model':'test-model','input':'hello'}, base={}, positional={})",
                 Some(&locals),
                 Some(&locals),
             )
