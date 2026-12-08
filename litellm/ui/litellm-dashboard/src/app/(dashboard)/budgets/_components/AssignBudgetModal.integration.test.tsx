@@ -49,6 +49,17 @@ function writes() {
     }));
 }
 
+function customerPage(search: string | null, page: string | null) {
+  if (!search) return [{ user_id: "qa-other", alias: "First page", spend: 0, blocked: false }];
+  if (page === "2") return [{ user_id: "qa-end-user", alias: "Support", spend: 0, blocked: false }];
+  return Array.from({ length: 20 }, (_, index) => ({
+    user_id: `${search}-other-${index}`,
+    alias: null,
+    spend: 0,
+    blocked: false,
+  }));
+}
+
 describe("budget assignment form", () => {
   beforeEach(() => {
     const token = ["e30", btoa(JSON.stringify({ key: "qa-token" })), "fixture"].join(".");
@@ -58,17 +69,7 @@ describe("budget assignment form", () => {
       const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
       const path = url.pathname;
       const search = url.searchParams.get("search");
-      const existing = { user_id: "qa-end-user", alias: "Support", spend: 0, blocked: false };
-      const customers = !search
-        ? [{ user_id: "qa-other", alias: "First page", spend: 0, blocked: false }]
-        : url.searchParams.get("page") === "2"
-          ? [existing]
-          : Array.from({ length: 20 }, (_, index) => ({
-              user_id: `${search}-other-${index}`,
-              alias: null,
-              spend: 0,
-              blocked: false,
-            }));
+      const customers = customerPage(search, url.searchParams.get("page"));
       const team = { team_id: "qa-team", team_alias: "Engineering" };
       const savedTeam = writes().some((write) => write.path === "/team/update");
       const responses: Record<string, object> = {
