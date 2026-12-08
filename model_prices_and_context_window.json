@@ -14565,6 +14565,8 @@
         "mode": "chat",
         "output_cost_per_token": 2.6e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-west-3/mistral.mistral-large-2402-v1:0": {
@@ -14576,6 +14578,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.56e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/eu-west-3/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -14588,6 +14592,8 @@
         "mode": "chat",
         "output_cost_per_token": 9.1e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/eu-south-1/minimax.minimax-m2.1": {
@@ -14924,6 +14930,8 @@
         "mode": "chat",
         "output_cost_per_token": 2e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-east-1/mistral.mistral-large-2402-v1:0": {
@@ -14935,6 +14943,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/us-east-1/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -14947,6 +14957,8 @@
         "mode": "chat",
         "output_cost_per_token": 7e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-east-1/deepseek.v3.2": {
@@ -15613,6 +15625,8 @@
         "mode": "chat",
         "output_cost_per_token": 2e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-west-2/mistral.mistral-large-2402-v1:0": {
@@ -15624,6 +15638,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "bedrock/us-west-2/mistral.mixtral-8x7b-instruct-v0:1": {
@@ -15636,6 +15652,8 @@
         "mode": "chat",
         "output_cost_per_token": 7e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "bedrock/us-west-2/deepseek.v3.2": {
@@ -25692,8 +25710,39 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-pixtral-large.md",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": false
+    },
+    "fal_ai/baidu/unlimited-svg": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image-to-SVG vectorization; fal bills $0.1 per 1000 output tokens and reports the output token count divided by 1000 in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.1,
+        "source": "https://fal.ai/models/baidu/unlimited-svg"
+    },
+    "fal_ai/fal-ai/rife/exr": {
+        "litellm_provider": "fal_ai",
+        "metadata": {
+            "comment": "frame interpolation between OpenEXR frames; fal bills $0.00025 per megapixel of generated frames (source frames are not billed) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"
+        },
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.00025,
+        "source": "https://fal.ai/models/fal-ai/rife/exr"
+    },
+    "fal_ai/kandinsky/image-sr/v2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"image upscaling; fal bills $0.001 per output megapixel (1024x1024 pixels), rounded up to the next whole megapixel, and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.001,
+        "source": "https://fal.ai/models/kandinsky/image-sr/v2"
+    },
+    "fal_ai/kandinsky/video-sr/v2": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"video upscaling; fal bills $0.0003 per megapixel of upscaled video (output width x height x frames, 1 megapixel is 1,000,000 pixels) and reports the megapixel count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.0003,
+        "source": "https://fal.ai/models/kandinsky/video-sr/v2"
     },
     "fal_ai/bria/text-to-image/3.2": {
         "litellm_provider": "fal_ai",
@@ -39537,7 +39586,8 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "gpt-realtime-2.1-mini": {
         "cache_creation_input_audio_token_cost": 3e-07,
@@ -39574,7 +39624,8 @@
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_system_messages": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "gpt-realtime-mini": {
         "cache_creation_input_audio_token_cost": 3e-07,
@@ -42840,6 +42891,8 @@
         "mode": "chat",
         "output_cost_per_token": 2e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "mistral.mistral-large-2402-v1:0": {
@@ -42852,6 +42905,8 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-05,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-large.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "mistral.mistral-large-2407-v1:0": {
@@ -42864,6 +42919,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/bedrock/USD/current/bedrock.json",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": true
     },
@@ -42904,6 +42960,8 @@
         "output_cost_per_token": 3e-06,
         "output_cost_per_token_batches": 1.5e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mistral-small.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true
     },
     "mistral.mixtral-8x7b-instruct-v0:1": {
@@ -42917,6 +42975,8 @@
         "mode": "chat",
         "output_cost_per_token": 7e-07,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-mixtral-8x7b-instruct.md",
+        "supports_bedrock_invoke_messages": false,
+        "supports_bedrock_invoke_prompt": true,
         "supports_tool_choice": true
     },
     "mistral.voxtral-mini-3b-2507": {
@@ -50862,6 +50922,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-mistral-ai-pixtral-large.md",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
@@ -56178,6 +56239,23 @@
         "metadata": {
             "comment": "28 credits per second @ $0.01 per credit = $0.28 per second; 56 credit minimum per task not modeled"
         }
+    },
+    "runwayml/kling_4": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"15.7 credits per second (720p), 23.5 (1080p) and 54.9 (4K) without input video @ $0.01 per credit = $0.157, $0.235 and $0.549 per second. The with-input-video rate (9.4/14.1/32.9 credits per output second, plus the same per second of the greater of input and output duration at 720p and 1080p), the HDR surcharge (4.7 credits per output second at 1080p, 7.8 at 4K) and rounding up to the next credit are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.157,
+        "output_cost_per_second_1080p": 0.235,
+        "output_cost_per_second_4k": 0.549,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image",
+            "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     },
     "runwayml/seedance2": {
         "litellm_provider": "runwayml",
@@ -61657,6 +61735,7 @@
         ],
         "supports_function_calling": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_bedrock_chat_completions_minimal_reasoning_effort": true,
         "supports_tool_choice": true,
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
@@ -61689,6 +61768,7 @@
         ],
         "supports_function_calling": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_bedrock_chat_completions_minimal_reasoning_effort": true,
         "supports_tool_choice": true,
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
@@ -61721,6 +61801,7 @@
         ],
         "supports_function_calling": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_bedrock_chat_completions_minimal_reasoning_effort": true,
         "supports_tool_choice": true,
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
@@ -61753,6 +61834,7 @@
         ],
         "supports_function_calling": true,
         "supports_minimal_reasoning_effort": false,
+        "supports_bedrock_chat_completions_minimal_reasoning_effort": true,
         "supports_tool_choice": true,
         "supports_reasoning": true,
         "supports_xhigh_reasoning_effort": true,
@@ -75895,6 +75977,7 @@
         "mode": "chat",
         "output_cost_per_token": 6e-06,
         "source": "https://aws.amazon.com/bedrock/pricing/",
+        "supports_bedrock_invoke_prompt": true,
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
@@ -81959,6 +82042,60 @@
         "supports_vision": true,
         "prompt_cache_min_tokens": 4096,
         "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    "global.amazon.ergo-1.0": {
+        "cache_creation_input_token_cost": 1.25e-06,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1e-06,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 868928,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html",
+        "supports_audio_input": false,
+        "supports_bedrock_converse_reasoning_effort_block": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_native_structured_output": true,
+        "supports_none_reasoning_effort": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_sampling_params": false,
+        "supports_stop_sequences": false,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "us.amazon.ergo-1.0": {
+        "cache_creation_input_token_cost": 1.375e-06,
+        "cache_read_input_token_cost": 3.3e-08,
+        "input_cost_per_token": 1.1e-06,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 868928,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3.3e-06,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html",
+        "supports_audio_input": false,
+        "supports_bedrock_converse_reasoning_effort_block": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_native_structured_output": true,
+        "supports_none_reasoning_effort": false,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_sampling_params": false,
+        "supports_stop_sequences": false,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "supports_xhigh_reasoning_effort": true
     },
     "gemini/gemini-4-live": {
         "gemini_audio_only_live": true,

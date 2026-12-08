@@ -169,6 +169,7 @@ from litellm.utils import (
     declared_pricing_fields,
     lookup_catalog_model_info,
     pricing_with_overrides,
+    refresh_scheduled_pricing,
     runtime_model_cost_registrations,
     token_counter,
     unmapped_model_generalization,
@@ -544,6 +545,8 @@ def cost_per_token(
     request_model: str | None = None,  # original request model for router detection
     custom_model_info: OCRPricing | None = None,
     bedrock_model_info: ModelInfo | None = None,
+    *,
+    apply_regional_uplift_to_override: bool = False,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -567,6 +570,7 @@ def cost_per_token(
     if model is None:
         raise Exception("Invalid arg. Model cannot be none.")
 
+    refresh_scheduled_pricing()
     ## RECONSTRUCT USAGE BLOCK ##
     if usage_object is not None:
         usage_block = usage_object
@@ -659,6 +663,8 @@ def cost_per_token(
             usage=usage_block,
             custom_llm_provider=custom_llm_provider or "",
             service_tier=service_tier,
+            data_residency=data_residency if apply_regional_uplift_to_override else None,
+            vertex_location=vertex_location if apply_regional_uplift_to_override else None,
             model_info=requested_model_info_override,
         )
 
@@ -1148,6 +1154,7 @@ def select_model_name_for_cost_calc(
     4. Check if model is passed in return that
     """
 
+    refresh_scheduled_pricing()
     return_model: str | None = None
     custom_llm_provider = _get_provider_for_cost_calc(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -1934,7 +1941,40 @@ def completion_cost(
             and call_type not in _CALL_TYPES_WITH_DEDICATED_PRICING
             else None
         )
-        model_info_override: Final = requested_model_info_override or deployment_model_info
+        sdk_pricing: Final = (
+            completion_response.scheduled_sdk_pricing
+            if isinstance(completion_response, ModelResponse)
+            and requested_model_info_override is None
+            and deployment_model_info is None
+            and base_model is None
+            and custom_cost_per_token is None
+            and custom_cost_per_second is None
+            and router_model_id is None
+            else None
+        )
+        matching_sdk_pricing: Final = (
+            sdk_pricing
+            if sdk_pricing is not None
+            and custom_llm_provider in (None, sdk_pricing.prices.get("litellm_provider"))
+            and model
+            in (
+                None,
+                sdk_pricing.model,
+                f"{sdk_pricing.prices.get('litellm_provider')}/{sdk_pricing.model}",
+                _get_response_model(completion_response),
+            )
+            else None
+        )
+        model_info_override: Final = (
+            matching_sdk_pricing.prices
+            if matching_sdk_pricing is not None
+            else requested_model_info_override or deployment_model_info
+        )
+        scheduled_sdk_override: Final = matching_sdk_pricing is not None or (
+            model_info_override is not None
+            and litellm_logging_obj is not None
+            and model_info_override is litellm_logging_obj.scheduled_sdk_price_entry
+        )
         raw_candidates: Final = (
             (
                 selected_model,
@@ -2300,6 +2340,7 @@ def completion_cost(
                     custom_cost_per_second=custom_cost_per_second,
                     custom_cost_per_token=custom_cost_per_token,
                     requested_model_info_override=model_info_override,
+                    apply_regional_uplift_to_override=scheduled_sdk_override,
                     prompt_characters=prompt_characters,
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
@@ -2309,8 +2350,10 @@ def completion_cost(
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
                     service_tier=service_tier,
-                    data_residency=data_residency,
-                    vertex_location=vertex_location,
+                    data_residency=data_residency
+                    or (matching_sdk_pricing.data_residency if matching_sdk_pricing is not None else None),
+                    vertex_location=vertex_location
+                    or (matching_sdk_pricing.vertex_location if matching_sdk_pricing is not None else None),
                     response=completion_response,
                     custom_model_info=_ocr_model_info(litellm_logging_obj, custom_pricing, router_model_id),
                     bedrock_model_info=bedrock_model_info,
@@ -2685,6 +2728,7 @@ def _priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, .
 
 
 def _raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
+    refresh_scheduled_pricing()
     raw_entry: Final = litellm.model_cost.get(key)
     return raw_entry if isinstance(raw_entry, Mapping) else None
 
@@ -3021,6 +3065,7 @@ def default_image_cost_calculator(
     Raises:
         Exception: If model pricing not found in cost map
     """
+    refresh_scheduled_pricing()
     # Standardize size format to use "-x-"
     size_str: str = size or "1024-x-1024"
     size_str = size_str.replace("x", "-x-") if "x" in size_str and "-x-" not in size_str else size_str
@@ -3112,6 +3157,7 @@ def default_video_cost_calculator(
     Raises:
         Exception: If model pricing not found in cost map
     """
+    refresh_scheduled_pricing()
     # Use custom model_info pricing if provided (deployment-specific pricing)
     cost_info: dict | None = None
     if model_info is not None:
