@@ -329,8 +329,11 @@ def _route_allowed(method: str, target: str) -> bool:
 def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
     if not isinstance(login, SecretMissing):
         return
+    may_have_legacy_credentials: Final = marker.exists() or (
+        _has_legacy_state(marker.parent) and not _logout_complete_marker().is_file()
+    )
     if (
-        (marker.exists() or (_has_legacy_state(marker.parent) and not _logout_complete_marker().is_file()))
+        may_have_legacy_credentials
         and not _state_keychain_id().exists()
         and not isinstance(_LOCAL_KEY.read(), SecretFound)
         and not isinstance(_PENDING_REVOCATIONS.read(), SecretFound)
