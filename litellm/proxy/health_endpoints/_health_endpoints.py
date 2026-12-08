@@ -98,7 +98,7 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
-from litellm.repositories.database import native_pool_failure
+from litellm.repositories.database import rust_pool_failure
 from litellm.router import Router
 from litellm.router_api import deployment_usable_by_team
 from litellm.secret_managers.main import get_secret_bool
@@ -2013,11 +2013,11 @@ async def _db_health_readiness_check() -> DBHealthCache:
         return {"status": "disconnected", "last_updated": db_health_cache["last_updated"]}
 
 
-async def _native_pool_status() -> Literal["connected", "disconnected"]:
-    failure: Final = await native_pool_failure(DB_READINESS_CHECK_TIMEOUT_SECONDS)
+async def _rust_pool_status() -> Literal["connected", "disconnected"]:
+    failure: Final = await rust_pool_failure(DB_READINESS_CHECK_TIMEOUT_SECONDS)
     if failure is None:
         return "connected"
-    verbose_proxy_logger.warning("_db_health_readiness_check: native database pool is unreachable: %s", failure)
+    verbose_proxy_logger.warning("_db_health_readiness_check: Rust database pool is unreachable: %s", failure)
     return "disconnected"
 
 
@@ -2036,7 +2036,7 @@ async def _db_health_readiness_check_unbounded() -> DBHealthCache:
             return db_health_cache
 
         await asyncio.wait_for(prisma_client.health_check(), timeout=DB_READINESS_CHECK_TIMEOUT_SECONDS)
-        db_health_cache = {"status": await _native_pool_status(), "last_updated": datetime.now()}
+        db_health_cache = {"status": await _rust_pool_status(), "last_updated": datetime.now()}
         return db_health_cache
     except Exception as e:
         db_health_cache = {"status": "disconnected", "last_updated": datetime.now()}
@@ -2053,7 +2053,7 @@ async def _db_health_readiness_check_unbounded() -> DBHealthCache:
                     timeout=DB_READINESS_CHECK_TIMEOUT_SECONDS,
                 )
                 verbose_proxy_logger.info("_db_health_readiness_check: reconnect succeeded")
-                db_health_cache = {"status": await _native_pool_status(), "last_updated": datetime.now()}
+                db_health_cache = {"status": await _rust_pool_status(), "last_updated": datetime.now()}
                 return db_health_cache
             except Exception:
                 verbose_proxy_logger.error("_db_health_readiness_check: reconnect failed")

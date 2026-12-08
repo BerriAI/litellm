@@ -34,14 +34,14 @@ TRAILING_DOT_GUIDANCE: Final = (
     "The server certificate names the host with a trailing dot, which hostname verification never matches."
     " Verify the certificate authority only, with sslmode=verify-ca&sslrootcert=<CA file> in the database URL"
 )
-NATIVE_POOL_REFUSED: Final = "Native database pool cannot reach the database"
+RUST_POOL_REFUSED: Final = "Rust database pool cannot reach the database"
 SCRATCH_ONLY: Final = ("DATABASE_URL_READ_REPLICA",)
 CONFIG: Final = "model_list: []\ngeneral_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n"
 
 Certificate: TypeAlias = Literal["named localhost", "named localhost.", "named another host", "from another authority"]
 Mode: TypeAlias = Literal["require", "verify-ca", "verify-full", "prisma strict"]
 Ciphers: TypeAlias = Literal["modern", "legacy"]
-Native: TypeAlias = Literal["connects", "refuses", "refuses and names the trailing dot"]
+RustPoolOutcome: TypeAlias = Literal["connects", "refuses", "refuses and names the trailing dot"]
 
 OPENSSL_ONLY_ON_LINUX: Final = pytest.mark.skipif(
     sys.platform != "linux",
@@ -204,7 +204,7 @@ async def _prisma_connects(url: str) -> bool:
     return True
 
 
-async def _native_pool(url: str) -> Native:
+async def _rust_pool(url: str) -> RustPoolOutcome:
     database: Final = await Database.open(
         MagicMock(aclose=AsyncMock()), url, None, writer_connections=1, reader_connections=0
     )
@@ -218,12 +218,12 @@ async def _native_pool(url: str) -> Native:
     return "connects"
 
 
-# Prisma's column is OpenSSL's behavior and the native column is rustls-webpki's, both measured 2026-12-05.
+# Prisma's column is OpenSSL's behavior and the Rust column is rustls-webpki's, both measured 2026-12-05.
 # OpenSSL matches a certificate name ending in a dot when the host is dialed with that dot, and rustls-webpki
 # never matches one (RFC 5280 4.2.1.6 says a certificate should not carry it). rustls offers no CBC or RSA
 # key exchange suite. Prisma has no authority-only mode, so `verify-ca` checks the name on its side.
 @pytest.mark.parametrize(
-    ("certificate", "mode", "ciphers", "prisma_connects", "native"),
+    ("certificate", "mode", "ciphers", "prisma_connects", "rust_outcome"),
     [
         pytest.param("named localhost", "require", "modern", True, "connects", id="require"),
         pytest.param("named localhost", "verify-ca", "modern", True, "connects", id="verify-ca"),
@@ -266,13 +266,18 @@ async def _native_pool(url: str) -> Native:
     ],
 )
 @pytest.mark.asyncio
-async def test_prisma_and_the_native_pool_judge_a_tls_database_the_documented_way(
-    tmp_path: Path, certificate: Certificate, mode: Mode, ciphers: Ciphers, prisma_connects: bool, native: Native
+async def test_prisma_and_the_rust_pool_judge_a_tls_database_the_documented_way(
+    tmp_path: Path,
+    certificate: Certificate,
+    mode: Mode,
+    ciphers: Ciphers,
+    prisma_connects: bool,
+    rust_outcome: RustPoolOutcome,
 ) -> None:
     with _database_behind_tls(tmp_path, certificate, mode, ciphers) as (_, configured):
         url: Final = translate_libpq_ssl_params(configured)
 
-        assert (await _prisma_connects(url), await _native_pool(url)) == (prisma_connects, native)
+        assert (await _prisma_connects(url), await _rust_pool(url)) == (prisma_connects, rust_outcome)
 
 
 @OPENSSL_ONLY_ON_LINUX
@@ -285,7 +290,7 @@ def test_proxy_refuses_to_boot_on_a_trailing_dot_certificate_and_names_the_worka
     with _database_behind_tls(tmp_path, "named localhost.", mode) as (_, configured):
         log: Final = refused_boot_log(gateway, tmp_path, {"DATABASE_URL": configured}, config=config)
 
-    assert NATIVE_POOL_REFUSED in log
+    assert RUST_POOL_REFUSED in log
     assert TRAILING_DOT_GUIDANCE in log
 
 

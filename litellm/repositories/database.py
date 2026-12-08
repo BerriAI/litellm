@@ -22,7 +22,7 @@ from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDataba
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
-NativePoolFailure: TypeAlias = RustDatabaseFailure | DBLookupDeadlineExceeded
+RustPoolFailure: TypeAlias = RustDatabaseFailure | DBLookupDeadlineExceeded
 BOOT_PING_DEADLINE_SECONDS: Final = 120.0
 
 
@@ -95,33 +95,33 @@ class Database:
                 await self.native.close()
 
 
-async def _ping_failure(native: RustDatabase | None, deadline_seconds: float) -> NativePoolFailure | None:
-    if native is None:
+async def _ping_failure(rust_pool: RustDatabase | None, deadline_seconds: float) -> RustPoolFailure | None:
+    if rust_pool is None:
         return None
     try:
-        await asyncio.wait_for(native.health_check(), timeout=deadline_seconds)
+        await asyncio.wait_for(rust_pool.health_check(), timeout=deadline_seconds)
     except RustDatabaseFailure as failure:
         return failure
     except asyncio.TimeoutError:
-        return DBLookupDeadlineExceeded("native pool ping", deadline_seconds)
+        return DBLookupDeadlineExceeded("Rust pool ping", deadline_seconds)
     return None
 
 
-async def native_pool_failure(deadline_seconds: float) -> NativePoolFailure | None:
+async def rust_pool_failure(deadline_seconds: float) -> RustPoolFailure | None:
     return await _ping_failure(rust_database.current(), deadline_seconds)
 
 
-async def refuse_unreachable_native_pool(
+async def refuse_unreachable_rust_pool(
     database: Database | None,
     *,
-    raise_unless_tolerated: Callable[[NativePoolFailure], None],
+    raise_unless_tolerated: Callable[[RustPoolFailure], None],
     deadline_seconds: float = BOOT_PING_DEADLINE_SECONDS,
 ) -> None:
     failure: Final = None if database is None else await _ping_failure(database.native, deadline_seconds)
     if failure is None:
         return
     verbose_proxy_logger.error(
-        "Native database pool cannot reach the database, so key reads and other operations ported to it would fail"
+        "Rust database pool cannot reach the database, so key reads and other operations ported to it would fail"
         " on first use. Cause: %s",
         failure,
     )

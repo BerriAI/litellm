@@ -3531,7 +3531,7 @@ def _forget_db_health_cache() -> None:
 
 
 @asynccontextmanager
-async def _native_pool_that_cannot_connect(pool_timeout_seconds: int) -> AsyncIterator[None]:
+async def _rust_pool_that_cannot_connect(pool_timeout_seconds: int) -> AsyncIterator[None]:
     database: Final = await Database.open(
         MagicMock(aclose=AsyncMock()),
         f"postgresql://litellm@127.0.0.1:1/proxy?pool_timeout={pool_timeout_seconds}",
@@ -3554,8 +3554,8 @@ def _static_database_password(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_static_database_password")
-async def test_health_readiness_returns_503_when_only_the_native_pool_is_unreachable() -> None:
-    """Key reads run on the native pool, so a pod whose Prisma client answers while that pool cannot connect
+async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachable() -> None:
+    """Key reads run on the Rust pool, so a pod whose Prisma client answers while that pool cannot connect
     fails every authenticated request and must leave rotation."""
     from fastapi import Response
 
@@ -3566,7 +3566,7 @@ async def test_health_readiness_returns_503_when_only_the_native_pool_is_unreach
     _forget_db_health_cache()
 
     response: Final = Response()
-    async with _native_pool_that_cannot_connect(pool_timeout_seconds=1):
+    async with _rust_pool_that_cannot_connect(pool_timeout_seconds=1):
         with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
             "litellm.proxy.proxy_server.prisma_client", prisma
         ):
@@ -3578,12 +3578,12 @@ async def test_health_readiness_returns_503_when_only_the_native_pool_is_unreach
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_static_database_password")
-async def test_db_health_stays_disconnected_when_the_native_pool_ping_outlasts_its_timeout() -> None:
+async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout() -> None:
     prisma: Final = _connected_prisma()
     prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
 
-    async with _native_pool_that_cannot_connect(pool_timeout_seconds=30):
+    async with _rust_pool_that_cannot_connect(pool_timeout_seconds=30):
         with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
             "litellm.proxy.proxy_server.prisma_client", prisma
         ):
@@ -3594,13 +3594,13 @@ async def test_db_health_stays_disconnected_when_the_native_pool_ping_outlasts_i
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_static_database_password")
-async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_native_pool_is_unreachable() -> None:
+async def test_db_health_stays_disconnected_when_prisma_reconnects_but_the_rust_pool_is_unreachable() -> None:
     prisma: Final = MagicMock()
     prisma.health_check = AsyncMock(side_effect=[httpx.ConnectError("All connection attempts failed"), None])
     prisma.attempt_db_reconnect = AsyncMock(return_value=True)
     _forget_db_health_cache()
 
-    async with _native_pool_that_cannot_connect(pool_timeout_seconds=1):
+    async with _rust_pool_that_cannot_connect(pool_timeout_seconds=1):
         with patch(  # test-quality-ok: the readiness path reads the proxy-global DB client; it has no injection seam
             "litellm.proxy.proxy_server.prisma_client", prisma
         ):

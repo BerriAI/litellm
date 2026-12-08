@@ -2258,7 +2258,7 @@ async def test_proxy_shutdown_stops_database_background_tasks(monkeypatch, tmp_p
     assert actual == {"stopped_while_serving": 0, "stopped_after_shutdown": 1}
 
 
-def _boot_where_only_the_native_pool_is_unreachable(
+def _boot_where_only_the_rust_pool_is_unreachable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, general_settings: Mapping[str, bool]
 ) -> None:
     _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": MASTER_KEY, **general_settings})
@@ -2269,17 +2269,17 @@ def _boot_where_only_the_native_pool_is_unreachable(
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_refuses_a_database_only_the_native_pool_cannot_reach(
+async def test_proxy_startup_refuses_a_database_only_the_rust_pool_cannot_reach(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Key reads run on the native pool, so a proxy that boots without it answers 503 to every virtual key
+    """Key reads run on the Rust pool, so a proxy that boots without it answers 503 to every virtual key
     while its readiness and its Prisma client look healthy."""
     from fastapi import FastAPI
 
     from litellm.proxy.proxy_server import proxy_startup_event
     from litellm.rust_bridge._rust import RustDatabaseFailure
 
-    _boot_where_only_the_native_pool_is_unreachable(monkeypatch, tmp_path, {})
+    _boot_where_only_the_rust_pool_is_unreachable(monkeypatch, tmp_path, {})
 
     with pytest.raises(RustDatabaseFailure, match="pool timed out while waiting for an open connection"):
         async with proxy_startup_event(FastAPI()):
@@ -2294,7 +2294,7 @@ async def test_proxy_startup_refuses_a_database_only_the_native_pool_cannot_reac
         pytest.param({}, {"DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP": "true"}, id="startup health check disabled"),
     ],
 )
-async def test_proxy_startup_keeps_booting_without_the_native_pool_when_the_operator_asks(
+async def test_proxy_startup_keeps_booting_without_the_rust_pool_when_the_operator_asks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     general_settings: Mapping[str, bool],
@@ -2304,7 +2304,7 @@ async def test_proxy_startup_keeps_booting_without_the_native_pool_when_the_oper
 
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_where_only_the_native_pool_is_unreachable(monkeypatch, tmp_path, general_settings)
+    _boot_where_only_the_rust_pool_is_unreachable(monkeypatch, tmp_path, general_settings)
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
