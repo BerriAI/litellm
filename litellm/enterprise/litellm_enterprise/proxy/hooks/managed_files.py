@@ -900,7 +900,9 @@ async def _find_file_row_just_created(
     row: Final = await database.litellm_managedfiletable.find_first(where=where)
     writer: Final = _writer_database(database)
     writer_is_down: Final = isinstance(database, _DegradableWriterDatabase) and database.writer_unavailable
-    if row is not None or writer is database or writer_is_down:
+    # A provider-format id's ownership check reads the replica only, so its row must come from there too.
+    is_managed_id: Final = bool(_is_base64_encoded_unified_file_id(unified_file_id))
+    if row is not None or writer is database or writer_is_down or not is_managed_id:
         return row
     return await writer.litellm_managedfiletable.find_first(where=where)
 
@@ -1299,12 +1301,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return LiteLLM_ManagedFileTable.model_validate(result)
 
         ## CHECK DB
-        # A provider-format id's ownership check reads the replica only, so its row must come from there too.
-        db_object = await (
-            _find_file_row_just_created(self.prisma_client, file_id)
-            if _is_base64_encoded_unified_file_id(file_id)
-            else _managed_file_table(self.prisma_client).find_first(where={"unified_file_id": file_id})
-        )
+        db_object = await self._file_row_just_created(file_id)
 
         if db_object:
             return LiteLLM_ManagedFileTable.model_validate(db_object.model_dump())
@@ -1316,7 +1313,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     ) -> OpenAIFileObject:
         file_table: Final = _managed_file_table(self.prisma_client)
         ## get old value
-        initial_value = await _find_file_row_just_created(self.prisma_client, file_id)
+        initial_value = await self._file_row_just_created(file_id)
         if initial_value is None:
             raise Exception(f"LiteLLM Managed File object with id={file_id} not found")
         ## delete old value
@@ -1350,8 +1347,11 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             where={"unified_file_id": {"in": forgotten_ids}}  # bounded-ok: single-copy rows of one file id
         )
 
+    async def _file_row_just_created(self, unified_file_id: str) -> Optional[_ManagedFileRow]:
+        return await _find_file_row_just_created(self.prisma_client, unified_file_id)
+
     async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_file = await _find_file_row_just_created(self.prisma_client, unified_file_id)
+        managed_file = await self._file_row_just_created(unified_file_id)
 
         if managed_file:
             return can_access_resource(

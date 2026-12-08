@@ -2892,6 +2892,20 @@ async def test_a_provider_format_file_id_the_read_replica_lacks_is_not_read_from
 
 
 @pytest.mark.asyncio
+async def test_deleting_a_provider_format_file_id_the_read_replica_lacks_keeps_its_row_on_the_primary():
+    row: Final = _marked_fallback_file_row().model_copy(update={"unified_file_id": TEAM_BUCKET_FILE_ID})
+    writer: Final = _InMemoryManagedFileTable(row)
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(
+        _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), writer)
+    )
+
+    with pytest.raises(Exception, match="not found"):
+        await proxy_managed_files.delete_unified_file_id(TEAM_BUCKET_FILE_ID)
+
+    assert writer.rows == {TEAM_BUCKET_FILE_ID: row}
+
+
+@pytest.mark.asyncio
 async def test_batch_create_reads_a_replayed_file_from_the_read_replica_only():
     row: Final = _just_uploaded_batch_input_row()
     writer: Final = _InMemoryManagedFileTable(row)
