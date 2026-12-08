@@ -7,6 +7,7 @@ pub use provider::DecisionsProvider;
 mod handler;
 mod images;
 mod prepare;
+mod pricing;
 mod provider;
 #[cfg(test)]
 mod test_support;
@@ -15,6 +16,7 @@ mod validate;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
+use litellm_cost::candidates::TokenPricing;
 use litellm_host::interceptors::Interceptors;
 use litellm_host::observation::ObservationSender;
 use litellm_http::media::MediaFetcher;
@@ -30,6 +32,7 @@ pub struct DecisionsRoute {
     http: litellm_http::Client,
     media: MediaFetcher,
     secrets: Arc<dyn SecretSource>,
+    pricing: Option<Arc<dyn TokenPricing>>,
 }
 
 impl DecisionsRoute {
@@ -42,6 +45,14 @@ impl DecisionsRoute {
             http,
             media,
             secrets,
+            pricing: None,
+        }
+    }
+
+    pub fn with_pricing(self, pricing: Arc<dyn TokenPricing>) -> Self {
+        Self {
+            pricing: Some(pricing),
+            ..self
         }
     }
 
@@ -78,7 +89,14 @@ impl DecisionsRoute {
             let call = prepare::prepare(request, provider, upstream_model, &*secrets)?;
             litellm_inference::diagnostic::record_provider(&call.model, call.provider_name());
             let call = images::checked(call, &self.media).await?;
-            handler::send(&self.http, interceptors, observers, call).await
+            handler::send(
+                &self.http,
+                interceptors,
+                observers,
+                self.pricing.as_deref(),
+                call,
+            )
+            .await
         });
         litellm_inference::diagnostic::unary(run).await
     }

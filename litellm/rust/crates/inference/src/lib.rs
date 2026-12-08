@@ -4,6 +4,7 @@ pub mod diagnostic;
 pub mod caching;
 pub mod error;
 pub mod outbound;
+pub mod pricing;
 pub mod provider;
 pub mod resources;
 

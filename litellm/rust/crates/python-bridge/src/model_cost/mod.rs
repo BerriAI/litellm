@@ -862,16 +862,17 @@ def write(key, row):
             },
             ..Default::default()
         };
-        litellm_inference_messages::Pricing::price(
+        let call = litellm_inference_messages::PricedCall {
+            provider: "anthropic".into(),
+            request_model: "claude-opus-5-5".into(),
+            response_model: Some("claude-opus-5-5".into()),
+            identity: litellm_inference::pricing::PricingIdentity::default(),
+            usage,
+            service_tier: None,
+        };
+        litellm_cost::candidates::TokenPricing::price(
             pricing,
-            &litellm_inference_messages::PricedCall {
-                provider: "anthropic".into(),
-                request_model: "claude-opus-5-5".into(),
-                response_model: Some("claude-opus-5-5".into()),
-                identity: litellm_inference_messages::PricingIdentity::default(),
-                usage,
-                service_tier: None,
-            },
+            call.token_call(jiff::Timestamp::now()),
         )
         .map(|receipt| receipt.total)
     }

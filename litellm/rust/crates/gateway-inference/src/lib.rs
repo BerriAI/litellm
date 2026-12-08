@@ -144,6 +144,7 @@ impl<H: Host> Gateway<H> {
         let pricing = Arc::new(pricing::CostMapPricing::new(self.cost_map.clone(), config));
         Self {
             messages: self.messages.with_pricing(pricing.clone()),
+            decisions: self.decisions.with_pricing(pricing.clone()),
             pricing,
             ..self
         }
@@ -221,12 +222,13 @@ impl<H: Host> Gateway<H> {
             messages: MessagesRoute::new(provider.clone(), auth.clone(), secrets.clone())
                 .with_pricing(pricing.clone()),
             cost_map,
-            pricing,
+            pricing: pricing.clone(),
             decisions: DecisionsRoute::new(
                 provider.clone(),
                 MediaFetcher::new(&resources.pool, &http, UrlPolicy::default())?,
                 secrets.clone(),
-            ),
+            )
+            .with_pricing(pricing),
             ocr: OcrRoute::new(OcrClient::new(
                 &resources.pool,
                 &http,

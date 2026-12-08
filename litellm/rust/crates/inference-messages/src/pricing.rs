@@ -9,40 +9,20 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::BoxStream};
 use litellm_cost::adjust::Margin;
-use litellm_cost::candidates::{
-    AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, price_token_call,
-};
+use litellm_cost::candidates::{AdjustFacts, CallIdentity, Named, TokenCall, TokenPricing};
 use litellm_cost::query::TokenUsage;
 use litellm_cost::receipt::Receipt;
 use litellm_framer::sse::{SseCodec, SseEvent};
 use litellm_host::interceptors::{Cost, PricedCost, StreamMeter};
+use litellm_inference::pricing::PricingIdentity;
 use litellm_llms_types::formats::messages::{MessagesResponse, MessagesUsage};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio_util::codec::Decoder;
 
 use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
 use crate::usage::{Metered, UsageContext, meter_usage};
-
-/// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
-/// A host sends none for a call Python prices another way (custom pricing, a pricing provider override), and the route
-/// then leaves it `Deferred`
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PricingIdentity {
-    /// The router deployment's `model_info.id`, which keys the row the router registered for it
-    #[serde(default)]
-    pub deployment_id: Option<String>,
-    #[serde(default)]
-    pub base_model: Option<String>,
-    /// The Bedrock Mantle region the call was priced under
-    #[serde(default)]
-    pub region: Option<String>,
-    #[serde(default)]
-    pub vertex_location: Option<String>,
-    #[serde(default)]
-    pub data_residency: Option<String>,
-}
 
 /// One finished call to price
 #[derive(Clone, Debug, PartialEq)]
@@ -59,10 +39,8 @@ pub struct PricedCall {
     pub service_tier: Option<String>,
 }
 
-/// Prices a finished call over the host's price table, `None` when no row prices it
-pub trait Pricing: Send + Sync {
-    fn price(&self, call: &PricedCall) -> Option<Receipt>;
-
+/// A host's [`TokenPricing`] for Messages calls
+pub trait Pricing: TokenPricing {
     /// How a stream that ended before its final usage counts its output. `None` leaves such a stream unpriced, for
     /// the host to price
     fn output_count(&self) -> Option<&dyn OutputCount> {
@@ -97,18 +75,9 @@ impl PricedCall {
                 model: None,
                 region: identity.region.as_deref().map(Into::into),
             }),
+            channel: litellm_cost::price::Channel::Online,
         }
     }
-}
-
-/// Prices a finished Messages call over any catalog through litellm-cost's token-call entry point, the path a host
-/// with no Python takes as well as the Python bridge
-pub fn price_call<T: PricingTable + ?Sized>(
-    table: &T,
-    call: &PricedCall,
-    at: jiff::Timestamp,
-) -> Option<Receipt> {
-    price_token_call(table, call.token_call(at), None::<fn(&str) -> T::Row>)
 }
 
 /// The quantities a call is priced on. A `free` call costs nothing at all, the operator's fixed margin included
@@ -182,14 +151,17 @@ impl CallPricing {
             self.requested_tier.as_deref(),
             metered.served_tier.as_deref(),
         );
-        let receipt = self.pricing.price(&PricedCall {
+        let call = PricedCall {
             provider: self.provider.clone(),
             request_model: self.request_model.clone(),
             response_model,
             identity: self.identity.clone(),
             usage: metered.usage,
             service_tier: service_tier.clone(),
-        })?;
+        };
+        let receipt = self
+            .pricing
+            .price(call.token_call(jiff::Timestamp::now()))?;
         let receipt = if free {
             Receipt {
                 margin: Margin::default(),
@@ -687,6 +659,13 @@ mod tests {
 
     use super::*;
 
+    fn named(call: &TokenCall) -> &CallIdentity {
+        let Named::Call(identity) = &call.named else {
+            panic!("a route call is named by its identity")
+        };
+        identity
+    }
+
     /// Captured once from Python with `LITELLM_LOCAL_MODEL_COST_MAP=True`: each provider's message body or SSE
     /// stream, and the billed usage, served tier and response model Python priced it with (`null` where Python does not
     /// take the token path the route ports)
@@ -719,21 +698,24 @@ mod tests {
 
     /// Prices every call at one micro-dollar per prompt token and two per output token, and keeps what it was asked
     #[derive(Default)]
-    struct Recording(Mutex<Vec<PricedCall>>);
+    struct Recording(Mutex<Vec<TokenCall>>);
 
     fn total(usage: &TokenUsage) -> f64 {
         (usage.prompt_tokens as f64 + 2.0 * usage.output.text as f64) / 1e6
     }
 
-    impl Pricing for Recording {
-        fn price(&self, call: &PricedCall) -> Option<Receipt> {
-            self.0.lock().unwrap().push(call.clone());
-            Some(Receipt::of_total(total(&call.usage)))
+    impl TokenPricing for Recording {
+        fn price(&self, call: TokenCall) -> Option<Receipt> {
+            let total = total(&call.usage);
+            self.0.lock().unwrap().push(call);
+            Some(Receipt::of_total(total))
         }
     }
 
+    impl Pricing for Recording {}
+
     impl Recording {
-        fn calls(&self) -> Vec<PricedCall> {
+        fn calls(&self) -> Vec<TokenCall> {
             self.0.lock().unwrap().clone()
         }
     }
@@ -801,10 +783,10 @@ mod tests {
             assert!(recording.calls().is_empty());
             return;
         };
-        let [call]: [PricedCall; 1] = recording.calls().try_into().unwrap();
+        let [call]: [TokenCall; 1] = recording.calls().try_into().unwrap();
         assert_eq!(call.usage, expected.usage);
         assert_eq!(
-            call.response_model.as_deref(),
+            named(&call).response_model.as_deref(),
             Some(expected.response_model.as_str())
         );
         assert_eq!(
@@ -812,8 +794,11 @@ mod tests {
             billable_tier(None, expected.served_tier.as_deref())
         );
         assert_eq!(
-            (call.provider.as_str(), call.request_model.as_str()),
-            (case.provider.as_str(), "requested-model")
+            (
+                named(&call).provider.as_str(),
+                named(&call).request_model.as_deref()
+            ),
+            (case.provider.as_str(), Some("requested-model"))
         );
         let Cost::Priced(priced) = cost else {
             panic!("a body with usage the route reads is priced, got {cost:?}");
@@ -861,10 +846,10 @@ mod tests {
             assert_eq!(meter.settled_cost(), None);
             return;
         };
-        let [call]: [PricedCall; 1] = recording.calls().try_into().unwrap();
+        let [call]: [TokenCall; 1] = recording.calls().try_into().unwrap();
         assert_eq!(call.usage, expected.usage);
         assert_eq!(
-            call.response_model.as_deref(),
+            named(&call).response_model.as_deref(),
             Some(expected.response_model.as_str())
         );
         assert_eq!(call.service_tier, None);
@@ -987,8 +972,10 @@ mod tests {
     /// Prices as [`Recording`] does, plus the fixed fee an operator's `fixed_amount` margin adds to every call
     struct FixedFee;
 
-    impl Pricing for FixedFee {
-        fn price(&self, call: &PricedCall) -> Option<Receipt> {
+    impl Pricing for FixedFee {}
+
+    impl TokenPricing for FixedFee {
+        fn price(&self, call: TokenCall) -> Option<Receipt> {
             let priced = Receipt::of_total(total(&call.usage));
             Some(Receipt {
                 margin: Margin {
@@ -1081,11 +1068,17 @@ mod tests {
     /// Prices over the bundled cost map, as the gateway's `CostMapPricing` does
     struct Bundled(litellm_model_catalog::CostMap);
 
-    impl Pricing for Bundled {
-        fn price(&self, call: &PricedCall) -> Option<Receipt> {
+    impl Pricing for Bundled {}
+
+    impl TokenPricing for Bundled {
+        fn price(&self, call: TokenCall) -> Option<Receipt> {
             let context = litellm_model_catalog::PricingContext::default();
             let lookup = litellm_model_catalog::CostLookup::new(self.0.catalog(), &context);
-            price_call(&lookup, call, jiff::Timestamp::now())
+            litellm_cost::candidates::price_token_call(
+                &lookup,
+                call,
+                None::<fn(&str) -> litellm_model_catalog::LoweredRow>,
+            )
         }
     }
 
@@ -1278,8 +1271,10 @@ mod tests {
 
     struct Declining;
 
-    impl Pricing for Declining {
-        fn price(&self, _call: &PricedCall) -> Option<Receipt> {
+    impl Pricing for Declining {}
+
+    impl TokenPricing for Declining {
+        fn price(&self, _call: TokenCall) -> Option<Receipt> {
             None
         }
     }
@@ -1364,7 +1359,7 @@ mod tests {
             "event: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"end_turn\", \
              \"stop_sequence\": null}, \"usage\": {\"output_tokens\": 120, \"cost\": 0.00024}}\n\n"
         );
-        let [own, whole]: [PricedCall; 2] = recording.calls().try_into().unwrap();
+        let [own, whole]: [TokenCall; 2] = recording.calls().try_into().unwrap();
         assert_eq!(own.usage.prompt_tokens, 0);
         assert_eq!(whole.usage.prompt_tokens, 1500);
     }
@@ -1425,11 +1420,13 @@ mod tests {
     #[derive(Default)]
     struct Counting(Recording);
 
-    impl Pricing for Counting {
-        fn price(&self, call: &PricedCall) -> Option<Receipt> {
+    impl TokenPricing for Counting {
+        fn price(&self, call: TokenCall) -> Option<Receipt> {
             self.0.price(call)
         }
+    }
 
+    impl Pricing for Counting {
         fn output_count(&self) -> Option<&dyn OutputCount> {
             Some(self)
         }
