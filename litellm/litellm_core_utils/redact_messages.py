@@ -723,8 +723,14 @@ def _requests_prompt_derived_fields(model_call_details: Mapping[str, object]) ->
     return _sets_prompt_field_param(optional_params) or _sets_prompt_field_param(extra_body)
 
 
+def _semantic_cache_is_on() -> bool:
+    cache: Final = litellm.cache
+    return cache is not None and cache.is_semantic_cache()
+
+
 def _may_carry_prompt_derived_fields(model_call_details: Mapping[str, object]) -> bool:
-    return model_call_details.get("cache_hit") is True or _requests_prompt_derived_fields(model_call_details)
+    exact_cache_hit: Final = model_call_details.get("cache_hit") is True and not _semantic_cache_is_on()
+    return exact_cache_hit or _requests_prompt_derived_fields(model_call_details)
 
 
 def logged_content_fingerprint(model_call_details: Mapping[str, object], result: object) -> bytes | None:

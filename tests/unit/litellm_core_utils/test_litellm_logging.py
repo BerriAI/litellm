@@ -47,7 +47,7 @@ from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
 from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
-from litellm.caching.caching import DualCache
+from litellm.caching.caching import Cache, DualCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -96,6 +96,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3_native import ParallelReque
 from litellm.proxy.mcp_server.operations import fire_mcp_tool_call_failure_logging
 from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.proxy.utils import InternalUsageCache
+from litellm.types.caching import LiteLLMCacheType
 from litellm.types.integrations.custom_logger_v2 import LoggedKeyIdentity as V2LoggedKeyIdentity
 from litellm.types.integrations.custom_logger_v2 import MetadataKind as V2MetadataKind
 from litellm.types.integrations.custom_logger_v2 import Outcome as V2RecordOutcome
@@ -5175,8 +5176,10 @@ async def test_a_logging_only_guardrail_that_does_not_mask_keeps_vllm_prompt_fie
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("masks", [True, False])
 async def test_a_logging_only_guardrail_keeps_vllm_prompt_fields_on_a_cache_hit_only_when_it_does_not_mask(
-    is_async: bool, stream: bool, masks: bool
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, masks: bool
 ) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
     logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
         is_async,
         stream,
@@ -5188,6 +5191,32 @@ async def test_a_logging_only_guardrail_keeps_vllm_prompt_fields_on_a_cache_hit_
 
     assert (_VLLM_PHONE in json.dumps(logged_response, default=str)) is not masks
     assert (_VLLM_PHONE in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)) is not masks
+    assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_semantic_cache_hit_drops_vllm_prompt_fields_another_prompt_left_in_the_cache(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8),
+    )
+
+    logged_kwargs, logged_response, client_response = await _log_vllm_response_through_a_logging_only_guardrail(
+        is_async,
+        stream,
+        False,
+        {"role": "user", "content": "What is my phone number?"},
+        optional_params={},
+        cache_hit=True,
+    )
+
+    assert _VLLM_PHONE not in json.dumps(logged_response, default=str)
+    assert _VLLM_PHONE not in json.dumps(logged_kwargs["standard_logging_object"]["response"], default=str)
     assert client_response.model_dump(include=set(_VLLM_PROMPT_FIELDS)) == dict(_VLLM_PROMPT_FIELDS)
 
 
