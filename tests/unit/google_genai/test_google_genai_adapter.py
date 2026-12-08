@@ -2958,6 +2958,33 @@ def test_client_ids_that_clean_to_one_claude_id_take_linear_work_to_number() -> 
     assert _traced_events_to_number_ids(400) < 5 * _traced_events_to_number_ids(100)
 
 
+def _traced_events_to_number_stray_replies(reply_count: int) -> int:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "working"}]},
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "a.b", "name": "lookup", "response": {"n": n}}}
+                for n in range(reply_count)
+            ],
+        },
+    ]
+    counter: Final = _TraceEventCounter()
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    finally:
+        sys.settrace(previous_trace)
+    assert len(set(_tool_response_ids(messages))) == reply_count
+    return counter.events
+
+
+def test_replies_with_one_id_that_match_no_call_take_linear_work_to_number() -> None:
+    assert _traced_events_to_number_stray_replies(400) < 5 * _traced_events_to_number_stray_replies(100)
+
+
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "call_ids",

@@ -542,6 +542,7 @@ class _PendingToolCalls:
 def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageValues]:
     used_ids: Final = set[str]()
     suffix_counters: Final = defaultdict[str, Iterator[int]](lambda: count(2))
+    orphan_suffix_counters: Final = defaultdict[str, Iterator[int]](lambda: count(2))
     pending: Final = _PendingToolCalls()
 
     def next_unique_id(base_id: str) -> str:
@@ -560,7 +561,7 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
         bounded_id: Final = cap_tool_call_id_length(call_id)
         orphan_id: Final = next(
             portable_id
-            for n in count(2)
+            for n in orphan_suffix_counters[portable_tool_call_id(bounded_id)]
             if (portable_id := portable_tool_call_id(suffixed_tool_call_id(bounded_id, str(n)))) not in used_ids
             and not pending.is_taken(portable_id)
         )
