@@ -79,7 +79,7 @@ test.describe("Proxy Admin - Teams", () => {
     await clickTeamId(page, E2E_TEAM_CRUD_ID);
 
     await page.getByRole("tab", { name: "Members" }).click();
-    await page.getByRole("button", { name: /Add Member/i }).click();
+    await page.getByRole("button", { name: "Add Member", exact: true }).click();
 
     // Wait for Add Team Member modal
     const modal = page.getByRole("dialog", { name: "Add Team Member" });

@@ -99,7 +99,7 @@ test.describe("Team Admin", () => {
     await clickTeamId(page, E2E_TEAM_CRUD_ID);
 
     await page.getByRole("tab", { name: "Members" }).click();
-    await page.getByRole("button", { name: /Add Member/i }).click();
+    await page.getByRole("button", { name: "Add Member", exact: true }).click();
 
     const modal = page.getByRole("dialog", { name: "Add Team Member" });
     await expect(modal).toBeVisible({ timeout: 5_000 });
