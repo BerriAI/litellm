@@ -1157,7 +1157,7 @@ def test_a_cancelled_call_past_a_price_threshold_settles_at_the_higher_rate_only
     assert floor == pytest.approx(250_000 * input_rate)
 
 
-def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_base_rates() -> None:
+def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_holds_the_rates_the_window_reaches() -> None:
     image_body: Final = {
         "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}]}],
         "generationConfig": {"maxOutputTokens": 100},
@@ -1170,7 +1170,7 @@ def test_a_gemini_body_held_at_the_whole_window_it_could_not_count_keeps_the_bas
     )
     floor: Final = input_cost_for_cost_info(**cost_inputs, model_info=model_info)
 
-    assert reserved == pytest.approx(300_000 * 1e-06 + 100 * 4e-06)
+    assert reserved == pytest.approx(300_000 * 2e-06 + 100 * 6e-06)
     assert floor == pytest.approx(300_000 * 1e-06)
 
 

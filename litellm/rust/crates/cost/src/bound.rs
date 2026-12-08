@@ -1,8 +1,9 @@
 //! `bound`: what to hold against a budget before a call runs, a parity port of `estimate_request_max_cost`,
 //! `estimate_request_input_cost` and their helpers in `proxy/spend_tracking/budget_reservation.py`. Policy `Legacy`
 //! keeps Python's heuristic exactly, including where it under-holds: uplifts, discount and margin never reach the hold.
-//! A counted prompt is held at the `_above_<n>_tokens` prices it reaches, while what a cancelled call has spent reads
-//! them only off a Gemini body. A true worst case is a later, separate change
+//! A prompt is held at the `_above_<n>_tokens` prices its count, or the row's input window when it has none, reaches,
+//! while what a cancelled call has spent reads them only off a Gemini body. A true worst case is a later, separate
+//! change
 //!
 //! The adapter reads the request: which output caps the serving deployments honor, how many outputs it asks for, and
 //! whether a Gemini body carries inline audio or names a cached content. This module reads the rows
@@ -251,7 +252,7 @@ impl<'a> Shape<'a> {
             held.requested_output.min(ceiling)
         };
         let cached = self.cached_content_tokens(request, input);
-        let rates = self.hold_rates(request, input + cached, held.counted.is_some());
+        let rates = self.hold_rates(request, input + cached, true);
         let prompt = prompt_cost(&rates, input, cached)?;
         if rates.output.is_none() && output > 0 {
             return None;
@@ -892,7 +893,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::an_uncounted_body(None, RequestCaps::default(), None)]
+    #[case::an_uncounted_body_without_an_input_window(None, RequestCaps::default(), None)]
     #[case::a_counted_chat_body_reaches_the_threshold_it_equals(
         Some(10),
         RequestCaps::default(),
@@ -904,7 +905,7 @@ mod tests {
         Some(10.0 * 200.0 + 5.0 * 20.0)
     )]
     #[case::a_counted_body_below_a_threshold(Some(9), RequestCaps::default(), Some(9.0 * 100.0 + 5.0 * 3.0))]
-    fn only_a_counted_body_reads_the_above_threshold_prices(
+    fn a_counted_body_reads_the_above_threshold_prices_it_reaches(
         #[case] counted: Option<i64>,
         #[case] request: RequestCaps,
         #[case] expected: Option<f64>,
@@ -917,6 +918,23 @@ mod tests {
         assert_eq!(
             estimate_cost_bound(&source, &query(counted, vec![row("banded")], requested)).max,
             expected
+        );
+    }
+
+    #[rstest]
+    #[case::a_chat_body(RequestCaps::default())]
+    #[case::a_gemini_body(gemini(false, false))]
+    fn an_uncounted_body_holds_its_input_window_at_the_above_threshold_prices_the_window_reaches(
+        #[case] request: RequestCaps,
+    ) {
+        let source = TestSource::with_row("banded", windowed(banded(), 10));
+        let requested = Requested {
+            request,
+            ..capped(5)
+        };
+        assert_eq!(
+            estimate_cost_bound(&source, &query(None, vec![row("banded")], requested)).max,
+            Some(10.0 * 200.0 + 5.0 * 20.0)
         );
     }
 
