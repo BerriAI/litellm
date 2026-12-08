@@ -53,3 +53,27 @@ def test_opus_response_format_requests_ogg_opus(respx_mock: respx.MockRouter, mo
     )
 
     assert json.loads(route.calls.last.request.content)["OutputFormat"] == "ogg_opus"
+
+
+# Polly's SampleRate doc: "Valid value for ogg_opus is 48000", while ogg_vorbis took 8000 to 48000.
+@pytest.mark.respx()
+def test_opus_sends_the_only_sample_rate_polly_accepts_for_ogg_opus(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    route: Final = respx_mock.post("https://polly.us-east-1.amazonaws.com/v1/speech").mock(
+        return_value=httpx.Response(200, content=b"OggS", headers={"content-type": "audio/ogg"})
+    )
+
+    _ = litellm.speech(
+        model="aws_polly/neural",
+        input="hello",
+        voice="Joanna",
+        response_format="opus",
+        sample_rate="24000",
+        aws_region_name="us-east-1",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert (body["OutputFormat"], body["SampleRate"]) == ("ogg_opus", "48000")
