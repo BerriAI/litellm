@@ -6,9 +6,9 @@ from typing import ClassVar, Final
 import litellm
 from litellm._logging import WarningLogger, verbose_logger
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    ModelMapKey,
     OpenAIGPT5Config,
     is_chat_latest_name,
-    is_gpt_reasoning_series_name,
 )
 from litellm.types.llms.openai import AllMessageValues
 
@@ -31,6 +31,7 @@ class AzureOpenAIGPT5Config(AzureOpenAIConfig, OpenAIGPT5Config):
     GPT5_SERIES_ROUTE = "gpt5_series/"
     OPT_IN_REASONING_EFFORTS: ClassVar[frozenset[str]] = frozenset(("xhigh", "none"))
     LOOKS_UP_BASE_MODEL: ClassVar[bool] = True
+    MODEL_MAP_PROVIDER: ClassVar[str] = "azure"
 
     @classmethod
     def _model_map_lookup_name(cls, model: str) -> str:
@@ -55,8 +56,13 @@ class AzureOpenAIGPT5Config(AzureOpenAIConfig, OpenAIGPT5Config):
         return "azure/" + model
 
     @classmethod
-    def is_model_gpt_5_model(cls, model: str) -> bool:
-        return is_gpt_reasoning_series_name(model) or is_chat_latest_name(model) or "gpt5_series" in model
+    def _model_map_key(cls, model: str) -> ModelMapKey:
+        lookup_name: Final = cls._model_map_lookup_name(model)
+        return ModelMapKey(lookup_name, "azure_ai" if lookup_name.startswith("azure_ai/") else cls.MODEL_MAP_PROVIDER)
+
+    @classmethod
+    def _is_gpt_5_model_name(cls, model: str) -> bool:
+        return super()._is_gpt_5_model_name(model) or "gpt5_series" in model
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Get supported parameters for Azure OpenAI GPT-5 models.

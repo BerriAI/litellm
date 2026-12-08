@@ -24,6 +24,13 @@ from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import drop_schema_keywords
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, SignsRequestsWithAWS
 from litellm.llms.bedrock.common_utils import AmazonBedrockGlobalConfig
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    DeclaredGPTReasoningRequestShape,
+    ModelMapKey,
+    declared_gpt_reasoning_request_shape,
+    is_gpt_reasoning_series_name,
+    takes_gpt_reasoning_request_shape,
+)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
 
@@ -56,6 +63,27 @@ def split_mantle_region_prefix(model: str) -> tuple[str | None, str]:
     if sep and head in BEDROCK_REGIONS:
         return head, tail
     return None, model
+
+
+OPENAI_VENDOR_PREFIX: Final = "openai."
+
+
+def mantle_takes_gpt_reasoning_request_shape(
+    model: str, declared: DeclaredGPTReasoningRequestShape = declared_gpt_reasoning_request_shape
+) -> bool:
+    """The GPT reasoning family check for a Mantle model: its own row answers first, then the row of the
+    OpenAI model it serves, and only a model neither describes falls back to the name."""
+    mantle_name: Final = model.split("/")[-1]
+    served_openai_model: Final = (
+        (ModelMapKey(mantle_name.removeprefix(OPENAI_VENDOR_PREFIX), "openai"),)
+        if mantle_name.startswith(OPENAI_VENDOR_PREFIX)
+        else ()
+    )
+    return takes_gpt_reasoning_request_shape(
+        (ModelMapKey(mantle_name, "bedrock_mantle"), *served_openai_model),
+        name_matches=is_gpt_reasoning_series_name(model),
+        declared=declared,
+    )
 
 
 def mantle_url_region(api_base: str, params: Mapping[str, object]) -> str:

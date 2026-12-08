@@ -1,13 +1,15 @@
 """Support for OpenAI gpt-5 model family."""
 
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Final
+from typing import ClassVar, Final, NamedTuple
 
 import litellm
 from litellm._logging import WarningLogger, verbose_logger
+from litellm.litellm_core_utils.model_cost_table import VersionCached
 from litellm.utils import (
+    declared_flag_factory,
     declared_value_factory,
     has_catalog_entry,
     is_explicitly_disabled_factory,
@@ -130,6 +132,7 @@ def get_effort_level(value: object) -> str | None:
 _get_effort_level = get_effort_level
 
 GPT_REASONING_SERIES_MARKERS: Final = ("gpt-5", "gpt-6")
+GPT_REASONING_REQUEST_SHAPE_FLAG: Final = "supports_gpt_reasoning_request_shape"
 OPENAI_CHAT_LATEST_ALIAS: Final = "chat-latest"
 GPT_CHAT_LATEST_DEPLOYMENT_MARKER: Final = "gpt-chat-latest"
 
@@ -147,9 +150,56 @@ def is_openai_chat_latest_model(model: str) -> bool:
     return is_chat_latest_name(model) and OpenAIGPTConfig.is_openai_catalog_model(model.removeprefix("openai/"))
 
 
+def has_gpt_reasoning_series_marker(model: str) -> bool:
+    return any(marker in model for marker in GPT_REASONING_SERIES_MARKERS)
+
+
 def is_gpt_reasoning_series_name(model: str) -> bool:
     normalized: Final = model.split("/")[-1]
-    return any(marker in model for marker in GPT_REASONING_SERIES_MARKERS) and "gpt-5-chat" not in normalized
+    return has_gpt_reasoning_series_marker(model) and "gpt-5-chat" not in normalized
+
+
+class ModelMapKey(NamedTuple):
+    model: str
+    custom_llm_provider: str
+
+
+DeclaredGPTReasoningRequestShape = Callable[[ModelMapKey], bool | None]
+
+
+@VersionCached
+def declared_gpt_reasoning_request_shape(key: ModelMapKey) -> bool | None:
+    return declared_flag_factory(
+        model=key.model, custom_llm_provider=key.custom_llm_provider, key=GPT_REASONING_REQUEST_SHAPE_FLAG
+    )
+
+
+def takes_gpt_reasoning_request_shape(
+    keys: Iterable[ModelMapKey],
+    *,
+    name_matches: bool,
+    declared: DeclaredGPTReasoningRequestShape = declared_gpt_reasoning_request_shape,
+) -> bool:
+    """Whether a model takes the OpenAI reasoning-model request shape.
+
+    The model map answers first: the first of ``keys`` whose entry sets
+    ``supports_gpt_reasoning_request_shape`` decides, whether it says yes or no. ``name_matches``, the
+    caller's name test, only decides for a model the map says nothing about.
+    """
+    listed: Final = next((answer for answer in map(declared, keys) if answer is not None), None)
+    return name_matches if listed is None else listed
+
+
+def is_gpt_reasoning_series_model(
+    model: str,
+    custom_llm_provider: str = "openai",
+    declared: DeclaredGPTReasoningRequestShape = declared_gpt_reasoning_request_shape,
+) -> bool:
+    return takes_gpt_reasoning_request_shape(
+        (ModelMapKey(model, custom_llm_provider),),
+        name_matches=is_gpt_reasoning_series_name(model),
+        declared=declared,
+    )
 
 
 class OpenAIGPT5Config(OpenAIGPTConfig):
@@ -165,16 +215,37 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
     OPT_IN_REASONING_EFFORTS: ClassVar[frozenset[str]] = frozenset(("xhigh",))
     ROUTE_SPECIFIC_REASONING_EFFORTS: ClassVar[frozenset[str]] = frozenset(("max",))
     LOOKS_UP_BASE_MODEL: ClassVar[bool] = False
+    MODEL_MAP_PROVIDER: ClassVar[str] = "openai"
 
     @classmethod
-    def is_model_gpt_5_model(cls, model: str) -> bool:
+    def _model_map_key(cls, model: str) -> ModelMapKey:
+        return ModelMapKey(cls._model_map_lookup_name(model), cls.MODEL_MAP_PROVIDER)
+
+    @classmethod
+    def _is_gpt_5_model_name(cls, model: str) -> bool:
         return is_gpt_reasoning_series_name(model) or is_chat_latest_name(model)
 
     @classmethod
-    def is_openai_gpt_5_model(cls, model: str) -> bool:
+    def is_model_gpt_5_model(
+        cls, model: str, declared: DeclaredGPTReasoningRequestShape = declared_gpt_reasoning_request_shape
+    ) -> bool:
+        return takes_gpt_reasoning_request_shape(
+            (cls._model_map_key(model),), name_matches=cls._is_gpt_5_model_name(model), declared=declared
+        )
+
+    @classmethod
+    def is_openai_gpt_5_model(
+        cls, model: str, declared: DeclaredGPTReasoningRequestShape = declared_gpt_reasoning_request_shape
+    ) -> bool:
         """The family check for the openai provider, where a chat-latest name OpenAI does not serve is a
         proxy alias or another gateway's model, so it keeps the unknown-model handling."""
-        return is_openai_chat_latest_model(model) if is_chat_latest_name(model) else cls.is_model_gpt_5_model(model)
+        return takes_gpt_reasoning_request_shape(
+            (cls._model_map_key(model),),
+            name_matches=(
+                is_openai_chat_latest_model(model) if is_chat_latest_name(model) else cls._is_gpt_5_model_name(model)
+            ),
+            declared=declared,
+        )
 
     @classmethod
     def is_model_gpt_5_search_model(cls, model: str) -> bool:

@@ -1799,3 +1799,47 @@ def test_a_reasoning_effort_the_level_gate_forwards_logs_no_drop_warning(caplog:
 
     assert params["reasoning_effort"] == "medium"
     assert not [record for record in caplog.records if "reasoning_effort" in record.getMessage()]
+
+
+_OUTPUT_LIMIT_AND_SAMPLING: Final = ("max_tokens", "max_completion_tokens", "temperature")
+
+
+@pytest.mark.parametrize("model", ["gpt-7", "gpt-7-mini", "gpt-9.2-pro", "ft:gpt-7:org:custom:id"])
+def test_a_gpt_generation_newer_than_any_row_takes_the_gpt5_request_shape(model: str):
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="openai",
+        max_tokens=10,
+        temperature=0.2,
+        reasoning_effort="low",
+        drop_params=True,
+    )
+    assert {param: params[param] for param in _OUTPUT_LIMIT_AND_SAMPLING if param in params} == {
+        "max_completion_tokens": 10
+    }
+    assert params["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("model", "takes_the_gpt5_shape", "sent"),
+    [
+        ("my-gpt-5-gateway", False, {"max_tokens": 10, "temperature": 0.2}),
+        ("house-reasoner", True, {"max_completion_tokens": 10}),
+    ],
+)
+def test_a_registered_row_decides_the_request_shape_whatever_the_model_is_named(
+    model: str, takes_the_gpt5_shape: bool, sent: Mapping[str, object]
+):
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_gpt_reasoning_request_shape": takes_the_gpt5_shape,
+            }
+        }
+    )
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="openai", max_tokens=10, temperature=0.2, drop_params=True
+    )
+    assert {param: params[param] for param in _OUTPUT_LIMIT_AND_SAMPLING if param in params} == sent

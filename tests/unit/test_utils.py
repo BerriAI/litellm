@@ -1329,6 +1329,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "supports_adaptive_thinking": {"type": "boolean"},
             "supports_between_tools_thinking": {"type": "boolean"},
+            "supports_gpt_reasoning_request_shape": {"type": "boolean"},
             "supports_anthropic_thinking_payload": {"type": "boolean"},
             "supports_legacy_thinking": {"type": "boolean"},
             "thinking_always_on": {"type": "boolean"},

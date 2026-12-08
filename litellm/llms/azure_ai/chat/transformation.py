@@ -3,7 +3,7 @@ import enum
 import re
 from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 from urllib.parse import quote
 
 import httpx
@@ -194,6 +194,8 @@ class AzureAIChatCompletionResponseIterator(OpenAIChatCompletionResponseIterator
 
 
 class AzureAIGPT5Config(OpenAIGPT5Config):
+    MODEL_MAP_PROVIDER: ClassVar[str] = "azure_ai"
+
     @classmethod
     def _model_map_lookup_name(cls, model: str) -> str:
         """Normalise a Foundry routing name to its cost-map key, when the map has one.

@@ -2413,6 +2413,8 @@ class TestResponsesSurfaceSharesTheEffortRule:
             ("gpt-5.6-terra", "medium", False),
             ("gpt-6-astra", None, False),
             ("gpt-6-astra", "low", False),
+            ("gpt-7", None, False),
+            ("gpt-7-mini", "medium", False),
         ],
     )
     def test_temperature_follows_the_resolved_effort(

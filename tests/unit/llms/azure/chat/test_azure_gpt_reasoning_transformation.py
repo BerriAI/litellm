@@ -558,3 +558,42 @@ def test_azure_gpt61_sol_rows_turn_none_off(key: str):
     row: Final = litellm.model_cost[key]
     assert row["supports_none_reasoning_effort"] is False
     assert row["supports_minimal_reasoning_effort"] is False
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [("gpt-7", None), ("prod-deployment", "azure/gpt-7"), ("prod-deployment", "gpt-7-mini")],
+)
+def test_azure_gpt_generation_newer_than_any_row_takes_the_reasoning_series_request_shape(
+    model: str, base_model: str | None
+):
+    params: Final = litellm.get_optional_params(
+        model=model,
+        custom_llm_provider="azure",
+        base_model=base_model,
+        max_tokens=100,
+        temperature=0.3,
+        drop_params=True,
+    )
+    assert params["max_completion_tokens"] == 100
+    assert "max_tokens" not in params
+    assert "temperature" not in params
+
+
+@pytest.mark.parametrize(
+    ("model", "takes_the_reasoning_series_shape"),
+    [("azure_ai/my-gpt-5-gateway", False), ("azure_ai/house-reasoner", True)],
+)
+def test_a_registered_foundry_row_decides_for_a_foundry_name_routed_to_azure(
+    model: str, takes_the_reasoning_series_shape: bool
+):
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "azure_ai",
+                "mode": "chat",
+                "supports_gpt_reasoning_request_shape": takes_the_reasoning_series_shape,
+            }
+        }
+    )
+    assert AzureOpenAIGPT5Config.is_model_gpt_5_model(model) is takes_the_reasoning_series_shape

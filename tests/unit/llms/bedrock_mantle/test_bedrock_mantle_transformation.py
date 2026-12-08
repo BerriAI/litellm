@@ -296,11 +296,12 @@ class TestBedrockMantleConfig:
         assert "max_tokens" in params
         assert "verbosity" not in params
 
-    def test_verbosity_passes_through_for_gpt_5_models(self):
+    @pytest.mark.parametrize("model", ["openai.gpt-5.6-sol", "openai.gpt-7", "openai.gpt-daybreak-blue-6-sol"])
+    def test_verbosity_passes_through_for_gpt_5_models(self, model: str):
         cfg = BedrockMantleChatConfig()
-        assert "verbosity" in cfg.get_supported_openai_params("openai.gpt-5.6-sol")
+        assert "verbosity" in cfg.get_supported_openai_params(model)
         optional_params = litellm.get_optional_params(
-            model="openai.gpt-5.6-sol",
+            model=model,
             custom_llm_provider="bedrock_mantle",
             verbosity="low",
             drop_params=False,
@@ -308,7 +309,16 @@ class TestBedrockMantleConfig:
         assert optional_params["verbosity"] == "low"
 
     @pytest.mark.parametrize(
-        "model", ["openai.gpt-5.6-terra", "us-gov-west-1/openai.gpt-5.6-terra", "openai.gpt-6-sol"]
+        "model",
+        [
+            "openai.gpt-5.6-terra",
+            "us-gov-west-1/openai.gpt-5.6-terra",
+            "openai.gpt-6-sol",
+            "openai.gpt-7",
+            "us-east-1/openai.gpt-7-mini",
+            "openai.gpt-daybreak-blue-6-sol",
+            "us-east-1/openai.gpt-daybreak-blue-6-luna",
+        ],
     )
     @pytest.mark.parametrize("limit_param", ["max_tokens", "max_completion_tokens"])
     def test_gpt_reasoning_series_output_limit_is_sent_as_max_completion_tokens(

@@ -159,6 +159,7 @@ pub struct ModelInfoFields {
     pub supports_web_search: Option<bool>,
     pub supports_url_context: Option<bool>,
     pub supports_reasoning: Option<bool>,
+    pub supports_gpt_reasoning_request_shape: Option<bool>,
     pub supports_adaptive_thinking: Option<bool>,
     pub supports_legacy_thinking: Option<bool>,
     pub thinking_always_on: Option<bool>,

@@ -46,7 +46,7 @@ from litellm.llms.azure_ai.common_utils import is_azure_openai_host
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
-    is_gpt_reasoning_series_name,
+    is_gpt_reasoning_series_model,
     is_openai_chat_latest_model,
     refused_reasoning_effort_warning,
     unsupported_reasoning_effort_message,
@@ -434,7 +434,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         parts: Final = model.split("/")
         if len(parts) > 1 and parts[0] not in ("openai",):
             return False
-        return is_gpt_reasoning_series_name(model)
+        return is_gpt_reasoning_series_model(model)
 
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
@@ -609,7 +609,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
                 )
 
         lookup_name: Final = self._model_map_lookup_name(model)
-        if self._is_gpt_5_model(model=lookup_name) or (
+        if self._is_gpt_5_model(model=model) or (
             self.custom_llm_provider == LlmProviders.OPENAI and is_openai_chat_latest_model(lookup_name)
         ):
             reasoning: Final = params.get("reasoning") or {}

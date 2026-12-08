@@ -2921,3 +2921,19 @@ def test_azure_ai_sends_tool_choice_only_with_tools(
     )
 
     assert request.get("tool_choice") == expected_tool_choice
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"), [("gpt-7", None), ("gpt-7-mini", None), ("prod-deployment", "azure_ai/gpt-7")]
+)
+def test_a_foundry_gpt_generation_newer_than_any_row_takes_the_reasoning_request_shape(
+    local_model_cost_map: None, model: str, base_model: str | None
+) -> None:
+    params: Final = _foundry_optional_params(
+        model, base_model, MappingProxyType({"max_tokens": 50, "temperature": 0.2}), True
+    )
+
+    assert params is not None
+    assert params["max_completion_tokens"] == 50
+    assert "max_tokens" not in params
+    assert "temperature" not in params

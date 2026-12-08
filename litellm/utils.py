@@ -4065,6 +4065,31 @@ def declared_value_factory(model: str, custom_llm_provider: str | None, key: str
         return None
 
 
+def declared_flag_factory(model: str, custom_llm_provider: str, key: str) -> bool | None:
+    """Return the boolean the model map declares for *key*, or ``None`` when it says nothing.
+
+    The three-valued sibling of :func:`_supports_factory`, which folds "the map says no" and
+    "the map says nothing" into ``False``. The caller lets an explicit ``True`` or ``False`` win
+    and keeps its own default only for a model the map does not describe. Reads the map under the
+    provider the caller names, so a model name that starts with another provider's prefix is never
+    re-routed to that provider.
+    """
+    try:
+        declared: Final = get_model_info_helper(
+            model=model, custom_llm_provider=custom_llm_provider, catalog_only=True
+        ).get(key)
+    except Exception as e:  # noqa: BLE001  # an unreadable map entry means "not declared", never a failed call
+        verbose_logger.debug(
+            "Model not found or error in reading %s. You passed model=%s, custom_llm_provider=%s. Error: %s",
+            key,
+            model,
+            custom_llm_provider,
+            e,
+        )
+        return None
+    return declared if isinstance(declared, bool) else None
+
+
 def is_explicitly_disabled_factory(model: str, custom_llm_provider: str | None, key: str) -> bool:
     """Return True only when the model map explicitly sets *key* to ``False``.
 
@@ -8430,6 +8455,7 @@ def _look_up_model_info(
                 supports_url_context=_model_info.get("supports_url_context", None),
                 supports_continuation=_model_info.get("supports_continuation", None),
                 supports_reasoning=_model_info.get("supports_reasoning", None),
+                supports_gpt_reasoning_request_shape=_model_info.get("supports_gpt_reasoning_request_shape", None),
                 supports_adaptive_thinking=_model_info.get("supports_adaptive_thinking", None),
                 supports_legacy_thinking=_model_info.get("supports_legacy_thinking", None),
                 thinking_always_on=_model_info.get("thinking_always_on", None),

@@ -27,7 +27,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.llms.base_llm.base_utils import map_developer_role_to_system_role
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.openai.chat.gpt_reasoning_transformation import GPT_REASONING_SERIES_MARKERS, is_chat_latest_name
+from litellm.llms.openai.chat.gpt_reasoning_transformation import has_gpt_reasoning_series_marker
 from litellm.types.llms.azure import (
     API_VERSION_MONTH_SUPPORTED_RESPONSE_FORMAT,
     API_VERSION_YEAR_SUPPORTED_RESPONSE_FORMAT,
@@ -171,11 +171,7 @@ class AzureOpenAIConfig(BaseConfig):
         name family needs the rename, including the ``gpt-5-chat*`` models that are excluded from
         the reasoning path by https://github.com/BerriAI/litellm/issues/13781.
         """
-        return (
-            any(marker in model for marker in GPT_REASONING_SERIES_MARKERS)
-            or is_chat_latest_name(model)
-            or "gpt5_series" in model
-        )
+        return litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model) or has_gpt_reasoning_series_marker(model)
 
     def _is_response_format_supported_model(self, model: str) -> bool:
         """

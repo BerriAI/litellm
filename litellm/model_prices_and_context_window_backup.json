@@ -65862,6 +65862,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_gpt_reasoning_request_shape": true,
         "supports_minimal_reasoning_effort": false,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -66085,6 +66086,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_gpt_reasoning_request_shape": true,
         "supports_minimal_reasoning_effort": false,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -66190,6 +66192,7 @@
             "text"
         ],
         "supports_function_calling": true,
+        "supports_gpt_reasoning_request_shape": true,
         "supports_minimal_reasoning_effort": false,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -70853,6 +70856,15 @@
                 "description": "OpenAI reasoning families by id shape, under any provider namespace and with an optional ft: prefix: the o-series (o1, o3-pro, o4-mini), gpt-5 through gpt-9 majors including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra), and the codex, deep-research and chat-latest lines when standalone or on a gpt base. gpt-5-search-api is excluded because it is a search-only surface. Every model here is a reasoning model, and the Responses API drops the caller's reasoning param for any mapped OpenAI model whose info lacks supports_reasoning, so an id the registry has not named yet keeps its reasoning settings instead of silently losing them. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
                 "model_info": {
                     "supports_reasoning": true
+                }
+            },
+            {
+                "name": "openai-gpt-reasoning-request-shape",
+                "pattern": "^(?!.*search-api)(?!.*gpt-5-chat)(?:[a-z0-9_.-]+/)*(?:ft:)?gpt-[5-9](?:\\.\\d+)?(?![0-9.])",
+                "fill_missing_for_providers": ["azure", "azure_ai", "openai"],
+                "description": "GPT models that take the OpenAI reasoning-model request shape on chat completions and Responses, by id shape, under any provider namespace and with an optional ft: prefix: gpt-5 through gpt-9 majors including dotted minors and suffixed variants (gpt-5.5-cyber, gpt-6-astra, gpt-7). That shape sends max_completion_tokens in place of max_tokens and restricts sampling params such as temperature and top_p. The o-series and the standalone codex and chat-latest ids are left to the checks they already have, and gpt-5-chat and search-api ids are left out because they keep the plain chat shape. A row that sets supports_gpt_reasoning_request_shape to true or false overrides the id shape either way. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
+                "model_info": {
+                    "supports_gpt_reasoning_request_shape": true
                 }
             },
             {

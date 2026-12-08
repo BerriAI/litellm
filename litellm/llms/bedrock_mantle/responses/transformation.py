@@ -42,6 +42,7 @@ from litellm.llms.bedrock_mantle.common_utils import (
     BedrockMantleAuthMixin,
     drop_schema_keywords_gemma_4_rejects,
     mantle_supports_all_json_schema_keywords,
+    mantle_takes_gpt_reasoning_request_shape,
     mantle_url_region,
     with_values_gemma_4_accepts,
 )
@@ -355,6 +356,10 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
         if supported_tools:
             return {**params, "tools": supported_tools}
         return {key: value for key, value in params.items() if key != "tools"}
+
+    @staticmethod
+    def _is_gpt_5_model(model: str) -> bool:
+        return mantle_takes_gpt_reasoning_request_shape(model)
 
     @staticmethod
     def _model_map_lookup_name(model: str) -> str:
