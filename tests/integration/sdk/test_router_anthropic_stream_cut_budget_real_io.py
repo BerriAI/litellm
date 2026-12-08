@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import Final
 
@@ -13,7 +12,6 @@ from integration._support.anthropic_sse import (
     PING,
     dropping_reply,
     message_start,
-    status_reply,
     text_delta,
 )
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -29,7 +27,6 @@ _NEVER_SENT: Final = b"never sent"
 _NUM_RETRIES: Final = 2
 _BOTH_WAYS: Final = [{"primary": ["backup"]}, {"backup": ["primary"]}]
 _BUDGET: Final = ("primary",) * (_NUM_RETRIES + 1) + ("backup",) * (_NUM_RETRIES + 1)
-_CAP: Final = 3 * len(_BUDGET)
 _CLIENTS: Final = ("sync", "async")
 
 _CUT_AFTER_TEXT: Final = dropping_reply(
@@ -40,7 +37,7 @@ _CUT_AFTER_MESSAGE_START: Final = dropping_reply(
 )
 _CUT_AT_ONCE: Final = dropping_reply((_NEVER_SENT,), abort_after=0)
 
-pytestmark = pytest.mark.timeout(120)
+pytestmark: Final = pytest.mark.timeout(120)
 
 
 def _deployment_of(request: Request) -> str:
@@ -51,14 +48,12 @@ def _deployment_of(request: Request) -> str:
 
 
 def _every_stream(reply: Reply) -> Callable[[Request], Reply]:
-    requests: Final = itertools.count(1)
-
     def respond(request: Request) -> Reply:
         _deployment_of(request)
         body: Final = json.loads(request.body)
         assert body.get("stream") is True, body
         assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": _PROMPT}]}], body
-        return status_reply(400) if next(requests) > _CAP else reply
+        return reply
 
     return respond
 
@@ -87,59 +82,70 @@ def _router(wire: Wire) -> Router:
     )
 
 
-def _request() -> dict[str, object]:
-    return {"model": "primary", "messages": [{"role": "user", "content": _PROMPT}], "stream": True, "max_tokens": 64}
+def _sync_events(router: Router) -> Iterator[object]:
+    try:
+        yield from router.completion(
+            model="primary", messages=[{"role": "user", "content": _PROMPT}], stream=True, max_tokens=64
+        )
+    except Exception as error:  # noqa: BLE001  # the error ends the events, so each test checks the requests first
+        yield error
 
 
-def _text_of(chunk: object) -> str:
-    choices: Final = getattr(chunk, "choices", None) or ()
+async def _async_events(router: Router) -> AsyncIterator[object]:
+    try:
+        stream: Final = await router.acompletion(
+            model="primary", messages=[{"role": "user", "content": _PROMPT}], stream=True, max_tokens=64
+        )
+        async for chunk in stream:
+            yield chunk
+    except Exception as error:  # noqa: BLE001  # the error ends the events, so each test checks the requests first
+        yield error
+
+
+async def _collect_async(router: Router) -> tuple[object, ...]:
+    return tuple([event async for event in _async_events(router)])
+
+
+def _text_of(event: object) -> str:
+    choices: Final = getattr(event, "choices", None) or ()
     return "".join(str(choice.delta.content or "") for choice in choices)
 
 
-@dataclass(slots=True)
-class _Caller:
-    text: str = ""
+@dataclass(frozen=True, slots=True)
+class _Outcome:
+    text: str
+    error: Exception | None
 
 
-def _stream_sync(router: Router, caller: _Caller) -> None:
-    for chunk in router.completion(**_request()):
-        caller.text += _text_of(chunk)
+def _outcome(events: tuple[object, ...]) -> _Outcome:
+    return _Outcome(
+        text="".join(_text_of(event) for event in events),
+        error=next((event for event in events if isinstance(event, Exception)), None),
+    )
 
 
-async def _stream_async(router: Router, caller: _Caller) -> None:
-    stream: Final = await router.acompletion(**_request())
-    async for chunk in stream:
-        caller.text += _text_of(chunk)
-
-
-def _stream(client: str, router: Router) -> tuple[str, Exception | None]:
-    caller: Final = _Caller()
-    try:
-        if client == "async":
-            asyncio.run(_stream_async(router, caller))
-        else:
-            _stream_sync(router, caller)
-    except Exception as error:  # noqa: BLE001  # the request count is asserted before the error type
-        return caller.text, error
-    return caller.text, None
+def _stream(client: str, router: Router) -> _Outcome:
+    if client == "async":
+        return _outcome(asyncio.run(_collect_async(router)))
+    return _outcome(tuple(_sync_events(router)))
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
 def test_every_stream_cut_after_text_raises_without_a_retry_or_a_fallback(client: str) -> None:
     with wire_server(_every_stream(_CUT_AFTER_TEXT)) as wire:
-        text, error = _stream(client, _router(wire))
+        outcome: Final = _stream(client, _router(wire))
         hit: Final = _deployments_hit(wire)
     assert hit == ("primary",), f"a stream cut after text was restarted: {hit}"
-    assert text == _PREAMBLE, text
-    assert isinstance(error, litellm.APIConnectionError), error
+    assert outcome.text == _PREAMBLE, f"the caller got the text {outcome.text!r}"
+    assert isinstance(outcome.error, litellm.APIConnectionError), outcome.error
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
 @pytest.mark.parametrize("cut", (_CUT_AFTER_MESSAGE_START, _CUT_AT_ONCE), ids=("after-message-start", "at-once"))
 def test_every_stream_cut_before_text_spends_exactly_the_budget(client: str, cut: Reply) -> None:
     with wire_server(_every_stream(cut)) as wire:
-        text, error = _stream(client, _router(wire))
+        outcome: Final = _stream(client, _router(wire))
         hit: Final = _deployments_hit(wire)
     assert hit == _BUDGET, f"expected {len(_BUDGET)} requests, got {len(hit)}: {hit}"
-    assert text == "", text
-    assert isinstance(error, litellm.APIConnectionError), error
+    assert outcome.text == "", f"the caller got the text {outcome.text!r}"
+    assert isinstance(outcome.error, litellm.APIConnectionError), outcome.error
