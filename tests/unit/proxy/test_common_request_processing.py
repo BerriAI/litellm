@@ -8082,7 +8082,7 @@ class TestCancelOnDisconnect:
 
     @pytest.mark.parametrize(
         ("cancel_on_disconnect", "keeps_reading"),
-        [(False, True), (True, False), ("true", False)],
+        [(None, True), (False, True), ("false", True), (True, False), ("true", False)],
     )
     async def test_stream_lifetime_follows_cancel_setting(
         self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object, keeps_reading: bool

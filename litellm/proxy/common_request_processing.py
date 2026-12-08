@@ -253,6 +253,7 @@ from litellm.responses.streaming_iterator import (
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
+from litellm.secret_managers.main import str_to_bool
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.router import RouterRateLimitError
@@ -4464,7 +4465,10 @@ class ProxyBaseLLMRequestProcessing:
             self.data["contents"] = contents
 
         try:
-            cancel_on_disconnect: Final = bool(general_settings.get("cancel_on_disconnect"))
+            cancel_setting: Final = general_settings.get("cancel_on_disconnect")
+            cancel_on_disconnect: Final = (
+                str_to_bool(cancel_setting) is True if isinstance(cancel_setting, str) else bool(cancel_setting)
+            )
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             llm_call: Final = await route_request(
