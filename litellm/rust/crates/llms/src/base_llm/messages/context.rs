@@ -194,6 +194,7 @@ pub struct ThinkingContext {
     /// Python's Mantle and Vertex AI routes log why they drop `thinking: {"type": "disabled"}` on
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
+    pub keeps_clear_thinking_edits: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -221,6 +222,7 @@ impl MessagesTransformContext {
                 drop_params,
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
+                keeps_clear_thinking_edits: false,
             },
             drop_params,
             drops_unsupported_params: false,
@@ -236,6 +238,17 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 warns_dropped_disabled_thinking: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    #[must_use]
+    pub fn keeping_clear_thinking_edits(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                keeps_clear_thinking_edits: true,
                 ..self.thinking
             },
             ..*self

@@ -873,6 +873,37 @@ class TestErrorLogCarriesCallId:
         assert call_id in record.getMessage()
 
 
+    @pytest.mark.asyncio
+    async def test_count_tokens_answers_only_the_callers_call_id_when_the_raised_error_carries_one(self):
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from fastapi import HTTPException
+        from litellm.proxy._types import UserAPIKeyAuth
+
+        call_id: Final = "count-tokens-call-7836"
+        request = MagicMock()
+        request.headers = {"x-litellm-call-id": call_id}
+        raised: Final = HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+        )
+
+        with (
+            patch.object(  # test-quality-ok: endpoint reads the body via a module function; no injection seam
+                ep,
+                "read_request_body",
+                new=AsyncMock(return_value={"model": "claude-sonnet", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            patch.object(
+                proxy_server, "count_request_tokens", new=AsyncMock(side_effect=raised)
+            ),  # test-quality-ok: module global imported at call time; the test targets the endpoint's except block
+        ):
+            response = await ep.count_tokens(
+                request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth()
+            )
+
+        assert response.status_code == 429
+        assert response.headers.getlist("x-litellm-call-id") == [call_id]
+        assert response.headers["retry-after"] == "3"
+
 
 class TestCountTokensCompactedHistory:
     """A history carrying Anthropic's signed compaction block used to fail /v1/messages/count_tokens once the count
