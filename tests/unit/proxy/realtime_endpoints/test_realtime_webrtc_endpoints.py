@@ -4,6 +4,8 @@ Tests for LiteLLM proxy realtime WebRTC HTTP endpoints:
 - POST /v1/realtime/calls
 """
 
+import asyncio
+import contextvars
 import functools
 import json
 import time
@@ -20,6 +22,7 @@ from fastapi.testclient import TestClient
 from starlette.routing import Match
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import UserAPIKeyAuth
@@ -35,6 +38,9 @@ from litellm.proxy.realtime_endpoints.endpoints import (
     _encode_realtime_token_payload,
     _prepare_client_secret_session,
 )
+from litellm.proxy.realtime_endpoints.sideband import SidebandClientWebSocket
+from litellm.proxy.utils import InternalUsageCache
+from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.types.realtime import (
     RealtimeAudioInputConfig,
     RealtimeAudioTranscriptionConfig,
@@ -42,6 +48,7 @@ from litellm.types.realtime import (
     RealtimeSessionAudioConfig,
     RealtimeSessionConfig,
 )
+from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 
 # --- Unit tests: token encode/decode helpers ---
 
@@ -1997,6 +2004,85 @@ def test_realtime_calls_meter_the_call_on_a_sideband_for_the_key_that_minted_the
     assert response.status_code == 201, response.text
     assert response.headers.get("location") == location
     assert started == expected_sidebands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limits", "limited_scope"),
+    [
+        ({"max_parallel_requests": 1}, RateLimitScope("api_key", "caller-key-hash")),
+        ({"user_max_parallel_requests": 1}, RateLimitScope("user", "owner-1")),
+    ],
+    ids=["key-cap", "owner-cap"],
+)
+async def test_a_metered_call_holds_one_parallel_slot_from_its_offer_until_its_sideband_ends(
+    monkeypatch: pytest.MonkeyPatch, limits: dict[str, int], limited_scope: RateLimitScope
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.realtime_endpoints import endpoints as realtime_endpoints
+
+    cache: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(cache))
+    caller: Final = UserAPIKeyAuth(api_key="caller-key-hash", user_id="owner-1", **limits)
+    hung_up: Final = asyncio.Event()
+    ended: Final[asyncio.Future[None]] = asyncio.get_running_loop().create_future()
+
+    async def _admit(auth: UserAPIKeyAuth, call_type: str) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=auth, cache=cache, data={"model": "gpt-realtime"}, call_type=call_type
+        )
+
+    def _slots_held() -> int:
+        held: Final = limiter.rate_limits.local((limited_scope.gauge,))[0]
+        return len(held) if isinstance(held, dict) else int(held or 0)
+
+    async def _metering_session(client: SidebandClientWebSocket, auth: UserAPIKeyAuth, **_route: object) -> None:
+        try:
+            await _admit(auth, "_arealtime")
+        except HTTPException as refusal:
+            await client.send_text(json.dumps({"type": "error", "error": {"message": str(refusal.detail)}}))
+            return
+        await client.send_text(json.dumps({"type": "session.created"}))
+        await hung_up.wait()
+        await client.send_text(json.dumps({"type": "session.closed"}))
+        await limiter.async_release_max_parallel_requests_on_disconnect(auth)
+        ended.set_result(None)
+
+    monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _metering_session)
+    monkeypatch.setattr(
+        proxy_server,
+        "proxy_logging_obj",
+        MagicMock(arelease_max_parallel_requests_on_disconnect=limiter.async_release_max_parallel_requests_on_disconnect),
+    )
+
+    async def _offer_while_the_call_runs() -> int | None:
+        try:
+            await _admit(caller.model_copy(), "arealtime_calls")
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    offer: Final[dict[str, object]] = {"model": "gpt-realtime"}  # mutable-ok: the limiter stamps the call id into it
+    await limiter.async_pre_call_hook(user_api_key_dict=caller, cache=cache, data=offer, call_type="arealtime_calls")
+    metered: Final = await realtime_endpoints._start_realtime_billing_sideband(
+        call_id="rtc_abc", model="gpt-realtime", caller_auth=caller, deployment_id=None
+    )
+    await limiter.async_log_success_event(
+        kwargs={
+            "litellm_call_id": offer["litellm_call_id"],
+            "standard_logging_object": {"metadata": {"user_api_key_hash": caller.api_key}},
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    assert metered is True, "the call's own sideband was refused for the slot its offer holds"
+    assert _slots_held() == 1
+    assert await asyncio.create_task(_offer_while_the_call_runs(), context=contextvars.Context()) == 429
+    hung_up.set()
+    await asyncio.wait_for(ended, 5)
+    assert _slots_held() == 0
 
 
 @pytest.mark.parametrize(
