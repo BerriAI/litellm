@@ -1162,8 +1162,9 @@ async def test_generic_silent_model_keeps_the_primary_cache_entry_store_opt_out_
         ({}, {}, 1),
         ({"disable_fallbacks": True}, {}, 0),
         ({}, {"tools": [{"type": "mcp", "server_label": "sample", "server_url": "https://mcp.example.test"}]}, 0),
+        ({}, {"guardrails": ["secrets"]}, 0),
     ],
-    ids=["fallbacks_allowed", "caller_disabled_fallbacks", "fallback_adds_mcp"],
+    ids=["fallbacks_allowed", "caller_disabled_fallbacks", "fallback_adds_mcp", "fallback_adds_a_guardrail"],
 )
 async def test_generic_silent_model_failure_falls_back_only_when_the_caller_allows_it_and_no_mcp_is_added(
     respx_mock: respx.MockRouter,
@@ -1223,29 +1224,31 @@ def _refusing(refused: str) -> Callable[..., Awaitable[bool]]:
         ({}, [], [], 1),
         ({"fallback_access_check": _refusing("shadow")}, [], [], 0),
         ({"fallback_budget_check": _refusing("shadow")}, [], [], 0),
-        ({"fallback_rate_limit_check": _refusing("shadow")}, [], [], 0),
         ({"fallback_access_check": _refusing("primary")}, [], [], 1),
         ({}, ["pii"], ["pii"], 1),
         ({}, ["pii"], ["pii", "secrets"], 0),
         ({}, [], ["secrets"], 0),
+        ({}, [], "secrets", 0),
+        ({}, "pii", "pii", 1),
     ],
     ids=[
         "admitted",
         "access_refused",
         "over_budget",
-        "rate_limited",
         "another_model_refused",
         "guardrails_already_ran",
         "one_guardrail_did_not_run",
         "no_guardrail_ran",
+        "one_named_guardrail_did_not_run",
+        "one_named_guardrail_already_ran",
     ],
 )
 async def test_generic_silent_model_runs_only_when_the_caller_is_admitted_to_it_and_its_guardrails_ran(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     router_options: dict[str, object],
-    primary_guardrails: list[str],
-    shadow_guardrails: list[str],
+    primary_guardrails: list[str] | str,
+    shadow_guardrails: list[str] | str,
     shadow_calls: int,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)

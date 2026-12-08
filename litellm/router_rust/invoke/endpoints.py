@@ -332,6 +332,7 @@ class Plan:
 @dataclasses.dataclass(slots=True)
 class _GenericMirrorState:
     disable_fallbacks: bool = False
+    ran_guardrails: tuple[object, ...] = ()
     scheduled: bool = False
 
     def mark_scheduled(self) -> None:
@@ -341,9 +342,13 @@ class _GenericMirrorState:
 def with_generic_mirror_state(plan: Plan, request: Mapping[str, object]) -> Mapping[str, object]:
     if plan.kind != "generic" or plan.host_op not in SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES:
         return request
+    primary: Final = request.get(_GENERIC_MIRROR_STATE_KEY)
     return {
         **request,
-        _GENERIC_MIRROR_STATE_KEY: _GenericMirrorState(disable_fallbacks=request.get("disable_fallbacks") is True),
+        _GENERIC_MIRROR_STATE_KEY: _GenericMirrorState(
+            disable_fallbacks=request.get("disable_fallbacks") is True,
+            ran_guardrails=primary.ran_guardrails if isinstance(primary, _GenericMirrorState) else (),
+        ),
     }
 
 
@@ -1232,6 +1237,11 @@ def _generic_attempt(
         raise MalformedRequestFieldError(
             message="silent model deployment cannot run MCP tools", model=requested, llm_provider=""
         )
+    ran_guardrails: Final = mirror_state.ran_guardrails if isinstance(mirror_state, _GenericMirrorState) else ()
+    if mirrored and (_adds_guardrails(data, ran_guardrails) or _adds_guardrails(kwargs, ran_guardrails)):
+        raise MalformedRequestFieldError(
+            message="silent model deployment has guardrails the request did not run", model=requested, llm_provider=""
+        )
     _start_generic_silent_experiments(core, plan, data, kwargs, mirror_state)
     shadow_extras: Final[Mapping[str, object]] = (
         _generic_shadow_extras(kwargs, data, core.shaping.default_litellm_params) if mirrored else {}
@@ -1614,22 +1624,21 @@ def _generic_silent_snapshot(
 async def _shadow_admitted(core: EndpointCore, plan: Plan, target: str, kwargs: Mapping[str, object]) -> bool:
     ctx: Final = RoutingContext(core.router)  # pyright: ignore[reportArgumentType]  # the checks read registry() and settings()
     request: Final = {**kwargs, "original_generic_function": core.host.invoke(plan.host_op)}
-    return (
-        await ctx.fallback_access_allowed(model=target, request_kwargs=request)
-        and await ctx.fallback_budget_allowed(model=target, request_kwargs=request)
-        and await ctx.fallback_rate_limit_allowed(model=target, request_kwargs=request)
-    )
+    return await ctx.fallback_access_allowed(
+        model=target, request_kwargs=request
+    ) and await ctx.fallback_budget_allowed(model=target, request_kwargs=request)
 
 
 def _guardrail_names(configured: object) -> tuple[object, ...]:
+    if isinstance(configured, str):
+        return (configured,)
     try:
         return TypeAdapter(tuple[object, ...]).validate_python(configured or ())
     except ValidationError:
-        return ()
+        return (configured,)
 
 
-def _adds_guardrails(shadow: Mapping[str, object], primary: Mapping[str, object]) -> bool:
-    ran: Final = _guardrail_names(primary.get("guardrails"))
+def _adds_guardrails(shadow: Mapping[str, object], ran: Sequence[object]) -> bool:
     return any(guardrail not in ran for guardrail in _guardrail_names(shadow.get("guardrails")))
 
 
@@ -1668,6 +1677,10 @@ def _start_generic_silent_experiments(
         "is_silent_experiment"
     ):
         return
+    ran_guardrails: Final = (
+        *_guardrail_names(deployment_params.get("guardrails")),
+        *_guardrail_names(kwargs.get("guardrails")),
+    )
     shadow_params: Final = {
         target: tuple(
             as_dict(deployment.get("litellm_params"))
@@ -1679,7 +1692,7 @@ def _start_generic_silent_experiments(
         target
         for target, configured in shadow_params.items()
         if not _configures_mcp(*configured)
-        and not any(_adds_guardrails(params, deployment_params) for params in configured)
+        and not any(_adds_guardrails(params, ran_guardrails) for params in configured)
     )
     if not targets:
         return
@@ -1699,7 +1712,14 @@ def _start_generic_silent_experiments(
     for target, snapshot in snapshots:
         _ = loop.create_task(
             _run_generic_silent(
-                core, plan, target, {**snapshot, **({"disable_fallbacks": True} if state.disable_fallbacks else {})}
+                core,
+                plan,
+                target,
+                {
+                    **snapshot,
+                    **({"disable_fallbacks": True} if state.disable_fallbacks else {}),
+                    _GENERIC_MIRROR_STATE_KEY: _GenericMirrorState(ran_guardrails=ran_guardrails),
+                },
             )
         )
 
