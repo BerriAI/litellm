@@ -2803,6 +2803,7 @@ def _counted_message_characters(
     counted_routes: Sequence[TokenCountRoute] | None,
 ) -> int:
     from litellm.completion_extras.litellm_responses_transformation.history import replay_items
+    from litellm.litellm_core_utils.core_helpers import as_object_list
 
     noted: Final = tuple(
         (message, note)
