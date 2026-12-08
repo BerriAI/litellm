@@ -21,6 +21,7 @@ from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
+from litellm.llms.bedrock.batches.handler import is_bedrock_batch_job_arn
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -755,7 +756,9 @@ async def retrieve_batch(
             )
 
         requested_provider: Final = (
-            provider
+            "bedrock"
+            if is_bedrock_batch_job_arn(batch_id)
+            else provider
             or get_custom_llm_provider_from_request_headers(request=request)
             or get_custom_llm_provider_from_request_query(request=request)
         )

@@ -26,7 +26,7 @@ from litellm.litellm_core_utils.get_litellm_params import add_trusted_model_cred
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
-from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
+from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler, is_bedrock_batch_job_arn
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.openai import OpenAIBatchesAPI
@@ -580,10 +580,12 @@ def retrieve_batch(
     try:
         optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
         litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
+        bedrock_batch_job: Final = is_bedrock_batch_job_arn(batch_id)
+        served_by_provider: Final = "bedrock" if bedrock_batch_job else custom_llm_provider
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
         litellm_params: Final = get_litellm_params(
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=served_by_provider,
             **kwargs,
         )
         add_trusted_model_credentials_to_litellm_params(litellm_params, kwargs)
@@ -594,7 +596,7 @@ def retrieve_batch(
                 user=None,
                 optional_params=optional_params.model_dump(),
                 litellm_params=litellm_params,
-                custom_llm_provider=custom_llm_provider,
+                custom_llm_provider=served_by_provider,
             )
 
         if (
@@ -637,7 +639,7 @@ def retrieve_batch(
                     logging_obj=litellm_logging_obj,
                     **async_kwargs,
                 )
-            if ":model-invocation-job/" in batch_id:
+            if bedrock_batch_job:
                 mij_kwargs: Final = kwargs.copy()
                 mij_kwargs.pop("aws_region_name", None)
 

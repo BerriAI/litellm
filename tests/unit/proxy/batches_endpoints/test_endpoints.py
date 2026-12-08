@@ -3619,6 +3619,29 @@ def _key_restricted_to(*models: str) -> UserAPIKeyAuth:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path_provider", "query_provider"),
+    ((None, None), (None, ""), ("openai", None), (None, "openai")),
+    ids=("no_provider", "empty_query_provider", "openai_path_provider", "openai_query_provider"),
+)
+async def test_retrieve__a_raw_bedrock_job_arn_is_read_as_bedrock_whatever_provider_the_caller_names(
+    retrieve_harness: RetrieveHarness,
+    no_openai_creds: None,
+    path_provider: str | None,
+    query_provider: str | None,
+):
+    retrieve_harness.provider_from_query.return_value = query_provider
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "prisma_client", _batch_accounting_db()),
+    ):
+        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider=path_provider)
+
+    assert retrieve_harness.aretrieve_kwargs() == {"custom_llm_provider": "bedrock", "batch_id": _BEDROCK_JOB_ARN}
+
+
+@pytest.mark.asyncio
 async def test_create__header_model_rejects_key_without_model_grant(harness):
     """A key not granted the model named in x-litellm-model must not receive that deployment's credentials."""
     set_body(harness, {"input_file_id": "file-plain", "endpoint": "/v1/chat/completions", "completion_window": "24h"})
