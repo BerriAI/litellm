@@ -23,7 +23,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes, int_of, iter_items
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
-from litellm.llms.bedrock.batches.handler import is_bedrock_batch_job_arn
+from litellm.llms.bedrock.batches.handler import bedrock_batch_job_region, is_bedrock_batch_job_arn
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
@@ -883,6 +883,7 @@ async def retrieve_batch(
                 llm_router=llm_router,
                 user_api_key_dict=user_api_key_dict,
                 custom_llm_provider=custom_llm_provider,
+                only_for_aws_region=bedrock_batch_job_region(batch_id) if named_provider is None else None,
             )
             _raise_not_found_when_openai_fallback_unservable(
                 requested_provider=requested_provider,

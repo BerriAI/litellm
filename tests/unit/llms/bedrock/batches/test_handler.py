@@ -265,17 +265,26 @@ def test_status_mapping(patched_boto3, bedrock_status, openai_status):
 
 
 @pytest.mark.parametrize(
-    "call_job, batch_id, expected_region",
+    "call_job, batch_id, configured_region, expected_region",
     [
         pytest.param(
             BedrockBatchesHandler.handle_model_invocation_job_status,
             JOB_ARN,
+            "eu-central-1",
+            "eu-central-1",
+            id="status_stays_in_the_configured_region_for_a_job_arn",
+        ),
+        pytest.param(
+            BedrockBatchesHandler.handle_model_invocation_job_status,
+            JOB_ARN,
+            None,
             "us-west-2",
-            id="status_reads_a_job_arn_in_its_own_region",
+            id="status_reads_a_job_arn_in_its_own_region_when_none_is_configured",
         ),
         pytest.param(
             BedrockBatchesHandler.handle_model_invocation_job_status,
             JOB_ID,
+            "eu-central-1",
             "eu-central-1",
             id="status_reads_a_bare_job_id_in_the_configured_region",
         ),
@@ -283,11 +292,13 @@ def test_status_mapping(patched_boto3, bedrock_status, openai_status):
             BedrockBatchesHandler.cancel_batch,
             JOB_ARN,
             "eu-central-1",
+            "eu-central-1",
             id="cancel_stays_in_the_configured_region_for_a_job_arn",
         ),
         pytest.param(
             BedrockBatchesHandler.cancel_batch,
             JOB_ID,
+            "eu-central-1",
             "eu-central-1",
             id="cancel_stays_in_the_configured_region_for_a_bare_job_id",
         ),
@@ -297,15 +308,15 @@ def test_job_call_signs_for_the_expected_region(
     patched_boto3: tuple[MagicMock, MagicMock],
     call_job: Callable[..., object],
     batch_id: str,
+    configured_region: str | None,
     expected_region: str,
 ) -> None:
     fake_client, boto_client_factory = patched_boto3
     fake_client.get_model_invocation_job.return_value = _fake_boto3_response(status="Stopping")
 
-    call_job(batch_id=batch_id, aws_region_name="eu-central-1")
+    call_job(batch_id=batch_id, aws_region_name=configured_region)
 
-    first_client_region: Final = boto_client_factory.call_args_list[0].kwargs["region_name"]
-    assert first_client_region == expected_region
+    assert {call.kwargs["region_name"] for call in boto_client_factory.call_args_list} == {expected_region}
 
 
 def test_status_client_uses_regional_host_when_no_control_plane_endpoint(

@@ -1182,24 +1182,32 @@ async def apply_team_provider_credentials(
     custom_llm_provider: str,
     *,
     keep_request_buckets: bool = False,
+    only_for_aws_region: str | None = None,
 ) -> None:
     """
     Resolve credentials for a provider-only request (no model pinned) via
     ``model_less_provider_credentials`` and merge them into ``data`` in-place.
-    Leaves ``data`` untouched when no authorized deployment matches, so the
-    caller falls back to environment-variable credentials exactly as before.
+    Leaves ``data`` untouched when no authorized deployment matches, or when
+    ``only_for_aws_region`` is set and the deployment is set to another AWS
+    region, so the caller falls back to environment-variable credentials
+    exactly as before.
     An ``api_key`` the request carries itself (a provider key forwarded with
     ``forward_llm_provider_auth_headers``) replaces the deployment's, and the
     request's ``api_base`` replaces the deployment's only alongside that key.
     """
     credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
-    if credentials is None:
+    if credentials is None or _set_to_another_aws_region(credentials, only_for_aws_region):
         return
     prepare_data_with_credentials(
         data=data,
         credentials={**credentials, **explicit_request_credentials(data)},
         keep_request_buckets=keep_request_buckets,
     )
+
+
+def _set_to_another_aws_region(credentials: Mapping[str, object], aws_region: str | None) -> bool:
+    configured_region: Final = credentials.get("aws_region_name")
+    return aws_region is not None and isinstance(configured_region, str) and configured_region != aws_region
 
 
 def add_deployment_model_info(

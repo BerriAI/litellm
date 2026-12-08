@@ -3762,6 +3762,43 @@ def _router_call_metadata(harness: RetrieveHarness) -> Mapping[str, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_region", "provider", "gets_deployment_credentials"),
+    [
+        pytest.param("us-east-1", None, False, id="no_provider_and_a_deployment_in_another_region"),
+        pytest.param("us-west-2", None, True, id="no_provider_and_a_deployment_in_the_job_region"),
+        pytest.param("us-east-1", "bedrock", True, id="bedrock_named_and_a_deployment_in_another_region"),
+    ],
+)
+async def test_retrieve__raw_job_arn_read_with_no_provider_skips_a_bedrock_deployment_set_to_another_region(
+    retrieve_harness: RetrieveHarness, deployment_region: str, provider: str | None, gets_deployment_credentials: bool
+):
+    bedrock_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "bedrock-batch",
+                "litellm_params": {
+                    "model": "bedrock/us.amazon.nova-lite-v1:0",
+                    "aws_access_key_id": "test-access-key-id",
+                    "aws_region_name": deployment_region,
+                },
+                "model_info": {"id": "bedrock-batch-deployment"},
+            }
+        ]
+    )
+    with (
+        patch.object(proxy_server, "llm_router", bedrock_router),
+        patch.object(proxy_server, "prisma_client", _batch_accounting_db()),
+    ):
+        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider=provider)
+
+    forwarded: Final = retrieve_harness.aretrieve_kwargs()
+    assert forwarded["custom_llm_provider"] == "bedrock"
+    assert (forwarded.get("aws_access_key_id") == "test-access-key-id") is gets_deployment_credentials
+    assert forwarded.get("aws_region_name") == (deployment_region if gets_deployment_credentials else None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("managed_batch", "poller_active", "accounting"), _PROXY_CREATED_BATCH_READS)
 async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while_the_poller_accounts_for_it(
     retrieve_harness: RetrieveHarness,

@@ -1253,6 +1253,46 @@ async def test_a_wildcard_key_keeps_the_team_deployment_it_names_over_an_earlier
     assert data.get("api_key") == "team-named-model-key"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_region", "job_region", "gets_deployment_credentials"),
+    [
+        pytest.param("us-east-1", "us-west-2", False, id="deployment_set_to_another_region"),
+        pytest.param("us-west-2", "us-west-2", True, id="deployment_set_to_the_job_region"),
+        pytest.param(None, "us-west-2", True, id="deployment_with_no_region"),
+        pytest.param("us-east-1", None, True, id="no_region_asked_for"),
+    ],
+)
+async def test_bedrock_credentials_apply_only_from_a_deployment_set_to_the_asked_region(
+    deployment_region: str | None, job_region: str | None, gets_deployment_credentials: bool
+):
+    region_params: Final = {} if deployment_region is None else {"aws_region_name": deployment_region}
+    data: Final[dict[str, object]] = {}
+
+    await apply_team_provider_credentials(
+        data=data,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "bedrock-batch",
+                    "litellm_params": {
+                        "model": "bedrock/us.amazon.nova-lite-v1:0",
+                        "aws_access_key_id": "test-access-key-id",
+                        **region_params,
+                    },
+                    "model_info": {"id": "bedrock-batch-deployment"},
+                }
+            ]
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        custom_llm_provider="bedrock",
+        only_for_aws_region=job_region,
+    )
+
+    assert (data.get("aws_access_key_id") == "test-access-key-id") is gets_deployment_credentials
+    assert data.get("aws_region_name") == (deployment_region if gets_deployment_credentials else None)
+
+
 def _team_a_caller(key_models: list[str], team_models: list[str]) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(
         api_key="test-key", user_id="test-user", team_id="team-a", team_models=team_models, models=key_models

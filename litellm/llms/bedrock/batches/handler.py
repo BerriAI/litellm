@@ -51,6 +51,10 @@ def is_bedrock_batch_job_arn(batch_id: str) -> bool:
     return batch_id.startswith("arn:aws") and ":bedrock:" in batch_id and ":model-invocation-job/" in batch_id
 
 
+def bedrock_batch_job_region(batch_id: str) -> str | None:
+    return _extract_region_from_bedrock_arn(batch_id) if is_bedrock_batch_job_arn(batch_id) else None
+
+
 def _extract_region_from_bedrock_arn(arn: str) -> str | None:
     """ARN shape: ``arn:aws:bedrock:<region>:<account>:<type>/<id>``"""
     try:
@@ -301,9 +305,8 @@ class BedrockBatchesHandler:
             batch_id: A ``arn:aws:bedrock:<region>:<acct>:model-invocation-job/<id>``
                 ARN (or just the trailing job id; both are accepted by
                 ``GetModelInvocationJob``).
-            aws_region_name: Region for the boto3 ``bedrock`` client when ``batch_id``
-                is a bare job id. A full ARN is read in its own region, since
-                Bedrock rejects a job ARN from any other region.
+            aws_region_name: Region for the boto3 ``bedrock`` client. If omitted,
+                we fall back to parsing the region out of ``batch_id`` itself.
             logging_obj: Optional litellm logging object.
             **kwargs: Optional AWS credential overrides
                 (``aws_access_key_id``, ``aws_secret_access_key``,
@@ -327,7 +330,7 @@ class BedrockBatchesHandler:
         except ImportError as exc:
             raise ImportError("Missing boto3 to call bedrock. Run 'pip install boto3'.") from exc
 
-        region: Final = _extract_region_from_bedrock_arn(batch_id) or aws_region_name or "us-east-1"
+        region: Final = aws_region_name or _extract_region_from_bedrock_arn(batch_id) or "us-east-1"
 
         # Resolve credentials through the same path the rest of the bedrock
         # provider uses, so model_list / env / role-assumption configs are
