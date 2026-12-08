@@ -237,6 +237,9 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
     def _api_base_the_task_was_created_on(self, created_with: httpx.Request) -> str:
         return str(created_with.url).removesuffix(self.TTS_ENDPOINT_PATH)
 
+    def _task_was_created_on_runway(self, created_with: httpx.Request) -> bool:
+        return created_with.url.host == httpx.URL(self.DEFAULT_BASE_URL).host
+
     @staticmethod
     def _check_timeout(start_time: float, timeout_secs: float) -> None:
         """
@@ -510,7 +513,9 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
         client: Final = get_httpx_client()
-        audio_response: Final = safe_get(client, audio_url)
+        audio_response: Final = (
+            client.get(url=audio_url) if self._task_was_created_on_runway(created_with) else safe_get(client, audio_url)
+        )
         audio_response.raise_for_status()
 
         verbose_logger.debug("RunwayML TTS audio downloaded successfully")
@@ -580,7 +585,11 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
         client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.RUNWAYML)
-        audio_response: Final = await async_safe_get(client, audio_url)
+        audio_response: Final = (
+            await client.get(url=audio_url)
+            if self._task_was_created_on_runway(created_with)
+            else await async_safe_get(client, audio_url)
+        )
         audio_response.raise_for_status()
 
         verbose_logger.debug("RunwayML TTS audio downloaded successfully (async)")

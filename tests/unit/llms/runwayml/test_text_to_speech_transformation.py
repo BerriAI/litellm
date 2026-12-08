@@ -250,3 +250,19 @@ def test_speech_refuses_a_task_id_that_would_leave_the_tasks_path(
         )
 
     assert sibling.call_count == 0, "the task id reached a route outside v1/tasks"
+
+
+def test_speech_on_the_runwayml_host_downloads_the_audio_without_resolving_its_host_locally(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_local_dns(*_args: object, **_kwargs: object) -> None:
+        raise socket.gaierror("no local DNS behind an egress proxy")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_local_dns)
+    _mock_runwayml_task_on(respx_mock, "https://api.dev.runwayml.com")
+
+    speech: Final = litellm.speech(
+        model="runwayml/eleven_multilingual_v2", input="Hello.", voice="alloy", api_key="rw-key"
+    )
+
+    assert speech.content == b"ID3runway-audio"
