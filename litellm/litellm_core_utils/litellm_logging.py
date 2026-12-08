@@ -365,7 +365,12 @@ _PREVIOUS_ATTEMPT_FAILURE_DETAILS: Final = (
     "traceback_exception",
 )
 _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
-    {IMAGE_ANSWERS_BILLED_ON_FAILURE, IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE, "failed_attempts_billed_on_success"}
+    {
+        IMAGE_ANSWERS_BILLED_ON_FAILURE,
+        IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE,
+        "failed_attempts_billed_on_success",
+        "stream_guardrail_refused",
+    }
 )
 
 

@@ -1163,6 +1163,20 @@ async def test_native_messages_stream_keeps_spend_without_metering_bedrock_api_e
     assert billed_stream_failure_usage(logging_obj.model_call_details) is None
 
 
+def test_request_logging_update_preserves_server_owned_refusal_eligibility() -> None:
+    logging_obj, _ = _armed_native_messages_stream("refusal-metering-details", {}, [])
+    logging_obj.update_environment_variables(
+        litellm_params={},
+        optional_params={"stream_guardrail_refused": True, "temperature": 0},
+    )
+    assert "stream_guardrail_refused" not in logging_obj.model_call_details
+    assert logging_obj.model_call_details["temperature"] == 0
+
+    logging_obj.model_call_details["stream_guardrail_refused"] = True
+    logging_obj.update_environment_variables(litellm_params={}, optional_params={}, stream_guardrail_refused=False)
+    assert logging_obj.model_call_details["stream_guardrail_refused"] is True
+
+
 async def _drain_stream_chain(
     proxy_logging: ProxyLogging,
     user_api_key_dict: UserAPIKeyAuth,
