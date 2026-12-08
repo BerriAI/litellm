@@ -9,6 +9,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Final, TypedDict
 from urllib.parse import parse_qs
@@ -204,6 +205,65 @@ def relay(monkeypatch: pytest.MonkeyPatch, requests_mock: requests_mock.Mocker) 
     ) as server:
         server.server_port = 8766
         yield _Relay(server, key, state)
+
+
+def test_relay_caps_request_workers_and_reuses_the_slot(relay: _Relay, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: Final[list[object]] = []
+    closed: Final[list[object]] = []
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request", lambda self, request, address: started.append(request))
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request_thread", lambda self, request, address: None)
+    monkeypatch.setattr(ThreadingHTTPServer, "shutdown_request", lambda self, request: closed.append(request))
+    requests: Final = [object() for _ in range(local_proxy._MAX_CONNECTIONS + 1)]
+    address: Final = ("127.0.0.1", 12345)
+
+    for request in requests:
+        relay.server.process_request(request, address)
+
+    assert started == requests[:-1]
+    assert closed == requests[-1:]
+    relay.server.process_request_thread(requests[0], address)
+    replacement: Final = object()
+    relay.server.process_request(replacement, address)
+    assert started[-1] is replacement
+
+
+def test_relay_applies_a_deadline_while_reading_headers(relay: _Relay, monkeypatch: pytest.MonkeyPatch) -> None:
+    callbacks: Final[list[Callable[[], None]]] = []
+    shutdown_modes: Final[list[int]] = []
+
+    class Timer:
+        daemon = False
+
+        def __init__(self, delay: float, callback: Callable[[], None]) -> None:
+            assert delay == 15
+            callbacks.append(callback)
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+    class Headers(io.BytesIO):
+        @override
+        def readline(self, size: int | None = -1) -> bytes:
+            line: Final = super().readline(size)
+            if not line:
+                callbacks[0]()
+            return line
+
+    class Connection(_Connection):
+        def shutdown(self, mode: int) -> None:
+            shutdown_modes.append(mode)
+
+    connection: Final = Connection(b"")
+    connection.input = Headers(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8766\r\n")
+    monkeypatch.setattr(threading, "Timer", Timer)
+
+    local_proxy._LocalProxyHandler(connection, ("127.0.0.1", 12345), relay.server)
+
+    assert shutdown_modes == [local_proxy.socket.SHUT_RDWR]
+    assert relay.state.requests == []
 
 
 @pytest.mark.parametrize(

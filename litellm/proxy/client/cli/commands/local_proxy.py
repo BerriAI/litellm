@@ -8,12 +8,13 @@ import os
 import secrets
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeAlias, cast
 from urllib.parse import parse_qsl, urlsplit
 
 import click
@@ -24,7 +25,7 @@ from filelock import FileLock, Timeout
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from typing_extensions import override
 
-from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTES
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTE_METHODS
 from litellm.litellm_core_utils.cli_keyring import (
     KeyringVault,
     SecretErased,
@@ -50,14 +51,17 @@ from .pkce_login import (
     run_pkce_login,
 )
 
-_LOCAL_KEY: Final = KeyringVault(account="local-proxy-key")
-_GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login")
-_PENDING_REVOCATIONS: Final = KeyringVault(account="local-proxy-pending-revocations")
+_LOCAL_KEY: Final = KeyringVault(account="local-proxy-key", require_system_backend=True)
+_GATEWAY_LOGIN: Final = KeyringVault(account="local-proxy-login", require_system_backend=True)
+_PENDING_REVOCATIONS: Final = KeyringVault(account="local-proxy-pending-revocations", require_system_backend=True)
 _RELOGIN: Final = "Run lite logout, then restart lite local-proxy to sign in again."
 _RECOVER: Final = "To recover sign-in, run lite --base-url URL local-proxy --recover-login --show-key."
 _RETRY_LOGIN: Final = "The local proxy login is temporarily unavailable. Retry the request."
 _SIGNED_OUT: Final = "signed-out"
 _MAX_BODY_BYTES: Final = 32 * 1024 * 1024
+_MAX_CONNECTIONS: Final = 32
+_ServerRequest: TypeAlias = socket.socket | tuple[bytes, socket.socket]
+_REQUEST_HEADER_TIMEOUT: Final = 15
 _REQUEST_HEADERS: Final = (
     "accept",
     "anthropic-beta",
@@ -271,12 +275,12 @@ def _recover_login() -> None:
 
 def _route_allowed(method: str, target: str) -> bool:
     path, separator, query = target.partition("?")
-    if path not in CLI_LOCAL_PROXY_ROUTES:
+    if CLI_LOCAL_PROXY_ROUTE_METHODS.get(path) != method:
         return False
     if path != "/v1/models":
         # The Anthropic beta SDK appends this query to Messages requests.
-        return method == "POST" and (not separator or (path == "/v1/messages" and query == "beta=true"))
-    if method != "GET" or "#" in query:
+        return not separator or (path == "/v1/messages" and query == "beta=true")
+    if "#" in query:
         return False
     try:
         options: Final = parse_qsl(query, keep_blank_values=True, max_num_fields=len(_MODEL_LIST_OPTIONS))
@@ -355,6 +359,7 @@ class LocalProxyServer(ThreadingHTTPServer):
         vault: SecretVault,
         tls: ssl.SSLContext,
         *,
+        listener_tls: ssl.SSLContext | None = None,
         now: Callable[[], float] = time.time,
         upstream_transport: httpx.BaseTransport | None = None,
         bind_and_activate: bool = True,
@@ -365,15 +370,49 @@ class LocalProxyServer(ThreadingHTTPServer):
         self.client_id = client_id
         self.vault = vault
         self.tls = tls
+        self.listener_tls = listener_tls
         self.now = now
         self.upstream_transport = upstream_transport
+        self._workers = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         self._pending_login: CliTokenData | None = None
 
     @override
     def get_request(self) -> tuple[socket.socket, object]:
         accepted: Final[tuple[socket.socket, object]] = super().get_request()
-        accepted[0].settimeout(15)
+        accepted[0].settimeout(_REQUEST_HEADER_TIMEOUT)
         return accepted
+
+    @override
+    def process_request(self, request: _ServerRequest, client_address: object) -> None:
+        if not self._workers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._workers.release()
+            raise
+
+    @override
+    def process_request_thread(self, request: _ServerRequest, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
+
+    @override
+    def finish_request(self, request: _ServerRequest, client_address: object) -> None:
+        listener_tls: Final = self.listener_tls
+        if listener_tls is None:
+            super().finish_request(request, client_address)
+            return
+        # Keep the TLS handshake in the worker and use the accepted socket's timeout.
+        try:
+            connection: Final = listener_tls.wrap_socket(cast(socket.socket, request), server_side=True)
+        except OSError:
+            return
+        with connection:
+            super().finish_request(connection, client_address)
 
     @override
     def handle_error(self, request: object, client_address: object) -> None:
@@ -423,6 +462,22 @@ class LocalProxyServer(ThreadingHTTPServer):
 
 class _LocalProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    connection: socket.socket
+
+    @override
+    def handle(self) -> None:
+        def abort_headers() -> None:
+            with suppress(OSError):
+                self.connection.shutdown(socket.SHUT_RDWR)
+
+        # A socket timeout alone resets on every read, including partial header lines.
+        self._header_deadline = threading.Timer(_REQUEST_HEADER_TIMEOUT, abort_headers)
+        self._header_deadline.daemon = True
+        self._header_deadline.start()
+        try:
+            super().handle()
+        finally:
+            self._header_deadline.cancel()
 
     @property
     def relay(self) -> LocalProxyServer:
@@ -480,6 +535,7 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._error(401, "Use the local proxy key from lite local-proxy --show-key.")
             return
+        self._header_deadline.cancel()
         lengths: Final = self.headers.get_all("Content-Length", [])
         if "Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers or len(lengths) > 1:
             self._error(400, "Unsupported request body.")
@@ -562,8 +618,25 @@ class _LocalProxyHandler(BaseHTTPRequestHandler):
 @click.option("--port", type=click.IntRange(1024, 65535), default=8766, show_default=True)
 @click.option("--show-key", is_flag=True, help="Show the local API key to paste into your client.")
 @click.option("--recover-login", is_flag=True, help="Sign in again after logout could not revoke.")
+@click.option(
+    "--tls-cert",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="PEM certificate for 127.0.0.1 that your editor trusts.",
+)
+@click.option(
+    "--tls-key",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Private PEM key for the local certificate.",
+)
 @click.pass_context
-def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bool) -> None:
+def local_proxy(
+    ctx: click.Context,
+    port: int,
+    show_key: bool,
+    recover_login: bool,
+    tls_cert: Path | None,
+    tls_key: Path | None,
+) -> None:
     """Serve a local endpoint for Copilot using a scoped gateway PKCE login.
 
     The gateway admin must set LITELLM_ENABLE_CLI_LOCAL_PROXY=true. Run with
@@ -571,6 +644,10 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
     client's provider settings. Add /chat/completions to the URL if the
     client asks for a full Chat Completions endpoint. Keep this command
     running while you use it.
+
+    Use --tls-cert and --tls-key on shared machines. Configure the editor
+    to trust the certificate and use the HTTPS URL. HTTP does not verify
+    which local process serves the editor's requests.
 
     The gateway uses the account and team you approve in the browser.
     The local key stays the same through token renewal and relay restarts.
@@ -582,6 +659,7 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
     Update the key in your client after you sign in.
     """
     options: Final = cli_context_obj(ctx)
+    listener_tls: Final = _listener_tls(tls_cert, tls_key)
     if recover_login and (
         ctx.find_root().get_parameter_source("base_url") != ParameterSource.COMMANDLINE
         or not _secure_url(options["base_url"])
@@ -611,9 +689,18 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
             if client_id is None:
                 raise click.ClickException(_RELOGIN)
             with LocalProxyServer(
-                port, login.base_url.rstrip("/"), local_key, client_id, _GATEWAY_LOGIN, ssl.create_default_context()
+                port,
+                login.base_url.rstrip("/"),
+                local_key,
+                client_id,
+                _GATEWAY_LOGIN,
+                ssl.create_default_context(),
+                listener_tls=listener_tls,
             ) as server:
-                click.echo(f"Copilot base URL: http://127.0.0.1:{port}/v1")
+                if listener_tls is None:
+                    click.echo("Use HTTP only on a trusted single-user machine.", err=True)
+                scheme: Final = "http" if listener_tls is None else "https"
+                click.echo(f"Copilot base URL: {scheme}://127.0.0.1:{port}/v1")
                 if show_key:
                     click.echo(f"Copilot API key: {local_key}")
                 server.serve_forever()
@@ -623,6 +710,20 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
         raise click.ClickException("Could not start the local proxy. Check the port and CLI directory.") from None
     except KeyboardInterrupt:
         pass
+
+
+def _listener_tls(cert: Path | None, key: Path | None) -> ssl.SSLContext | None:
+    if cert is None and key is None:
+        return None
+    if cert is None or key is None:
+        raise click.UsageError("Pass both --tls-cert and --tls-key to enable local HTTPS.")
+    tls: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        # An encrypted or unreadable key should fail without prompting on stdin.
+        tls.load_cert_chain(cert, key, password=lambda: b"")
+    except OSError:
+        raise click.ClickException("Could not load the local TLS certificate and private key.") from None
+    return tls
 
 
 def _login_client_id(login: CliTokenRecord) -> str | None:

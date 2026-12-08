@@ -2113,10 +2113,7 @@ async def test_local_proxy_grant_keeps_inference_scope_during_refresh(monkeypatc
     refreshed = await _refresh_native(renewal, client_id, minter, cache, resource=resource)
     assert refreshed.status_code == 200
     assert minter.calls == [("u1", "team-b")] * 2
-    assert (
-        minter.allowed_routes
-        == [("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/models", "/v1/embeddings")] * 2
-    )
+    assert minter.allowed_routes == [("cli_local_proxy_inference",)] * 2
     assert minter.server_held == [(600, None)] * 2
 
     monkeypatch.delenv("LITELLM_ENABLE_CLI_LOCAL_PROXY")

@@ -5,9 +5,11 @@ import ssl
 import sys
 import threading
 from collections.abc import Iterator
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import truststore
 from cryptography import x509
@@ -17,6 +19,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from cryptography.x509.oid import NameOID
 
 from litellm.cli.main import cli
+from litellm.litellm_core_utils.cli_keyring import KeyringVault
+from litellm.proxy.client.cli.commands.local_proxy import LocalProxyServer, _listener_tls
 
 
 def _certificate(
@@ -31,7 +35,10 @@ def _certificate(
         .not_valid_before(datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc))
         .not_valid_after(datetime.datetime(2120, 1, 1, tzinfo=datetime.timezone.utc))
         .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
         .sign(issuer_key, hashes.SHA256())
     )
 
@@ -108,3 +115,39 @@ def test_lite_rejects_a_proxy_signed_by_a_root_the_system_does_not_trust(
 
     assert "Could not retrieve server version:" in output, output
     assert "LiteLLM Proxy Server Version" not in output, output
+
+
+def test_https_local_proxy_requires_clients_to_trust_its_certificate(tmp_path: Path) -> None:
+    relay_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert_file: Final = tmp_path / "relay.pem"
+    key_file: Final = tmp_path / "relay-key.pem"
+    cert_file.write_bytes(
+        _certificate("local relay", relay_key, "local relay", relay_key, is_ca=False).public_bytes(Encoding.PEM)
+    )
+    key_file.write_bytes(relay_key.private_bytes(Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption()))
+    listener_tls: Final = _listener_tls(cert_file, key_file)
+    client_tls: Final = ssl.create_default_context(cafile=str(cert_file))
+
+    with LocalProxyServer(
+        0,
+        "https://gateway.example",
+        "test-local-key",
+        "test-client",
+        KeyringVault(),
+        ssl.create_default_context(),
+        listener_tls=listener_tls,
+    ) as relay:
+        url: Final = f"https://127.0.0.1:{relay.server_port}/v1/models"
+        worker: Final = threading.Thread(target=relay.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+                httpx.get(url, trust_env=False, timeout=5)
+            reply: Final = httpx.get(url, verify=client_tls, trust_env=False, timeout=5)
+            assert (reply.status_code, reply.json()) == (
+                401,
+                {"error": {"message": "Use the local proxy key from lite local-proxy --show-key."}},
+            )
+        finally:
+            relay.shutdown()
+            worker.join()

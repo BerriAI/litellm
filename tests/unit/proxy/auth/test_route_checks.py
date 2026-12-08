@@ -9,6 +9,7 @@ import pytest
 from fastapi import HTTPException, Request
 from starlette.routing import compile_path
 
+from litellm.constants import CLI_LOCAL_PROXY_ROUTE_GRANT
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
@@ -22,6 +23,35 @@ from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+
+
+@pytest.mark.parametrize(
+    ("method", "route", "allowed"),
+    [
+        ("POST", "/v1/chat/completions", True),
+        ("POST", "/v1/responses", True),
+        ("POST", "/v1/messages", True),
+        ("GET", "/v1/models", True),
+        ("POST", "/v1/embeddings", True),
+        ("GET", "/v1/responses", False),
+        ("GET", "/v1/responses/{response_id}", False),
+        ("DELETE", "/v1/responses/{response_id}", False),
+        ("POST", "/v1/models", False),
+        ("GET", LiteLLMRoutes.own_spend_log_routes.value[0], False),
+    ],
+)
+def test_inference_session_allows_only_relay_methods_and_routes(method: str, route: str, allowed: bool) -> None:
+    token = UserAPIKeyAuth(is_session_token=True, allowed_routes=[CLI_LOCAL_PROXY_ROUTE_GRANT])
+    request = Request({"type": "http", "method": method, "path": route})
+
+    if allowed:
+        assert RouteChecks.should_call_route(route=route, valid_token=token, request=request)
+    else:
+        with pytest.raises(HTTPException) as denied:
+            RouteChecks.should_call_route(route=route, valid_token=token, request=request)
+        assert denied.value.status_code == 403
+        assert denied.value.headers == {"x-litellm-error-code": "key_route_not_allowed"}
+
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),
@@ -217,7 +247,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -227,7 +257,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
     request = MagicMock(spec=Request)
     request.query_params = {}
 
-    RouteChecks.non_proxy_admin_allowed_routes_check(
+    result = RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=user_obj,
         _user_role=role,
         route="/get/latest_release_info",
@@ -235,6 +265,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         valid_token=valid_token,
         request_data={},
     )
+    assert result is None
 
 
 @pytest.mark.parametrize(
@@ -244,8 +275,8 @@ def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
-    RouteChecks.non_proxy_admin_allowed_routes_check(
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:
+    result = RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
         route="/get/reference_exchange_rates",
@@ -253,6 +284,7 @@ def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> Non
         valid_token=UserAPIKeyAuth(user_id="test_user", user_role=role),
         request_data={},
     )
+    assert result is None
 
 
 def test_user_banner_update_rejected_for_non_admin():

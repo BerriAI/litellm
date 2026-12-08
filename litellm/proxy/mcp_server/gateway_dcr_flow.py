@@ -59,7 +59,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
-from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTES, CLI_LOCAL_PROXY_TOKEN_TTL
+from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH, CLI_LOCAL_PROXY_ROUTE_GRANT, CLI_LOCAL_PROXY_TOKEN_TTL
 from litellm.proxy.auth.dpop import DPOP_ALGORITHM, DPOP_PROOF_WINDOW_SECONDS, DpopProof, open_dpop_proof
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -1843,7 +1843,7 @@ class _ProxyCredentialIssuer:
             return await self._mint_proxy_credential(
                 principal.user_id,
                 principal.team_id,
-                allowed_routes=CLI_LOCAL_PROXY_ROUTES,
+                allowed_routes=(CLI_LOCAL_PROXY_ROUTE_GRANT,),
                 expires_in=CLI_LOCAL_PROXY_TOKEN_TTL,
             )
         if principal.dpop_jkt is not None:
