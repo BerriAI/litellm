@@ -1,5 +1,6 @@
 import ipaddress
 import re
+import socket
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, TypeAlias
 from urllib.parse import urlsplit
@@ -74,27 +75,100 @@ def _is_loopback_host(hostname: str) -> bool:
         return False
 
 
+_ATON_DIGITS: Final = {
+    8: frozenset("01234567"),
+    10: frozenset("0123456789"),
+    16: frozenset("0123456789abcdefABCDEF"),
+}
+
+
+def _aton_digits(part: str) -> tuple[str, int]:
+    if part.lower().startswith("0x"):
+        return part[2:], 16
+    if len(part) > 1 and part.startswith("0"):
+        return part[1:], 8
+    return part, 10
+
+
+def _aton_part(part: str) -> int | None:
+    digits, base = _aton_digits(part)
+    if not digits or not all(char in _ATON_DIGITS[base] for char in digits):
+        return None
+    return int(digits, base)
+
+
+def _aton_address(hostname: str) -> ipaddress.IPv4Address | None:
+    parts: Final = hostname.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    values: Final = tuple(_aton_part(part) for part in parts)
+    if any(value is None for value in values):
+        return None
+    numbers: Final = tuple(value for value in values if value is not None)
+    if any(value > 255 for value in numbers[:-1]) or numbers[-1] >= 256 ** (5 - len(numbers)):
+        return None
+    packed: Final = numbers[-1] + sum(value << (24 - 8 * index) for index, value in enumerate(numbers[:-1]))
+    return ipaddress.IPv4Address(packed)
+
+
 def _host_address(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         return ipaddress.ip_address(hostname)
     except ValueError:
+        return _aton_address(hostname)
+
+
+def _resolved_addresses(hostname: str) -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] | None:
+    try:
+        infos: Final = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    except OSError:
         return None
+    addresses: Final = frozenset(address for info in infos if (address := _host_address(str(info[4][0]))) is not None)
+    return addresses or None
+
+
+def _address_is_metadata(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return address.is_link_local or address in _METADATA_ADDRESSES
+
+
+def _address_is_non_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+        or address in _METADATA_ADDRESSES
+    )
 
 
 def _is_metadata_host(hostname: str) -> bool:
     if hostname in _METADATA_HOSTNAMES:
         return True
     address: Final = _host_address(hostname)
-    return address is not None and (address.is_link_local or address in _METADATA_ADDRESSES)
+    return address is not None and _address_is_metadata(address)
 
 
 def _is_non_public_host(hostname: str) -> bool:
     if _is_loopback_host(hostname):
         return True
     address: Final = _host_address(hostname)
-    return address is not None and (
-        address.is_private or address.is_link_local or address.is_reserved or address.is_multicast or address.is_unspecified
-    )
+    return address is not None and _address_is_non_public(address)
+
+
+def _team_resolution_blocked(
+    hostname: str,
+    literal_address: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    resolved: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] | None,
+) -> bool:
+    if _is_non_public_host(hostname):
+        return True
+    if literal_address is not None:
+        return False
+    if resolved is None:
+        return True
+    return any(_address_is_non_public(address) for address in resolved)
 
 
 def _team_deployment(litellm_params: Mapping[str, object]) -> bool:
@@ -114,13 +188,17 @@ def _validated_api_base(model: str, base: str, *, team_deployment: bool) -> str:
             llm_provider=_PROVIDER,
         )
     scheme, hostname, _port = origin
-    if _is_metadata_host(hostname):
+    literal_address: Final = _host_address(hostname)
+    resolved: Final = None if literal_address is not None else _resolved_addresses(hostname)
+    if _is_metadata_host(hostname) or (
+        resolved is not None and any(_address_is_metadata(address) for address in resolved)
+    ):
         raise BadRequestError(
             message="Free ElevenLabs api_base must not point at a link-local or cloud metadata address",
             model=model,
             llm_provider=_PROVIDER,
         )
-    if team_deployment and _is_non_public_host(hostname):
+    if team_deployment and _team_resolution_blocked(hostname, literal_address, resolved):
         raise BadRequestError(
             message=(
                 "Free ElevenLabs team deployments must use a public https api_base. "
@@ -144,6 +222,39 @@ def _validated_api_base(model: str, base: str, *, team_deployment: bool) -> str:
 def _environment_key_applies(api_base: str | None) -> bool:
     effective_origin: Final = _origin(api_base or _configured_api_base())
     return effective_origin is not None and effective_origin == _origin(_configured_api_base())
+
+
+def _deployment_key_overridden(litellm_params: Mapping[str, object]) -> bool:
+    metadata: Final = as_str_mapping(litellm_params.get("metadata"))
+    if metadata is None or "api_base" not in metadata:
+        return False
+    deployment_base: Final = metadata.get("api_base")
+    home_origin: Final = (
+        _origin(deployment_base)
+        if isinstance(deployment_base, str) and deployment_base
+        else _origin(_configured_api_base())
+    )
+    effective_base: Final = litellm_params.get("api_base")
+    effective_origin: Final = _origin(effective_base if isinstance(effective_base, str) else _configured_api_base())
+    return home_origin is not None and effective_origin is not None and home_origin != effective_origin
+
+
+def _caller_redirected_without_key(litellm_params: Mapping[str, object]) -> bool:
+    request: Final = as_str_mapping(litellm_params.get("proxy_server_request"))
+    if request is None:
+        return False
+    body_value: Final = request.get("body")
+    body: Final = as_str_mapping(body_value) or (loads_json_object(body_value) if isinstance(body_value, str) else None)
+    if body is None:
+        return False
+    caller_base: Final = body.get("api_base") or body.get("base_url")
+    if not (isinstance(caller_base, str) and caller_base.strip()):
+        return False
+    credential_fields: Final = request.get("credential_fields")
+    if isinstance(credential_fields, (list, tuple)) and "api_key" in credential_fields:
+        return False
+    caller_key: Final = body.get("api_key")
+    return not (isinstance(caller_key, str) and bool(caller_key.strip()))
 
 
 def _bare_model(model: str) -> str:
@@ -229,6 +340,38 @@ def _response_exceeds_limit(raw_response: httpx.Response) -> bool:
     if declared is not None and declared > _MAX_RESPONSE_BYTES:
         return True
     return raw_response.is_closed and len(raw_response.content) > _MAX_RESPONSE_BYTES
+
+
+def _validate_speech_response(raw_response: httpx.Response) -> None:
+    if raw_response.history:
+        raise FreeElevenLabsException(
+            status_code=502,
+            message="Free ElevenLabs upstream redirected the request, and this provider does not follow redirects",
+            headers=raw_response.headers,
+        )
+    if _response_exceeds_limit(raw_response):
+        raise FreeElevenLabsException(
+            status_code=502,
+            message=f"Free ElevenLabs response exceeded the {_MAX_RESPONSE_BYTES // (1024 * 1024)} MiB size limit",
+            headers=raw_response.headers,
+        )
+    media_type: Final = _media_type(raw_response)
+    if media_type is None or (not media_type.startswith("audio/") and media_type not in _ACCEPTED_MEDIA_TYPES):
+        raise FreeElevenLabsException(
+            status_code=502,
+            message=(
+                f"Free ElevenLabs answered {raw_response.status_code} with "
+                f"{media_type or 'an unsupported content type'} instead of audio"
+            ),
+            headers=raw_response.headers,
+        )
+
+
+def _close_response_quietly(raw_response: httpx.Response) -> None:
+    try:
+        raw_response.close()
+    except RuntimeError:
+        pass
 
 
 def _failure_text(failures: object) -> str:
@@ -398,7 +541,11 @@ class FreeElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
             or _DEFAULT_RESPONSE_FORMAT,
             **({"speed": numeric_speed} if numeric_speed is not None else {}),
         }
-        if _team_deployment(litellm_params) and not litellm_params.get("api_key"):
+        withhold_key: Final = (_team_deployment(litellm_params) and not litellm_params.get("api_key")) or (
+            bool(litellm_params.get("api_key"))
+            and (_deployment_key_overridden(litellm_params) or _caller_redirected_without_key(litellm_params))
+        )
+        if withhold_key:
             return TextToSpeechRequestData(dict_body=dict_body, headers={"Authorization": ""})
         return TextToSpeechRequestData(dict_body=dict_body)
 
@@ -410,29 +557,28 @@ class FreeElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
     ) -> "HttpxBinaryResponseContent":
         from litellm.types.llms.openai import HttpxBinaryResponseContent
 
-        if raw_response.history:
-            raise FreeElevenLabsException(
-                status_code=502,
-                message="Free ElevenLabs upstream redirected the request, and this provider does not follow redirects",
-                headers=raw_response.headers,
-            )
-        if _response_exceeds_limit(raw_response):
-            raise FreeElevenLabsException(
-                status_code=502,
-                message=f"Free ElevenLabs response exceeded the {_MAX_RESPONSE_BYTES // (1024 * 1024)} MiB size limit",
-                headers=raw_response.headers,
-            )
-        media_type: Final = _media_type(raw_response)
-        if media_type is None or (not media_type.startswith("audio/") and media_type not in _ACCEPTED_MEDIA_TYPES):
-            raise FreeElevenLabsException(
-                status_code=502,
-                message=(
-                    f"Free ElevenLabs answered {raw_response.status_code} with "
-                    f"{media_type or 'an unsupported content type'} instead of audio"
-                ),
-                headers=raw_response.headers,
-            )
+        try:
+            _validate_speech_response(raw_response)
+        except FreeElevenLabsException:
+            _close_response_quietly(raw_response)
+            raise
         return HttpxBinaryResponseContent(raw_response)
+
+    async def async_transform_text_to_speech_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> "HttpxBinaryResponseContent":
+        try:
+            return self.transform_text_to_speech_response(
+                model=model,
+                raw_response=raw_response,
+                logging_obj=logging_obj,
+            )
+        except FreeElevenLabsException:
+            await raw_response.aclose()
+            raise
 
     def get_error_class(
         self,
