@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
@@ -199,7 +200,7 @@ async def test_invite_follows_the_invited_account_not_whoever_holds_the_address_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields", [{"tags": ["t" * 65]}, {"tags": ["t"] * 21}, {"share_with": ["a" * 250 + "@x.io"]}])
 async def test_publish_refuses_oversized_tags_and_invites(fields):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError):
         PublishRequest.model_validate({"html": "<p>v1</p>", "title": "Report", **fields})
 
 
