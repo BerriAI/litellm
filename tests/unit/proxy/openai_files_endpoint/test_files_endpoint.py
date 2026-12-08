@@ -6992,6 +6992,78 @@ def test_create_file_deduplicates_targets_without_reauthorizing_and_enforces_tar
         ProxyLogging._callback_capabilities_cache.clear()
 
 
+@respx.mock
+def test_create_file_exposes_legacy_loadbalanced_batch_model_to_pre_call_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    llm_router: Router,
+) -> None:
+    import litellm.proxy.proxy_server as ps
+    from litellm.integrations.custom_logger import CustomLogger
+
+    seen_models: list[tuple[object, object]] = []
+
+    class LegacyBatchPolicyHook(CustomLogger):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            seen_models.append((data.get("model"), data.get("requested_model")))
+            if data.get("purpose") == "batch" and data.get("model") == "gemini-2.0-flash":
+                return "batch uploads are not allowed for gemini-2.0-flash"
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
+    monkeypatch.setattr(litellm, "enable_loadbalancing_on_batch_endpoints", True)
+    setup_proxy_logging_object(monkeypatch, llm_router)
+    monkeypatch.setattr(litellm, "callbacks", [LegacyBatchPolicyHook()])
+    ProxyLogging._callback_capabilities_cache.clear()
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        ps.user_api_key_auth,
+        lambda: UserAPIKeyAuth(api_key="<PROXY_KEY>", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+    )
+    provider_route: Final = respx.post("https://api.openai.com/v1/files").mock(
+        return_value=respx.MockResponse(status_code=200, json={"id": "file-never"})
+    )
+
+    denied_row: Final = (
+        b'{"custom_id":"row-1","method":"POST","url":"/v1/chat/completions",'
+        b'"body":{"model":"gemini-2.0-flash","messages":[{"role":"user","content":"hi"}]}}\n'
+    )
+    try:
+        hook_denied: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", denied_row, "application/jsonl")},
+            data={"purpose": "batch"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+        assert hook_denied.status_code == 400, hook_denied.text
+        assert seen_models == [("gemini-2.0-flash", "gemini-2.0-flash")]
+        assert "batch uploads are not allowed for gemini-2.0-flash" in hook_denied.text
+        assert provider_route.call_count == 0
+
+        monkeypatch.setitem(
+            app.dependency_overrides,
+            ps.user_api_key_auth,
+            lambda: UserAPIKeyAuth(
+                api_key="<PROXY_KEY>",
+                user_role=LitellmUserRoles.CUSTOMER,
+                user_id="restricted-user",
+                models=["gpt-3.5-turbo"],
+            ),
+        )
+        key_denied: Final = client.post(
+            "/v1/files",
+            files={"file": ("batch.jsonl", denied_row, "application/jsonl")},
+            data={"purpose": "batch"},
+            headers={"Authorization": "Bearer <PROXY_KEY>"},
+        )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert key_denied.status_code == 403, key_denied.text
+    assert seen_models == [("gemini-2.0-flash", "gemini-2.0-flash")]
+    assert provider_route.call_count == 0
+
+
 def test_create_file_non_batch_over_max_file_size_mb_rejected_before_forwarding(monkeypatch, llm_router: Router):
     """max_file_size_mb applies to every purpose, unlike the batch-only max_batch_file_size_mb."""
     import litellm.proxy.proxy_server as ps

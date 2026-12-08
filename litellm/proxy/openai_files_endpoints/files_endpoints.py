@@ -739,6 +739,19 @@ def get_model_from_json_obj(json_object: Mapping[str, object]) -> str | None:
     return body.get("model") if isinstance(body, dict) else None
 
 
+def _extract_legacy_batch_router_model(
+    file_source: bytes | BinaryIO,
+    llm_router: Router | None,
+) -> tuple[str | None, bool]:
+    json_obj: Final = as_str_mapping(get_first_json_object(file_source))
+    if json_obj is None:
+        return None, False
+    candidate_model: Final = get_model_from_json_obj(json_object=json_obj)
+    if not isinstance(candidate_model, str):
+        return None, False
+    return candidate_model, is_known_model(model=candidate_model, llm_router=llm_router)
+
+
 def _rewrite_alias_rows_to_deployment_model(
     file: FileTypes, alias: str, deployment_model: str, provider: str, spool: IO[bytes]
 ) -> FileTypes:
@@ -1254,6 +1267,28 @@ async def create_file(
             "size": file.size,
         }
         expected_hook_targets: Final = tuple(target_model_names_list)
+        uses_legacy_batch_router: Final = (
+            litellm.enable_loadbalancing_on_batch_endpoints is True
+            and model_param is None
+            and not expected_hook_targets
+            and not (target_storage and target_storage != "default")
+        )
+        legacy_router_target: Final = (
+            await asyncio.to_thread(_extract_legacy_batch_router_model, file_source, llm_router)
+            if uses_legacy_batch_router
+            else (None, False)
+        )
+        router_model: Final = legacy_router_target[0]
+        is_router_model: Final = legacy_router_target[1]
+        if is_router_model and router_model is not None:
+            await authorize_model_for_key(
+                model_id=router_model,
+                llm_router=llm_router,
+                user_api_key_dict=user_api_key_dict,
+            )
+        hook_requested_model: Final = (
+            model_param if model_param is not None else (router_model if is_router_model else None)
+        )
         expected_resolved_targets: Final = (
             tuple(
                 dict.fromkeys(
@@ -1265,8 +1300,8 @@ async def create_file(
             else ()
         )
         expected_resolved_model: Final = (
-            _resolve_upload_selector_model_name(model_param, llm_router, user_api_key_dict.team_id)
-            if model_param is not None
+            _resolve_upload_selector_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
+            if hook_requested_model is not None
             else None
         )
         data["purpose"] = purpose
@@ -1274,9 +1309,9 @@ async def create_file(
         if expected_hook_targets:
             data["target_model_names"] = list(expected_resolved_targets)
             data["requested_target_model_names"] = list(expected_hook_targets)
-        if model_param is not None:
+        if hook_requested_model is not None:
             data["model"] = expected_resolved_model
-            data["requested_model"] = model_param
+            data["requested_model"] = hook_requested_model
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
@@ -1286,7 +1321,7 @@ async def create_file(
         request_metadata: Final = _verify_hook_selectors_unchanged(
             data,
             expected_model=expected_resolved_model,
-            expected_requested_model=model_param,
+            expected_requested_model=hook_requested_model,
             expected_targets=expected_resolved_targets,
             expected_requested_targets=expected_hook_targets,
         )
@@ -1339,15 +1374,6 @@ async def create_file(
         if upload_source is not file_source:
             spools.append(upload_source)
         file_data: Final = (file.filename, upload_source, file.content_type)
-
-        ## check if model is a loadbalanced model
-        router_model: str | None = None
-        is_router_model = False
-        if litellm.enable_loadbalancing_on_batch_endpoints is True:
-            json_obj: Final = get_first_json_object(upload_source)
-            if json_obj:
-                router_model = get_model_from_json_obj(json_object=json_obj)
-                is_router_model = is_known_model(model=router_model, llm_router=llm_router)
 
         # Apply team-level file expiry enforcement
         team_metadata: Final = user_api_key_dict.team_metadata or {}
