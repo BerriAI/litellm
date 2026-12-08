@@ -64,6 +64,8 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
         )
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if not any(name.lower() == "x-pplx-integration" for name in headers):
+            headers["X-Pplx-Integration"] = "litellm"
         return headers
 
     def get_complete_url(self, api_base: str | None, litellm_params: Mapping[str, object]) -> str:

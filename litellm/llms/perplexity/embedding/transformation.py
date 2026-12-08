@@ -122,7 +122,17 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
     ) -> dict[str, str]:
         if api_key is None:
             api_key = get_secret_str("PERPLEXITYAI_API_KEY") or get_secret_str("PERPLEXITY_API_KEY")
+        caller_headers: Final = {
+            name: str(value) for name, value in headers.items() if name.lower() not in {"authorization", "content-type"}
+        }
+        attribution: Final = (
+            {}
+            if any(name.lower() == "x-pplx-integration" for name in caller_headers)
+            else {"X-Pplx-Integration": "litellm"}
+        )
         return {
+            **attribution,
+            **caller_headers,
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
