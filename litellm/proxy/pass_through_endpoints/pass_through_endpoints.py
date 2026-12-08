@@ -43,7 +43,7 @@ from fastapi import (
     params,
     status,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
 from starlette.datastructures import UploadFile as StarletteUploadFile
@@ -3876,7 +3876,11 @@ async def websocket_passthrough_request(
         if prepare_session is None:
             await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         elif error_status_code(exc, 500) == 429:
-            raise HTTPException(status_code=429, detail="WebSocket rate limit exceeded") from exc
+            denial: Final = JSONResponse({"detail": "WebSocket rate limit exceeded"}, status_code=429)
+            # The WebSocket handshake server supplies its own Content-Length for denials.
+            del denial.headers["content-length"]
+            await websocket.send_denial_response(denial)
+            return
         raise
     configured_session: Final = None if prepare_session is None else await prepare_session()
     if prepare_session is not None and configured_session is None:
