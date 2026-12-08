@@ -5558,13 +5558,17 @@ class _PROXY_MaxParallelRequestsHandler_v3(CustomLogger):
                 pipeline_operations.extend(
                     self._billed_failure_after_settlement_ops(stash, tpm_actual, itpm_actual, otpm_actual)
                 )
-            if stash is not None and stash.reserved_tokens <= 0 and provider_billed and tpm_actual > 0:
-                await self._apply_tpm_operations(
-                    self._build_success_event_pipeline_operations(
-                        kwargs=kwargs, response_obj=None, rate_limit_type=self.get_rate_limit_type()
-                    ),
-                    litellm_parent_otel_span,
+            if stash is not None and stash.reserved_tokens <= 0 and tpm_actual > 0:
+                refused_uncached_stream: Final = (
+                    kwargs.get("stream_success_refused") is True and kwargs.get("cache_hit") is not True
                 )
+                if provider_billed or refused_uncached_stream:
+                    await self._apply_tpm_operations(
+                        self._build_success_event_pipeline_operations(
+                            kwargs=kwargs, response_obj=None, rate_limit_type=self.get_rate_limit_type()
+                        ),
+                        litellm_parent_otel_span,
+                    )
 
             # Settle project ITPM/OTPM reservations the same way: at the
             # recovered partial usage, or a full refund when there is none.
