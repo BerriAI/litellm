@@ -8,7 +8,7 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
   default: () => ({ accessToken: "test-token", userId: "admin", userRole: "Admin" }),
 }));
 
-const row = (id: string, model_name: string, access_group: string, model = "openai/test-model") => ({
+const row = (id: string, model_name: string, access_group: string | number, model = "openai/test-model") => ({
   model_name,
   model_info: { id, access_groups: [access_group] },
   litellm_params: { model },
@@ -22,6 +22,7 @@ const catalog = [
   row("reserved-wildcard", "wildcard", "all"),
   row("reserved-all", "all", "all"),
   row("padded", " padded-model ", " padded-group "),
+  row("numeric", "numeric-group-model", 7),
 ];
 
 function fetchCatalog(input: RequestInfo | URL) {
@@ -94,6 +95,20 @@ it.each([
   await screen.findByRole("option", { name: loadedChoice });
   const offered = screen.getAllByRole("option").map((option) => option.textContent);
   expect(offered.filter((label) => unselectable.includes(label ?? ""))).toEqual([]);
+});
+
+it("searches Model Access Group choices when a deployment stores a group that is not text", async () => {
+  vi.stubGlobal("fetch", fetchCatalog);
+  const user = userEvent.setup();
+  renderWithProviders(<AllModelsPanel />);
+  await user.click(await screen.findByTestId("datatable-filters-trigger"));
+  const picker = await screen.findByPlaceholderText("Filter by Model Access Group");
+  await user.click(picker);
+  await screen.findByRole("option", { name: "late-group" });
+  await user.clear(picker);
+  await user.keyboard("late");
+  expect(await screen.findByRole("option", { name: "late-group" })).toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: "early-group" })).not.toBeInTheDocument();
 });
 
 it.each(["empty", "warm"])(

@@ -189,7 +189,7 @@ export function AllModelsTable({
     () => [
       { label: i18n.t("modelsAndEndpoints.allModelsTable.allAccessGroups"), value: ALL_MODEL_GROUPS_VALUE },
       ...availableModelAccessGroups
-        .filter((accessGroup) => accessGroup !== ALL_MODEL_GROUPS_VALUE)
+        .filter((accessGroup) => typeof accessGroup === "string" && accessGroup !== ALL_MODEL_GROUPS_VALUE)
         .map((accessGroup) => ({ label: accessGroup, value: accessGroup })),
     ],
     [availableModelAccessGroups],
