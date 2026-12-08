@@ -1104,6 +1104,72 @@ def test_project_update_persists_real_state(gateway: Gateway) -> None:
         assert object_value(gateway.chat(model, key=key)["usage"])["total_tokens"] == 40
 
 
+@pytest.mark.parametrize("operation", ["new", "update"])
+@pytest.mark.parametrize(
+    ("team_has_direct_model", "selection", "status"),
+    [
+        (False, "inherit", 200),
+        (True, "inherit", 200),
+        (False, "group", 200),
+        (True, "direct-and-group", 200),
+        (False, "outside", 400),
+        (False, "inherit-and-outside", 400),
+    ],
+)
+def test_project_save_uses_effective_team_models(
+    gateway: Gateway, operation: str, team_has_direct_model: bool, selection: str, status: int
+) -> None:
+    with gateway.scenario() as scenario:
+        group_model: Final = scenario.model()
+        direct_model: Final = scenario.model()
+        direct_models: Final = [direct_model] if team_has_direct_model else ["no-default-models"]
+        team_id: Final = scenario.team(models=direct_models)
+        group: Final = gateway.request(
+            "POST",
+            "/v1/access_group",
+            {
+                "access_group_name": f"project-models-{uuid4().hex}",
+                "access_model_names": [group_model],
+                "assigned_team_ids": [team_id],
+            },
+        )
+        assert group.status_code == 201, group.text
+        group_id: Final = string_value(JSON_OBJECT.validate_json(group.content)["access_group_id"])
+        try:
+            team: Final = gateway.get("/team/info", params={"team_id": team_id})
+            assert object_value(team["team_info"])["access_group_models"] == [group_model]
+            models: Final = {
+                "inherit": ["all-team-models"],
+                "group": [group_model],
+                "direct-and-group": [direct_model, group_model],
+                "outside": [direct_model],
+                "inherit-and-outside": ["all-team-models", direct_model],
+            }[selection]
+            existing_id: Final = scenario.project(team_id) if operation == "update" else None
+            payload: Final[dict[str, JsonValue]] = {
+                "team_id": team_id,
+                "models": models,
+                **({"project_id": existing_id} if existing_id is not None else {"project_alias": f"test-{uuid4().hex}"}),
+            }
+            response: Final = gateway.request("POST", f"/project/{operation}", payload)
+            if response.status_code == 200 and existing_id is None:
+                scenario.cleanups.callback(
+                    scenario.delete_project, string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+                )
+            assert response.status_code == status, response.text
+            if status == 200:
+                project_id: Final = string_value(JSON_OBJECT.validate_json(response.content)["project_id"])
+                assert _project_rows(project_id)[0]["models"] == models
+            else:
+                error: Final = object_value(JSON_OBJECT.validate_json(response.content)["error"])
+                assert f"Model '{direct_model}' not in team's allowed models" in string_value(error["message"])
+                if existing_id is not None:
+                    assert _project_rows(existing_id)[0]["models"] == []
+        finally:
+            deleted: Final = gateway.request("DELETE", f"/v1/access_group/{group_id}")
+            assert deleted.status_code == 204, deleted.text
+
+
 def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()

@@ -52,6 +52,7 @@ from litellm.proxy.management_helpers.utils import (
     validate_scalar_budget_attachment,
 )
 from litellm.proxy.utils import PrismaClient, handle_exception_on_proxy
+from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.base_repository import record_to_dict
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -242,9 +243,31 @@ async def _validate_team_exists(
     return team
 
 
+async def _team_access_group_model_names(
+    team: LiteLLM_TeamTable, project_models: Sequence[str] | None, prisma_client: PrismaClient
+) -> frozenset[str]:
+    team_models: Final = team.models or ()
+    if (
+        not team.access_group_ids
+        or not team_models
+        or SpecialModelNames.all_proxy_models.value in team_models
+        or not any(
+            model != SpecialModelNames.all_team_models.value and model not in team_models
+            for model in (project_models or ())
+        )
+    ):
+        return frozenset()
+    groups: Final = await AccessGroupRepository(prisma_client, use_writer=True).find_by_access_group_ids(
+        team.access_group_ids
+    )
+    return frozenset(model for group in groups.values() for model in group.access_model_names or ())
+
+
 def _check_team_project_limits(
     team_object: LiteLLM_TeamTable,
     data: NewProjectRequest | UpdateProjectRequest,
+    *,
+    access_group_models: frozenset[str] = frozenset(),
 ) -> None:
     """
     Check that project limits respect its parent Team's limits.
@@ -283,12 +306,16 @@ def _check_team_project_limits(
 
     # --- Validate project models are a subset of team models ---
     project_models = data.models
-    team_models: list[str] = team_object.models or []
+    team_models: Final = team_object.models or []
     if project_models and len(team_models) > 0:
         # If team has 'all-proxy-models', skip validation as it allows all models
         if SpecialModelNames.all_proxy_models.value not in team_models:
             for m in project_models:
-                if m not in team_models:
+                if (
+                    m != SpecialModelNames.all_team_models.value
+                    and m not in team_models
+                    and m not in access_group_models
+                ):
                     raise HTTPException(
                         status_code=400,
                         detail={
@@ -333,13 +360,15 @@ def _router_access_group_names(llm_router: "Router | None") -> frozenset[str]:
 def _project_models_expanding_at_request_time(
     models: Sequence[str] | None, access_group_names: frozenset[str]
 ) -> tuple[str, ...]:
-    """Entries project auth expands to many concrete models (`all-proxy-models`, `*` patterns,
+    """Entries project auth expands to many concrete models (inheritance sentinels, `*` patterns,
     access groups). The rate limiter looks quotas up by the exact requested model name, so a
     quota keyed on one of these entries is never applied."""
     return tuple(
         model
         for model in (models or ())
-        if model == SpecialModelNames.all_proxy_models.value or "*" in model or model in access_group_names
+        if model in (SpecialModelNames.all_proxy_models.value, SpecialModelNames.all_team_models.value)
+        or "*" in model
+        or model in access_group_names
     )
 
 
@@ -709,12 +738,15 @@ async def new_project(
             )
 
         # Validate team exists and get team object with budget
-        team_object = await _validate_team_exists(team_id=data.team_id, prisma_client=prisma_client)
+        team_object: Final = LiteLLM_TeamTable.model_validate(
+            (await _validate_team_exists(team_id=data.team_id, prisma_client=prisma_client)).model_dump()
+        )
 
         # Validate project limits against team limits
         _check_team_project_limits(
-            team_object=LiteLLM_TeamTable.model_validate(team_object.model_dump()),
+            team_object=team_object,
             data=data,
+            access_group_models=await _team_access_group_model_names(team_object, data.models, prisma_client),
         )
 
         # Check if user has permission to create projects for this team
@@ -724,7 +756,7 @@ async def new_project(
             team_id=data.team_id,
             prisma_client=prisma_client,
             general_settings=general_settings,
-            team_object=LiteLLM_TeamTable.model_validate(team_object.model_dump()),
+            team_object=team_object,
         )
 
         if not has_permission:
@@ -1004,9 +1036,11 @@ async def update_project(
 
         # Validate project limits against team limits
         if target_team_obj is not None:
+            target_team: Final = LiteLLM_TeamTable.model_validate(target_team_obj.model_dump())
             _check_team_project_limits(
-                team_object=LiteLLM_TeamTable.model_validate(target_team_obj.model_dump()),
+                team_object=target_team,
                 data=data,
+                access_group_models=await _team_access_group_model_names(target_team, data.models, prisma_client),
             )
 
         quota_policy: Final = _project_model_quota_policy(general_settings_view())

@@ -1265,7 +1265,7 @@ async def test_update_project_keeps_the_shared_budget_row_when_the_edit_changes_
     assert "budget_id" not in _written_project_data(mock_prisma)
 
 
-@pytest.mark.parametrize("entry", ["all-proxy-models", "*", "azure/*"])
+@pytest.mark.parametrize("entry", ["all-proxy-models", "all-team-models", "*", "azure/*"])
 def test_enforce_project_model_quota_rejects_entries_that_expand_at_request_time(entry):
     """A quota keyed on a wildcard entry is never applied by the limiter, so it fails loudly."""
     from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
@@ -1872,6 +1872,22 @@ async def test_new_project_checks_permission_before_reading_the_quota_setting(mo
 
     assert exc_info.value.code == "403"
     assert "enforce_project_model_quota" not in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+async def test_new_project_validates_team_model_limits_before_checking_permission(monkeypatch: pytest.MonkeyPatch):
+    from litellm_enterprise.proxy.management_endpoints import project_endpoints as pe
+
+    _enforced_new_project_mocks(monkeypatch, team_models=["no-default-models"], llm_router=None)
+    permission_check = mock.AsyncMock(return_value=False)
+    monkeypatch.setattr(pe, "_check_user_permission_for_project", permission_check)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_new_project(NewProjectRequest(team_id="test-team", models=["outside-model"]))
+
+    assert exc_info.value.code == "400"
+    assert "Model 'outside-model' not in team's allowed models" in str(exc_info.value.message)
+    permission_check.assert_not_awaited()
 
 
 @pytest.mark.asyncio
