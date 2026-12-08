@@ -1,31 +1,39 @@
 import { describe, expect, it } from "vitest";
 
-import { parseShareList, selectableVisibilities } from "./utils";
+import { selectableVisibilities } from "./utils";
 
-describe("parseShareList", () => {
-  it("splits on commas, spaces and newlines, lowercases, and drops duplicates and blanks", () => {
-    expect(parseShareList(" Ana@Example.com, bo@example.com\nana@example.com ;; ")).toEqual([
-      "ana@example.com",
-      "bo@example.com",
-    ]);
-  });
-
-  it("returns an empty list for blank input, which clears the invite list", () => {
-    expect(parseShareList("  \n ")).toEqual([]);
-  });
-});
+const EVERYTHING = { publicLinks: true, everyone: true, team: true };
 
 describe("selectableVisibilities", () => {
   it("offers public only when the gateway allows public links", () => {
-    expect(selectableVisibilities(false, true, "private")).toEqual(["private", "team", "org"]);
-    expect(selectableVisibilities(true, true, "private")).toEqual(["private", "team", "org", "public"]);
+    expect(selectableVisibilities({ ...EVERYTHING, publicLinks: false }, "private")).toEqual([
+      "private",
+      "team",
+      "org",
+    ]);
+    expect(selectableVisibilities(EVERYTHING, "private")).toEqual(["private", "team", "org", "public"]);
   });
 
   it("offers team only for an artifact that has a team", () => {
-    expect(selectableVisibilities(false, false, "private")).toEqual(["private", "org"]);
+    expect(selectableVisibilities({ ...EVERYTHING, team: false }, "private")).toEqual(["private", "org", "public"]);
+  });
+
+  it("offers everyone on the gateway only when the gateway allows this viewer to share that widely", () => {
+    expect(selectableVisibilities({ ...EVERYTHING, everyone: false }, "private")).toEqual([
+      "private",
+      "team",
+      "public",
+    ]);
   });
 
   it("keeps the current visibility selectable even when it could not be chosen again", () => {
-    expect(selectableVisibilities(false, false, "public")).toEqual(["private", "org", "public"]);
+    expect(selectableVisibilities({ publicLinks: false, everyone: false, team: false }, "public")).toEqual([
+      "private",
+      "public",
+    ]);
+    expect(selectableVisibilities({ publicLinks: false, everyone: false, team: false }, "org")).toEqual([
+      "private",
+      "org",
+    ]);
   });
 });

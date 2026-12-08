@@ -1344,6 +1344,53 @@ async def test_new_user_non_admin_omits_permissions_succeeds(mocker):
 
 
 @pytest.mark.asyncio
+async def test_new_user_records_the_caller_as_the_issuer_of_the_key_it_returns(mocker):
+    """Whoever calls `/user/new` holds the new user's first key. Features that ask whether a key was issued by
+    its own user or by a proxy admin, such as artifacts, must be able to tell that this one was not."""
+    from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+
+    mock_prisma_client = mocker.MagicMock()
+
+    async def mock_count(*args, **kwargs):
+        return 5
+
+    mock_prisma_client.db.litellm_usertable.count = mock_count
+
+    async def mock_check(*_args, **_kwargs):
+        return None
+
+    mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints._check_duplicate_user_email",
+        mock_check,
+    )
+    mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints._check_duplicate_user_id",
+        mock_check,
+    )
+    mock_license_check = mocker.MagicMock()
+    mock_license_check.is_over_limit.return_value = False
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    mocker.patch("litellm.proxy.proxy_server._license_check", mock_license_check)
+    issued = []
+
+    async def stub_helper(**kwargs):
+        issued.append((kwargs["created_by"], kwargs["updated_by"]))
+        return {"user_id": "alice", "key": "sk-alice", "expires": None}
+
+    mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        stub_helper,
+    )
+
+    await new_user(
+        data=NewUserRequest(user_email="alice@example.com", user_role=LitellmUserRoles.INTERNAL_USER),
+        user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+    )
+
+    assert issued == [("org-admin", "org-admin")]
+
+
+@pytest.mark.asyncio
 async def test_new_user_admin_can_set_permissions(mocker):
     """`new_user` accepts a PROXY_ADMIN caller for any shape of
     `permissions` in the request body."""
@@ -3639,16 +3686,14 @@ def _serve_locked_user_delete(prisma_client: MagicMock, *users: object) -> None:
     prisma_client.db.execute_raw = AsyncMock(return_value=0)
     prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=list(users))
     prisma_client.db.litellm_teammembership.find_many = AsyncMock(return_value=[])
-    prisma_client.writer_db = prisma_client.db
-    prisma_client.db.litellm_artifacttable.find_many = AsyncMock(return_value=[])
 
 
 @pytest.mark.asyncio
-async def test_delete_user_deletes_the_artifacts_the_user_owned(mocker):
-    """A user id can be created again after deletion, and the new account must not find the old one's artifacts."""
+async def test_delete_user_deletes_the_users_artifacts_with_the_user_and_then_their_stored_pages(mocker):
+    """A user id can be created again after deletion, and the new account must not find the old one's artifacts.
+    The artifact rows go in the transaction that deletes the user, so no failure can leave them behind."""
     from litellm.proxy._types import DeleteUserRequest, UserAPIKeyAuth
     from litellm.proxy.management_endpoints.internal_user_endpoints import delete_user
-    from tests.unit.proxy.artifacts.fakes import FakeArtifactTable
 
     prisma_client = mocker.MagicMock()
     for table in ("litellm_verificationtoken", "litellm_invitationlink", "litellm_organizationmembership"):
@@ -3657,19 +3702,26 @@ async def test_delete_user_deletes_the_artifacts_the_user_owned(mocker):
     prisma_client.db.litellm_teammembership.delete_many = mocker.AsyncMock(return_value=0)
     prisma_client.db.litellm_jwtkeymapping.find_many = mocker.AsyncMock(return_value=[])
     prisma_client.db.litellm_teamtable.find_many = mocker.AsyncMock(return_value=[])
-    prisma_client.db.litellm_usertable.delete_many = mocker.AsyncMock(return_value=1)
     user = mocker.MagicMock(user_id="user-gone", teams=[], user_email=None)
     user.model_dump_json.return_value = "{}"
     user.model_dump.return_value = {"user_id": "user-gone", "user_email": None, "teams": []}
     prisma_client.db.litellm_usertable.find_unique = mocker.AsyncMock(return_value=user)
     _serve_locked_user_delete(prisma_client, user)
-    artifacts = FakeArtifactTable()
-    for artifact_id, owner in (("art-1", "user-gone"), ("art-2", "user-kept")):
-        await artifacts.create(
-            {"artifact_id": artifact_id, "user_id": owner, "storage_url": f"litellm_db://{artifact_id}/rev"}
-        )
-    prisma_client.db.litellm_artifacttable = artifacts
-    prisma_client.db.litellm_managedfilecontenttable.delete_many = mocker.AsyncMock(return_value=1)
+    in_the_transaction = []
+
+    async def query_raw(query, *args):
+        if query.startswith('DELETE FROM "LiteLLM_ArtifactTable"'):
+            in_the_transaction.append(("artifacts of", *args))
+            return [{"storage_url": "litellm_db://page-1"}]
+        return []
+
+    async def delete_users(where):
+        in_the_transaction.append(("users", where))
+        return 1
+
+    prisma_client.db.query_raw = query_raw
+    prisma_client.db.litellm_usertable.delete_many = delete_users
+    prisma_client.db.litellm_managedfilecontenttable.delete = mocker.AsyncMock()
     mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma_client)
 
     await delete_user(
@@ -3677,7 +3729,9 @@ async def test_delete_user_deletes_the_artifacts_the_user_owned(mocker):
         user_api_key_dict=UserAPIKeyAuth(user_id="proxy-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
     )
 
-    assert sorted(artifacts.rows) == ["art-2"]
+    assert [step[0] for step in in_the_transaction] == ["artifacts of", "users"]
+    assert in_the_transaction[0][1] == ["user-gone"]
+    prisma_client.db.litellm_managedfilecontenttable.delete.assert_awaited_once_with(where={"id": "page-1"})
 
 
 @pytest.mark.asyncio

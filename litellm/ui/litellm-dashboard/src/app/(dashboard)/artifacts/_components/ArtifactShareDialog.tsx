@@ -1,9 +1,12 @@
 "use client";
 
+import { useQuery } from "@tanstack/react-query";
 import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { ArtifactSummary, ArtifactVisibility } from "../api";
+import { ArtifactRecipient, ArtifactSummary, ArtifactVisibility, searchInvitableUsers } from "../api";
+import { PaginatedMultiSelect } from "@/components/shared/PaginatedMultiSelect";
+import type { SearchSelectOption } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -15,37 +18,60 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
 
-import { parseShareList, selectableVisibilities } from "../utils";
+import { selectableVisibilities } from "../utils";
 
 interface ArtifactShareDialogProps {
   artifact: ArtifactSummary | null;
   allowPublicLinks: boolean;
+  allowSharingWithEveryone: boolean;
   isSaving: boolean;
   onClose: () => void;
   onSave: (visibility: ArtifactVisibility, shareWith: string[]) => void;
 }
 
+const INVITABLE_USERS_KEY = "artifactInvitableUsers" as const;
+
+const toOption = (user: ArtifactRecipient): SearchSelectOption => ({
+  value: user.user_id,
+  label: user.user_email || user.user_id,
+  sublabel: user.user_email ? user.user_id : undefined,
+});
+
 export function ArtifactShareDialog({
   artifact,
   allowPublicLinks,
+  allowSharingWithEveryone,
   isSaving,
   onClose,
   onSave,
 }: ArtifactShareDialogProps) {
   const { t } = useTranslation();
   const [visibility, setVisibility] = useState<ArtifactVisibility>(artifact?.visibility ?? "private");
-  const [shareText, setShareText] = useState(artifact?.shared_with.join("\n") ?? "");
+  const [recipients, setRecipients] = useState<ArtifactRecipient[]>(artifact?.shared_with ?? []);
+  const [search, setSearch] = useState("");
+  const userSearch = {
+    queryKey: [INVITABLE_USERS_KEY, search],
+    queryFn: () => searchInvitableUsers(search),
+    enabled: !!artifact,
+    retry: false,
+  };
+  const users = useQuery(userSearch);
 
   const visibilityItems = useMemo(
     () =>
-      selectableVisibilities(allowPublicLinks, !!artifact?.team_id, artifact?.visibility ?? "private").map((value) => ({
-        value,
-        label: t(`artifacts.visibility.${value}`),
-      })),
-    [allowPublicLinks, artifact, t],
+      selectableVisibilities(
+        { publicLinks: allowPublicLinks, everyone: allowSharingWithEveryone, team: !!artifact?.team_id },
+        artifact?.visibility ?? "private",
+      ).map((value) => ({ value, label: t(`artifacts.visibility.${value}`) })),
+    [allowPublicLinks, allowSharingWithEveryone, artifact, t],
   );
+  const known = useMemo(
+    () => new Map([...(users.data ?? []), ...recipients].map((user) => [user.user_id, user])),
+    [users.data, recipients],
+  );
+  const options = useMemo(() => Array.from(known.values(), toOption), [known]);
+  const searchError = users.isError ? users.error.message : undefined;
 
   return (
     <Dialog
@@ -82,13 +108,28 @@ export function ArtifactShareDialog({
           </div>
           <div className="flex flex-col gap-2">
             <Label htmlFor="artifact-share-with">{t("artifacts.shareDialog.invite")}</Label>
-            <Textarea
-              id="artifact-share-with"
-              rows={4}
+            <PaginatedMultiSelect
+              inputId="artifact-share-with"
+              options={options}
+              value={recipients.map((user) => user.user_id)}
+              onValueChange={(userIds) =>
+                setRecipients(userIds.map((userId) => known.get(userId) ?? { user_id: userId, user_email: null }))
+              }
+              onSearchChange={setSearch}
+              onLoadMore={() => {}}
+              isLoading={users.isLoading}
               placeholder={t("artifacts.shareDialog.invitePlaceholder")}
-              value={shareText}
-              onChange={(event) => setShareText(event.target.value)}
+              emptyText={t("artifacts.shareDialog.inviteEmpty")}
+              errorText={searchError}
+              loadingText={t("artifacts.shareDialog.inviteLoading")}
+              clearAllLabel={t("artifacts.shareDialog.inviteClear")}
+              disabled={isSaving}
             />
+            {searchError && (
+              <p role="alert" className="text-sm text-destructive">
+                {searchError}
+              </p>
+            )}
             <p className="text-xs text-muted-foreground">{t("artifacts.shareDialog.inviteHelp")}</p>
           </div>
         </div>
@@ -96,7 +137,15 @@ export function ArtifactShareDialog({
           <Button variant="outline" onClick={onClose} disabled={isSaving}>
             {t("artifacts.shareDialog.cancel")}
           </Button>
-          <Button onClick={() => onSave(visibility, parseShareList(shareText))} disabled={isSaving}>
+          <Button
+            onClick={() =>
+              onSave(
+                visibility,
+                recipients.map((user) => user.user_id),
+              )
+            }
+            disabled={isSaving}
+          >
             {t("artifacts.shareDialog.save")}
           </Button>
         </DialogFooter>

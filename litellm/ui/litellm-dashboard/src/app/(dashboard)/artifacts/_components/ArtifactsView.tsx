@@ -154,6 +154,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
         key={sharing?.artifact_id ?? "closed"}
         artifact={sharing}
         allowPublicLinks={data?.pages[0]?.allow_public_links ?? false}
+        allowSharingWithEveryone={data?.pages[0]?.allow_sharing_with_everyone ?? false}
         isSaving={shareMutation.isPending}
         onClose={() => setSharing(null)}
         onSave={(nextVisibility, shareWith) => {

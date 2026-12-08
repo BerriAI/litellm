@@ -5,12 +5,13 @@ from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
 from tests.unit.proxy.artifacts.fakes import fake_prisma
 
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
 OTHER_KEY = UserAPIKeyAuth(user_id="out")
+ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMIN)
 
 
 @pytest.fixture
@@ -58,6 +59,7 @@ async def test_tools_are_listed_only_while_artifacts_are_configured(prisma, monk
     "key",
     [
         None,
+        UserAPIKeyAuth(team_id="team-a"),
         _session_key_scoped_to("github"),
         UserAPIKeyAuth(
             user_id="owner",
@@ -65,7 +67,9 @@ async def test_tools_are_listed_only_while_artifacts_are_configured(prisma, monk
         ),
     ],
 )
-async def test_a_credential_scoped_to_named_servers_or_opted_out_of_mcp_gets_no_artifact_tools(prisma, key):
+async def test_a_credential_with_no_user_or_scoped_to_named_servers_or_opted_out_of_mcp_gets_no_artifact_tools(
+    prisma, key
+):
     assert await artifact_tool_definitions(key) == ()
     assert await dispatch_artifact_tool("publish_artifact", {"html": "<p>x</p>", "title": "t"}, key) is None
     assert prisma.db.litellm_artifacttable.rows == {}
@@ -108,7 +112,15 @@ async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_t
     seen = []
 
     async def masking_hook(response, request_data, user_api_key_dict):
-        seen.append((request_data["name"], "Payroll for alice" in response.content[0].text, user_api_key_dict))
+        tool = request_data["mcp_tool_call_metadata"]
+        seen.append(
+            (
+                tool["name"],
+                tool["mcp_server_name"],
+                "Payroll for alice" in response.content[0].text,
+                user_api_key_dict,
+            )
+        )
         return redacted
 
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_mcp_call_hook", masking_hook)
@@ -116,7 +128,115 @@ async def test_a_post_mcp_call_guardrail_that_rewrites_the_result_decides_what_t
     listed = await dispatch_artifact_tool("list_artifacts", {}, OWNER_KEY)
 
     assert listed is redacted
-    assert seen == [("list_artifacts", True, OWNER_KEY)]
+    assert seen == [("list_artifacts", "litellm_artifacts", True, OWNER_KEY)]
+
+
+@pytest.mark.asyncio
+async def test_a_during_mcp_call_guardrail_that_blocks_stops_the_page_before_it_is_stored(prisma, monkeypatch):
+    async def blocking_hook(data, user_api_key_dict, call_type, guardrails_only=False):
+        raise HTTPException(status_code=400, detail=f"blocked {data['mcp_arguments']['title']}")
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "during_call_hook", blocking_hook)
+
+    with pytest.raises(HTTPException, match="blocked Report"):
+        await dispatch_artifact_tool("publish_artifact", {"html": "<p>secret</p>", "title": "Report"}, OWNER_KEY)
+
+    assert prisma.db.litellm_artifacttable.rows == {}
+    assert prisma.db.litellm_managedfilecontenttable.rows == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "arguments", "closed_as"),
+    [
+        ("publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, "async_success"),
+        ("list_artifacts", {}, "async_success"),
+        ("delete_artifact", {"artifact_id": "does-not-exist"}, "async_failure"),
+    ],
+)
+async def test_a_tool_call_closes_the_log_entry_its_pre_call_hook_was_given(
+    prisma, monkeypatch, tool, arguments, closed_as
+):
+    """The parallel-request limiter takes a slot in the pre-call hook against the call's log entry and gives it
+    back when that entry is logged. A call that left the entry open would hold the slot until it expired, and a
+    key with a ``max_parallel_requests`` limit would be locked out after a few tool calls."""
+    entries = []
+
+    async def recording_hook(user_api_key_dict, data, call_type):
+        entries.append(data["litellm_logging_obj"])
+        return data
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", recording_hook)
+
+    await dispatch_artifact_tool(tool, arguments, OWNER_KEY)
+
+    (entry,) = entries
+    assert entry.should_run_logging(event_type=closed_as) is False
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_that_raises_closes_its_log_entry_as_a_failure(prisma, monkeypatch):
+    entries = []
+
+    async def recording_hook(user_api_key_dict, data, call_type):
+        entries.append(data["litellm_logging_obj"])
+        return data
+
+    async def failing_create(data):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", recording_hook)
+    monkeypatch.setattr(prisma.db.litellm_artifacttable, "create", failing_create)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await dispatch_artifact_tool("publish_artifact", {"html": "<p>v1</p>", "title": "Report"}, OWNER_KEY)
+
+    (entry,) = entries
+    assert entry.should_run_logging(event_type="async_failure") is False
+    assert prisma.db.litellm_managedfilecontenttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_the_log_entry_keeps_the_size_of_the_page_and_the_guardrail_still_scans_all_of_it(prisma, monkeypatch):
+    page = "<p>" + "x" * 5000 + "</p>"
+    seen = []
+
+    async def recording_hook(user_api_key_dict, data, call_type):
+        logged = data["litellm_logging_obj"].model_call_details["mcp_tool_call_metadata"]["arguments"]
+        seen.append((data["mcp_arguments"]["html"] == page, logged))
+        return data
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", recording_hook)
+
+    await _publish(html=page)
+
+    assert seen == [(True, {"html": f"<{len(page)} characters>", "title": "Report"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "arguments", "refusal"),
+    [
+        (OWNER_KEY, {"html": "<p>x</p>"}, "Invalid arguments for publish_artifact: title: Field required"),
+        (
+            UserAPIKeyAuth(user_id="owner", created_by="someone-else"),
+            {"html": "<p>x</p>", "title": "t"},
+            "Artifacts need a key that belongs to a gateway user.",
+        ),
+    ],
+)
+async def test_a_call_that_cannot_succeed_is_refused_before_any_guardrail_is_given_the_page(
+    prisma, monkeypatch, key, arguments, refusal
+):
+    async def unreachable_hook(user_api_key_dict, data, call_type):
+        raise AssertionError("the guardrails ran")
+
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "pre_call_hook", unreachable_hook)
+
+    result = await dispatch_artifact_tool("publish_artifact", arguments, key)
+
+    assert (result.is_error, _text(result).startswith(refusal)) == (True, True)
+    assert prisma.db.litellm_artifacttable.rows == {}
 
 
 @pytest.mark.asyncio
@@ -171,6 +291,11 @@ async def test_publish_refuses_arguments_that_try_to_name_the_owner(prisma, fiel
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
+async def _listed_titles(key, **arguments):
+    listed = json.loads(_text(await dispatch_artifact_tool("list_artifacts", arguments, key)))
+    return sorted(item["title"] for item in listed["artifacts"])
+
+
 @pytest.mark.asyncio
 async def test_list_returns_only_the_callers_artifacts_with_links(prisma):
     mine = await _publish()
@@ -182,6 +307,37 @@ async def test_list_returns_only_the_callers_artifacts_with_links(prisma):
         (mine["artifact_id"], mine["url"])
     ]
     assert for_other == {"artifacts": [], "has_more": False}
+
+
+@pytest.mark.asyncio
+async def test_list_shows_other_peoples_pages_only_when_the_caller_asks_for_them(prisma):
+    """Titles and descriptions are written by whoever published the page, so what other people shared is kept
+    out of an agent's context unless it asks."""
+    await _publish(title="mine")
+    await _publish(OTHER_KEY, title="from someone else", visibility="org")
+
+    assert {
+        scope: await _listed_titles(OWNER_KEY, **({"scope": scope} if scope else {}))
+        for scope in (None, "mine", "shared", "all")
+    } == {None: ["mine"], "mine": ["mine"], "shared": ["from someone else"], "all": ["from someone else", "mine"]}
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_admins_key_acts_on_its_own_artifacts_only(prisma):
+    """An agent holding an admin's key must not pull every user's titles into its context or delete their
+    pages. Reaching everyone's artifacts is for a person on the dashboard."""
+    theirs = await _publish(title="private to its owner")
+    await _publish(ADMIN_KEY, title="the admin's own")
+
+    listed = await _listed_titles(ADMIN_KEY, scope="all")
+    replaced = await dispatch_artifact_tool(
+        "publish_artifact", {"html": "<p>x</p>", "title": "t", "artifact_id": theirs["artifact_id"]}, ADMIN_KEY
+    )
+    deleted = await dispatch_artifact_tool("delete_artifact", {"artifact_id": theirs["artifact_id"]}, ADMIN_KEY)
+
+    assert listed == ["the admin's own"]
+    assert [(r.is_error, _text(r)) for r in (replaced, deleted)] == [(True, "Artifact not found")] * 2
+    assert theirs["artifact_id"] in prisma.db.litellm_artifacttable.rows
 
 
 @pytest.mark.asyncio
@@ -205,13 +361,4 @@ async def test_owner_can_delete(prisma):
     result = await dispatch_artifact_tool("delete_artifact", {"artifact_id": mine["artifact_id"]}, OWNER_KEY)
 
     assert (result.is_error, _text(result)) == (False, f"Deleted artifact {mine['artifact_id']}")
-    assert prisma.db.litellm_artifacttable.rows == {}
-
-
-@pytest.mark.asyncio
-async def test_caller_without_a_user_cannot_publish(prisma):
-    key = UserAPIKeyAuth(team_id="team-a")
-    result = await dispatch_artifact_tool("publish_artifact", {"html": "<p>x</p>", "title": "t"}, key)
-
-    assert result.is_error is True
     assert prisma.db.litellm_artifacttable.rows == {}

@@ -1650,6 +1650,53 @@ async def test_delete_organization_evicts_the_cache_of_the_keys_it_deletes(
 
 
 @pytest.mark.asyncio
+async def test_delete_organization_detaches_artifacts_from_its_teams_before_it_deletes_them(monkeypatch):
+    """A team id can be created again after its team is gone, so artifacts shared with a deleted team must go
+    back to their owner alone, in the transaction that deletes the team."""
+    from litellm.proxy._types import DeleteOrganizationRequest, LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
+
+    steps: Final[list[tuple[str, object]]] = []
+    prisma_client: Final = AsyncMock()
+    prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_organizationtable.delete = AsyncMock(return_value=MagicMock())
+
+    async def execute_raw(query, *args):
+        if 'UPDATE "LiteLLM_ArtifactTable"' in query:
+            steps.append(("artifacts detached from the teams of", args))
+        return 0
+
+    async def delete_teams(where):
+        steps.append(("teams deleted", where))
+        return 1
+
+    prisma_client.db.execute_raw = execute_raw
+    prisma_client.db.litellm_teamtable.delete_many = delete_teams
+
+    @asynccontextmanager
+    async def transaction():
+        yield prisma_client.db
+
+    prisma_client.tx = transaction
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True, raising=False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+
+    await delete_organization(
+        data=DeleteOrganizationRequest(organization_ids=["org-doomed"]),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert steps == [
+        ("artifacts detached from the teams of", ("org-doomed",)),
+        ("teams deleted", {"organization_id": "org-doomed"}),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_delete_organization_drops_the_committed_spend_of_the_org_and_its_teams(monkeypatch):
     from litellm.proxy._types import DeleteOrganizationRequest, LitellmUserRoles, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache

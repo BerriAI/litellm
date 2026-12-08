@@ -1118,6 +1118,7 @@ async def delete_organization(
     for organization_id in data.organization_ids:
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
+            _ = await transaction.execute_raw(_DETACH_ORG_TEAMS_FROM_ARTIFACTS_SQL, organization_id)
             _ = await transaction.litellm_teamtable.delete_many(where={"organization_id": organization_id})
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_MEMBERS_SQL, organization_id)
@@ -1155,6 +1156,14 @@ async def delete_organization(
 _LOCK_ORG_TEAMS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_TeamTable" WHERE organization_id = $1 ORDER BY team_id COLLATE "C" FOR UPDATE'
 )
+# A team id can be reused by ``/team/new`` once the team is gone, so artifacts shared with a deleted team go back
+# to their owner alone instead of opening to whoever recreates that id.
+_DETACH_ORG_TEAMS_FROM_ARTIFACTS_SQL: Final = """
+UPDATE "LiteLLM_ArtifactTable"
+SET team_id = NULL,
+    visibility = CASE WHEN visibility = 'team' THEN 'private' ELSE visibility END
+WHERE team_id IN (SELECT team_id FROM "LiteLLM_TeamTable" WHERE organization_id = $1)
+"""
 _LOCK_ORG_MEMBERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_OrganizationMembership" WHERE organization_id = $1 '
     'ORDER BY organization_id COLLATE "C", user_id COLLATE "C" FOR UPDATE'

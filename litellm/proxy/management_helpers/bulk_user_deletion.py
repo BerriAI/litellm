@@ -29,6 +29,9 @@ from litellm.proxy._types import (
     MemberDeleteRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.artifacts.service import discard_pages as discard_artifact_pages
+from litellm.proxy.artifacts.service import forget_users as forget_artifact_users
+from litellm.proxy.artifacts.service import load_artifact_settings
 from litellm.proxy.auth.auth_checks import delete_cache_key_objects, get_jwt_key_mapping_cache_keys_for_tokens
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -109,6 +112,7 @@ class _UserBatchDeletion:
     deleted_keys: tuple["prisma_models.LiteLLM_VerificationToken", ...]
     jwt_mapping_cache_keys: tuple[str, ...]
     deleted_users: int
+    artifact_pages: tuple[str, ...] = ()
 
     @property
     def deleted_key_tokens(self) -> tuple[str, ...]:
@@ -133,6 +137,7 @@ _NO_DELETED_KEYS: Final = _DeletedKeys(keys=(), jwt_mapping_cache_keys=())
 class _DeletedUserRows:
     keys: _DeletedKeys
     users: int
+    artifact_pages: tuple[str, ...]
 
 
 def team_not_found(team_id: str) -> ManagementProblem:
@@ -456,8 +461,9 @@ async def _delete_user_rows(
     )
     await _org_membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
     await _membership_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
+    artifact_pages: Final = await forget_artifact_users(tx, sorted(user_ids))
     deleted_users: Final = await _user_tx_db(tx).delete_many(where=_in_filter("user_id", user_ids))
-    return _DeletedUserRows(keys=deleted_keys, users=deleted_users)
+    return _DeletedUserRows(keys=deleted_keys, users=deleted_users, artifact_pages=artifact_pages)
 
 
 def _teams_of(
@@ -536,6 +542,7 @@ async def _delete_users_tx(
         jwt_mapping_cache_keys=deleted_rows.keys.jwt_mapping_cache_keys
         + tuple(k for r in removals.values() for k in r.jwt_mapping_cache_keys),
         deleted_users=deleted_rows.users,
+        artifact_pages=deleted_rows.artifact_pages,
     )
 
 
@@ -587,12 +594,12 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
-    from litellm.proxy.artifacts import service as artifact_service
     from litellm.proxy.proxy_server import general_settings_view, prisma_client, spend_counter_store
 
-    if prisma_client is not None:
-        artifact_settings: Final = artifact_service.load_artifact_settings(general_settings_view())
-        await artifact_service.forget_users(prisma_client, artifact_settings, sorted(user_ids))
+    if prisma_client is not None and deletion.artifact_pages:
+        await discard_artifact_pages(
+            prisma_client, load_artifact_settings(general_settings_view()), deletion.artifact_pages
+        )
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
     for removal in deletion.removals.values():
         _emit_team_members_metric(removal.team)

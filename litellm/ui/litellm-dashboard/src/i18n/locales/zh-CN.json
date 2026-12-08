@@ -1853,13 +1853,13 @@
     "visibility": {
       "private": "私有",
       "team": "团队",
-      "org": "组织",
+      "org": "此网关上的所有人",
       "public": "公开链接"
     },
     "visibilityHelp": {
       "private": "只有你和你邀请的人可以打开。",
       "team": "制品所属团队的成员可以打开。",
-      "org": "此网关的任何已登录用户都可以打开。",
+      "org": "此网关的每位已登录用户都可以打开它，不限团队或组织。",
       "public": "任何拥有链接的人无需登录即可打开。"
     },
     "table": {
@@ -1906,8 +1906,11 @@
       "description": "选择谁可以打开此制品。更改将在下一次请求时生效。",
       "visibility": "可见性",
       "invite": "邀请成员",
-      "invitePlaceholder": "alice@example.com, bob@example.com",
-      "inviteHelp": "已登录过的网关用户的邮箱地址，用逗号或换行分隔。留空则移除所有邀请。",
+      "invitePlaceholder": "按邮箱或用户 ID 搜索",
+      "inviteHelp": "无论可见性如何都可以打开此制品的网关用户。移除所有人即可撤销全部邀请。",
+      "inviteEmpty": "没有匹配的用户",
+      "inviteLoading": "正在加载用户…",
+      "inviteClear": "移除所有邀请",
       "cancel": "取消",
       "save": "保存"
     }

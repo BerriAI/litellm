@@ -299,3 +299,67 @@ async def test_upload_file_with_account_key_honors_endpoint_suffix(request, env_
         )
 
     assert storage_url == f"https://test-account.blob.{expected_suffix}/test-container/logs/report.json"
+
+
+class _BlobStore:
+    """Stands in for the REST client the backend creates: a DELETE removes the blob the request names."""
+
+    def __init__(self, *urls: str) -> None:
+        self.blobs = {url: b"<p>page</p>" for url in urls}
+        self.authorizations: list[str] = []
+
+    async def delete(self, url: str, headers: dict[str, str]) -> None:
+        self.authorizations.append(headers["Authorization"])
+        del self.blobs[url]
+
+
+@pytest.mark.asyncio
+async def test_delete_file_with_azure_ad_deletes_the_blob_the_stored_url_names(mock_env_vars):
+    kept = "https://test-account.blob.core.windows.net/test-container/pages/kept.html"
+    doomed = "https://test-account.blob.core.windows.net/test-container/pages/doomed.html"
+    store = _BlobStore(kept, doomed)
+
+    with patch("litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=store):
+        await _make_backend().delete_file(doomed)
+
+    assert list(store.blobs) == [kept]
+    assert store.authorizations == ["Bearer mock-azure-ad-token"]
+
+
+async def _delete_outcome(status_code: int) -> str:
+    import httpx
+
+    request = httpx.Request("DELETE", "https://test-account.blob.core.windows.net/test-container/pages/a.html")
+    failure = httpx.HTTPStatusError("failed", request=request, response=httpx.Response(status_code, request=request))
+    client = AsyncMock()
+    client.delete = AsyncMock(side_effect=failure)
+
+    with patch(  # test-quality-ok: the backend creates its REST client internally; the fake stands in for Azure
+        "litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=client
+    ):
+        try:
+            await _make_backend().delete_file(str(request.url))
+        except httpx.HTTPStatusError as error:
+            return f"raised {error.response.status_code}"
+    return "deleted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "outcome"), [(404, "deleted"), (403, "raised 403"), (500, "raised 500")])
+async def test_delete_file_treats_a_missing_blob_as_deleted_and_surfaces_other_failures(
+    mock_env_vars, status_code, outcome
+):
+    assert await _delete_outcome(status_code) == outcome
+
+
+@pytest.mark.asyncio
+async def test_delete_file_refuses_a_url_that_is_not_an_azure_blob_url(mock_env_vars):
+    client = AsyncMock()
+
+    with patch(  # test-quality-ok: the backend creates its REST client internally; assert nothing is sent
+        "litellm.llms.custom_httpx.http_handler.get_async_httpx_client", return_value=client
+    ):
+        with pytest.raises(ValueError, match="Invalid Azure Blob Storage URL"):
+            await _make_backend().delete_file("s3://pages/artifacts/a.html")
+
+    client.delete.assert_not_called()

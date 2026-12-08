@@ -46,6 +46,8 @@ def matches(row: SimpleNamespace, where: dict[str, object] | None) -> bool:
         if field == "AND"
         else any(matches(row, clause) for clause in condition)
         if field == "OR"
+        else not matches(row, condition)
+        if field == "NOT"
         else _field_matches(getattr(row, field), condition)
         for field, condition in (where or {}).items()
     )
@@ -70,7 +72,6 @@ class FakeArtifactTable:
         defaults = {
             "description": None,
             "tags": [],
-            "shared_with": [],
             "shared_with_user_ids": [],
             "updated_at": UPDATED_AT,
         }
@@ -111,12 +112,13 @@ class FakeTeamTable:
 
 
 class FakeTransaction:
-    """The transaction the service opens: the team advisory lock, and the statement that withdraws invites."""
+    """The transaction the service opens: the locks an insert takes on its team and its owner, the user lookups
+    behind an invite list, and the statements that clean up after deleted users."""
 
     def __init__(self, database: SimpleNamespace) -> None:
         self.litellm_artifacttable = database.litellm_artifacttable
         self.litellm_teamtable = database.litellm_teamtable
-        self.locked: list[str] = database.locked_teams
+        self.locked: list[str] = database.locked
         self.users: dict[str, dict[str, object]] = database.litellm_usertable.users
 
     async def __aenter__(self):
@@ -126,26 +128,36 @@ class FakeTransaction:
         return False
 
     async def query_raw(self, query, *args):
-        if query == TEAM_ADVISORY_LOCK_SQL:
+        if "pg_advisory_xact_lock" in query:
             self.locked.append(args[0])
             return [{"locked": True}]
-        emails, inviter, limit = args
-        orgs = self.users.get(inviter, {}).get("orgs", ())
+        if 'FROM "LiteLLM_TeamTable"' in query and "FOR KEY SHARE" in query:
+            return [{"found": 1}] if args[0] in self.litellm_teamtable.team_ids else []
+        if 'FROM "LiteLLM_UserTable"' in query and "FOR KEY SHARE" in query:
+            return [{"found": 1}] if args[0] in self.users else []
+        if query.startswith("DELETE"):
+            (user_ids,) = args
+            rows = self.litellm_artifacttable.rows
+            deleted = [rows.pop(artifact_id) for artifact_id, row in list(rows.items()) if row.user_id in user_ids]
+            return [{"storage_url": row.storage_url} for row in deleted]
+        if "LiteLLM_OrganizationMembership" not in query:
+            (user_ids,) = args
+            return [
+                {"user_id": user_id, "user_email": self.users[user_id].get("user_email")}
+                for user_id in user_ids
+                if user_id in self.users
+            ]
+        user_ids, inviter = args
+        orgs = set(self.users.get(inviter, {}).get("orgs", ()))
         return [
-            {
-                "user_id": user_id,
-                "user_email": user["user_email"],
-                "invitable": inviter is None or bool(set(orgs) & set(user.get("orgs", ()))),
-            }
-            for user_id, user in self.users.items()
-            if str(user.get("user_email", "")).lower() in emails
-        ][:limit]
+            {"user_id": user_id}
+            for user_id in user_ids
+            if user_id in self.users and (inviter is None or orgs & set(self.users[user_id].get("orgs", ())))
+        ]
 
     async def execute_raw(self, _query, user_ids):
         for row in self.litellm_artifacttable.rows.values():
-            kept = [pair for pair in zip(row.shared_with, row.shared_with_user_ids) if pair[1] not in user_ids]
-            row.shared_with = [email for email, _ in kept]
-            row.shared_with_user_ids = [user_id for _, user_id in kept]
+            row.shared_with_user_ids = [kept for kept in row.shared_with_user_ids if kept not in user_ids]
         return 0
 
 
@@ -184,7 +196,7 @@ class FakeFileContentTable:
 
 
 USERS: Final = {
-    "owner": {"user_email": "owner@example.com", "teams": ["team-a"]},
+    "owner": {"user_email": "owner@example.com", "teams": ["team-a", "team-b"]},
     "mate": {"user_email": "mate@example.com", "teams": ["team-a"]},
     "out": {"user_email": "out@example.com"},
     "guest": {"user_email": "Guest@Example.com"},
@@ -201,6 +213,6 @@ def fake_prisma(users: dict[str, dict[str, object]] | None = None) -> SimpleName
         litellm_managedfilecontenttable=FakeFileContentTable(),
         litellm_teamtable=FakeTeamTable(),
         litellm_uisettings=FakeUISettingsTable(),
-        locked_teams=[],
+        locked=[],
     )
     return SimpleNamespace(db=database, writer_db=database, tx=lambda: FakeTransaction(database))

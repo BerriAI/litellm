@@ -1,7 +1,8 @@
-import { fetchClient } from "@/lib/http/api";
+import { backgroundFetchClient, fetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 
 export type ArtifactSummary = components["schemas"]["ArtifactSummary"];
+export type ArtifactRecipient = components["schemas"]["ArtifactRecipient"];
 export type ArtifactListResponse = components["schemas"]["ArtifactListResponse"];
 export type ArtifactVisibility = components["schemas"]["ArtifactVisibility"];
 
@@ -26,6 +27,13 @@ export const updateArtifactSharing = async (
     body,
   });
   return data as ArtifactSummary;
+};
+
+export const searchInvitableUsers = async (search: string): Promise<ArtifactRecipient[]> => {
+  const { data } = await backgroundFetchClient.GET("/user/filter/ui", {
+    params: { query: { search: search || undefined, page_size: 20 } },
+  });
+  return (data ?? []).map((user) => ({ user_id: user.user_id, user_email: user.user_email ?? null }));
 };
 
 export const deleteArtifact = async (artifactId: string): Promise<void> => {

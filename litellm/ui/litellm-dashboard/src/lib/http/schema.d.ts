@@ -1283,10 +1283,32 @@ export interface paths {
         };
         /**
          * View Artifact
-         * @description An artifact that does not exist and one the viewer may not open both answer 404. A browser with no
-         *     session is sent to sign in for every id, so the redirect says nothing about whether the id exists.
+         * @description The page a link opens: the gateway's own wrapper around the artifact, which carries no script and frames
+         *     the artifact from the content route.
          */
         get: operations["view_artifact_artifacts__artifact_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifacts/{artifact_id}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * View Artifact Content
+         * @description The artifact itself, served only into a frame. A browser says what a request is for in ``Sec-Fetch-Dest``,
+         *     which a page cannot forge, so a link straight to this route lands on the wrapper and the model-written page
+         *     is never the top-level document, where nothing could stop it navigating away.
+         */
+        get: operations["view_artifact_content_artifacts__artifact_id__content_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -29692,10 +29714,19 @@ export interface components {
         ArtifactListResponse: {
             /** Allow Public Links */
             allow_public_links: boolean;
+            /** Allow Sharing With Everyone */
+            allow_sharing_with_everyone: boolean;
             /** Artifacts */
             artifacts: components["schemas"]["ArtifactSummary"][];
             /** Has More */
             has_more: boolean;
+        };
+        /** ArtifactRecipient */
+        ArtifactRecipient: {
+            /** User Email */
+            user_email: string | null;
+            /** User Id */
+            user_id: string;
         };
         /**
          * ArtifactSharingUpdate
@@ -29719,7 +29750,7 @@ export interface components {
             /** Owner User Id */
             owner_user_id: string;
             /** Shared With */
-            shared_with: string[];
+            shared_with: components["schemas"]["ArtifactRecipient"][];
             /** Tags */
             tags: string[];
             /** Team Id */
@@ -60064,6 +60095,37 @@ export interface operations {
         };
     };
     view_artifact_artifacts__artifact_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    view_artifact_content_artifacts__artifact_id__content_get: {
         parameters: {
             query?: never;
             header?: never;

@@ -9,7 +9,6 @@ CREATE TABLE IF NOT EXISTS "LiteLLM_ArtifactTable" (
     "user_id" TEXT NOT NULL,
     "team_id" TEXT,
     "visibility" TEXT NOT NULL DEFAULT 'private',
-    "shared_with" TEXT[] DEFAULT ARRAY[]::TEXT[],
     "shared_with_user_ids" TEXT[] DEFAULT ARRAY[]::TEXT[],
     "storage_url" TEXT NOT NULL,
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

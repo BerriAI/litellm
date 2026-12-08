@@ -719,6 +719,8 @@ async def new_user(
         response: Final = await generate_key_helper_fn(
             request_type="user",
             **data_json,
+            created_by=user_api_key_dict.user_id,
+            updated_by=user_api_key_dict.user_id,
             llm_router=None,
             actor=actor,
             key_writer=None,

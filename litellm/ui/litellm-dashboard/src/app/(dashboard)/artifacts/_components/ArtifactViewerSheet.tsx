@@ -66,12 +66,13 @@ export function ArtifactViewerSheet({ artifact, onClose, onShareClick }: Artifac
           )}
         </SheetHeader>
         {artifact && (
-          // The gateway also serves the page with a sandbox policy, so the frame never shares the dashboard's origin.
+          // This frames the gateway's own wrapper page, which carries no script and frames the artifact itself in a
+          // sandbox. Sandboxing this outer frame too would make the wrapper cross-site to the gateway, and its
+          // request for the artifact would arrive without the session cookie.
           <iframe
             key={`${artifact.artifact_id}-${artifact.updated_at ?? ""}`}
             title={artifact.title}
             src={url}
-            sandbox="allow-scripts"
             referrerPolicy="no-referrer"
             className="min-h-0 w-full flex-1 border-0 bg-white"
           />

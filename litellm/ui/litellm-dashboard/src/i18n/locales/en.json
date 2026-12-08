@@ -1885,13 +1885,13 @@
     "visibility": {
       "private": "Private",
       "team": "Team",
-      "org": "Organization",
+      "org": "Everyone on this gateway",
       "public": "Public link"
     },
     "visibilityHelp": {
       "private": "Only you and the people you invite can open it.",
       "team": "Members of the artifact's team can open it.",
-      "org": "Any signed-in user of this gateway can open it.",
+      "org": "Every signed-in user of this gateway can open it, in any team or organization.",
       "public": "Anyone with the link can open it, without signing in."
     },
     "table": {
@@ -1938,8 +1938,11 @@
       "description": "Choose who can open this artifact. Changes apply to the next request.",
       "visibility": "Visibility",
       "invite": "Invite people",
-      "invitePlaceholder": "alice@example.com, bob@example.com",
-      "inviteHelp": "Email addresses of gateway users who have signed in, separated by commas or new lines. Leave empty to remove all invites.",
+      "invitePlaceholder": "Search by email or user ID",
+      "inviteHelp": "Gateway users who can open this artifact whatever its visibility. Remove everyone to withdraw all invites.",
+      "inviteEmpty": "No matching users",
+      "inviteLoading": "Loading users…",
+      "inviteClear": "Remove all invites",
       "cancel": "Cancel",
       "save": "Save"
     }

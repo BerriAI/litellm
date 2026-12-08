@@ -3064,6 +3064,119 @@ async def _fire_mcp_tool_call_logging(
     return result
 
 
+async def call_gateway_native_tool(
+    name: str,
+    arguments: Mapping[str, object],
+    logged_arguments: Mapping[str, object],
+    run: Callable[[Mapping[str, object]], Awaitable[CallToolResult]],
+    server_name: str,
+    user_api_key_auth: UserAPIKeyAuth,
+    raw_headers: Mapping[str, str] | None,
+    client_ip: str | None,
+) -> CallToolResult:
+    """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
+    opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
+    arguments, the tool, the ``post_mcp_call`` guardrails over its result, and the success or failure logging
+    that writes the spend log and gives the caller's parallel-request slot back. The slot is taken by the
+    pre-call hook against this log entry, so a call that skipped the logging would hold it until it expired.
+
+    ``logged_arguments`` is what the log entry and logging callbacks record, for a tool whose arguments are too
+    large to keep. ``run`` gets the arguments as the guardrails left them.
+    """
+    from litellm.proxy.litellm_pre_call_utils import (
+        add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped legacy request setup
+    )
+    from litellm.proxy.mcp_server.mcp_server_manager import (
+        _record_mcp_guardrail_evaluations,  # pyright: ignore[reportPrivateUsage]  # the record every managed tool call's guardrail pass leaves on its log entry
+    )
+    from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
+
+    start_time: Final = datetime.now()  # noqa: DTZ005  # logging pipeline uses naive datetimes
+    request_data: Final = {"name": name, "arguments": dict(logged_arguments)}
+    logging_obj, _ = function_setup(
+        original_function=CallTypes.call_mcp_tool.value,
+        rules_obj=Rules(),
+        start_time=start_time,
+        **await add_litellm_data_to_request(  # pyright: ignore[reportUnknownArgumentType]  # untyped legacy request setup
+            data={**request_data, "litellm_call_id": str(uuid.uuid4())},
+            request=build_synthetic_mcp_request(path="/mcp/tools/call", raw_headers=raw_headers, client_ip=client_ip),
+            user_api_key_dict=user_api_key_auth,
+            proxy_config=proxy_config,
+        ),
+    )
+    logging_obj.model = f"MCP: {name}"
+    logging_obj.model_call_details["model"] = f"MCP: {name}"
+    logging_obj.model_call_details["mcp_tool_call_metadata"] = StandardLoggingMCPToolCall(
+        name=name,
+        arguments=dict(logged_arguments),
+        mcp_server_name=server_name,
+        namespaced_tool_name=f"{server_name}/{name}",
+        mcp_session_id=_mcp_session_id_from_headers(dict(raw_headers) if raw_headers is not None else None),
+    )
+    hook_kwargs: Final = {
+        "name": name,
+        "arguments": dict(arguments),
+        "server_name": server_name,
+        "user_api_key_auth": user_api_key_auth,
+        "user_api_key_user_id": user_api_key_auth.user_id,
+        "user_api_key_team_id": user_api_key_auth.team_id,
+        "user_api_key_end_user_id": user_api_key_auth.end_user_id,
+        "user_api_key_hash": getattr(user_api_key_auth, "api_key_hash", None),
+        "headers": logging_safe_mcp_headers(raw_headers),
+    }
+    mcp_request: Final = proxy_logging_obj.create_mcp_request_object_from_kwargs(hook_kwargs)  # pyright: ignore[reportUnknownMemberType]  # ProxyLogging takes a bare dict
+    pre_call_data: Final = {
+        **proxy_logging_obj.convert_mcp_to_llm_format(mcp_request, hook_kwargs),
+        "litellm_logging_obj": logging_obj,
+        MCP_SERVER_GUARDRAILS_KEY: list[str](),
+    }
+    try:
+        try:
+            modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
+                user_api_key_dict=user_api_key_auth,
+                data=pre_call_data,
+                call_type=CallTypes.call_mcp_tool.value,
+            )
+        finally:
+            _record_mcp_guardrail_evaluations(pre_call_data, logging_obj)
+        guarded_arguments: Final = (
+            TypeAdapter(Mapping[str, object]).validate_python(
+                proxy_logging_obj.convert_mcp_hook_response_to_kwargs(modified, hook_kwargs)["arguments"]  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # ProxyLogging returns a bare dict
+            )
+            if modified
+            else arguments
+        )
+        _ = await global_mcp_server_manager._create_during_hook_task(  # pyright: ignore[reportPrivateUsage]  # the during-call guardrail pass every managed tool call runs
+            name=name,
+            arguments=dict(guarded_arguments),
+            server_name_from_prefix=server_name,
+            user_api_key_auth=user_api_key_auth,
+            proxy_logging_obj=proxy_logging_obj,
+            start_time=start_time,
+            server_guardrails=(),
+            litellm_logging_obj=logging_obj,
+        )
+        result: Final = await _run_post_mcp_call_guardrails(
+            result=await run(guarded_arguments),
+            litellm_logging_obj=logging_obj,
+            original_auth=user_api_key_auth,
+            guardrail_auth=None,
+            request_data=request_data,
+            server_guardrails=(),
+        )
+    except Exception as error:
+        await fire_mcp_tool_call_failure_logging(logging_obj, error, start_time, user_api_key_auth, request_data)
+        raise
+    return await _fire_mcp_tool_call_logging(
+        logging_obj=logging_obj,
+        result=result,
+        start_time=start_time,
+        end_time=datetime.now(),  # noqa: DTZ005  # matches the logging pipeline start time
+        user_api_key_auth=user_api_key_auth,
+        request_data=request_data,
+    )
+
+
 async def log_mcp_sdk_rejection(
     *,
     method: str,
@@ -3726,7 +3839,9 @@ async def _execute_mcp_server_tool_call(
         if not context.mcp_proxy_mode:
             from litellm.proxy.mcp_server.artifact_tools import dispatch_artifact_tool
 
-            artifact_tool_result: Final = await dispatch_artifact_tool(params.name, params.arguments, user_api_key_auth)
+            artifact_tool_result: Final = await dispatch_artifact_tool(
+                params.name, params.arguments, user_api_key_auth, raw_headers=raw_headers, client_ip=_client_ip
+            )
             if artifact_tool_result is not None:
                 return artifact_tool_result
 

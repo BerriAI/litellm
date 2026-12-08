@@ -12,22 +12,18 @@ export const ARTIFACT_VISIBILITIES = [
 export const artifactPageUrl = (artifactId: string): string =>
   `${getGatewayBaseUrl()}/artifacts/${encodeURIComponent(artifactId)}`;
 
-export const parseShareList = (text: string): string[] =>
-  Array.from(
-    new Set(
-      text
-        .split(/[\s,;]+/)
-        .map((entry) => entry.trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  );
+interface SharingAllowed {
+  publicLinks: boolean;
+  everyone: boolean;
+  team: boolean;
+}
 
-export const selectableVisibilities = (
-  allowPublicLinks: boolean,
-  hasTeam: boolean,
-  current: ArtifactVisibility,
-): ArtifactVisibility[] =>
-  ARTIFACT_VISIBILITIES.filter((visibility) => {
-    const isOffered = visibility === "public" ? allowPublicLinks : visibility !== "team" || hasTeam;
-    return visibility === current || isOffered;
-  });
+export const selectableVisibilities = (allowed: SharingAllowed, current: ArtifactVisibility): ArtifactVisibility[] => {
+  const offered: Record<ArtifactVisibility, boolean> = {
+    private: true,
+    team: allowed.team,
+    org: allowed.everyone,
+    public: allowed.publicLinks,
+  };
+  return ARTIFACT_VISIBILITIES.filter((visibility) => visibility === current || offered[visibility]);
+};
