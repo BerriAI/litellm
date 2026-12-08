@@ -2789,7 +2789,7 @@ async def test_store_batch_output_file_sizes_the_refreshed_details_instead_of_re
 
 class _LaggingReplicaManagedFileTable:
     def __init__(self, replica: _InMemoryManagedFileTable, writer: _InMemoryManagedFileTable) -> None:
-        self.replica: Final = replica
+        self.replica: _InMemoryManagedFileTable = replica
         self.writer: Final = writer
 
     async def find_first(self, where: Mapping[str, object]) -> LiteLLM_ManagedFileTable | None:
@@ -2890,6 +2890,28 @@ async def test_a_missing_file_is_read_from_the_primary_once_while_the_read_repli
     found: Final = await proxy_managed_files.get_unified_file_id(missing_id)
 
     assert (found, len(primary.find_first_calls)) == (None, 1)
+
+
+class _ReplicaLostMidReadManagedFileTable(_InMemoryManagedFileTable):
+    def __init__(self, database_losing_its_replica: _ReplicaRoutedManagedFilesDatabase) -> None:
+        super().__init__()
+        self.database_losing_its_replica: Final = database_losing_its_replica
+
+    async def find_first(self, where: Mapping[str, object]) -> LiteLLM_ManagedFileTable | None:
+        self.database_losing_its_replica.reader_unavailable = True
+        return await super().find_first(where)
+
+
+@pytest.mark.asyncio
+async def test_a_just_uploaded_file_is_found_when_the_read_replica_is_marked_down_during_its_lookup():
+    row: Final = _just_uploaded_batch_input_row()
+    prisma_client: Final = _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _InMemoryManagedFileTable(row))
+    prisma_client.db.litellm_managedfiletable.replica = _ReplicaLostMidReadManagedFileTable(prisma_client.db)
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(prisma_client)
+
+    found: Final = await proxy_managed_files.get_unified_file_id(row.unified_file_id)
+
+    assert found == row
 
 
 class _UnreachableManagedFileTable(_InMemoryManagedFileTable):

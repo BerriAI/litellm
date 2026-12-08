@@ -900,14 +900,14 @@ async def _find_file_row_just_created(
     """A file used right after its upload may not have reached a lagging read replica yet"""
     database: Final = _managed_database(prisma_client)
     where: Final = {"unified_file_id": unified_file_id}
+    degraded: Final = isinstance(database, _DegradableRoutedDatabase)
+    first_read_runs_on_the_writer: Final = degraded and database.reader_unavailable
     row: Final = await database.litellm_managedfiletable.find_first(where=where)
     writer: Final = _writer_database(database)
-    degraded: Final = isinstance(database, _DegradableRoutedDatabase)
     writer_is_down: Final = degraded and database.writer_unavailable
-    already_read_the_writer: Final = degraded and database.reader_unavailable
     # A provider-format id's ownership check reads the replica only, so its row must come from there too.
     is_managed_id: Final = bool(_is_base64_encoded_unified_file_id(unified_file_id))
-    primary_has_nothing_to_add: Final = writer is database or writer_is_down or already_read_the_writer
+    primary_has_nothing_to_add: Final = writer is database or writer_is_down or first_read_runs_on_the_writer
     if row is not None or primary_has_nothing_to_add or not is_managed_id:
         return row
     try:
