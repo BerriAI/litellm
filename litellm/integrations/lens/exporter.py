@@ -221,9 +221,12 @@ class LensExporter(CustomLogger):
     def _log(self, kwargs: Mapping[str, object]) -> None:
         raw: Final = kwargs.get("standard_logging_object")
         policy: Final = lens_policy_for_call(kwargs)
-        if policy.admission is not None and not policy.admission.enabled:
-            return
         if raw is None or self.closed:
+            return
+        if policy.admission is not None and not policy.admission.enabled:
+            if policy.admission.lookup_failed:
+                self._drop(1)
+                self._log_failure("collection policy unavailable at admission")
             return
         if not policy.enabled and not (policy.subject and managed_collection_active()):
             return

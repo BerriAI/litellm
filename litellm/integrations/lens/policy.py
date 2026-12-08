@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PROXY_DB_LOOKUP_DEADLINE_SECONDS
+from litellm.constants import (
+    LENS_ADMISSION_TIMEOUT_SECONDS,
+    LITELLM_PROXY_MASTER_KEY_ALIAS,
+    PROXY_DB_LOOKUP_DEADLINE_SECONDS,
+)
 from litellm.integrations.lens.collection import CollectionDecision, LensSubject, collection_decisions
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
@@ -208,21 +212,21 @@ async def managed_decisions(
 async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
     subject: Final = lens_policy_for_auth(auth).subject
     if subject is not None:
-        decision: Final = (await managed_decisions((subject,), timeout=0.05)).get(subject)
-        auth.record_lens_admission(decision or CollectionDecision(enabled=False, source="unconfigured"))
+        decision: Final = (await managed_decisions((subject,), timeout=LENS_ADMISSION_TIMEOUT_SECONDS)).get(subject)
+        auth.record_lens_admission(
+            decision or CollectionDecision(enabled=False, source="unconfigured", lookup_failed=True)
+        )
 
 
-async def lens_export_allowed(policy: LensLoggingPolicy, *, automatic: bool = False) -> bool:
-    if policy.admission is not None and not policy.admission.enabled:
+async def lens_export_allowed(policy: LensLoggingPolicy, *, legacy_callback: bool = False) -> bool:
+    if policy.admission is not None and not policy.admission.allows_export(legacy_callback=legacy_callback):
         return False
     if managed_collection_active():
-        if policy.subject is None and (automatic or not policy.enabled):
+        if policy.subject is None and not policy.enabled:
             return False
         subject: Final = policy.subject or LensSubject(user_id=policy.owner_id)
-        decision: Final = (await managed_decisions((subject,), automatic=automatic)).get(subject)
-        return decision is not None and decision.enabled
-    if automatic:
-        return False
+        decision: Final = (await managed_decisions((subject,))).get(subject)
+        return decision is not None and decision.allows_export(legacy_callback=legacy_callback)
     if not policy.enabled or not policy.owner_id:
         return policy.enabled
     blocked: Final = await blocked_lens_owners(frozenset((policy.owner_id,)))

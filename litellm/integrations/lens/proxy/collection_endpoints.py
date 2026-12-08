@@ -115,10 +115,10 @@ async def collection_rules(
     kind: Scope | None = None,
     entity_id: Annotated[str | None, Query(max_length=512)] = None,
 ) -> tuple[EntityRule, ...]:
-    writer: Final = _db().writer_db
-    admin: Final = auth.user_role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    admin: Final = auth.user_role == LitellmUserRoles.PROXY_ADMIN
     if not admin and (not auth.user_id or kind != "key"):
         raise HTTPException(403, "Only your own virtual keys are available.")
+    writer: Final = _db().writer_db
     entities: Final = await find_entities(
         writer,
         query,

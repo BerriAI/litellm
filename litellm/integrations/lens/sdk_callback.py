@@ -41,8 +41,7 @@ class LensLogger(OpenTelemetry):
         self._span_locks: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], asyncio.Lock]] = (
             WeakValueDictionary()
         )
-        self._lens_base_url: Final = url.rstrip("/").removesuffix("/v1/traces")
-        endpoint: Final = self._lens_base_url + "/v1/traces"
+        endpoint: Final = url.rstrip("/").removesuffix("/v1/traces") + "/v1/traces"
         message_logging: Final = settings.get("message_logging") is not False
         turn_off_message_logging: Final = settings.get("turn_off_message_logging") is True
         config: Final = OpenTelemetryConfig(
@@ -70,15 +69,8 @@ class LensLogger(OpenTelemetry):
     def _queue_owner_export(self, policy: LensLoggingPolicy, export: Callable[[], object], parent: Span | None) -> None:
         from litellm.proxy.proxy_server import app
 
-        if (
-            policy.admission is not None
-            and policy.admission.configured
-            and self._lens_base_url == os.getenv("LITELLM_LENS_URL", "").rstrip("/")
-        ):
-            return
-
         async def export_if_allowed() -> None:
-            if await lens_export_allowed(policy):
+            if await lens_export_allowed(policy, legacy_callback=True):
                 result: Final = export()
                 if inspect.isawaitable(result):
                     await result

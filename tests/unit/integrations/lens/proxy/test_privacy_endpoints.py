@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
-from litellm.integrations.lens.proxy import pages, privacy_endpoints
+from litellm.integrations.lens.proxy import collection_endpoints, pages, privacy_endpoints
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable, hash_token
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -59,8 +59,15 @@ class _ExclusionsDB:
 def _client(role: LitellmUserRoles) -> TestClient:
     app: Final = FastAPI()
     app.include_router(privacy_endpoints.router)
+    app.include_router(collection_endpoints.router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role, user_id="key-owner")
     return TestClient(app)
+
+
+def test_view_only_admin_has_the_same_personal_rule_scope_as_a_member() -> None:
+    client: Final = _client(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    response: Final = client.get("/lens/collection/rules", params={"kind": "user", "rules_only": False})
+    assert response.status_code == 403
 
 
 @pytest.mark.parametrize("verb", ("get", "patch"))

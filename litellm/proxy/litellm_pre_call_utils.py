@@ -3462,13 +3462,13 @@ async def add_litellm_data_to_request(
         _customer_usage.model_scopes if _customer_usage is not None else ()
     )
 
+    if managed_collection_active():
+        await record_lens_admission(_customer_request_auth)
     data = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
         data=data,
         user_api_key_dict=_customer_request_auth,
         _metadata_variable_name=_metadata_variable_name,
     )
-    if managed_collection_active():
-        await record_lens_admission(data[_metadata_variable_name]["user_api_key_auth"])
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:

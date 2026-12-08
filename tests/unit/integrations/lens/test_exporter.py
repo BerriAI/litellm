@@ -15,6 +15,7 @@ from fastapi import Request
 from prometheus_client import CollectorRegistry, Counter
 
 from litellm.integrations.lens import exporter as exporter_module
+from litellm.integrations.lens.collection import CollectionDecision
 from litellm.integrations.lens.exporter import (
     MAX_BUFFER_EVENTS,
     MAX_EVENT_BYTES,
@@ -23,12 +24,33 @@ from litellm.integrations.lens.exporter import (
     encode_record,
     lens_export_counters,
 )
-from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed
+from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed, record_lens_admission
 from litellm.integrations.lens.proxy.privacy_endpoints import add_lens_exclusion
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+
+
+@pytest.mark.asyncio
+async def test_missing_admission_counts_a_dropped_record_and_an_opt_out_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    auth: Final = UserAPIKeyAuth(user_id="owner")
+    kwargs: Final = {"litellm_params": {"metadata": {"user_api_key_auth": auth}}, "standard_logging_object": {"id": 1}}
+    async with httpx.AsyncClient() as client:
+        exporter: Final = LensExporter(client)
+        await record_lens_admission(auth)
+        await exporter.async_log_success_event(kwargs, None, None, None)
+        assert exporter.rows_dropped == 1
+        assert exporter.last_error == "collection policy unavailable at admission"
+        auth.record_lens_admission(CollectionDecision(enabled=False, source="optedOut"))
+        await exporter.async_log_success_event(kwargs, None, None, None)
+        assert exporter.rows_dropped == 1
+        assert exporter.buffered_events == 0
 
 
 @pytest.mark.asyncio

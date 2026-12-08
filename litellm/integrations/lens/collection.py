@@ -37,8 +37,12 @@ class CollectionDecision(BaseModel):
     model_config = ConfigDict(frozen=True)
     enabled: bool
     configured: bool = Field(default=True, exclude=True)
+    lookup_failed: bool = Field(default=False, exclude=True)
     source: DecisionSource
     message_content: bool | None = None
+
+    def allows_export(self, *, legacy_callback: bool) -> bool:
+        return self.enabled and not (legacy_callback and self.configured)
 
 
 def resolve_collection(
