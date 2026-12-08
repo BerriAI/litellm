@@ -19,7 +19,7 @@ from litellm.constants import TRANSCRIPTION_ADDON_PRICING_MODELS_KEY, ZOOM_AI_DE
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
 from litellm.litellm_core_utils.audio_utils.utils import process_audio_file
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, spread
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
@@ -238,12 +238,12 @@ def _automatic_detection_mode(model: str) -> str | None:
 def _with_zoom_ai_extra_body(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
     drop_params: Final = optional_params.get("additional_drop_params")
-    dropped: Final = spread(drop_params) if isinstance(drop_params, (list, tuple)) else ()
     return {
         **{
             key: value
             for key, value in extra_body.items()
-            if (key in ZOOM_AI_CONFIG_PARAMS or key == "text_polishing") and key not in dropped
+            if (key in ZOOM_AI_CONFIG_PARAMS or key == "text_polishing")
+            and not (isinstance(drop_params, (list, tuple)) and key in drop_params)
         },
         **optional_params,
     }
