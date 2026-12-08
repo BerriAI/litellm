@@ -40,7 +40,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     without_repeated_tool_call_turns,
 )
 from litellm.types.llms.base import HiddenParams
-from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
+from litellm.types.llms.openai import AllMessageValues, ResponsesAPIOptionalRequestParams
 from litellm.types.responses.main import OutputToolSearchCall, OutputToolSearchOutput, build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -8091,6 +8091,48 @@ def test_a_stored_turn_repeating_a_call_many_times_reads_the_earlier_arguments_a
     assert kept_with_one == (*history_with_one[:3], *history_with_one[4:])
     assert kept_with_many == (*history_with_many[:3], *history_with_many[4:])
     assert reads_for_many == reads_for_one
+
+
+def _call_id_counting_its_lookups(call_id: str) -> tuple[str, Mock]:
+    lookups: Final = Mock()
+
+    class _CallId(str):
+        def __hash__(self) -> int:
+            lookups()
+            return str.__hash__(self)
+
+        def __deepcopy__(self, memo: object) -> "_CallId":
+            return self
+
+    return _CallId(call_id), lookups
+
+
+def _outputs_without_call_ids_after_parallel_calls(call_count: int) -> tuple[list[object], int]:
+    first_call_id, lookups = _call_id_counting_its_lookups("call_0")
+    call_ids: Final = (first_call_id, *(f"call_{index}" for index in range(1, call_count)))
+    calls: Final = [
+        {"id": call_id, "type": "function", "function": {"name": "shell", "arguments": "{}"}} for call_id in call_ids
+    ]
+    messages: Final = [
+        {"role": "user", "content": "run them all"},
+        {"role": "assistant", "content": None, "tool_calls": calls},
+        *({"role": "tool", "content": "done"} for _ in call_ids),
+    ]
+    fixed: Final = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
+        messages=cast(list[AllMessageValues], messages)
+    )
+    return [message_field(message, "tool_call_id") for message in fixed[2:]], lookups.call_count
+
+
+def test_tool_outputs_without_call_ids_take_their_calls_in_order_and_look_up_the_first_call_as_often_as_one_does() -> (
+    None
+):
+    call_ids_for_one, lookups_for_one = _outputs_without_call_ids_after_parallel_calls(1)
+    call_ids_for_many, lookups_for_many = _outputs_without_call_ids_after_parallel_calls(40)
+
+    assert call_ids_for_one == ["call_0"]
+    assert call_ids_for_many == [f"call_{index}" for index in range(40)]
+    assert lookups_for_many == lookups_for_one
 
 
 def test_a_stale_tool_output_after_a_text_answer_reaches_the_model_as_user_text_without_a_made_up_call() -> None:

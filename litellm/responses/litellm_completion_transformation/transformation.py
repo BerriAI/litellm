@@ -666,15 +666,33 @@ def with_unpaired_tool_outputs_after_answered_ones(
     )
 
 
-def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
-    return frozenset(filter(None, map(_tool_output_call_id, messages)))
+def _tool_call_id_text(message: object) -> str:
+    call_id: Final = message_field(message, "tool_call_id")
+    return "" if call_id is None else str(call_id)
 
 
-def _end_of_tool_run(messages: Sequence[object], start: int) -> int:
-    return next(
-        (index for index in range(start, len(messages)) if message_field(messages[index], "role") != "tool"),
-        len(messages),
+def _previous_assistant_indices(messages: Sequence[object]) -> tuple[int | None, ...]:
+    assistants: Final = tuple(
+        index for index, message in enumerate(messages) if message_field(message, "role") == "assistant"
     )
+    return tuple(
+        assistants[position - 1] if (position := bisect_left(assistants, index)) else None
+        for index in range(len(messages))
+    )
+
+
+def _tool_run_ends(messages: Sequence[object]) -> tuple[int, ...]:
+    is_tool: Final = tuple(message_field(message, "role") == "tool" for message in messages)
+
+    def end_of_run(next_end: int, index: int) -> int:
+        return next_end if is_tool[index] else index
+
+    ends_from_the_back: Final = accumulate(reversed(range(len(messages))), end_of_run, initial=len(messages))
+    return tuple(reversed(tuple(ends_from_the_back)))[:-1]
+
+
+def _answered_between(output_turns: Sequence[int], start: int, end: int) -> bool:
+    return bisect_right(output_turns, start) < bisect_left(output_turns, end)
 
 
 def _call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple[str | None, int], ...]:
@@ -2029,36 +2047,55 @@ class LiteLLMCompletionResponsesConfig:
         return False
 
     @staticmethod
-    def _find_previous_assistant_idx(
-        messages: Sequence[
-            AllMessageValues
-            | GenericChatCompletionMessage
-            | ChatCompletionResponseMessage
-            | ChatCompletionMessageToolCall
-            | Message
-        ],
-        current_idx: int,
-    ) -> int | None:
-        """Find the index of the previous assistant message."""
-        for j in range(current_idx - 1, -1, -1):
-            if messages[j].get("role") == "assistant":
-                return j
-        return None
+    def _call_ids_for_tool_outputs_without_one(
+        messages: Sequence[SessionMessage], previous_assistants: Sequence[int | None]
+    ) -> Mapping[int, str]:
+        output_turns: Final = _turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, enumerate(messages))))
+        run_ends: Final = _tool_run_ends(messages)
+        outputs_without_a_call_id: Final = tuple(
+            (assistant, index)
+            for index, assistant in enumerate(previous_assistants)
+            if assistant is not None
+            and message_field(messages[index], "role") == "tool"
+            and not _tool_call_id_text(messages[index])
+        )
+        return MappingProxyType(
+            dict(
+                chain.from_iterable(
+                    LiteLLMCompletionResponsesConfig._first_unanswered_calls(
+                        messages[assistant], assistant, tuple(index for _, index in outputs), run_ends, output_turns
+                    )
+                    for assistant, outputs in groupby(outputs_without_a_call_id, key=lambda output: output[0])
+                )
+            )
+        )
 
     @staticmethod
-    def _recover_tool_call_id_from_assistant(
-        assistant_message: AllMessageValues
-        | GenericChatCompletionMessage
-        | ChatCompletionResponseMessage
-        | ChatCompletionMessageToolCall
-        | Message,
-        answered_ids: frozenset[str],
-    ) -> str:
-        """The first call of the assistant message that no tool output has answered yet, or ""."""
+    def _first_unanswered_calls(
+        assistant_message: SessionMessage,
+        assistant: int,
+        outputs: Sequence[int],
+        run_ends: Sequence[int],
+        output_turns: Mapping[str, tuple[int, ...]],
+    ) -> tuple[tuple[int, str], ...]:
         call_ids: Final = (
             _str_field(call, "id") for call in LiteLLMCompletionResponsesConfig._get_tool_calls_list(assistant_message)
         )
-        return next((call_id for call_id in call_ids if call_id and call_id not in answered_ids), "")
+        unanswered: Final = iter(dict.fromkeys(filter(None, call_ids)))
+        return tuple(
+            (
+                index,
+                next(
+                    (
+                        call_id
+                        for call_id in unanswered
+                        if not _answered_between(output_turns.get(call_id, ()), assistant, run_ends[index])
+                    ),
+                    "",
+                ),
+            )
+            for index in outputs
+        )
 
     @staticmethod
     def _get_tool_calls_list(
@@ -2234,6 +2271,10 @@ class LiteLLMCompletionResponsesConfig:
 
         sent: Final = without_repeated_tool_call_turns(messages)
         made_call_ids: Final = _call_ids_made_in(sent)
+        previous_assistants: Final = _previous_assistant_indices(sent)
+        recovered_call_ids: Final = LiteLLMCompletionResponsesConfig._call_ids_for_tool_outputs_without_one(
+            sent, previous_assistants
+        )
         fixed_messages: list[
             AllMessageValues
             | GenericChatCompletionMessage
@@ -2247,23 +2288,12 @@ class LiteLLMCompletionResponsesConfig:
             if message.get("role") != "tool":
                 continue
 
-            # At this point, we know it's a tool message, so it should have tool_call_id
-            # Use get() with default to safely access tool_call_id
-            tool_call_id_raw = (
-                message.get("tool_call_id") if isinstance(message, dict) else getattr(message, "tool_call_id", None)
-            )
-            tool_call_id: str = str(tool_call_id_raw) if tool_call_id_raw is not None else ""
+            tool_call_id: str = _tool_call_id_text(message)
 
-            prev_assistant_idx = LiteLLMCompletionResponsesConfig._find_previous_assistant_idx(fixed_messages, i)
+            prev_assistant_idx = previous_assistants[i]
 
             if not tool_call_id and prev_assistant_idx is not None:
-                prev_assistant = fixed_messages[prev_assistant_idx]
-                tool_call_id = LiteLLMCompletionResponsesConfig._recover_tool_call_id_from_assistant(
-                    prev_assistant,
-                    _call_ids_with_a_tool_output(
-                        fixed_messages[prev_assistant_idx + 1 : _end_of_tool_run(fixed_messages, i)]
-                    ),
-                )
+                tool_call_id = recovered_call_ids.get(i, "")
                 if tool_call_id:
                     # Type-safe way to set tool_call_id on tool message
                     if isinstance(message, dict):
