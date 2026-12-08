@@ -818,13 +818,20 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
         logging_obj.drops_stream_token_ids = True
 
 
+def _scans_stream_text(callback: CustomLogger) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        return True
+    try:
+        from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+    except ImportError:
+        return False
+    return isinstance(callback, ENTERPRISE_BannedKeywords)
+
+
 def _guardrail_stream_text(callback: CustomLogger, response: object, response_str: str) -> str:
-    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
     from litellm.llms.base_llm.guardrail_translation.utils import choice_payload, message_commentary
 
-    if not isinstance(callback, (CustomGuardrail, ENTERPRISE_BannedKeywords)) or not isinstance(
-        response, (ModelResponse, ModelResponseStream)
-    ):
+    if not _scans_stream_text(callback) or not isinstance(response, (ModelResponse, ModelResponseStream)):
         return response_str
     notes: Final = (note for choice in response.choices if (note := message_commentary(choice_payload(choice))))
     return "\n\n".join((*notes, response_str)) if response_str else "\n\n".join(notes)
