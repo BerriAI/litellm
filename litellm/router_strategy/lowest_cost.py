@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_get, subscript
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens_async
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.router_utils.router_callbacks.track_deployment_metrics import billed_deployment_tokens
 
@@ -155,6 +156,9 @@ class LowestCostLoggingHandler(CustomLogger):
             verbose_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
+
+    def logs_failed_attempt(self, exception: BaseException) -> bool:
+        return is_answer_without_an_image(exception)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_failure_event(

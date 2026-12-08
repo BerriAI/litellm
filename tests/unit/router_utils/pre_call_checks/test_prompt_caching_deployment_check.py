@@ -2598,3 +2598,38 @@ async def test_same_size_base64_documents_pin_their_own_deployment_while_loggers
     logged_sources: Final = [logged[0][0]["content"][0]["source"]["data"] for logged in probe.logged_messages]
     assert len(logged_sources) == 10
     assert all(source.startswith("[base64_data truncated: ") for source in logged_sources), logged_sources
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("total_tokens", "pinned"), [(3100, True), (0, False)], ids=["billed", "unbilled"])
+async def test_a_billed_failure_pins_its_prompt_to_the_deployment_that_served_it(
+    total_tokens: int, pinned: bool
+) -> None:
+    check: Final = PromptCachingDeploymentCheck(cache=DualCache())
+    model: Final = "openai/gpt-5.6-sol"
+    deployments: Final = _deployments(model, model, model)
+    messages: Final = _messages(word_count=3000)
+
+    await check.async_log_failure_event(
+        kwargs={
+            "litellm_params": {"metadata": {"deployment": model}},
+            "standard_logging_object": {
+                "status": "failure",
+                "call_type": "anthropic_messages",
+                "custom_llm_provider": "openai",
+                "model": model,
+                "messages": messages,
+                "model_id": "dep-2",
+                "total_tokens": total_tokens,
+                "model_map_information": {"model_map_key": model, "model_map_value": None},
+            },
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+    filtered: Final = await check.async_filter_deployments(
+        model=MODEL_GROUP_ALIAS, healthy_deployments=deployments, messages=messages
+    )
+
+    assert filtered == ([deployments[1]] if pinned else deployments)

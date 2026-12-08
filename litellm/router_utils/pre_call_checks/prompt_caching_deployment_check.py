@@ -34,6 +34,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ResponseTools,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.router_utils.router_callbacks.track_deployment_metrics import billed_deployment_tokens
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam, ResponseInputParam
 from litellm.types.utils import CallTypes, StandardLoggingPayload
 from litellm.utils import (
@@ -477,6 +478,17 @@ class PromptCachingDeploymentCheck(CustomLogger):
             )
 
         return
+
+    async def async_log_failure_event(
+        self,
+        kwargs: _PromptCachingSuccessEventKwargs,
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        if billed_deployment_tokens(kwargs) is None:
+            return
+        await self.async_log_success_event(kwargs, response_obj, start_time, end_time)
 
     def _take_responses_pin(self, kwargs: _PromptCachingSuccessEventKwargs) -> object:
         litellm_params: Final = kwargs.get("litellm_params") or {}
