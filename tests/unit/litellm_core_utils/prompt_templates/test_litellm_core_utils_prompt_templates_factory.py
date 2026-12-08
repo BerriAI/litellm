@@ -5273,6 +5273,9 @@ class _ToolCallIdWithTracedComparisons(str):
     def __hash__(self) -> int:
         return str.__hash__(self)
 
+    def __str__(self) -> "_ToolCallIdWithTracedComparisons":
+        return self
+
 
 class _TraceEventCounter:
     events: int = 0
@@ -5287,7 +5290,7 @@ def _traced_events_to_sanitize(tool_calls: int, answered: bool) -> int:
     answers: Final = (
         tuple(
             {"role": "tool", "tool_call_id": _ToolCallIdWithTracedComparisons(f"call_{index}"), "content": "18C"}
-            for index in range(tool_calls)
+            for index in reversed(range(tool_calls))
         )
         if answered
         else ()
