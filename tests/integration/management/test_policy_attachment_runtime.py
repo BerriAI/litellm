@@ -1,5 +1,6 @@
 import json
 import uuid
+from collections.abc import Iterator
 from contextlib import ExitStack
 from hashlib import sha256
 from typing import Final, Literal
@@ -8,6 +9,7 @@ import httpx
 import pytest
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows
+from integration._support.process import isolated_gateway
 from integration._support.wire import Reply, Request, wire_server
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
@@ -74,6 +76,15 @@ class _ChatChoice(BaseModel):
 
 class _ChatResponse(BaseModel):
     choices: list[_ChatChoice]
+
+
+@pytest.fixture(scope="module")
+def gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    with (
+        pytest.MonkeyPatch.context() as environment,
+        isolated_gateway(tmp_path_factory.mktemp("policy-gateway"), environment) as owned,
+    ):
+        yield owned
 
 
 def _delete_guardrail(gateway: Gateway, guardrail_id: str) -> None:
@@ -1003,12 +1014,13 @@ def test_policy_attachment_tag_scope_matches_only_tagged_requests(
             seconds=60,
         )
         expected_request_tags: Final = header_tags if tag_spelling == "header" else [tag]
-        persisted_caller_tags: Final = [
+        persisted_request_tags: Final = [
             request_tag for request_tag in spend_rows[0]["request_tags"] if not request_tag.startswith("User-Agent: ")
         ]
-        assert persisted_caller_tags == expected_request_tags, (
-            f"{tag_spelling} request tags should be persisted in caller order, excluding proxy-added User-Agent tags"
-        )
+        assert persisted_request_tags == [
+            *expected_request_tags,
+            "litellm:ai-tool:user-agent:python-httpx",
+        ], spend_rows
         tagged_guardrail_requests: Final = guardrail.drain()
         assert len(tagged_guardrail_requests) == 1
         _assert_guardrail_request(tagged_guardrail_requests[0], _PROMPT, model, key, response=tagged)

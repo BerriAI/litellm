@@ -5,7 +5,7 @@ Handler for processing A2A (Agent-to-Agent) Protocol messages with guardrails.
 ## Overview
 
 This handler processes A2A JSON-RPC 2.0 input/output by:
-1. Extracting text from message parts (`kind: "text"`)
+1. Extracting text from message parts (A2A 0.3 `kind: "text"` parts and A2A 1.0 parts that carry only `text`)
 2. Applying guardrails to text content
 3. Mapping guardrailed text back to original structure
 
@@ -139,14 +139,6 @@ Guardrails can be specified in the A2A request via the `metadata.guardrails` fie
   }
 }
 ```
-
-## Extension
-
-Override these methods to customize behavior:
-
-- `_extract_texts_from_result()`: Custom text extraction from A2A responses
-- `_extract_texts_from_parts()`: Custom text extraction from message parts
-- `_apply_text_to_path()`: Custom application of guardrailed text
 
 ## Call Types
 

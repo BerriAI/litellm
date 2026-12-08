@@ -27,10 +27,12 @@ from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
 from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
 from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
 from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository
-from litellm.repositories.table_repositories import SpendLogsRepository
+from litellm.repositories.database import Database
+from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.utils import ModelResponse, Usage
 from tests.integration._support.database import scratch_database
@@ -374,6 +376,9 @@ async def _assert_legacy_database_parity(
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     await client.db.connect()
+    database: Final = await Database.open(
+        client, parity_database, None, writer_connections=2, reader_connections=0
+    )
     results = []
     try:
         for path in ("legacy", "ledger"):
@@ -386,7 +391,10 @@ async def _assert_legacy_database_parity(
             monkeypatch.setattr(proxy_server.proxy_logging_obj, "db_spend_update_writer", writer)
             monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
             monkeypatch.setattr(proxy_server, "spend_counter_cache", DualCache())
-            for cache_key in ("2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683", "team_id:team"):
+            for cache_key in (
+                AuthObject.virtual_key("2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683"),
+                AuthObject.team("team"),
+            ):
                 await proxy_server.user_api_key_cache.async_set_cache(
                     key=cache_key,
                     value={
@@ -598,7 +606,7 @@ async def _assert_legacy_database_parity(
         if reset_kind == "team_member":
             assert results[-1]["LiteLLM_TeamMembership"][0]["spend"] == cost
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.parametrize(
@@ -1359,6 +1367,49 @@ async def test_an_opaque_bearer_token_is_never_stored_in_a_delivery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rust", [False, True], ids=["python", "rust"])
+async def test_queued_request_detail_respects_the_policy_at_flush(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, rust: bool,
+) -> None:
+    from litellm.accounting.worker import flush_accounting_deliveries
+    from litellm.proxy.db.native_database import ServiceLoggingEvents
+    from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
+    from litellm.proxy.utils import update_spend_logs_job
+    from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase
+
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        writer = DBSpendUpdateWriter()
+        native = None
+        if rust:
+            native = await RustDatabase.connect(
+                ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
+                await DatabaseEndpoint.resolve(parity_database, 1),
+                None,
+            )
+        try:
+            if native is not None:
+                await install_rust_spend_log_writer(client, native, {"use_spend_logs_ledger": True})
+            await _record_call(writer, "queued-before-toggle")
+            monkeypatch.setattr(proxy_server, "disable_spend_logs", True)
+
+            await update_spend_logs_job(
+                prisma_client=client, db_writer_client=None, proxy_logging_obj=proxy_server.proxy_logging_obj,
+            )
+            await flush_accounting_deliveries(writer, client, proxy_server.proxy_logging_obj)
+
+            assert _key_spend(parity_database) == (0.25,)
+            with psycopg.connect(parity_database) as connection:
+                assert connection.execute(
+                    'SELECT request_id, state::text FROM "LiteLLM_SpendLogDelivery"'
+                ).fetchall() == [("queued-before-toggle", "applied")]
+                assert connection.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogs"').fetchone() == (0,)
+        finally:
+            if native is not None:
+                await uninstall_rust_spend_log_writer(client)
+                await native.close()
+
+
+@pytest.mark.asyncio
 async def test_an_evicted_spend_log_still_charges_its_request(parity_database: str, monkeypatch: pytest.MonkeyPatch):
     from litellm.proxy.utils import enqueue_spend_logs
 
@@ -1687,7 +1738,7 @@ async def test_customer_daily_usage_is_atomic_with_accounting_and_survives_budge
 def _seed_customer_hierarchy(parity_database: str) -> None:
     with psycopg.connect(parity_database) as connection:
         connection.execute(
-            "UPDATE \"LiteLLM_BudgetTable\" SET budget_duration='1d', budget_reset_at=%s WHERE budget_id='budget'", (_NOW,)
+            "UPDATE \"LiteLLM_BudgetTable\" SET max_budget=100, budget_duration='1d', budget_reset_at=%s WHERE budget_id='budget'", (_NOW,)
         )
         connection.execute(
             "INSERT INTO \"LiteLLM_CustomerOrganizationTable\" (customer_org_id, budget_id, created_by, updated_by) VALUES ('customer-org', 'budget', 'test', 'test')"
@@ -1752,8 +1803,8 @@ async def test_customer_member_reset_follows_an_active_override_window_else_the_
     now = datetime.now(timezone.utc)
     with psycopg.connect(parity_database) as connection:
         connection.execute(
-            'INSERT INTO "LiteLLM_BudgetTable" (budget_id, budget_duration, budget_reset_at, created_by, updated_by)'
-            " VALUES ('override', '1d', %s, 'test', 'test')",
+            'INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, budget_duration, budget_reset_at, created_by, updated_by)'
+            " VALUES ('override', 100, '1d', %s, 'test', 'test')",
             (now + timedelta(hours=1),),
         )
         connection.execute(

@@ -1,8 +1,10 @@
-import itertools
+import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
+from itertools import accumulate, chain
 from typing import Final, cast
 
+import httpx
 from fastapi import HTTPException, Request, status
 
 from litellm._logging import verbose_proxy_logger
@@ -17,6 +19,14 @@ from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
+)
+from litellm.rust_bridge._rust import (
+    auth_allowed_routes_grant,
+    auth_first_denied_route,
+    auth_jwt_team_routes_grant,
+    auth_route_matches_denied,
+    auth_route_matches_prefix,
+    auth_route_matches_wildcard,
 )
 
 from .auth_checks_organization import (  # noqa: F401  # legacy module exports
@@ -64,6 +74,7 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
         KeyManagementRoutes.KEY_UNBLOCK.value,
         KeyManagementRoutes.KEY_BULK_UPDATE.value,
         KeyManagementRoutes.TEAM_KEY_BULK_UPDATE.value,
+        KeyManagementRoutes.TEAM_KEY_BULK_GENERATE.value,
     ]
 )
 
@@ -111,6 +122,30 @@ _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "co
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 
 
+_PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
+_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+
+
+def _unclamped_subpath(subpath: str) -> str | None:
+    relative: Final = posixpath.normpath(subpath.lstrip("/"))
+    return relative if relative == ".." or relative.startswith("../") else None
+
+
+def _url_path(path: str) -> str:
+    try:
+        return httpx.URL("/" + path.lstrip("/")).path
+    except httpx.InvalidURL:
+        return path
+
+
+def is_proxy_credential_pass_through_route(route: str) -> bool:
+    return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
+
+
+def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
+    return (metadata or {}).get("allowed_passthrough_routes")
+
+
 class RouteChecks:
     @staticmethod
     def check_route_enabled(route: str) -> None:
@@ -146,6 +181,27 @@ class RouteChecks:
         """
         Raises Exception if Virtual Key is not allowed to call the route
         """
+        if route in LiteLLMRoutes.own_spend_log_routes.value and not RouteChecks.password_reset_required(valid_token):
+            return True
+        return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token, request=request)
+
+    @staticmethod
+    def password_reset_required(valid_token: UserAPIKeyAuth) -> bool:
+        return valid_token.metadata.get("password_reset_required") is True
+
+    @staticmethod
+    def key_allowed_routes_grant(route: str, valid_token: UserAPIKeyAuth) -> bool:
+        try:
+            return RouteChecks.assert_key_allowed_routes_grant(route=route, valid_token=valid_token)
+        except HTTPException:
+            return False
+
+    @staticmethod
+    def assert_key_allowed_routes_grant(
+        route: str,
+        valid_token: UserAPIKeyAuth,
+        request: Request | None = None,
+    ) -> bool:
 
         # Only check if valid_token.allowed_routes is set and is a list with at least one item
         if valid_token.allowed_routes is None:
@@ -243,7 +299,7 @@ class RouteChecks:
         if denied_auth_enforced_pass_through_route:
             raise RouteChecks._auth_pass_through_denied_exception(route=route)
 
-        if valid_token.metadata.get("password_reset_required") is True:
+        if RouteChecks.password_reset_required(valid_token):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
@@ -255,6 +311,7 @@ class RouteChecks:
 
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
+            headers={"x-litellm-error-code": "key_route_not_allowed"},
             detail=f"Virtual key is not allowed to call this route. Only allowed to call routes: {valid_token.allowed_routes}. Tried to call route: {route}",
         )
 
@@ -318,7 +375,7 @@ class RouteChecks:
         route: str,
         request: Request,
         valid_token: UserAPIKeyAuth,
-        request_data: dict,
+        request_data: Mapping[str, object],
     ):
         """
         Checks if Non Proxy Admin User is allowed to access the route
@@ -456,8 +513,12 @@ class RouteChecks:
 
     @staticmethod
     def is_unbilled_route(route: str) -> bool:
-        resource, _, action = route.rsplit("/", 1)[-1].partition(":")
-        return route in _UNBILLED_ROUTES or resource in _TOKEN_COUNTING_SEGMENTS or action == _TOKEN_COUNTING_ACTION
+        segment: Final = route.rsplit("/", 1)[-1]
+        return (
+            route in _UNBILLED_ROUTES
+            or segment.partition(":")[0] in _TOKEN_COUNTING_SEGMENTS
+            or segment.endswith(f":{_TOKEN_COUNTING_ACTION}")
+        )
 
     @staticmethod
     def runs_inference_checks(route: str) -> bool:
@@ -622,7 +683,7 @@ class RouteChecks:
         if not isinstance(route, str):
             return False
 
-        def _placeholder_to_regex(match: re.Match) -> str:
+        def _placeholder_to_regex(match: re.Match[str]) -> str:
             placeholder: Final = match.group(0).strip("{}")
             if not placeholder.endswith(":path"):
                 return r"[^/]+"
@@ -630,16 +691,16 @@ class RouteChecks:
             # converter takes, slashes and colons alike, so an id spelled with
             # either (or both) still matches the template it was mounted under.
             #
-            # Unless the template puts a ":" literal of its own after the
-            # placeholder: the Google routes end in ":generateContent" and
-            # friends, and there the value has to stop before that suffix
-            # rather than swallow it and match a different verb.
+            # Before a ":" literal of the template's own (the Google routes end
+            # in ":generateContent" and friends) the value may also be empty,
+            # since those routes then take the model from the body. The "$"
+            # anchor below keeps that suffix from matching a different verb.
             #
             # "[\s\S]" rather than ".", because "." stops at a newline and the
             # path converter does not: a %0A anywhere in the value would leave
             # the route unmatched here while still reaching the handler, which
             # turns this gate into a bypass for the lists built on it.
-            return r"[^:]+" if ":" in match.string[match.end() :] else r"[\s\S]+"
+            return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
 
         pattern = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
         # Anchor the pattern to match the entire string
@@ -659,58 +720,13 @@ class RouteChecks:
 
     @staticmethod
     def route_matches_wildcard_pattern(route: str, pattern: str) -> bool:
-        """
-        Check if route matches the wildcard pattern
-
-        eg.
-
-        pattern: "/scim/v2/*"
-        route: "/scim/v2/Users"
-        - returns: True
-
-        pattern: "/scim/v2/*"
-        route: "/chat/completions"
-        - returns: False
-
-
-        pattern: "/scim/v2/*"
-        route: "/scim/v2/Users/123"
-        - returns: True
-
-        """
-        if pattern.endswith("*"):
-            # Get the prefix (everything before the wildcard)
-            prefix: Final = pattern[:-1]
-            return route.startswith(prefix)
-        else:
-            # If there's no wildcard, the pattern and route should match exactly
-            return route == pattern
+        """A trailing `*` matches by prefix, anything else exactly."""
+        return auth_route_matches_wildcard(route, pattern)
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:
-        """
-        Check if route matches the allowed_route pattern.
-        Supports both exact match and prefix match.
-
-        Examples:
-        - allowed_route="/fake-openai-proxy-6", route="/fake-openai-proxy-6" -> True (exact match)
-        - allowed_route="/fake-openai-proxy-6", route="/fake-openai-proxy-6/v1/chat/completions" -> True (prefix match)
-        - allowed_route="/fake-openai-proxy-6", route="/fake-openai-proxy-600" -> False (not a valid prefix)
-
-        Args:
-            route: The actual route being accessed
-            allowed_route: The allowed route pattern
-
-        Returns:
-            bool: True if route matches (exact or prefix), False otherwise
-        """
-        # Exact match
-        if route == allowed_route:
-            return True
-        # Prefix match - ensure we add "/" to prevent false matches like /fake-openai-proxy-600
-        if route.startswith(allowed_route + "/"):
-            return True
-        return False
+        """The route itself or anything under it, never a sibling that only shares the prefix."""
+        return auth_route_matches_prefix(route, allowed_route)
 
     @staticmethod
     def check_route_access(route: str, allowed_routes: Collection[str]) -> bool:
@@ -795,6 +811,8 @@ class RouteChecks:
             InitPassThroughEndpointHelpers,
         )
 
+        if is_proxy_credential_pass_through_route(route):
+            return True
         route_info: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=route, method=method)
         if route_info is None:
             return False
@@ -813,12 +831,50 @@ class RouteChecks:
     @staticmethod
     def _route_matches_denied_route(route: str, denied_route: str) -> bool:
         """A `/` entry denies every route, since every route sits under the root."""
-        normalized_denied_route: Final = denied_route.rstrip("/") or "/"
-        return (
-            normalized_denied_route == "/"
-            or RouteChecks._route_matches_allowed_route(route=route, allowed_route=normalized_denied_route)
-            or RouteChecks.route_matches_wildcard_pattern(route=route, pattern=denied_route)
+        return auth_route_matches_denied(route, denied_route)
+
+    @staticmethod
+    def forwarded_pass_through_routes(route: str) -> tuple[str, ...]:
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            InitPassThroughEndpointHelpers,
         )
+
+        return tuple(
+            dict.fromkeys(
+                chain.from_iterable(
+                    RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                    for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
+                )
+            )
+        )
+
+    @staticmethod
+    def _proxy_credential_forwarded_routes(route: str) -> tuple[str, ...]:
+        """
+        ``route`` as a proxy-credential pass-through forwards it, percent-decoded then resolved, plus every
+        further decoding of it, since the upstream may decode an escape the forwarder left in place.
+        """
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            HttpPassThroughEndpointHelpers,
+        )
+
+        prefix: Final = next(
+            (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
+        )
+        if prefix is None:
+            return (route,)
+        decodings: Final = tuple(
+            accumulate(
+                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
+                lambda subpath, _: _url_path(subpath),
+                initial=_url_path(route[len(prefix) :]),
+            )
+        )
+        resolved: Final = tuple(
+            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
+        )
+        unclamped: Final = (_unclamped_subpath(subpath) for subpath in decodings)
+        return (*resolved, *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None))
 
     @staticmethod
     def matching_denied_passthrough_route(
@@ -828,32 +884,10 @@ class RouteChecks:
         First ``denied_passthrough_routes`` entry across ``metadata_sources`` that matches ``route``.
         Unlike the allowlist (key list, else team list), every source's deny list applies.
         """
-        denied_routes: Final = tuple(
-            itertools.chain.from_iterable(
-                cast(  # cast-ok: management endpoints validate this metadata key as a list of route strings on write
-                    "list[str]", (metadata or {}).get("denied_passthrough_routes") or []
-                )
-                for metadata in metadata_sources
-            )
-        )
-        if not denied_routes:
+        denied_sources: Final = [(metadata or {}).get("denied_passthrough_routes") for metadata in metadata_sources]
+        if not any(denied_sources):
             return None
-        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
-            InitPassThroughEndpointHelpers,
-        )
-
-        forwarded_routes: Final = InitPassThroughEndpointHelpers.forwarded_routes(route)
-        return next(
-            (
-                denied_route
-                for denied_route in denied_routes
-                if any(
-                    RouteChecks._route_matches_denied_route(route=candidate, denied_route=denied_route)
-                    for candidate in forwarded_routes
-                )
-            ),
-            None,
-        )
+        return auth_first_denied_route(list(RouteChecks.forwarded_pass_through_routes(route)), denied_sources)
 
     @staticmethod
     def passthrough_route_denied_exception(route: str, denied_route: str) -> HTTPException:
@@ -881,10 +915,9 @@ class RouteChecks:
         a named route group like ``openai_routes`` is only ever compared as a path, and an entry that names
         no path segment (``*``, ``/*``) is skipped.
         """
-        return any(
-            RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
-            for allowed_route in team_allowed_routes
-            if allowed_route.rstrip("*").strip("/")
+        return all(
+            auth_jwt_team_routes_grant(forwarded, team_allowed_routes)
+            for forwarded in RouteChecks.forwarded_pass_through_routes(route)
         )
 
     @staticmethod
@@ -893,9 +926,9 @@ class RouteChecks:
         if valid_token.jwt_claims is None or valid_token.token is not None or valid_token.team_id is None:
             return ()
 
-        from litellm.proxy.proxy_server import jwt_handler
+        from litellm.proxy.proxy_server import litellm_jwtauth
 
-        return jwt_handler.litellm_jwtauth.team_allowed_routes
+        return litellm_jwtauth.team_allowed_routes
 
     @staticmethod
     def _require_auth_pass_through_access(
@@ -918,31 +951,15 @@ class RouteChecks:
     @staticmethod
     def check_passthrough_route_access(route: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
         """
-        Check if route is a passthrough route.
-        Supports both exact match and prefix match.
+        The key's ``allowed_passthrough_routes`` when it lists any, otherwise the team's, matched by prefix
+        against every route the request is forwarded as.
         """
-        metadata: Final = user_api_key_dict.metadata
-        team_metadata: Final = user_api_key_dict.team_metadata or {}
-        if metadata is None and team_metadata is None:
-            return False
-        if "allowed_passthrough_routes" not in metadata and "allowed_passthrough_routes" not in team_metadata:
-            return False
-        if (
-            metadata.get("allowed_passthrough_routes") is None
-            and team_metadata.get("allowed_passthrough_routes") is None
-        ):
-            return False
-
-        allowed_passthrough_routes: Final = (
-            metadata.get("allowed_passthrough_routes") or team_metadata.get("allowed_passthrough_routes") or []
+        key: Final = _allowed_passthrough_routes(user_api_key_dict.metadata)
+        team: Final = _allowed_passthrough_routes(user_api_key_dict.team_metadata)
+        return all(
+            auth_allowed_routes_grant(forwarded, key=key, team=team)
+            for forwarded in RouteChecks.forwarded_pass_through_routes(route)
         )
-
-        # Check if route matches any allowed passthrough route (exact or prefix match)
-        for allowed_route in allowed_passthrough_routes:
-            if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
-                return True
-
-        return False
 
     @staticmethod
     def is_assistants_api_request(request: Request) -> bool:
@@ -1013,6 +1030,7 @@ class RouteChecks:
             "/key/block",
             "/key/unblock",
             "/team/key/bulk_update",
+            "/team/key/bulk_generate",
         ]
     )
 
@@ -1020,7 +1038,7 @@ class RouteChecks:
     def _check_proxy_admin_viewer_access(
         route: str,
         _user_role: str,
-        request_data: dict,
+        request_data: Mapping[str, object],
         request: Request | None = None,
     ) -> None:
         """

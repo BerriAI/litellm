@@ -61,7 +61,7 @@ impl Pki {
         let ca_path = directory.path().join("ca.pem");
         std::fs::write(&ca_path, ca.pem()).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -113,7 +113,7 @@ async fn serve(acceptor: tokio_rustls::TlsAcceptor, mut stream: TcpStream, behav
                 return;
             };
             match behaviour {
-                Endpoint::Token => answer_token(&mut tls).await,
+                Endpoint::Token => serve_token(&mut tls).await,
                 Endpoint::Silent => std::future::pending().await,
                 Endpoint::ResetAfterRequest => {
                     read_head(&mut tls).await;
@@ -133,7 +133,7 @@ fn reset(stream: TcpStream) {
     drop(stream);
 }
 
-async fn answer_token(stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
+async fn serve_token(stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
     let head = read_head(stream).await;
     let length = head
         .lines()
@@ -177,10 +177,10 @@ pub(crate) struct TunnelProxy {
 
 impl TunnelProxy {
     pub(crate) async fn start(upstream: u16) -> Self {
-        Self::answering(Proxy::Tunnel(upstream)).await
+        Self::serving(Proxy::Tunnel(upstream)).await
     }
 
-    pub(crate) async fn answering(behaviour: Proxy) -> Self {
+    pub(crate) async fn serving(behaviour: Proxy) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let targets = Arc::new(Mutex::new(Vec::new()));

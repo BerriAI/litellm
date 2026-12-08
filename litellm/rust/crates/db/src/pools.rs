@@ -1,14 +1,25 @@
 use std::{
+    io,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use litellm_circuit_breaker::{Breaker, Config, Failure};
 use sqlx::{PgPool, Postgres, pool::PoolConnection};
+use tokio::{net::TcpStream, sync::Mutex as AsyncMutex};
 
 use crate::{Endpoint, Error};
 
 const RECOVERY: Duration = Duration::from_secs(30);
+/// How long an acquire runs before it checks that the server accepts connections at all. sqlx retries a
+/// refused connection and waits on an unanswered one until the acquire timeout, Prisma's `pool_timeout`
+/// (60s by default), while Prisma fails the first at once and the second at its `connect_timeout`, so
+/// without this check a database that is down stalls every lookup instead of failing it.
+// TODO: bound the pool's own connect once sqlx has a per-connect timeout. sqlx-core 0.9.0 bounds it only
+// by the acquire deadline, so this dial sees an unanswered TCP handshake but not a stalled TLS or startup.
+const DIAL_AFTER: Duration = Duration::from_millis(100);
+const DIAL_REUSE: Duration = Duration::from_secs(1);
 
 type Connection = PoolConnection<Postgres>;
 
@@ -29,9 +40,90 @@ impl Recycled {
     }
 }
 
+type Dialing = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+type Dial = Box<dyn Fn() -> Dialing + Send + Sync>;
+
+fn tcp(host: String, port: u16) -> Dial {
+    Box::new(move || {
+        let host = host.clone();
+        Box::pin(async move { TcpStream::connect((host.as_str(), port)).await.map(drop) })
+    })
+}
+
+fn refusal(dialed: io::Result<()>) -> Option<io::ErrorKind> {
+    dialed
+        .err()
+        .map(|error| error.kind())
+        .filter(|kind| *kind == io::ErrorKind::ConnectionRefused)
+}
+
+struct ConnectWatch {
+    dial: Dial,
+    connect_timeout: Option<Duration>,
+    last: AsyncMutex<Option<(Instant, Option<io::ErrorKind>)>>,
+}
+
+impl ConnectWatch {
+    fn of(endpoint: &Endpoint) -> Result<Option<Self>, Error> {
+        if endpoint.socket.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            dial: tcp(endpoint.host.clone(), endpoint.port),
+            connect_timeout: endpoint.connect_timeout()?,
+            last: AsyncMutex::default(),
+        }))
+    }
+
+    async fn wait_for_failure(&self) -> io::Error {
+        loop {
+            tokio::time::sleep(DIAL_AFTER).await;
+            if let Some(kind) = self.failure().await {
+                return kind.into();
+            }
+        }
+    }
+
+    async fn failure(&self) -> Option<io::ErrorKind> {
+        let mut last = self.last.lock().await;
+        if let Some((dialed_at, failure)) = *last
+            && dialed_at.elapsed() < DIAL_REUSE
+        {
+            return failure;
+        }
+        let failure = match self.connect_timeout {
+            Some(limit) => tokio::time::timeout(limit, (self.dial)())
+                .await
+                .map_or(Some(io::ErrorKind::TimedOut), refusal),
+            None => refusal((self.dial)().await),
+        };
+        *last = Some((Instant::now(), failure));
+        failure
+    }
+}
+
+#[derive(Clone)]
+struct FailFastPool {
+    pool: PgPool,
+    watch: Option<Arc<ConnectWatch>>,
+}
+
+impl FailFastPool {
+    async fn acquire(&self) -> Result<Connection, Error> {
+        let Some(watch) = &self.watch else {
+            return self.pool.acquire().await.map_err(Error::from);
+        };
+        tokio::select! {
+            biased;
+            acquired = self.pool.acquire() => acquired.map_err(Error::from),
+            failure = watch.wait_for_failure() => Err(Error::ConnectProbe(failure)),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Side {
-    pool: PgPool,
+    pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
 }
@@ -50,7 +142,10 @@ impl Side {
             })
             .connect_lazy_with(endpoint.connect_options());
         Ok(Self {
-            pool,
+            pool: FailFastPool {
+                pool,
+                watch: ConnectWatch::of(endpoint)?.map(Arc::new),
+            },
             recycled,
             breaker: Breaker::new(
                 Config {
@@ -67,11 +162,11 @@ impl Side {
         let admission = self.breaker.admit(Instant::now()).ok()?;
         match self.pool.acquire().await {
             Ok(connection) => {
-                admission.succeeded();
+                admission.record_success();
                 Some(connection)
             }
             Err(_) => {
-                admission.failed(Failure::Hard, Instant::now());
+                admission.record_failure(Failure::Hard, Instant::now());
                 None
             }
         }
@@ -80,9 +175,9 @@ impl Side {
     async fn acquire(&self) -> Result<Connection, Error> {
         let result = self.pool.acquire().await;
         if result.is_err() {
-            self.breaker.failed(Failure::Hard, Instant::now());
+            self.breaker.record_failure(Failure::Hard, Instant::now());
         }
-        Ok(result?)
+        result
     }
 }
 
@@ -114,11 +209,11 @@ impl Pools {
     }
 
     pub fn writer(&self) -> &PgPool {
-        &self.writer.pool
+        &self.writer.pool.pool
     }
 
     pub fn reader_pool(&self) -> Option<&PgPool> {
-        self.reader.as_ref().map(|reader| &reader.pool)
+        self.reader.as_ref().map(|reader| &reader.pool.pool)
     }
 
     pub async fn read(&self) -> Result<Connection, Error> {
@@ -130,6 +225,12 @@ impl Pools {
 
     pub async fn read_after_write(&self) -> Result<Connection, Error> {
         acquire_preferring(&self.writer, self.reader.as_ref()).await
+    }
+
+    /// A connection from the writer alone, failing while the writer is down rather than serving a read
+    /// replica that may lag behind its latest commit.
+    pub async fn writer_only(&self) -> Result<Connection, Error> {
+        self.writer.acquire().await
     }
 
     pub fn recycle_after(&self, error: &Error) -> bool {
@@ -145,9 +246,9 @@ impl Pools {
     }
 
     pub async fn close(&self) {
-        self.writer.pool.close().await;
+        self.writer.pool.pool.close().await;
         if let Some(reader) = &self.reader {
-            reader.pool.close().await;
+            reader.pool.pool.close().await;
         }
     }
 }
@@ -162,8 +263,11 @@ mod tests {
     use rstest::rstest;
     use sqlx::{Connection as _, PgConnection};
 
-    use super::{Pools, Recycled};
-    use crate::{Endpoint, Error, ErrorKind, PoolLimits, test_support::database_endpoint};
+    use super::{ConnectWatch, Dial, FailFastPool, Pools, Recycled};
+    use crate::{
+        Endpoint, Error, ErrorKind, PoolLimits,
+        test_support::{database_endpoint, local_endpoint},
+    };
 
     #[rstest]
     #[case::never_recycled(None, 5, false)]
@@ -384,6 +488,166 @@ mod tests {
         assert!(is_read_only(&mut *pools.read_after_write().await?).await?);
 
         assert!(started.elapsed().as_secs_f64() < 1.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn writer_only_fails_while_the_writer_is_down_despite_a_healthy_reader()
+    -> Result<(), Box<dyn StdError>> {
+        let reader = read_only(&database_endpoint()?);
+        let pools = Pools::new(&unreachable(&reader), Some(&reader))?;
+
+        assert!(pools.writer_only().await.is_err());
+        assert!(pools.writer_only().await.is_err());
+        assert!(is_read_only(&mut *pools.read().await?).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn writer_only_uses_the_writer_when_a_reader_is_configured()
+    -> Result<(), Box<dyn StdError>> {
+        let writer = database_endpoint()?;
+        let pools = Pools::new(&writer, Some(&read_only(&writer)))?;
+
+        assert!(!is_read_only(&mut *pools.writer_only().await?).await?);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn concurrent_waiters_share_one_refusal_probe() -> Result<(), Box<dyn StdError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let watch = ConnectWatch::of(&local_endpoint(port))?.ok_or("a TCP endpoint has a watch")?;
+
+        let verdicts = futures_util::future::join_all((0..20).map(|_| watch.failure())).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.abort();
+
+        assert!(verdicts.iter().all(Option::is_none));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_waiter_fails_once_the_server_starts_refusing() -> Result<(), Box<dyn StdError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let watch = ConnectWatch::of(&local_endpoint(port))?.ok_or("a TCP endpoint has a watch")?;
+        let started = Instant::now();
+        let waiter = tokio::spawn(async move { watch.wait_for_failure().await });
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(listener);
+        let refused = tokio::time::timeout(Duration::from_secs(5), waiter).await??;
+
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(started.elapsed() > Duration::from_millis(300));
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_refusing_server_fails_the_acquire_long_before_its_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let refusing = local_endpoint(closed_port);
+        let pools = Pools::new(&refusing, None)?;
+        let started = Instant::now();
+
+        let error = pools
+            .writer_only()
+            .await
+            .err()
+            .ok_or("a refusing server handed out a connection")?;
+
+        assert_eq!(error.kind(), ErrorKind::Unreachable);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    fn never_answers() -> Dial {
+        Box::new(|| Box::pin(std::future::pending()))
+    }
+
+    fn silent(connect_timeout_seconds: Option<f64>) -> Result<ConnectWatch, Box<dyn StdError>> {
+        let endpoint = local_endpoint(1);
+        let watch = ConnectWatch::of(&Endpoint {
+            pool: PoolLimits {
+                connect_timeout_seconds,
+                ..endpoint.pool
+            },
+            ..endpoint
+        })?
+        .ok_or("a TCP endpoint has a watch")?;
+        Ok(ConnectWatch {
+            dial: never_answers(),
+            ..watch
+        })
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_handshake_fails_the_waiter_at_the_connect_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let watch = silent(Some(5.0))?;
+        let started = tokio::time::Instant::now();
+
+        let failure = watch.wait_for_failure().await;
+
+        assert_eq!(failure.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            started.elapsed(),
+            super::DIAL_AFTER + Duration::from_secs(5)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_handshake_keeps_waiting_without_a_connect_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let watch = silent(None)?;
+
+        let waited =
+            tokio::time::timeout(Duration::from_secs(3600), watch.wait_for_failure()).await;
+
+        assert!(waited.is_err());
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_unanswered_handshake_fails_the_acquire_as_unreachable_long_before_its_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pool = FailFastPool {
+            pool: local_endpoint(listener.local_addr()?.port()).pool()?,
+            watch: Some(std::sync::Arc::new(silent(Some(0.2))?)),
+        };
+        let started = Instant::now();
+
+        let error = pool
+            .acquire()
+            .await
+            .err()
+            .ok_or("a server that never answers handed out a connection")?;
+
+        assert_eq!(error.kind(), ErrorKind::Unreachable);
+        assert!(error.is_requeue_safe());
+        assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }
 
