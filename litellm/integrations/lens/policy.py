@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from threading import BoundedSemaphore
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
 LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
 _ADMISSION_SLOTS: Final = BoundedSemaphore(min(4, PROXY_DB_LOOKUP_MAX_CONCURRENCY))
+_AdmissionRead: TypeAlias = asyncio.Task[Mapping[LensSubject, CollectionDecision]]
+_ADMISSION_READS: Final[set[_AdmissionRead]] = set()  # mutable-ok: retain database tasks until their callbacks finish
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,25 +202,32 @@ async def managed_decisions(
     subjects: tuple[LensSubject, ...],
     *,
     automatic: bool = False,
-    timeout: float = PROXY_DB_LOOKUP_DEADLINE_SECONDS,
 ) -> Mapping[LensSubject, CollectionDecision]:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         return {}
-    decisions: Final = await _read_privacy(
-        collection_decisions(prisma_client.writer_db, subjects, automatic=automatic), timeout
-    )
+    decisions: Final = await _read_privacy(collection_decisions(prisma_client.writer_db, subjects, automatic=automatic))
     return decisions or {}
 
 
+def _admission_finished(read: _AdmissionRead) -> None:
+    _ADMISSION_READS.discard(read)
+    _ADMISSION_SLOTS.release()
+    if not read.cancelled():
+        read.exception()
+
+
 async def _admit(subject: LensSubject) -> CollectionDecision | None:
-    if not _ADMISSION_SLOTS.acquire(blocking=False):
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None or not _ADMISSION_SLOTS.acquire(blocking=False):
         return None
-    try:
-        return (await managed_decisions((subject,), timeout=LENS_ADMISSION_TIMEOUT_SECONDS)).get(subject)
-    finally:
-        _ADMISSION_SLOTS.release()
+    read: Final = asyncio.create_task(collection_decisions(prisma_client.writer_db, (subject,)))
+    _ADMISSION_READS.add(read)
+    read.add_done_callback(_admission_finished)
+    decisions: Final = await _read_privacy(asyncio.shield(read), LENS_ADMISSION_TIMEOUT_SECONDS)
+    return (decisions or {}).get(subject)
 
 
 async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
