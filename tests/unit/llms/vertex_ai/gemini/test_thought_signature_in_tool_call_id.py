@@ -608,12 +608,13 @@ def test_responses_function_call_keeps_thought_signature_kept_out_of_its_id(stre
     assert function_calls[0].provider_specific_fields["thought_signature"] == LONG_SIGNATURE
 
 
-def test_streamed_function_call_carries_its_thought_signature_only_in_its_id_by_default():
-    function_calls: Final = _responses_function_call_items(True, {})
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_function_call_keeps_its_thought_signature_in_its_item_id_by_default(stream: bool):
+    function_calls: Final = _responses_function_call_items(stream, {})
 
     assert len(function_calls) == 1
-    assert get_thought_signature_from_tool({"id": function_calls[0].call_id}) == LONG_SIGNATURE
-    assert getattr(function_calls[0], "provider_specific_fields", None) is None
+    assert _is_bounded(function_calls[0].call_id)
+    assert get_thought_signature_from_tool({"id": function_calls[0].id}) == LONG_SIGNATURE
 
 
 def _deepseek_answer() -> httpx.Response:
@@ -696,6 +697,43 @@ def test_responses_function_call_replays_its_thought_signature_to_gemini(client_
     assert len(replayed_signatures) == 1
     assert (replayed_signatures[0] == LONG_SIGNATURE) is client_keeps_provider_fields
     assert replayed_signatures[0]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("client_keeps_item_id", [True, False])
+def test_responses_function_call_sent_back_by_default_replays_its_thought_signature_to_gemini(
+    stream: bool, client_keeps_item_id: bool
+):
+    function_call: Final = _responses_function_call_items(stream, {})[0]
+    replayed_item: Final = {
+        "type": "function_call",
+        "call_id": function_call.call_id,
+        "name": function_call.name,
+        "arguments": function_call.arguments,
+        **({"id": function_call.id} if client_keeps_item_id else {}),
+    }
+
+    with respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        litellm.responses(
+            model="gemini/gemini-3.5-flash",
+            input=[
+                {"role": "user", "content": USER_TURN["content"]},
+                replayed_item,
+                {"type": "function_call_output", "call_id": function_call.call_id, "output": '{"temp_c": 21}'},
+            ],
+            tools=[RESPONSES_WEATHER_TOOL],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    replayed_signatures: Final = _replayed_signatures(sent_body)
+    sent_parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
+    function_responses: Final = [part["function_response"] for part in sent_parts if "function_response" in part]
+    assert len(replayed_signatures) == 1
+    assert (replayed_signatures[0] == LONG_SIGNATURE) is client_keeps_item_id
+    assert replayed_signatures[0]
+    assert [response["name"] for response in function_responses] == ["get_weather"]
 
 
 @pytest.mark.parametrize("requested_value", ["false", "False", 0])
@@ -812,7 +850,7 @@ def test_responses_request_setting_that_is_not_a_boolean_is_dropped_under_drop_p
     )
 
     assert len(function_calls) == 1
-    assert get_thought_signature_from_tool({"id": function_calls[0].call_id}) == LONG_SIGNATURE
+    assert get_thought_signature_from_tool({"id": function_calls[0].id}) == LONG_SIGNATURE
 
 
 @pytest.mark.parametrize("drop_params", [False, True])

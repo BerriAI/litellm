@@ -202,7 +202,9 @@ from .custom_tools import (
     function_chat_tool,
     is_custom_tool_call,
     openai_shaped_tool_call_item_id,
+    responses_call_id,
     serialize_tool_call_arguments,
+    signed_tool_call_id,
     unwrap_custom_tool_arguments,
     validated_allowed_callers,
     validated_defer_loading,
@@ -1089,6 +1091,38 @@ def _without_item_keys(input: str | ResponseInputParam, keys: frozenset[str]) ->
     )
 
 
+_TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call"})
+_CALL_ID_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {"function_call_output", "custom_tool_call_output"}
+
+
+def _signed_tool_call_id_of(item: object) -> tuple[str, str] | None:
+    fields: Final = as_str_mapping(item)
+    if fields is None or fields.get("type") not in _TOOL_CALL_ITEM_TYPES:
+        return None
+    return signed_tool_call_id(fields)
+
+
+def _with_signed_call_id(item: object, signed_ids: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(item)
+    call_id: Final = fields.get("call_id") if fields is not None else None
+    if fields is None or fields.get("type") not in _CALL_ID_ITEM_TYPES or not isinstance(call_id, str):
+        return item
+    signed_id: Final = signed_ids.get(call_id)
+    return item if signed_id is None else {**fields, "call_id": signed_id}
+
+
+def _with_signed_call_ids(input: str | ResponseInputParam) -> str | ResponseInputParam:
+    """Gives each call, and its output, back the thought-signed id the call was made with."""
+    if not isinstance(input, list):
+        return input
+    signed_ids: Final = MappingProxyType(dict(pair for pair in map(_signed_tool_call_id_of, input) if pair is not None))
+    if not signed_ids:
+        return input
+    return cast(  # cast-ok: the same input items, calls and outputs carrying their signed call ids
+        ResponseInputParam, [_with_signed_call_id(item, signed_ids) for item in input]
+    )
+
+
 def _dropped_item_keys(item_cache_control: bool, tool_call_provider_fields: bool) -> frozenset[str]:
     return frozenset(
         key
@@ -1902,8 +1936,8 @@ class LiteLLMCompletionResponsesConfig:
         )
         dumped_input: Final = with_compaction_items_as_params(input_items)
         read_input: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
-        sent_input: Final = _without_item_keys(
-            read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
+        sent_input: Final = _with_signed_call_ids(
+            _without_item_keys(read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields))
         )
         names: Final = (
             tool_names
@@ -3856,7 +3890,7 @@ class LiteLLMCompletionResponsesConfig:
                     input_str = unwrap_custom_tool_arguments(tool_arguments)
                     custom_item = CustomToolCallOutputItem(
                         type="custom_tool_call",
-                        call_id=tool_id,
+                        call_id=responses_call_id(tool_id),
                         id=openai_shaped_tool_call_item_id("custom_tool_call", tool_id),
                         name=tool_name,
                         input=input_str,
@@ -3873,7 +3907,7 @@ class LiteLLMCompletionResponsesConfig:
                     output_tool_call: ResponseFunctionToolCall = ResponseFunctionToolCall(
                         name=tool_name,
                         arguments=tool_arguments,
-                        call_id=tool_id,
+                        call_id=responses_call_id(tool_id),
                         id=openai_shaped_tool_call_item_id("function_call", tool_id),
                         type="function_call",
                         status=_tool_call_status(function_definition),

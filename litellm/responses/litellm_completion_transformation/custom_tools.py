@@ -24,6 +24,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     ChatCompletionToolParam,
@@ -43,6 +44,26 @@ def openai_shaped_tool_call_item_id(item_type: str, tool_id: str) -> str:
     if prefix is None or not tool_id or tool_id.startswith(prefix):
         return tool_id
     return f"{prefix}_{tool_id}"
+
+
+def responses_call_id(tool_id: str) -> str:
+    """The call_id a Responses client sees, without the thought signature its item id keeps."""
+    return tool_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] or tool_id
+
+
+def signed_tool_call_id(item: Mapping[str, object]) -> tuple[str, str] | None:
+    """(call_id, the tool id the call was made with) for an item whose id kept the signature its call_id dropped."""
+    call_id: Final = item.get("call_id")
+    item_id: Final = item.get("id")
+    item_type: Final = item.get("type")
+    if not isinstance(call_id, str) or not isinstance(item_id, str) or not isinstance(item_type, str):
+        return None
+    unsigned_item_id, separator, signature = item_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    if not separator or not signature or THOUGHT_SIGNATURE_SEPARATOR in call_id:
+        return None
+    if unsigned_item_id != openai_shaped_tool_call_item_id(item_type, call_id):
+        return None
+    return call_id, f"{call_id}{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
 
 
 class _ToolNameFields(LiteLLMBaseModel):
@@ -163,7 +184,7 @@ def build_tool_call_item_kwargs(
     kwargs: Final[dict[str, str]] = {
         "type": item_type,
         "id": openai_shaped_tool_call_item_id(item_type, call_id),
-        "call_id": call_id,
+        "call_id": responses_call_id(call_id),
         "name": name,
         "status": status,
     }
