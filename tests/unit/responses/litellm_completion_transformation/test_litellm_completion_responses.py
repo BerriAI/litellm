@@ -9980,10 +9980,29 @@ _STALE_OUTPUT: Final = {"role": "tool", "tool_call_id": "stale", "content": "out
             id="repeats_a_call_after_a_new_assistant_turn",
         ),
         pytest.param(
-            ({"role": "tool", "tool_call_id": "a", "content": "output of a"},),
+            (
+                {"role": "tool", "tool_call_id": "a", "content": "output of a"},
+                {"role": "assistant", "content": "Done."},
+            ),
             _call_turn("a"),
             False,
-            id="repeats_a_call_already_answered",
+            id="repeats_a_call_answered_before_a_text_reply",
+        ),
+        pytest.param(
+            ({"role": "tool", "tool_call_id": "a", "content": "a is still running"},),
+            _call_turn("a"),
+            True,
+            id="calls_again_right_after_its_output",
+        ),
+        pytest.param(
+            (
+                {"role": "tool", "tool_call_id": "a", "content": "a is still running"},
+                _call_turn("b"),
+                {"role": "tool", "tool_call_id": "b", "content": "waited 30 seconds"},
+            ),
+            _call_turn("a"),
+            True,
+            id="calls_again_after_other_calls",
         ),
         pytest.param(
             ({"role": "user", "content": "also check hidden files"},),
@@ -10129,6 +10148,48 @@ def test_a_call_resent_after_a_stale_output_in_a_later_tool_round_reaches_the_ne
     ] == [["paris"], ["berlin"]]
 
 
+def test_a_call_the_model_makes_again_with_the_same_id_keeps_both_outputs_on_a_stored_follow_up() -> None:
+    build_call: Final = _call_turn("call_build", arguments='{"build": "42"}')
+
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "wait for build 42"},
+                build_call,
+                _stored_tool_output("call_build", "running"),
+                build_call,
+            ],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(
+        ResponseInputParam, [{"type": "function_call_output", "call_id": "call_build", "output": "done"}]
+    )
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="oci/cohere.command-a-03-2025",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored", "tools": [_SHELL_TOOL]},
+        custom_llm_provider="oci",
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "wait for build 42"),
+        ("assistant", ""),
+        ("tool", "running"),
+        ("assistant", ""),
+        ("tool", "done"),
+    ]
+
+
 _WEATHER_TOOL: Final = {
     "type": "function",
     "name": "get_weather",
@@ -10272,6 +10333,7 @@ def _stored_history_repeating_a_call(repeats: int) -> tuple[tuple[object, ...], 
         {"role": "user", "content": "weather in Paris?"},
         {"role": "assistant", "content": None, "tool_calls": [stored_call]},
         _stored_tool_output("call_0", "sunny, 20C"),
+        {"role": "assistant", "content": "Paris is sunny."},
         {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call(_PARIS)] * repeats},
         _stored_tool_output("call_0", "sunny, 20C"),
         {"role": "assistant", "content": "Paris is sunny."},
@@ -10283,8 +10345,8 @@ def test_a_stored_turn_repeating_a_call_many_times_reads_the_earlier_arguments_a
     history_with_one, kept_with_one, reads_for_one = _stored_history_repeating_a_call(1)
     history_with_many, kept_with_many, reads_for_many = _stored_history_repeating_a_call(40)
 
-    assert kept_with_one == (*history_with_one[:3], *history_with_one[4:])
-    assert kept_with_many == (*history_with_many[:3], *history_with_many[4:])
+    assert kept_with_one == (*history_with_one[:4], *history_with_one[5:])
+    assert kept_with_many == (*history_with_many[:4], *history_with_many[5:])
     assert reads_for_many == reads_for_one
 
 
@@ -10380,6 +10442,16 @@ _ANSWERED_SHELL_HISTORY: Final = (
         ),
         pytest.param(_ANSWERED_SHELL_HISTORY, [_shell_output("a")], id="resent_right_after_the_answered_output"),
         pytest.param(_ANSWERED_SHELL_HISTORY[:2], [_shell_output("a"), _shell_output("a")], id="sent_twice_at_once"),
+        pytest.param(
+            (
+                *_ANSWERED_SHELL_HISTORY,
+                {"role": "assistant", "content": "Done."},
+                {"role": "user", "content": "and the hidden files?"},
+                {"role": "assistant", "content": "There are none."},
+            ),
+            [_shell_output("a")],
+            id="resent_after_a_later_user_turn",
+        ),
     ),
 )
 def test_a_tool_output_for_a_call_already_answered_reaches_the_model_as_user_text_on_every_worker(

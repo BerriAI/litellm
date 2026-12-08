@@ -766,6 +766,18 @@ def holds_an_earlier_reply(request_input: str | ResponseInputParam | None) -> bo
     return isinstance(request_input, list) and any(map(_is_earlier_reply, request_input))
 
 
+def _sent_call_id(input_item: object) -> str:
+    if message_field(input_item, "type") not in _TOOL_CALL_ITEM_TYPES:
+        return ""
+    return str(message_field(input_item, "call_id") or message_field(input_item, "id") or "")
+
+
+def call_ids_the_client_sent(request_input: str | ResponseInputParam) -> frozenset[str]:
+    if not isinstance(request_input, list):
+        return frozenset()
+    return frozenset(filter(None, map(_sent_call_id, request_input)))
+
+
 def _is_client_tool_search_output(input_item: Mapping[str, object]) -> bool:
     return input_item.get("type") == "tool_search_output" and input_item.get("execution") == "client"
 
@@ -897,25 +909,19 @@ def _instruction_messages(messages: Sequence[SessionMessage]) -> tuple[SessionMe
     )
 
 
-def _message_field(message: object, key: str) -> object:
-    if isinstance(message, Mapping):
-        return _STR_KEY_DICT_ADAPTER.validate_python(message).get(key)
-    return getattr(message, key, None)
-
-
 def _str_field(message: object, key: str) -> str | None:
-    value: Final = _message_field(message, key)
+    value: Final = message_field(message, key)
     return value if isinstance(value, str) else None
 
 
 def _tool_output_call_id(message: object) -> str | None:
-    return _str_field(message, "tool_call_id") if _message_field(message, "role") == "tool" else None
+    return _str_field(message, "tool_call_id") if message_field(message, "role") == "tool" else None
 
 
 def _assistant_tool_calls(message: object) -> tuple[object, ...]:
-    if _message_field(message, "role") != "assistant":
+    if message_field(message, "role") != "assistant":
         return ()
-    return tuple(_OBJECT_LIST_ADAPTER.validate_python(_message_field(message, "tool_calls") or []))
+    return tuple(_OBJECT_LIST_ADAPTER.validate_python(message_field(message, "tool_calls") or []))
 
 
 def _answered_tool_call_ids(messages: Sequence[object]) -> frozenset[str]:
@@ -1013,15 +1019,15 @@ def _call_ids_a_tool_output_can_answer(
     latest: frozenset[str], previous_and_message: tuple[object, object]
 ) -> frozenset[str]:
     previous, message = previous_and_message
-    if _message_field(message, "role") != "assistant":
+    if message_field(message, "role") != "assistant":
         return latest
     call_ids: Final = frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
-    return latest | call_ids if _message_field(previous, "role") == "assistant" else call_ids
+    return latest | call_ids if message_field(previous, "role") == "assistant" else call_ids
 
 
 def _starts_a_call_turn(previous_and_message: tuple[object, object]) -> int:
     previous, message = previous_and_message
-    return int(_message_field(message, "role") == "assistant" and _message_field(previous, "role") != "assistant")
+    return int(message_field(message, "role") == "assistant" and message_field(previous, "role") != "assistant")
 
 
 def _repeated_tool_output_indices(messages: Sequence[object]) -> frozenset[int]:
@@ -1036,7 +1042,7 @@ def _repeated_tool_output_indices(messages: Sequence[object]) -> frozenset[int]:
 
 
 def _answers_no_call(message: object, answerable_call_ids: frozenset[str]) -> bool:
-    return _message_field(message, "role") == "tool" and _tool_output_call_id(message) not in answerable_call_ids
+    return message_field(message, "role") == "tool" and _tool_output_call_id(message) not in answerable_call_ids
 
 
 def with_unpaired_tool_outputs_as_user_turns(
@@ -1059,7 +1065,7 @@ def with_unpaired_tool_outputs_as_user_turns(
 
 
 def _is_tool_output_pair(pair: tuple[object, object]) -> bool:
-    return _message_field(pair[0], "role") == "tool"
+    return message_field(pair[0], "role") == "tool"
 
 
 def _answered_tool_outputs_first(run: Iterable[tuple[object, _MessageT]]) -> tuple[_MessageT, ...]:
@@ -1086,13 +1092,13 @@ def with_unpaired_tool_outputs_after_answered_ones(
 
 
 def _tool_call_id_text(message: object) -> str:
-    call_id: Final = _message_field(message, "tool_call_id")
+    call_id: Final = message_field(message, "tool_call_id")
     return "" if call_id is None else str(call_id)
 
 
 def _previous_assistant_indices(messages: Sequence[object]) -> tuple[int | None, ...]:
     assistants: Final = tuple(
-        index for index, message in enumerate(messages) if _message_field(message, "role") == "assistant"
+        index for index, message in enumerate(messages) if message_field(message, "role") == "assistant"
     )
     usable: Final = frozenset(index for index in assistants if not carries_only_compaction(messages[index]))
     nearest: Final = (
@@ -1103,7 +1109,7 @@ def _previous_assistant_indices(messages: Sequence[object]) -> tuple[int | None,
 
 
 def _tool_run_ends(messages: Sequence[object]) -> tuple[int, ...]:
-    is_tool: Final = tuple(_message_field(message, "role") == "tool" for message in messages)
+    is_tool: Final = tuple(message_field(message, "role") == "tool" for message in messages)
 
     def end_of_run(next_end: int, index: int) -> int:
         return next_end if is_tool[index] else index
@@ -1123,8 +1129,8 @@ def _output_call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple
 
 
 def _starts_a_turn_outside_tool_runs(previous: object, message: object) -> bool:
-    role: Final = _message_field(message, "role")
-    return role not in ("assistant", "tool") or (role == "assistant" and _message_field(previous, "role") == "tool")
+    role: Final = message_field(message, "role")
+    return role not in ("assistant", "tool") or (role == "assistant" and message_field(previous, "role") == "tool")
 
 
 def _turns_by_call_id(call_ids_at_turns: Iterable[tuple[str | None, int]]) -> Mapping[str, tuple[int, ...]]:
@@ -1152,8 +1158,8 @@ def _canonical_arguments(arguments: object) -> str:
 
 
 def _call_signature(call: object) -> _CallSignature:
-    function: Final = _message_field(call, "function")
-    return _message_field(function, "name"), _canonical_arguments(_message_field(function, "arguments"))
+    function: Final = message_field(call, "function")
+    return message_field(function, "name"), _canonical_arguments(message_field(function, "arguments"))
 
 
 def _calls_at_turn(indexed_message: tuple[int, object]) -> Iterator[tuple[int, object]]:
@@ -1192,6 +1198,7 @@ class _ToolCallTurns:
     call_turns: Mapping[str, tuple[int, ...]]
     output_turns: Mapping[str, tuple[int, ...]]
     user_turns: tuple[int, ...]
+    text_answers: tuple[int, ...]
 
     def _repeats_an_earlier_call(self, call: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
         call_id: Final = _str_field(call, "id") or ""
@@ -1205,7 +1212,8 @@ class _ToolCallTurns:
         output_turns: Final = self.output_turns.get(call_id, ())
         next_output: Final = bisect_right(output_turns, earlier)
         first_output: Final = output_turns[next_output] if next_output < len(output_turns) else turn
-        answered_before: Final = first_output < turn and not _has_turn_between(self.user_turns, earlier, turn)
+        answered_in_text: Final = _has_turn_between(self.text_answers, first_output, turn)
+        answered_before: Final = answered_in_text and not _has_turn_between(self.user_turns, earlier, turn)
         still_open: Final = turn <= first_output and latest_turn_outside_tool_runs <= earlier
         return answered_before or still_open
 
@@ -1213,7 +1221,7 @@ class _ToolCallTurns:
         calls: Final = _assistant_tool_calls(message)
         return (
             bool(calls)
-            and not _message_field(message, "content")
+            and not message_field(message, "content")
             and all(_str_field(call, "id") for call in calls)
             and all(self._repeats_an_earlier_call(call, turn, latest_turn_outside_tool_runs) for call in calls)
         )
@@ -1233,7 +1241,15 @@ def _call_ids_made_in(messages: Iterable[object]) -> frozenset[str]:
 
 
 def _is_a_user_turn(message: object) -> bool:
-    return _message_field(message, "role") == "user"
+    return message_field(message, "role") == "user"
+
+
+def _is_a_text_answer(message: object) -> bool:
+    return (
+        message_field(message, "role") == "assistant"
+        and bool(message_field(message, "content"))
+        and not _assistant_tool_calls(message)
+    )
 
 
 def _signatures_since_the_last_user_turn(
@@ -1252,13 +1268,22 @@ def _only_repeats_calls_from(message: object, earlier_signatures: Mapping[str, _
     calls: Final = _assistant_tool_calls(message)
     return (
         bool(calls)
-        and not _message_field(message, "content")
+        and not message_field(message, "content")
         and all(earlier_signatures.get(_str_field(call, "id") or "") == _call_signature(call) for call in calls)
     )
 
 
+def _only_adds_back_calls_from(
+    message: object, history_call_ids: frozenset[str], client_call_ids: frozenset[str]
+) -> bool:
+    call_ids: Final = tuple(_str_field(call, "id") or "" for call in _assistant_tool_calls(message))
+    return bool(call_ids) and all(
+        call_id in history_call_ids and call_id not in client_call_ids for call_id in call_ids
+    )
+
+
 def without_calls_the_history_made(
-    request_messages: Sequence[_MessageT], history: Sequence[object]
+    request_messages: Sequence[_MessageT], history: Sequence[object], client_call_ids: frozenset[str] | None = None
 ) -> tuple[_MessageT, ...]:
     first_user_turn: Final = next(
         (index for index, message in enumerate(request_messages) if _is_a_user_turn(message)), len(request_messages)
@@ -1266,10 +1291,12 @@ def without_calls_the_history_made(
     earlier_signatures: Final = _signatures_since_the_last_user_turn(
         history, _call_ids_made_in(request_messages[:first_user_turn])
     )
+    history_call_ids: Final = frozenset[str]() if client_call_ids is None else _call_ids_made_in(history)
     return tuple(
         message
         for index, message in enumerate(request_messages)
-        if index > first_user_turn or not _only_repeats_calls_from(message, earlier_signatures)
+        if (index > first_user_turn or not _only_repeats_calls_from(message, earlier_signatures))
+        and not _only_adds_back_calls_from(message, history_call_ids, client_call_ids or frozenset())
     )
 
 
@@ -1281,6 +1308,7 @@ def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_Me
         call_turns=call_turns,
         output_turns=_turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
         user_turns=tuple(index for index, message in indexed if _is_a_user_turn(message)),
+        text_answers=tuple(index for index, message in indexed if _is_a_text_answer(message)),
     )
     scans: Final = tuple(accumulate(indexed, turns.scan, initial=_KeptTurnScan(-1, None, kept=True)))[1:]
     return tuple(message for message, scan in zip(messages, scans, strict=True) if scan.kept)
@@ -2345,6 +2373,7 @@ class LiteLLMCompletionResponsesConfig:
                 LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
                     messages=combined_messages,
                     stored_history_length=leading_system_message_count + len(session_messages),
+                    client_call_ids=None if request_input is None else call_ids_the_client_sent(request_input),
                 )
             )
         )
@@ -2855,7 +2884,7 @@ class LiteLLMCompletionResponsesConfig:
             (assistant, index)
             for index, assistant in enumerate(previous_assistants)
             if assistant is not None
-            and _message_field(messages[index], "role") == "tool"
+            and message_field(messages[index], "role") == "tool"
             and not _tool_call_id_text(messages[index])
         )
         return MappingProxyType(
@@ -3044,6 +3073,7 @@ class LiteLLMCompletionResponsesConfig:
             | Message
         ],
         stored_history_length: int = 0,
+        client_call_ids: frozenset[str] | None = None,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -3061,6 +3091,8 @@ class LiteLLMCompletionResponsesConfig:
             messages: List of messages that may include tool_result messages
             stored_history_length: How many leading messages come from the stored session, so a request turn
                 that only repeats calls the session already made is dropped
+            client_call_ids: The call ids the client sent as calls, so a call this worker's cache added back for
+                a call the session already made is dropped
 
         Returns:
             List of messages with tool_calls added to assistant messages when needed
@@ -3074,7 +3106,9 @@ class LiteLLMCompletionResponsesConfig:
         sent: Final = without_repeated_tool_call_turns(
             (
                 *messages[:stored_history_length],
-                *without_calls_the_history_made(messages[stored_history_length:], messages[:stored_history_length]),
+                *without_calls_the_history_made(
+                    messages[stored_history_length:], messages[:stored_history_length], client_call_ids
+                ),
             )
         )
         made_call_ids: Final = _call_ids_made_in(sent)
