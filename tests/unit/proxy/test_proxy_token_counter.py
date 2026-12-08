@@ -10,6 +10,7 @@ import json
 import logging
 import socket
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
@@ -73,6 +74,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.mistral.count_tokens import handler as mistral_count_tokens_http
+from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens import handler as openai_count_tokens_http
 from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import VertexAIPartnerModelsTokenCounter
 from litellm.proxy._types import LitellmUserRoles, ProxyException, TokenCountRequest, UserAPIKeyAuth
@@ -81,16 +83,22 @@ from litellm.proxy.anthropic_endpoints.endpoints import (
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.common_utils.token_count_settings import (
+    ALL_THINKING_SWITCHES,
+    DEFAULT_RESPONSES_THINKING_SWITCHES,
     ProviderCountFailure,
+    ThinkingFraming,
     TokenCountModel,
     TokenCountSettings,
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.common_utils.token_count_thinking import ChatCount, CountedDeployment
 from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request
 from litellm.proxy.proxy_server import (
+    _counter_with_sent_effort,
     _estimate_or_provider_error,
     _provider_token_count,
+    _thinks_when_counted,
     _try_provider_token_count,
     count_request_tokens,
     token_counter,
@@ -10555,3 +10563,54 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     )
 
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
+
+
+def _slow_v41_deployment() -> CountedDeployment:
+    time.sleep(0.5)
+    return CountedDeployment(
+        model="deepseek-v4-1-flash-1017",
+        custom_llm_provider="mistral",
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=(),
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+
+
+async def _thinking_state(settings: TokenCountSettings) -> object:
+    return await _thinks_when_counted(settings, lambda: ChatCount(params={}), _slow_v41_deployment)
+
+
+async def _sent_effort_counter(settings: TokenCountSettings) -> object:
+    counter: Final = MistralTokenCounter()
+    sent: Final = await _counter_with_sent_effort(
+        counter, settings, lambda: ChatCount(params={"reasoning_effort": "high"}), _slow_v41_deployment
+    )
+    return sent is not counter
+
+
+@pytest.mark.parametrize("resolve", [_thinking_state, _sent_effort_counter])
+async def test_a_count_resolves_what_the_host_gets_without_stalling_other_requests_on_the_worker(
+    resolve: Callable[[TokenCountSettings], Coroutine[object, object, object]],
+) -> None:
+    settings: Final = TokenCountSettings(
+        framing=None,
+        count_model=None,
+        thinking=ThinkingFraming(thinking=24, not_thinking=0, thinks_by_default=True),
+    )
+
+    async def other_request() -> float:
+        await asyncio.sleep(0.05)
+        return time.perf_counter()
+
+    started: Final = time.perf_counter()
+    resolved, other_request_done = await asyncio.gather(resolve(settings), other_request())
+
+    assert resolved is True
+    assert other_request_done - started < 0.4

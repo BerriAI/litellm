@@ -16934,21 +16934,25 @@ def _counted_thinking_deployment(
     )
 
 
-def _thinks_when_counted(
+async def _thinks_when_counted(
     settings: TokenCountSettings,
     request: Callable[[], CountedRequest],
     deployment: Callable[[], CountedDeployment],
 ) -> bool:
-    return settings.counts_thinking and thinks(request(), deployment())
+    return settings.counts_thinking and await asyncio.to_thread(lambda: thinks(request(), deployment()))
 
 
-def _counter_with_sent_effort(
+async def _counter_with_sent_effort(
     counter: BaseTokenCounter,
     settings: TokenCountSettings,
     request: Callable[[], CountedRequest],
     deployment: Callable[[], CountedDeployment],
 ) -> BaseTokenCounter:
-    effort: Final = host_reasoning_effort(request(), deployment()) if settings.counts_thinking else None
+    effort: Final = (
+        await asyncio.to_thread(lambda: host_reasoning_effort(request(), deployment()))
+        if settings.counts_thinking
+        else None
+    )
     return counter if effort is None else counter.with_reasoning_effort(effort)
 
 
@@ -17193,7 +17197,7 @@ async def _count_request_tokens(
             )
             or partial(
                 _try_provider_token_count,
-                _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
+                await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
                 messages=(
                     [dict(message) for message in chat_count.messages]
@@ -17233,7 +17237,9 @@ async def _count_request_tokens(
                 0
                 if provider_counter.includes_framing
                 else settings.hidden_prompt_tokens(
-                    carries_tools=counted_carries_tools, responses_api=native_responses, thinking=counted_thinking()
+                    carries_tools=counted_carries_tools,
+                    responses_api=native_responses,
+                    thinking=await counted_thinking(),
                 )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
             ),
@@ -17310,7 +17316,7 @@ async def _count_request_tokens(
         else settings.hidden_prompt_tokens(
             carries_tools=sends_function_tools(counted_tools),
             responses_api=native_responses,
-            thinking=counted_thinking(),
+            thinking=await counted_thinking(),
         )
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
