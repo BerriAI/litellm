@@ -1,8 +1,11 @@
 import json
 from typing import Final
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.llms.aws_polly.text_to_speech.transformation import AWSPollyTextToSpeechConfig
 
 
@@ -33,3 +36,20 @@ def test_installed_botocore_signs_the_speech_request() -> None:
 )
 def test_extract_engine_from_model(model: str, expected: str) -> None:
     assert AWSPollyTextToSpeechConfig()._extract_engine_from_model(model) == expected
+
+
+# Polly's OutputFormat has ogg_opus next to ogg_vorbis (SynthesizeSpeech API reference and the botocore
+# polly service model), so OpenAI's "opus" should get the Opus codec, not Vorbis.
+@pytest.mark.respx()
+def test_opus_response_format_requests_ogg_opus(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    route: Final = respx_mock.post("https://polly.us-east-1.amazonaws.com/v1/speech").mock(
+        return_value=httpx.Response(200, content=b"OggS", headers={"content-type": "audio/ogg"})
+    )
+
+    _ = litellm.speech(
+        model="aws_polly/neural", input="hello", voice="Joanna", response_format="opus", aws_region_name="us-east-1"
+    )
+
+    assert json.loads(route.calls.last.request.content)["OutputFormat"] == "ogg_opus"
