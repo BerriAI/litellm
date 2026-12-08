@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import gzip
 import sys
 import threading
 import time
@@ -753,6 +754,7 @@ class _Served:
     hold_open_until: threading.Event | None = None
     respond_after: threading.Event | None = None
     drip_every: float | None = None
+    content_encoding: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -789,6 +791,8 @@ def probe_server(monkeypatch):
             self.send_response(206 if ranged and served.status == 200 else served.status)
             if served.content_type is not None:
                 self.send_header("Content-Type", served.content_type)
+            if served.content_encoding is not None:
+                self.send_header("Content-Encoding", served.content_encoding)
             self.send_header("Content-Length", str(served.declared_length or len(body)))
             self.end_headers()
             if served.drip_every is None:
@@ -837,6 +841,43 @@ async def test_inline_remote_media_downloads_every_link_when_their_total_fits_th
 async def test_inline_remote_media_fails_when_the_links_together_pass_the_budget(probe_server, mode):
     with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
         await _inline_remote_media(mode, _two_png_links(probe_server), max_total_bytes=2 * len(PNG_BODY) - 1)
+
+
+def _one_png_link_twice(probe_server):
+    url: Final = probe_server.serve(f"/{uuid.uuid4()}.png", _Served(content_type="image/png", body=PNG_BODY))
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}] * 2}]
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_downloads_a_repeated_link_once_when_every_copy_fits_the_budget(probe_server, mode):
+    inlined: Final = await _inline_remote_media(
+        mode, _one_png_link_twice(probe_server), max_total_bytes=2 * len(PNG_BODY)
+    )
+
+    assert [part["image_url"]["url"] for part in inlined[0]["content"]] == [
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    ] * 2
+    assert len(probe_server.seen) == 1
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_fails_when_the_copies_of_a_repeated_link_together_pass_the_budget(
+    probe_server, mode
+):
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _inline_remote_media(mode, _one_png_link_twice(probe_server), max_total_bytes=2 * len(PNG_BODY) - 1)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_refuses_a_compressed_response_to_a_download_with_a_budget(probe_server, mode):
+    url: Final = probe_server.serve(
+        f"/{uuid.uuid4()}.png",
+        _Served(content_type="image/png", body=gzip.compress(PNG_BODY), content_encoding="gzip"),
+    )
+    links: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}]
+
+    with pytest.raises(litellm.ImageFetchError, match="uncompressed response"):
+        await _inline_remote_media(mode, links, max_total_bytes=10 * len(PNG_BODY))
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))

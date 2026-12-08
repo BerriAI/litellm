@@ -446,6 +446,17 @@ def test_a_created_cache_replaces_the_fallback_for_its_prefix(clock: MagicMock):
     assert known.get(_SCOPE, "key") == "cachedContents/whole"
 
 
+def test_prefixes_that_fell_back_keep_their_own_bound_and_never_push_out_a_created_cache(clock: MagicMock):
+    known: Final = KnownCachedContents(clock=clock)
+    known.remember(_SCOPE, "created", "cachedContents/created", _expire_time(60))
+    with patch(f"{_REGISTRY_MODULE}.MAX_KNOWN_CACHED_CONTENTS", 3):
+        for index in range(5):
+            known.remember_fallback(_SCOPE, f"failed-{index}", 300)
+
+    assert known.get(_SCOPE, "created") == "cachedContents/created"
+    assert [known.falls_back(_SCOPE, f"failed-{index}") for index in range(5)] == [False, False, True, True, True]
+
+
 def _generated(stream: bool) -> httpx.Response:
     body: Final = {
         "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
