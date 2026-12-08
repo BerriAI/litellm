@@ -3423,7 +3423,7 @@ def _scheduler_running(poller: CheckBatchCost | None) -> SimpleNamespace:
 
 def _managed_batch_cost_poller(deployment_exists: bool = True) -> CheckBatchCost:
     llm_router: Final = MagicMock()
-    llm_router.registry.return_value.deployment.return_value = MagicMock() if deployment_exists else None
+    llm_router.get_deployment.return_value = MagicMock() if deployment_exists else None
     poller: Final = CheckBatchCost(proxy_logging_obj=MagicMock(), prisma_client=MagicMock(), llm_router=llm_router)
     poller.batch_processed_support_confirmed = True
     return poller

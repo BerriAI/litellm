@@ -1863,7 +1863,10 @@ async def _completed_bedrock_batch(
             _bedrock_job_batch(metadata),
             custom_llm_provider="bedrock",
             model_name=model_name,
-            litellm_params={"s3_bucket_name": "bucket", "aws_region_name": "us-west-2"},
+            litellm_params={
+                "_litellm_internal_model_credentials": MappingProxyType({"s3_bucket_name": "bucket"}),
+                "aws_region_name": "us-west-2",
+            },
         )
     litellm.in_memory_llm_clients_cache.flush_cache()
     assert output_read.call_count == 1

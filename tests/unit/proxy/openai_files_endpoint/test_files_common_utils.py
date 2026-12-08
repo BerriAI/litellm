@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -551,6 +552,12 @@ async def test_a_retrieve_bills_the_batch_when_it_cannot_read_who_already_billed
     assert await batch_cost_already_charged(_BEDROCK_BATCH_ARN, (model_encoded_id,), database()) is False
 
 
+def _looked_up_cost_row_ids(count: AsyncMock) -> tuple[object, ...]:
+    return tuple(
+        chain.from_iterable(call.kwargs["where"]["AND"][1]["request_id"]["in"] for call in count.await_args_list)
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raw_batch_id", "looked_up_id_count"),
@@ -562,14 +569,13 @@ async def test_a_retrieve_searches_model_encoded_ids_only_for_a_provider_sized_b
 ):
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_spendlogs.count = AsyncMock(return_value=0)
-    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
 
     charged: Final = await batch_charged_under_any_id(
         raw_batch_id, None, ("nova-batch", "nova-batch-deployment"), prisma_client
     )
 
     assert charged is False
-    assert len(prisma_client.writer_db.query_raw.await_args.args[1]) == looked_up_id_count
+    assert len(_looked_up_cost_row_ids(prisma_client.db.litellm_spendlogs.count)) == looked_up_id_count
 
 
 @pytest.mark.parametrize(
