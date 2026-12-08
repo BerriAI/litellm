@@ -415,7 +415,7 @@ class CatalogSnapshots:
                     }
                 )
                 self.manager.config_mcp_servers = {
-                    key: value.model_copy(update=staged_config[key].model_dump(include=CONFIG_OAUTH_CLIENT_FIELDS))
+                    key: value.model_copy(update=staged_config[key].model_dump(include=set(CONFIG_OAUTH_CLIENT_FIELDS)))
                     if config_identities.get(key) == _configuration_identity(value)
                     else value
                     for key, value in self.manager.config_mcp_servers.items()

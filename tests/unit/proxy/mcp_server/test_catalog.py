@@ -84,7 +84,7 @@ async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
                 "server_id": "yaml",
                 "url": "https://upstream.example/mcp",
                 "transport": MCPTransport.http,
-                "auth_type": "oauth2",
+                "auth_type": MCPAuth.oauth2,
                 "oauth2_flow": "authorization_code",
                 "authorization_url": "https://issuer.example/authorize",
                 "token_url": "https://issuer.example/token",

@@ -376,8 +376,12 @@ def _requires_oauth_discovery(
     return _has_oauth_discovery_source(server_url, use_issuer_anchor) and oauth_endpoints_unresolved(server)
 
 
-CONFIG_OAUTH_CLIENT_FIELDS: Final = frozenset(
-    ("client_id", "client_secret", "token_endpoint_auth_method", "dcr_issuer", "dcr_server_url")
+CONFIG_OAUTH_CLIENT_FIELDS: Final = (
+    "client_id",
+    "client_secret",
+    "token_endpoint_auth_method",
+    "dcr_issuer",
+    "dcr_server_url",
 )
 _StringList: TypeAlias = list[str]
 _StringMap: TypeAlias = dict[str, str]
@@ -3126,7 +3130,7 @@ class MCPServerManager:
             self._config_oauth_clients = MappingProxyType(
                 {
                     **self._config_oauth_clients,
-                    server_id: MappingProxyType(new_server.model_dump(include=CONFIG_OAUTH_CLIENT_FIELDS)),
+                    server_id: MappingProxyType(new_server.model_dump(include=set(CONFIG_OAUTH_CLIENT_FIELDS))),
                 }
             )
             self.config_mcp_servers[server_id] = new_server
