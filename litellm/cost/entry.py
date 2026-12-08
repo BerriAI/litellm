@@ -23,7 +23,8 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
     split_responses_ws_logging_object_by_service_tier,
 )
-from litellm.cost.routes import A2ARoute, McpRoute, SearchRoute, UnroutedCall, cost_route
+from litellm.cost.rerank.calculator import billed_search_units, response_billed_units
+from litellm.cost.routes import A2ARoute, McpRoute, RerankRoute, SearchRoute, UnroutedCall, cost_route
 from litellm.cost.search.calculator import search_cost
 from litellm.cost.shared.constants import (
     AREALTIME_CALL_TYPE,
@@ -503,7 +504,8 @@ def completion_cost(
         )
 
         response_carries_usage: Final = _response_carries_usage(completion_response)
-        match cost_route(call_type):
+        route: Final = cost_route(call_type)
+        match route:
             case A2ARoute():
                 _raise_unless_a_candidate_reaches_its_flat_fee(
                     completion_response,
@@ -546,7 +548,7 @@ def completion_cost(
                     data_residency=data_residency,
                     litellm_logging_obj=litellm_logging_obj,
                 )
-            case UnroutedCall():
+            case RerankRoute() | UnroutedCall():
                 pass
             case unreachable:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustiveness check, never matches
                 assert_never(unreachable)
@@ -628,7 +630,12 @@ def completion_cost(
                             "litellm.cost.dispatch.py::completion_cost() - Error inferring custom_llm_provider - %s",
                             e,
                         )
-                if CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
+                if isinstance(route, RerankRoute):
+                    if isinstance(completion_response, RerankResponse):
+                        rerank_billed_units = response_billed_units(completion_response)
+                        if rerank_billed_units is not None:
+                            completion_tokens = billed_search_units(rerank_billed_units)
+                elif CostCalculatorUtils.call_type_has_image_response(call_type) and isinstance(
                     completion_response, ImageResponse
                 ):
                     return image_response_cost(
@@ -663,21 +670,6 @@ def completion_cost(
                     )
                 elif call_type in TRANSCRIPTION_CALL_TYPES:
                     audio_transcription_file_duration = transcription_duration_for_cost(completion_response)
-                elif call_type in RERANK_CALL_TYPES:
-                    if completion_response is not None and isinstance(completion_response, RerankResponse):
-                        meta_obj = completion_response.meta
-                        if meta_obj is not None:
-                            billed_units: RerankBilledUnits = meta_obj.get("billed_units") or {}
-                        else:
-                            billed_units = {}
-
-                        rerank_billed_units = RerankBilledUnits(
-                            search_units=billed_units.get("search_units"),
-                            total_tokens=billed_units.get("total_tokens"),
-                        )
-
-                        search_units = billed_units.get("search_units") or 1  # cohere charges per request by default.
-                        completion_tokens = search_units
                 elif call_type == AREALTIME_CALL_TYPE and isinstance(
                     completion_response, LiteLLMRealtimeStreamLoggingObject
                 ):

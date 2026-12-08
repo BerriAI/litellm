@@ -2871,16 +2871,30 @@ def test_vertex_semantic_ranker_rerank_completion_cost_is_nonzero(model: str, _l
 _PRICED_RERANKER: Final = "cohere/test-priced-reranker"
 _UNMAPPED_RERANKER: Final = "cohere/test-unmapped-reranker"
 _PER_QUERY_PRICE: Final = 0.001
+_TOKEN_PRICED_RERANKER: Final = "hosted_vllm/test-token-priced-reranker"
+_PER_TOKEN_PRICE: Final = 0.00005
 _SEARCH_UNITS: Final = 2
 _MAP_PRICED_RERANK_COST: Final = _SEARCH_UNITS * _PER_QUERY_PRICE
 
 
 @pytest.fixture
 def _priced_test_reranker(_local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        litellm.model_cost,
-        _PRICED_RERANKER,
-        {"input_cost_per_query": _PER_QUERY_PRICE, "litellm_provider": "cohere", "mode": "rerank"},
+    monkeypatch.setattr(
+        litellm,
+        "model_cost",
+        {
+            **litellm.model_cost,
+            _PRICED_RERANKER: {
+                "input_cost_per_query": _PER_QUERY_PRICE,
+                "litellm_provider": "cohere",
+                "mode": "rerank",
+            },
+            _TOKEN_PRICED_RERANKER: {
+                "input_cost_per_token": _PER_TOKEN_PRICE,
+                "litellm_provider": "hosted_vllm",
+                "mode": "rerank",
+            },
+        },
     )
     publish(litellm.model_cost)
     assert _UNMAPPED_RERANKER not in litellm.model_cost
@@ -2977,6 +2991,51 @@ def test_rerank_cost_applies_configured_discounts_and_margins_to_the_reported_co
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.004, "vendor_detail": {"tier": "x"}})) == pytest.approx(
         expected
     )
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize(
+    ("meta", "billed_queries"),
+    [
+        ({"billed_units": {"search_units": 1}}, 1),
+        ({"billed_units": {"search_units": 7}}, 7),
+        ({"billed_units": {"search_units": 7, "total_tokens": 900}}, 7),
+        ({"billed_units": {"search_units": 0}}, 0),
+        ({"billed_units": {"total_tokens": 900}}, 0),
+        ({"billed_units": None}, 0),
+        ({}, 0),
+        (None, 0),
+    ],
+)
+def test_rerank_route_bills_a_per_query_reranker_for_the_search_units_the_response_states(
+    meta: dict[str, object] | None,
+    billed_queries: int,
+    call_type: Literal["rerank", "arerank"],
+    _priced_test_reranker: None,
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=RerankResponse(id="rerank-route", results=[], meta=meta),
+        model=_PRICED_RERANKER,
+        custom_llm_provider="cohere",
+        call_type=call_type,
+    )
+
+    assert cost == pytest.approx(billed_queries * _PER_QUERY_PRICE)
+
+
+def test_rerank_route_bills_reported_tokens_for_a_token_priced_reranker(_priced_test_reranker: None) -> None:
+    def _cost(total_tokens: int) -> float:
+        return completion_cost(
+            completion_response=RerankResponse(
+                id="rerank-route", results=[], meta={"billed_units": {"search_units": 3, "total_tokens": total_tokens}}
+            ),
+            model=_TOKEN_PRICED_RERANKER,
+            custom_llm_provider="hosted_vllm",
+            call_type="rerank",
+        )
+
+    assert _cost(42) == pytest.approx(42 * _PER_TOKEN_PRICE)
+    assert _cost(84) == pytest.approx(84 * _PER_TOKEN_PRICE)
 
 
 def test_rerank_cost_prefers_custom_deployment_pricing_over_the_reported_cost(_priced_test_reranker: None) -> None:
