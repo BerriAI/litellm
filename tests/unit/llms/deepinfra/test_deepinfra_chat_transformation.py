@@ -319,3 +319,27 @@ def test_deepinfra_drops_a_seed_outside_the_supported_range_with_drop_params(see
     )
 
     assert optional_params == {"max_tokens": 5}
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("seed", UNSUPPORTED_SEEDS)
+def test_deepinfra_passes_any_seed_as_is_with_allowed_openai_params(seed: object, drop_params: bool) -> None:
+    optional_params: Final = litellm.utils.get_optional_params(
+        model="meta-llama/Llama-3.3-70B-Instruct",
+        custom_llm_provider="deepinfra",
+        seed=seed,
+        drop_params=drop_params,
+        allowed_openai_params=["seed"],
+    )
+
+    assert optional_params["seed"] == seed
+
+
+@pytest.mark.parametrize("seed", UNSUPPORTED_SEEDS)
+def test_deepinfra_rejects_a_seed_outside_the_supported_range_through_get_optional_params(seed: object) -> None:
+    with pytest.raises(litellm.utils.UnsupportedParamsError):
+        litellm.utils.get_optional_params(
+            model="meta-llama/Llama-3.3-70B-Instruct",
+            custom_llm_provider="deepinfra",
+            seed=seed,
+        )

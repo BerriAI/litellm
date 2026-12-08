@@ -1,5 +1,5 @@
 import json
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Collection, Coroutine, Mapping, Sequence
 from typing import Annotated, Final, Literal, cast, overload
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -14,6 +14,8 @@ DEEPINFRA_SEED: Final[TypeAdapter[int]] = TypeAdapter(Annotated[int, Field(ge=0,
 
 
 def _is_deepinfra_seed(value: object) -> bool:
+    if value is None:
+        return True
     try:
         DEEPINFRA_SEED.validate_python(value)
     except ValidationError:
@@ -104,6 +106,7 @@ class DeepInfraConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
+        allowed_openai_params: Collection[str] = (),
     ) -> dict[str, object]:
         supported_openai_params: Final = self.get_supported_openai_params(model=model)
         for param, value in non_default_params.items():
@@ -121,10 +124,10 @@ class DeepInfraConfig(OpenAIGPTConfig):
                             message=f"Deepinfra doesn't support tool_choice={value}. To drop unsupported openai params from the call, set `litellm.drop_params = True`",
                             status_code=400,
                         )
-            elif param == "seed" and value is not None and not _is_deepinfra_seed(value):
+            elif param == "seed" and "seed" not in allowed_openai_params and not _is_deepinfra_seed(value):
                 if not (litellm.drop_params is True or drop_params is True):
                     raise litellm.utils.UnsupportedParamsError(
-                        message="Deepinfra only supports a whole number seed from 0 up to 2**31 - 1. To drop unsupported openai params from the call, set `litellm.drop_params = True`",
+                        message="LiteLLM only forwards a whole number seed from 0 up to 2**31 - 1 to Deepinfra. To drop unsupported openai params from the call, set `litellm.drop_params = True`. To pass the seed as is, send allowed_openai_params=['seed'].",
                         status_code=400,
                     )
             elif param == "max_completion_tokens":
