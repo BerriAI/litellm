@@ -9,6 +9,7 @@ import responses
 import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import litellm
@@ -17,8 +18,42 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
-
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/gemini/v1beta/models",
+        "/vertex_ai/v1/projects",
+        "/vertex-ai/v1/projects",
+        "/vertex_ai/discovery/v1/projects",
+        "/anthropic/v1/messages",
+        "/openai/v1/chat/completions",
+        "/openai_passthrough/v1/responses",
+        "/elevenlabs/v1/speech-to-text",
+    ],
+)
+def test_global_zdr_rejects_provider_passthrough(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router
+    from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import router as openai_router
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_route
+
+    monkeypatch.setattr(litellm, "zdr", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)
+    app: Final = FastAPI()
+    app.include_router(router)
+    app.include_router(openai_router)
+    app.add_api_route(
+        "/elevenlabs/v1/speech-to-text",
+        create_pass_through_route("/elevenlabs/v1/speech-to-text", "https://api.elevenlabs.io/v1/speech-to-text"),
+        methods=["POST"],
+    )
+    response: Final = TestClient(app).post(path, json={})
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "detail": "Zero Data Retention does not support provider pass-through; use a supported routed endpoint."
+    }
 
 
 @pytest.fixture

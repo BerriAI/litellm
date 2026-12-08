@@ -18,6 +18,7 @@ import { SearchSelect } from "@/components/shared/SearchSelect";
 import { credentialOptions } from "@/components/shared/credentialOptions";
 import { AttachedCredential, CredentialNameHint } from "@/components/shared/CredentialIdentity";
 import { Switch } from "@/components/ui/switch";
+import { ZeroDataRetentionSwitch } from "./model-edit/ZeroDataRetention";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
@@ -567,6 +568,11 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 
             {isEditing ? (
               <>
+                <FormField control={form.control} name="zdr" label={t("zeroDataRetention.label")} orientation="horizontal">
+                  {({ id, value, onChange, onBlur }) => (
+                    <ZeroDataRetentionSwitch id={id} checked={value === true} onChange={onChange} onBlur={onBlur} />
+                  )}
+                </FormField>
                 <FormField
                   control={form.control}
                   name="cache_control"

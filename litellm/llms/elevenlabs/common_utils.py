@@ -1,5 +1,7 @@
+from collections.abc import Mapping
 from typing import Final, Literal
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
 _REALTIME_ENDPOINT: Final = "/v1/realtime"
@@ -7,6 +9,16 @@ _REALTIME_ENDPOINT: Final = "/v1/realtime"
 
 class ElevenLabsException(BaseLLMException):
     pass
+
+
+def enable_logging_query(value: object, extra_body: object) -> Mapping[str, str]:
+    extras: Final = as_str_mapping(extra_body) or {}
+    enabled: Final = extras.get("enable_logging") if value is None else value
+    if enabled is None:
+        return {}
+    if not isinstance(enabled, bool):
+        raise ElevenLabsException(status_code=400, message="ElevenLabs enable_logging must be a boolean")
+    return {"enable_logging": "true" if enabled else "false"}
 
 
 def normalize_model(model: str) -> str:

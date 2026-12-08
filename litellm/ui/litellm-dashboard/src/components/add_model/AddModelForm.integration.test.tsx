@@ -32,6 +32,7 @@ vi.mock("../networking", async () => {
   const actual = await vi.importActual("../networking");
   return {
     ...actual,
+    apiClient: { get: vi.fn().mockResolvedValue({ enabled: true }) },
     getGuardrailsList: vi.fn().mockResolvedValue({
       guardrails: [{ guardrail_name: "test-guardrail-1" }, { guardrail_name: "test-guardrail-2" }],
     }),
@@ -319,6 +320,17 @@ describe("AddModelForm", () => {
     expect(await screen.findByRole("heading", { name: "Add Model" })).toBeInTheDocument();
   });
 
+  it("shows inherited gateway Zero Data Retention as on without attesting the deployment", async () => {
+    const mockUseAuthorized = vi.mocked(await import("@/app/(dashboard)/hooks/useAuthorized"));
+    mockUseAuthorized.default.mockReturnValue(mockAuthorizedUser("proxy_admin", "user-1", true));
+
+    renderWithProviders(<AddModelForm {...createTestProps()} selectedProvider="LITELLM_PROXY" />);
+
+    expect(await screen.findByText("Inherited from gateway setting")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Zero Data Retention" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Confirm this deployment is eligible for provider Zero Data Retention" })).not.toBeChecked();
+  });
+
   it("should add a LiteLLM Gateway wildcard with its upstream URL and key when no catalog models are known", async () => {
     const mockUseAuthorized = vi.mocked(await import("@/app/(dashboard)/hooks/useAuthorized"));
     mockUseAuthorized.default.mockReturnValue(mockAuthorizedUser("proxy_admin", "user-1", true));
@@ -370,7 +382,7 @@ describe("AddModelForm", () => {
     expect(screen.queryByText("Team Selection Required")).not.toBeInTheDocument();
     expect(screen.queryByText("Select Team")).not.toBeInTheDocument();
 
-    const teamSwitch = screen.getByRole("switch");
+    const teamSwitch = screen.getByRole("switch", { name: "Team-BYOK Model" });
     expect(teamSwitch).toBeInTheDocument();
 
     expect(screen.queryByText("Select Team")).not.toBeInTheDocument();
@@ -393,7 +405,7 @@ describe("AddModelForm", () => {
     expect(screen.queryByText("Team Selection Required")).not.toBeInTheDocument();
     expect(screen.queryByText("Select Team")).not.toBeInTheDocument();
 
-    const teamSwitch = screen.getByRole("switch");
+    const teamSwitch = screen.getByRole("switch", { name: "Team-BYOK Model" });
     expect(teamSwitch).toBeInTheDocument();
 
     expect(screen.queryByText("Select Team")).not.toBeInTheDocument();
@@ -446,7 +458,7 @@ describe("AddModelForm", () => {
       expect(screen.getByText("Provider")).toBeInTheDocument();
     });
 
-    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Team-BYOK Model" })).not.toBeInTheDocument();
   });
 
   it("should handle non-admin, non-team-admin users - should not see team selection or switch", async () => {
@@ -465,7 +477,7 @@ describe("AddModelForm", () => {
 
     expect(screen.queryByText("Provider")).not.toBeInTheDocument();
 
-    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Team-BYOK Model" })).not.toBeInTheDocument();
   });
 
   describe("the existing-credentials picker", () => {

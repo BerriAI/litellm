@@ -54,6 +54,7 @@ const modelEditShape = {
   ptu_effective_from: z.custom<Dayjs | null>().nullish(),
   ptu_effective_to: z.custom<Dayjs | null>().nullish(),
   cache_control: z.boolean().optional(),
+  zdr: z.boolean().optional(),
   cache_control_injection_points: z.array(z.custom<CacheControlInjectionPoint>()).optional(),
   model_access_group: z.array(z.string()).optional(),
   guardrails: z.array(z.string()).optional(),

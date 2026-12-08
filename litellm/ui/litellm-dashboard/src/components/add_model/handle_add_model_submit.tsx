@@ -144,6 +144,7 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
               delete litellmExtraParams.litellm_credential_name;
             }
             for (const [key, value] of Object.entries(litellmExtraParams)) {
+              if (key === "zdr" && typeof formValues.zdr === "boolean") continue;
               litellmParamsObj[key] = value;
             }
           }

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import type { CredentialItem } from "@/components/networking";
 
@@ -11,6 +12,7 @@ vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
   return {
     ...actual,
+    apiClient: { ...actual.apiClient, get: vi.fn().mockResolvedValue({ enabled: false }) },
     vectorStoreListCall: vi.fn().mockResolvedValue({ data: [] }),
   };
 });
@@ -30,6 +32,7 @@ const renderForm = ({
   litellmParams = { model: "gpt-4o" } as Record<string, unknown>,
 } = {}) =>
   render(
+    <QueryClientProvider client={new QueryClient()}>
     <ModelInfoEditForm
       localModelData={{
         model_name: "gpt-4o",
@@ -53,7 +56,8 @@ const renderForm = ({
       credentialsList={credentialsList}
       healthCheckModelOptions={[]}
       teams={[]}
-    />,
+    />
+    </QueryClientProvider>,
   );
 
 describe("perMillionToPerToken", () => {

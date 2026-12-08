@@ -12,6 +12,7 @@ import httpx
 from httpx import Headers
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.text_to_speech.transformation import (
@@ -21,7 +22,7 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.utils import is_litellm_owned_kwarg
 
-from ..common_utils import ElevenLabsException
+from ..common_utils import ElevenLabsException, enable_logging_query
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -117,7 +118,7 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
     def map_openai_params(
         self,
         model: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         voice: str | Mapping[str, object] | None = None,
         drop_params: bool = False,
         kwargs: dict[str, object] | None = None,
@@ -131,6 +132,10 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         # Work on a copy so we don't mutate the caller's dictionary
         params: Final = dict(optional_params) if optional_params else {}
         passthrough_kwargs: Final[dict[str, object]] = kwargs if kwargs is not None else {}
+        logging_flag: Final = passthrough_kwargs.pop("enable_logging", params.get("enable_logging"))
+        logging_extra_body: Final = passthrough_kwargs.get("extra_body", params.get("extra_body"))
+        query_params.update(enable_logging_query(logging_flag, logging_extra_body))
+        params.pop("enable_logging", None)
 
         # Extract voice identifier
         mapped_voice: Final = self._resolve_voice_id(voice, params)
@@ -147,14 +152,12 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         if speed is not None:
             speed_value: float | None
             try:
-                speed_value = float(speed)
+                speed_value = float_of(speed)
             except (TypeError, ValueError):
                 speed_value = None
             if speed_value is not None:
-                if isinstance(params.get("voice_settings"), dict):
-                    params["voice_settings"]["speed"] = speed_value
-                else:
-                    params["voice_settings"] = {"speed": speed_value}
+                voice_settings: Final = as_str_mapping(params.get("voice_settings"))
+                params["voice_settings"] = {**(voice_settings or {}), "speed": speed_value}
 
         # Instructions parameter is OpenAI-specific; omit to prevent API errors.
         params.pop("instructions", None)
@@ -224,7 +227,7 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
 
         if isinstance(extra_body, dict):
             for key, value in extra_body.items():
-                if value is None:
+                if key == "enable_logging" or value is None:
                     continue
                 request_body[key] = value
 
@@ -262,7 +265,7 @@ class ElevenLabsTextToSpeechConfig(BaseTextToSpeechConfig):
         extra_body_from_kwargs: Final = kwargs.pop("extra_body", None)
         if isinstance(extra_body_from_kwargs, dict):
             for key, value in extra_body_from_kwargs.items():
-                if value is None:
+                if key == "enable_logging" or value is None:
                     continue
                 mapped_params[key] = value
 

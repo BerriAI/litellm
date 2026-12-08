@@ -33,6 +33,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StrictBool,
     StrictInt,
     TypeAdapter,
     ValidationError,
@@ -795,6 +796,7 @@ class LiteLLM_Params(GenericLiteLLMParams):
         def __init__(self, *, model: str, **data: object) -> None: ...  # kwargs-ok: provider fields vary by model
 
     model: str
+    zdr: StrictBool | None = None
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
     def __contains__(self, key: str) -> bool:

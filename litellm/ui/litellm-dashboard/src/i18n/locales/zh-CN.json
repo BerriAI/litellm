@@ -20824,6 +20824,12 @@
       "saveChanges": "保存更改"
     }
   },
+  "zeroDataRetention": {
+    "label": "零数据保留",
+    "badge": "ZDR",
+    "inherited": "继承自网关设置",
+    "attest": "确认此部署符合提供商的零数据保留要求"
+  },
   "modelInfoView": {
     "backToModels": "返回模型列表",
     "loading": "加载中…",

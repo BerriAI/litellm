@@ -194,6 +194,8 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     create_pass_through_route,
     create_websocket_passthrough_route,
     refuse_websocket,
+    refuse_zdr_websocket,
+    require_zdr_compatible_passthrough,
     truncated_close_reason,
     websocket_passthrough_request,
 )
@@ -720,6 +722,7 @@ async def gemini_proxy_route(
     google_ai_studio_api_key: Final = request.query_params.get("key") or request.headers.get("x-goog-api-key")
 
     user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {google_ai_studio_api_key}")
+    require_zdr_compatible_passthrough(provider="gemini")
 
     base_target_url: Final = os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com"
     encoded_endpoint = httpx.URL(endpoint).path
@@ -1536,6 +1539,7 @@ async def anthropic_proxy_route(
     """
     [Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)
     """
+    require_zdr_compatible_passthrough(provider="anthropic")
     base_target_url = anthropic_pass_through_api_base()
     encoded_endpoint = httpx.URL(endpoint).path
 
@@ -3736,6 +3740,7 @@ async def _base_vertex_proxy_route(
 ):
     from litellm.proxy.proxy_server import llm_router
 
+    require_zdr_compatible_passthrough(provider="vertex_ai")
     call_id: Final = str(uuid.uuid4())
     with contextlib.nullcontext() if llm_router is None else llm_router.reserving_picks(call_id):
         return await _relay_vertex_call(
@@ -3973,6 +3978,7 @@ async def vertex_discovery_proxy_route(
     """
     import re
 
+    require_zdr_compatible_passthrough(provider="vertex_ai")
     # Extract vector store ID from endpoint if present (e.g., dataStores/test-litellm-app_1761094730750)
     vector_store_credentials: LiteLLM_ManagedVectorStore | None = None
     vector_store_id_match: Final = re.search(r"dataStores/([^/]+)", endpoint)
@@ -4158,6 +4164,7 @@ async def openai_proxy_route(
 
     [Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)
     """
+    require_zdr_compatible_passthrough(provider="openai")
     base_target_url: Final = openai_passthrough_base_url()
     openai_api_key: Final = await openai_passthrough_credential(base_target_url)
     if openai_api_key is None:
@@ -4380,6 +4387,8 @@ async def openai_websocket_proxy_route(
     frame_model_gate: Annotated[WebsocketFrameModelGate, Depends(_proxy_frame_model_gate)],
 ) -> None:
     """WebSocket passthrough for OpenAI prefixes (realtime / responses.connect)."""
+    if await refuse_zdr_websocket(websocket, provider="openai", accept=True):
+        return
     negotiated_subprotocol: Final = _negotiated_websocket_subprotocol(websocket)
 
     refusal: Final = _openai_websocket_refusal(general_settings)
@@ -5131,6 +5140,8 @@ async def vertex_ai_live_websocket_passthrough(
 
     _ = user_api_key_dict  # passthrough route already authenticated; avoid lint warnings
 
+    if await refuse_zdr_websocket(websocket, provider="vertex_ai", accept=True):
+        return
     await websocket.accept()
 
     incoming_headers: Final = dict(websocket.headers)

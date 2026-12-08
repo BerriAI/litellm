@@ -53,6 +53,7 @@ from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_t
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.types.llms.custom_http import *
+from litellm.zero_data_retention.receipt import accept_retention_response, hash_retention_request
 
 if TYPE_CHECKING:
     from botocore.awsrequest import HTTPHeaders
@@ -868,10 +869,15 @@ class AsyncHTTPHandler:
         ssl_verify: VerifyTypes | None = None,
         shared_session: Optional["ClientSession"] = None,
     ) -> httpx.AsyncClient:
+        hooks: Final = {
+            **(event_hooks or {}),
+            "request": [*(event_hooks or {}).get("request", []), hash_retention_request],
+            "response": [accept_retention_response, *(event_hooks or {}).get("response", [])],
+        }
         if self.transport is not None:
             return httpx.AsyncClient(
                 transport=self.transport,
-                event_hooks=event_hooks,
+                event_hooks=hooks,
                 timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
                 headers=get_default_headers(),
                 cookies=blocked_cookie_jar(),
@@ -913,7 +919,7 @@ class AsyncHTTPHandler:
             if trust_env
             else None,
             limits=limits,
-            event_hooks=event_hooks,
+            event_hooks=hooks,
             timeout=timeout,
             verify=ssl_config,
             cert=cert,

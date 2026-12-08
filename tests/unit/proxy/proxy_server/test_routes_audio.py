@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import hashlib
 import io
 import json
 import math
@@ -52,6 +53,7 @@ from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
 from litellm.types.router import RouterErrors
 from litellm.types.utils import TranscriptionResponse
+from litellm.zero_data_retention.receipt import receipt_signer
 
 _TAG_ROUTING_DENIAL = f"{RouterErrors.no_deployments_with_tag_routing.value}. Passed model=tts-1 and tags=['x']"
 
@@ -1393,6 +1395,61 @@ async def _scribe_stream_form(request: object) -> FormData:
             ("stream", "true"),
         ]
     )
+
+
+@pytest.mark.parametrize("route", ["speech", "transcriptions"])
+def test_elevenlabs_audio_returns_a_receipt_for_the_wire_request(
+    route: str,
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "zdr", True)
+    speech: Final = route == "speech"
+    model: Final = "eleven_multilingual_v2" if speech else "scribe_v1"
+    host: Final = "https://elevenlabs.example"
+    upstream: Final = respx_mock.route(host="elevenlabs.example", method="POST").mock(
+        return_value=(
+            httpx.Response(200, content=b"audio", headers={"content-type": "audio/mpeg"})
+            if speech
+            else httpx.Response(200, json={"text": "hello world", "language_code": "en"})
+        )
+    )
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "audio",
+                    "litellm_params": {
+                        "model": f"elevenlabs/{model}",
+                        "api_base": host,
+                        "api_key": "<API_KEY>",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    path: Final = f"/v1/audio/{route}"
+    with auth_as():
+        response: Final = (
+            client.post(path, json={"model": "audio", "input": "hello", "voice": "voice-id"})
+            if speech
+            else client.post(path, files={"file": ("sample.wav", b"audio", "audio/wav")}, data={"model": "audio"})
+        )
+    assert response.status_code == 200, response.text
+    assert response.headers["x-litellm-zdr"] == "enforced"
+    claims: Final = receipt_signer().verify(response.headers["x-litellm-zdr-receipt"])
+    assert claims is not None
+    assert claims["controls"] == "elevenlabs:enable_logging=false"
+    sent: Final = upstream.calls.last.request
+    assert sent.url.params.get_list("enable_logging") == ["false"]
+    url: Final = str(sent.url).encode()
+    assert claims["outbound_sha256"] == hashlib.sha256(len(url).to_bytes(8, "big") + url + sent.content).hexdigest()
 
 
 @pytest.mark.usefixtures("patched_transcription")

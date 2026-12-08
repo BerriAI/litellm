@@ -37,6 +37,7 @@ from litellm.router import router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
+from litellm.zero_data_retention import ZeroDataRetentionPolicy
 
 # Client-supplied params that make the router or the call path fabricate a
 # failure or a delay instead of calling the provider. The ``mock_testing_*``
@@ -911,6 +912,13 @@ async def route_request(
     Common helper to route the request
     """
     enforce_total_timeout_scope(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
+    if litellm.zdr is True and (
+        not ZeroDataRetentionPolicy.supports_route(route_type)
+        or any(key in data for key in ("user_config", "api_key", "api_base", "custom_llm_provider"))
+    ):
+        raise HTTPException(
+            status_code=400, detail="Zero Data Retention requires a supported endpoint and a configured deployment"
+        )
     router_only_settings_from_override: Final = _merge_router_settings_override(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     try:
         return await _route_request_single_attempt(
@@ -971,6 +979,8 @@ async def _route_request_single_attempt(
         )
 
     def direct_litellm_endpoint() -> Callable[..., Awaitable[object]]:
+        if litellm.zdr is True:
+            raise HTTPException(status_code=400, detail="Zero Data Retention requires a configured deployment")
         return without_global_fallbacks_around(_named_endpoint(litellm, route_type))
 
     team_id: Final = get_team_id_from_data(data)

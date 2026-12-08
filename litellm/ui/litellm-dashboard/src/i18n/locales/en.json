@@ -20921,6 +20921,12 @@
       "saveChanges": "Save Changes"
     }
   },
+  "zeroDataRetention": {
+    "label": "Zero Data Retention",
+    "badge": "ZDR",
+    "inherited": "Inherited from gateway setting",
+    "attest": "Confirm this deployment is eligible for provider Zero Data Retention"
+  },
   "modelInfoView": {
     "backToModels": "Back to Models",
     "loading": "Loading...",

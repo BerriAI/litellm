@@ -853,6 +853,8 @@ class AttemptCall:
     # `_embedding`'s batch-size refusal, raised by the driver in place of the host call.
     refused: Exception | None = None
     ignored_cache_controls: tuple[str, ...] = ()
+    zdr_control: str | None = None
+    zdr_receipt: str | None = None
 
 
 def reports_own_success(call: AttemptCall) -> bool:

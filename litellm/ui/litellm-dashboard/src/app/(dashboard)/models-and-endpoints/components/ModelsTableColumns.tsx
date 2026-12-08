@@ -11,6 +11,7 @@ import { ModelData } from "@/components/model_dashboard/types";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { CellTooltip, DateCell, formatCellDate, IdCell, StatusBadge } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
+import { ZeroDataRetentionBadge } from "@/components/model-edit/ZeroDataRetention";
 import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Switch } from "@/components/ui/switch";
@@ -84,6 +85,7 @@ function ModelInformationCell({ model, displayName }: { model: ModelData; displa
             {litellmModelName}
           </span>
         </span>
+        <ZeroDataRetentionBadge enabled={model.litellm_params?.zdr === true} />
       </HoverCardTrigger>
       <HoverCardContent align="start" className="w-80">
         <div className="flex flex-col gap-3">

@@ -202,6 +202,7 @@ _async_failure_callback: List[Union[str, Callable[..., object], "CustomLogger"]]
 pre_call_rules: List[Callable[..., object]] = []
 post_call_rules: List[Callable[..., object]] = []
 turn_off_message_logging: Optional[bool] = False
+zdr: bool | None = None
 standard_logging_payload_excluded_fields: Optional[List[str]] = (
     None  # Fields to exclude from StandardLoggingPayload before callbacks receive it
 )
