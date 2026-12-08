@@ -200,4 +200,5 @@ def test_fips_mode_fingerprints_prefixes_and_configs_with_hmac_sha256() -> None:
     assert _prefix(_body(), key) != _prefix(_body(tools=[{"name": "lookup", "input_schema": {}}]), key)
     assert len(_prefix(_body(), key)) == 64
     config: Final = ("claude-sonnet-5-5", None, "anthropic-api-key")
-    assert keyed_digest(key, *config) == hmac.new(key, json.dumps(config).encode(), hashlib.sha256).hexdigest()
+    digest: Final = hashlib.sha256(json.dumps(config).encode()).digest()
+    assert keyed_digest(key, *config) == hmac.new(key, digest, hashlib.sha256).hexdigest()

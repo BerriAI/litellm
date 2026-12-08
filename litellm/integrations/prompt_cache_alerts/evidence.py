@@ -164,9 +164,9 @@ def cacheable_prefix(body: object, key: bytes) -> PrefixEvidence:
 
 
 def _keyed_digest(key: bytes, data: bytes) -> str:
-    """Keyed BLAKE2b, or the FIPS provider's HMAC-SHA256 when general_settings.fips_mode is on."""
+    """Keyed BLAKE2b, or the FIPS provider's HMAC-SHA256 of the data's SHA-256 when general_settings.fips_mode is on."""
     return (
-        hmac.digest(key, data, "sha256").hex()
+        hmac.digest(key, hashlib.sha256(data).digest(), "sha256").hex()
         if fips_mode_active()
         else hashlib.blake2b(data, key=key, digest_size=32).hexdigest()
     )
