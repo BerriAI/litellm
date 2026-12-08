@@ -1,5 +1,6 @@
 use std::{
     io,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -12,10 +13,13 @@ use crate::{Endpoint, Error};
 
 const RECOVERY: Duration = Duration::from_secs(30);
 /// How long an acquire runs before it checks that the server accepts connections at all. sqlx retries a
-/// refused connection until the acquire timeout, Prisma's `pool_timeout` (60s by default), while Prisma
-/// fails it at once, so without this check a stopped database stalls every lookup instead of failing it.
-const REFUSAL_CHECK_AFTER: Duration = Duration::from_millis(100);
-const REFUSAL_PROBE_REUSE: Duration = Duration::from_secs(1);
+/// refused connection and waits on an unanswered one until the acquire timeout, Prisma's `pool_timeout`
+/// (60s by default), while Prisma fails the first at once and the second at its `connect_timeout`, so
+/// without this check a database that is down stalls every lookup instead of failing it.
+// TODO: bound the pool's own connect once sqlx has a per-connect timeout. sqlx-core 0.9.0 bounds it only
+// by the acquire deadline, so this dial sees an unanswered TCP handshake but not a stalled TLS or startup.
+const DIAL_AFTER: Duration = Duration::from_millis(100);
+const DIAL_REUSE: Duration = Duration::from_secs(1);
 
 type Connection = PoolConnection<Postgres>;
 
@@ -36,61 +40,83 @@ impl Recycled {
     }
 }
 
-struct RefusalWatch {
-    host: String,
-    port: u16,
-    last: AsyncMutex<Option<(Instant, bool)>>,
+type Dialing = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+type Dial = Box<dyn Fn() -> Dialing + Send + Sync>;
+
+fn tcp(host: String, port: u16) -> Dial {
+    Box::new(move || {
+        let host = host.clone();
+        Box::pin(async move { TcpStream::connect((host.as_str(), port)).await.map(drop) })
+    })
 }
 
-impl RefusalWatch {
-    fn of(endpoint: &Endpoint) -> Option<Self> {
-        endpoint.socket.is_none().then(|| Self {
-            host: endpoint.host.clone(),
-            port: endpoint.port,
+fn refusal(dialed: io::Result<()>) -> Option<io::ErrorKind> {
+    dialed
+        .err()
+        .map(|error| error.kind())
+        .filter(|kind| *kind == io::ErrorKind::ConnectionRefused)
+}
+
+struct ConnectWatch {
+    dial: Dial,
+    connect_timeout: Option<Duration>,
+    last: AsyncMutex<Option<(Instant, Option<io::ErrorKind>)>>,
+}
+
+impl ConnectWatch {
+    fn of(endpoint: &Endpoint) -> Result<Option<Self>, Error> {
+        if endpoint.socket.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            dial: tcp(endpoint.host.clone(), endpoint.port),
+            connect_timeout: endpoint.connect_timeout()?,
             last: AsyncMutex::default(),
-        })
+        }))
     }
 
-    async fn wait_for_refusal(&self) -> io::Error {
+    async fn wait_for_failure(&self) -> io::Error {
         loop {
-            tokio::time::sleep(REFUSAL_CHECK_AFTER).await;
-            if self.refuses().await {
-                return io::ErrorKind::ConnectionRefused.into();
+            tokio::time::sleep(DIAL_AFTER).await;
+            if let Some(kind) = self.failure().await {
+                return kind.into();
             }
         }
     }
 
-    async fn refuses(&self) -> bool {
+    async fn failure(&self) -> Option<io::ErrorKind> {
         let mut last = self.last.lock().await;
-        if let Some((probed_at, refused)) = *last
-            && probed_at.elapsed() < REFUSAL_PROBE_REUSE
+        if let Some((dialed_at, failure)) = *last
+            && dialed_at.elapsed() < DIAL_REUSE
         {
-            return refused;
+            return failure;
         }
-        let refused = matches!(
-            TcpStream::connect((self.host.as_str(), self.port)).await,
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused
-        );
-        *last = Some((Instant::now(), refused));
-        refused
+        let failure = match self.connect_timeout {
+            Some(limit) => tokio::time::timeout(limit, (self.dial)())
+                .await
+                .map_or(Some(io::ErrorKind::TimedOut), refusal),
+            None => refusal((self.dial)().await),
+        };
+        *last = Some((Instant::now(), failure));
+        failure
     }
 }
 
 #[derive(Clone)]
 struct FailFastPool {
     pool: PgPool,
-    watch: Option<Arc<RefusalWatch>>,
+    watch: Option<Arc<ConnectWatch>>,
 }
 
 impl FailFastPool {
-    async fn acquire(&self) -> Result<Connection, sqlx::Error> {
+    async fn acquire(&self) -> Result<Connection, Error> {
         let Some(watch) = &self.watch else {
-            return self.pool.acquire().await;
+            return self.pool.acquire().await.map_err(Error::from);
         };
         tokio::select! {
             biased;
-            acquired = self.pool.acquire() => acquired,
-            refused = watch.wait_for_refusal() => Err(sqlx::Error::Io(refused)),
+            acquired = self.pool.acquire() => acquired.map_err(Error::from),
+            failure = watch.wait_for_failure() => Err(Error::ConnectProbe(failure)),
         }
     }
 }
@@ -118,7 +144,7 @@ impl Side {
         Ok(Self {
             pool: FailFastPool {
                 pool,
-                watch: RefusalWatch::of(endpoint).map(Arc::new),
+                watch: ConnectWatch::of(endpoint)?.map(Arc::new),
             },
             recycled,
             breaker: Breaker::new(
@@ -151,7 +177,7 @@ impl Side {
         if result.is_err() {
             self.breaker.record_failure(Failure::Hard, Instant::now());
         }
-        Ok(result?)
+        result
     }
 }
 
@@ -237,8 +263,11 @@ mod tests {
     use rstest::rstest;
     use sqlx::{Connection as _, PgConnection};
 
-    use super::{Pools, Recycled, RefusalWatch};
-    use crate::{Endpoint, Error, ErrorKind, PoolLimits, SslMode, test_support::database_endpoint};
+    use super::{ConnectWatch, Dial, FailFastPool, Pools, Recycled};
+    use crate::{
+        Endpoint, Error, ErrorKind, PoolLimits,
+        test_support::{database_endpoint, local_endpoint},
+    };
 
     #[rstest]
     #[case::never_recycled(None, 5, false)]
@@ -498,38 +527,15 @@ mod tests {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        let watch = RefusalWatch::of(&local_endpoint(port)).ok_or("a TCP endpoint has a watch")?;
+        let watch = ConnectWatch::of(&local_endpoint(port))?.ok_or("a TCP endpoint has a watch")?;
 
-        let verdicts = futures_util::future::join_all((0..20).map(|_| watch.refuses())).await;
+        let verdicts = futures_util::future::join_all((0..20).map(|_| watch.failure())).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         server.abort();
 
-        assert!(verdicts.iter().all(|refused| !refused));
+        assert!(verdicts.iter().all(Option::is_none));
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
         Ok(())
-    }
-
-    fn local_endpoint(port: u16) -> Endpoint {
-        Endpoint {
-            host: "127.0.0.1".to_owned(),
-            port,
-            socket: None,
-            username: "litellm".to_owned(),
-            password: None,
-            database: "proxy".to_owned(),
-            ssl_mode: SslMode::Disable,
-            ssl_root_cert: None,
-            ssl_client: None,
-            application_name: None,
-            options: Vec::new(),
-            statement_cache_capacity: 0,
-            pool: PoolLimits {
-                max_connections: 1,
-                acquire_timeout_seconds: Some(60.0),
-                idle_timeout_seconds: None,
-                socket_timeout_seconds: None,
-            },
-        }
     }
 
     #[rstest]
@@ -537,9 +543,9 @@ mod tests {
     async fn a_waiter_fails_once_the_server_starts_refusing() -> Result<(), Box<dyn StdError>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let watch = RefusalWatch::of(&local_endpoint(port)).ok_or("a TCP endpoint has a watch")?;
+        let watch = ConnectWatch::of(&local_endpoint(port))?.ok_or("a TCP endpoint has a watch")?;
         let started = Instant::now();
-        let waiter = tokio::spawn(async move { watch.wait_for_refusal().await });
+        let waiter = tokio::spawn(async move { watch.wait_for_failure().await });
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(listener);
@@ -568,6 +574,79 @@ mod tests {
             .ok_or("a refusing server handed out a connection")?;
 
         assert_eq!(error.kind(), ErrorKind::Unreachable);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    fn never_answers() -> Dial {
+        Box::new(|| Box::pin(std::future::pending()))
+    }
+
+    fn silent(connect_timeout_seconds: Option<f64>) -> Result<ConnectWatch, Box<dyn StdError>> {
+        let endpoint = local_endpoint(1);
+        let watch = ConnectWatch::of(&Endpoint {
+            pool: PoolLimits {
+                connect_timeout_seconds,
+                ..endpoint.pool
+            },
+            ..endpoint
+        })?
+        .ok_or("a TCP endpoint has a watch")?;
+        Ok(ConnectWatch {
+            dial: never_answers(),
+            ..watch
+        })
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_handshake_fails_the_waiter_at_the_connect_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let watch = silent(Some(5.0))?;
+        let started = tokio::time::Instant::now();
+
+        let failure = watch.wait_for_failure().await;
+
+        assert_eq!(failure.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            started.elapsed(),
+            super::DIAL_AFTER + Duration::from_secs(5)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_handshake_keeps_waiting_without_a_connect_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let watch = silent(None)?;
+
+        let waited =
+            tokio::time::timeout(Duration::from_secs(3600), watch.wait_for_failure()).await;
+
+        assert!(waited.is_err());
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_unanswered_handshake_fails_the_acquire_as_unreachable_long_before_its_timeout()
+    -> Result<(), Box<dyn StdError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pool = FailFastPool {
+            pool: local_endpoint(listener.local_addr()?.port()).pool()?,
+            watch: Some(std::sync::Arc::new(silent(Some(0.2))?)),
+        };
+        let started = Instant::now();
+
+        let error = pool
+            .acquire()
+            .await
+            .err()
+            .ok_or("a server that never answers handed out a connection")?;
+
+        assert_eq!(error.kind(), ErrorKind::Unreachable);
+        assert!(error.is_requeue_safe());
         assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }

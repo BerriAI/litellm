@@ -4280,11 +4280,268 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
     assert "/us-west-2/s3/aws4_request" in request.headers["Authorization"]
 
 
+@pytest.mark.parametrize(
+    ("api_base", "signing_region"),
+    [
+        ("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke", "us-east-1"),
+        ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
+        ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
+        ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
+        ("https://bedrock-runtime.us-iso-west-1.c2s.ic.gov/model/m/invoke", "us-iso-west-1"),
+        ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", "us-west-2"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/bedrock/model/m/invoke", "us-west-2"),
+    ],
+)
+def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
+    base_aws_llm: BaseAWSLLM, api_base: str, signing_region: str
+) -> None:
+    headers, _ = base_aws_llm._sign_request(
+        service_name="bedrock",
+        headers={},
+        optional_params={"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"},
+        request_data={"messages": []},
+        api_base=api_base,
+        model="us-west-2/us.anthropic.claude-sonnet-5-5",
+    )
+
+    assert f"/{signing_region}/bedrock/aws4_request" in headers["Authorization"]
+
+
 _CONVERSE_SIGNED_RESPONSE: Final = {
     "output": {"message": {"role": "assistant", "content": [{"text": "signed"}]}},
     "stopReason": "end_turn",
     "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
 }
+
+_INVOKE_SIGNED_RESPONSE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": "signed"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "region_params", "api_base", "url_pattern", "reply", "signing_region"),
+    [
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "us-west-2"},
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "us-east-1",
+            id="converse-aws-host-beats-aws-region-name",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "us-west-2"},
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/invoke",
+            _INVOKE_SIGNED_RESPONSE,
+            "us-east-1",
+            id="invoke-aws-host-beats-aws-region-name",
+        ),
+        pytest.param(
+            "bedrock/invoke/us-west-2/us.anthropic.claude-haiku-5-5",
+            {"model_id": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"},
+            "https://bedrock-gateway.internal.example",
+            r"https://bedrock-gateway\.internal\.example/model/[^/]+/invoke",
+            _INVOKE_SIGNED_RESPONSE,
+            "us-west-2",
+            id="invoke-gateway-host-keeps-the-model-path-region",
+        ),
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "eu-central-1"},
+            "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "eu-central-1",
+            id="converse-api-gateway-host-keeps-aws-region-name",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
+    model: str,
+    region_params: Dict[str, str],
+    api_base: str,
+    url_pattern: str,
+    reply: Dict[str, object],
+    signing_region: str,
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=reply))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_base=api_base,
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **region_params,
+    )
+
+    assert response.choices[0].message.content == "signed"
+    assert f"/{signing_region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint_params", "url_pattern", "priced_model"),
+    [
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.us-east-1.amazonaws.com", "aws_region_name": "eu-central-1"},
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-east-1/amazon.nova-pro-v1:0",
+            id="aws-host-differs-from-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com",
+                "aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-west-1.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.us-west-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-west-1/amazon.nova-pro-v1:0",
+            id="converse-runtime-endpoint-beats-api-base",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+                "aws_region_name": "eu-central-1",
+            },
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            "bedrock/eu-central-1/amazon.nova-pro-v1:0",
+            id="api-gateway-host-keeps-aws-region-name",
+        ),
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com"},
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/eu-west-2/amazon.nova-pro-v1:0",
+            id="no-aws-region-name-prices-the-aws-host-region",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_is_priced_for_its_aws_host_region(
+    endpoint_params: dict[str, str],
+    url_pattern: str,
+    priced_model: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+
+    response: Final = litellm.completion(
+        model="bedrock/amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **endpoint_params,
+    )
+    price: Final = litellm.model_cost[priced_model]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("route", ["converse", "invoke"])
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_model_path_region(
+    route: str, respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    respx_mock.post(re.compile(rf"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/arn[^/]+/{route}")).mock(
+        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/{route}/eu-west-2/amazon.nova-pro-v1:0",
+        model_id="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+    price: Final = litellm.model_cost["bedrock/us-east-1/amazon.nova-pro-v1:0"]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_claude_platform_call_is_priced_for_aws_region_name_over_a_runtime_endpoint(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post("https://aws-external-anthropic.us-west-2.api.aws/v1/messages").mock(
+        return_value=httpx.Response(200, json=_INVOKE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/claude_platform/claude-haiku-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
+        workspace_id="wrkspc_test",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+
+    price: Final = litellm.model_cost["bedrock/claude_platform/claude-haiku-5-5"]
+
+    assert "/us-west-2/aws-external-anthropic/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("region_params", "priced_region"),
+    [
+        pytest.param({"aws_region_name": "us-gov-west-1"}, "us-gov-east-1", id="aws-host-overrides-aws-region-name"),
+        pytest.param({}, "us-gov-east-1", id="aws-host-overrides-the-environment-region"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_an_embedding_signs_for_its_aws_host_and_is_priced_for_it(
+    region_params: dict[str, str],
+    priced_region: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-gov-west-1")
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    route: Final = respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.us-gov-east-1\.amazonaws\.com/model/[^/]+/invoke")
+    ).mock(return_value=httpx.Response(200, json={"embedding": [0.1, 0.2], "inputTextTokenCount": 3}))
+
+    response: Final = litellm.embedding(
+        model="bedrock/amazon.titan-embed-text-v2:0",
+        input=["hi"],
+        api_base="https://bedrock-runtime.us-gov-east-1.amazonaws.com",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **region_params,
+    )
+
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+    assert "/us-gov-east-1/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        3 * litellm.model_cost[f"bedrock/{priced_region}/amazon.titan-embed-text-v2:0"]["input_cost_per_token"]
+    )
 
 
 @pytest.mark.parametrize(
