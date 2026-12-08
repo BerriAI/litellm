@@ -118,7 +118,8 @@ def _upstream(
                 )
                 with suppress(ConnectionError, ssl.SSLEOFError):
                     peer.sendall(head)
-                    if first_delta_seen.wait(timeout=15) and outcome != "truncated":
+                    first_delta_seen.wait()
+                    if outcome != "truncated":
                         peer.sendall(tail)
 
     class Server(socketserver.ThreadingTCPServer):
