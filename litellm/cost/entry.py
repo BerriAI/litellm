@@ -495,13 +495,13 @@ def completion_cost(
         match cost_route(call_type):
             case A2ARoute():
                 if response_carries_usage:
-                    response_token_counts(completion_response)
+                    _read_usage_once_per_candidate(completion_response, len(potential_model_names))
                 if not has_model_candidate and not response_carries_usage:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
             case McpRoute():
                 if response_carries_usage:
-                    response_token_counts(completion_response)
+                    _read_usage_once_per_candidate(completion_response, len(potential_model_names))
                 if not has_model_candidate:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
@@ -913,6 +913,17 @@ def _estimated_prompt_usage(
             audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
         ),
     )
+
+
+def _read_usage_once_per_candidate(completion_response: object, candidate_count: int) -> None:
+    for attempt in range(candidate_count):
+        try:
+            response_token_counts(completion_response)
+        except Exception:  # noqa: BLE001, PERF203  # a first read can normalize the usage and fail, so each candidate reads again
+            if attempt == candidate_count - 1:
+                raise
+        else:
+            return
 
 
 _ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[str, object])

@@ -15223,3 +15223,41 @@ def test_agent_or_tool_call_with_unreadable_usage_is_not_priced(
             call_type=call_type,
             litellm_logging_obj=_agent_or_tool_logging(call_type, **model_call_details),
         )
+
+
+class _ProviderUsageWithUnreadableDetails(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    prompt_tokens: int = 1
+    completion_tokens: int = 2
+    total_tokens: int = 3
+    prompt_tokens_details: str = "cached"
+
+
+class _ResponseWithProviderUsage(BaseModel):
+    usage: object
+
+
+@pytest.mark.parametrize(
+    ("call_type", "model", "model_call_details", "expected"),
+    [
+        ("asend_message", "a2a_agent/helper", {"litellm_params": {"cost_per_query": 0.07}}, 0.07),
+        (
+            "call_mcp_tool",
+            "MCP: search_web",
+            {"mcp_tool_call_metadata": {"name": "search_web", "mcp_server_cost_info": _MCP_COST_INFO}},
+            0.05,
+        ),
+    ],
+)
+def test_agent_or_tool_call_is_priced_once_a_second_read_normalizes_the_provider_usage(
+    call_type: str, model: str, model_call_details: dict[str, object], expected: float
+) -> None:
+    cost: Final = completion_cost(
+        completion_response=_ResponseWithProviderUsage(usage=_ProviderUsageWithUnreadableDetails()),
+        model=model,
+        call_type=call_type,
+        litellm_logging_obj=_agent_or_tool_logging(call_type, **model_call_details),
+    )
+
+    assert cost == pytest.approx(expected)
