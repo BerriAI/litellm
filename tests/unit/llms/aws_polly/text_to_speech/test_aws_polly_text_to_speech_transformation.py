@@ -168,6 +168,35 @@ async def test_aws_polly_tts_sends_engine_from_model(engine: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_provider_credentials")
+async def test_aws_polly_tts_requests_ogg_opus_for_opus_response_format() -> None:
+    mock_httpx_response = MagicMock(spec=httpx.Response)
+    mock_httpx_response.content = b"fake_audio_data"
+    mock_httpx_response.status_code = 200
+    mock_httpx_response.headers = {"content-type": "audio/ogg"}
+
+    with patch("litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post") as mock_post:
+        mock_post.return_value = mock_httpx_response
+
+        await litellm.aspeech(
+            model="aws_polly/neural",
+            voice="Joanna",
+            input="Hello",
+            response_format="opus",
+            aws_region_name="us-east-1",
+        )
+
+        request_body = json.loads(mock_post.call_args.kwargs["data"])
+        assert request_body == {
+            "Engine": "neural",
+            "OutputFormat": "ogg_opus",
+            "Text": "Hello",
+            "VoiceId": "Joanna",
+            "TextType": "text",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_provider_credentials")
 async def test_aws_polly_tts_with_openai_voice_mapping():
     """
     Test AWS Polly TTS with OpenAI voice mapping (alloy -> Joanna).

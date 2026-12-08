@@ -62,7 +62,7 @@ class AWSPollyTextToSpeechConfig(BaseTextToSpeechConfig, BaseAWSLLM):
     # Response format mappings from OpenAI to Polly
     FORMAT_MAPPINGS = {
         "mp3": "mp3",
-        "opus": "ogg_vorbis",
+        "opus": "ogg_opus",
         "aac": "mp3",  # Polly doesn't support AAC, use MP3
         "flac": "mp3",  # Polly doesn't support FLAC, use MP3
         "wav": "pcm",
