@@ -1207,6 +1207,29 @@ def _messages_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[s
     }
 
 
+_LATEST_TURN_SSN: Final = "123-45-6789"
+
+
+def _bedrock_anonymizing_ssns(request: httpx.Request) -> httpx.Response:
+    content: Final = json.loads(request.content)["content"]
+    return httpx.Response(
+        200,
+        json={
+            "action": "GUARDRAIL_INTERVENED",
+            "outputs": [{"text": item["text"]["text"].replace(_LATEST_TURN_SSN, "{SSN}")} for item in content],
+            "assessments": [
+                {
+                    "sensitiveInformationPolicy": {
+                        "piiEntities": [
+                            {"type": "US_SOCIAL_SECURITY_NUMBER", "match": _LATEST_TURN_SSN, "action": "ANONYMIZED"}
+                        ]
+                    }
+                }
+            ],
+        },
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("handler", "request_body"),
@@ -1225,18 +1248,14 @@ async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
         guardrail_name="bedrock-mask-latest-user",
         guardrailIdentifier="test-guardrail",
         guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_anonymizing_ssns)),
         experimental_use_latest_role_message_only=True,
     )
 
-    async def _mask_each_scanned_message(**kwargs: object) -> dict[str, object]:
-        scanned: Final = kwargs["messages"]
-        assert isinstance(scanned, list)
-        return {"action": "GUARDRAIL_INTERVENED", "output": [{"text": "my SSN is {SSN}"} for _ in scanned]}
-
-    with patch.object(
-        guardrail, "make_bedrock_api_request", new_callable=AsyncMock, side_effect=_mask_each_scanned_message
-    ):
-        result: Final = await handler.process_input_messages(data=request_body, guardrail_to_apply=guardrail)
+    result: Final = await handler.process_input_messages(data=request_body, guardrail_to_apply=guardrail)
 
     sent: Final = json.dumps(result["messages"])
     assert "123-45-6789" not in sent
