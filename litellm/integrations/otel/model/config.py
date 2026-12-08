@@ -16,7 +16,6 @@ from litellm.integrations.otel.model.baggage import (
     DEFAULT_BAGGAGE_TEAM_METADATA_KEYS,
 )
 from litellm.integrations.otel.model.spans import POSTGRESQL, db_system
-from litellm.integrations.otel.model.utils import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
     CAPTURE_MESSAGE_CONTENT_VALUES,
@@ -31,6 +30,20 @@ EMIT_BACKGROUND_SERVICE_SPANS_ENV: Final = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE
 DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS: Final = True
 ExcludedServicesScope: TypeAlias = Literal["tenant", "operator", "all"]
 _BOOLEAN_SETTING: Final = TypeAdapter(bool)
+_YAML_MAPPING: Final = TypeAdapter(Mapping[object, object])
+
+
+def otel_v2_yaml_settings(settings: object) -> dict[str, object]:
+    try:
+        entries: Final = _YAML_MAPPING.validate_python(settings)
+    except ValidationError:
+        return {}
+    return {
+        key: value
+        for key, value in entries.items()
+        if isinstance(key, str)
+        and not (key == "excluded_services_scope" and (value is None or (isinstance(value, str) and not value.strip())))
+    }
 
 
 def parse_background_service_spans_setting(value: object) -> bool | None:
@@ -41,9 +54,7 @@ def parse_background_service_spans_setting(value: object) -> bool | None:
 
 
 def background_service_spans_from_yaml(settings: object) -> bool | None:
-    otel_settings: Final = as_str_mapping(settings)
-    if otel_settings is None:
-        return None
+    otel_settings: Final = otel_v2_yaml_settings(settings)
     return parse_background_service_spans_setting(
         otel_settings.get("emit_background_service_spans", otel_settings.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
     )

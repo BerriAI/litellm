@@ -3704,6 +3704,11 @@ def test_datastore_policy_filters_vendor_and_generic_specs_built_together(
         ("yaml", "all", ("postgres",), ("postgres",)),
         pytest.param("yaml-null", "all", ("redis", "postgres"), ("redis",), id="operator-clears-null"),
         pytest.param("yaml-empty", "all", ("redis", "postgres"), ("redis", "postgres"), id="empty-list-clears"),
+        pytest.param("yaml-nonstring-key", "all", ("postgres",), ("postgres",), id="ignore-nonstring-key"),
+        pytest.param("yaml-env-scope", None, ("postgres",), ("postgres",), id="null-scope-inherits-env"),
+        pytest.param("yaml-env-scope", "", ("postgres",), ("postgres",), id="empty-scope-inherits-env"),
+        pytest.param("yaml-env-scope", "  ", ("postgres",), ("postgres",), id="blank-scope-inherits-env"),
+        pytest.param("yaml-env-scope", "invalid", ("redis", "postgres"), ("postgres",), id="invalid-scope-is-tenant"),
     ],
 )
 def test_shared_exclusion_scope_routes_the_same_list(
@@ -3720,10 +3725,15 @@ def test_shared_exclusion_scope_routes_the_same_list(
     monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis" if source == "env" else "postgres")
     monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
-    settings: Final[dict[str, str | list[str] | None]] = {}
+    settings: Final[dict[object, object]] = {}
     if source != "env":
-        settings["excluded_services"] = {"yaml": ["redis"], "yaml-null": None, "yaml-empty": []}[source]
-        if scope is not None:
+        settings["excluded_services"] = {"yaml-null": None, "yaml-empty": []}.get(source, ["redis"])
+        if source == "yaml-nonstring-key":
+            settings[True] = "ignored"
+        if source == "yaml-env-scope":
+            settings["excluded_services_scope"] = scope
+            monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "all")
+        elif scope is not None:
             settings["excluded_services_scope"] = scope
             monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant")
     elif scope is not None:

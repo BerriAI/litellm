@@ -7446,6 +7446,7 @@ def build_custom_logger_compatible_class(
             from litellm.integrations.otel.model.config import (
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
+                otel_v2_yaml_settings,
             )
 
             yaml_setting: Final = background_service_spans_from_yaml((litellm.callback_settings or {}).get("otel"))
@@ -7455,7 +7456,7 @@ def build_custom_logger_compatible_class(
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
                     return callback
-            otel_settings: Final = _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration)
+            otel_settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
             otel_logger_v2: Final = build_otel_v2_logger(
                 config=OpenTelemetryV2Config(
                     **otel_settings,  # pyright: ignore[reportUnknownArgumentType]  # Pydantic validates dynamic settings

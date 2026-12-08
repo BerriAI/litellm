@@ -38,6 +38,7 @@ from litellm.integrations.otel.model.config import (
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
+    otel_v2_yaml_settings,
     parse_excluded_services_scope,
 )
 from litellm.integrations.otel.model.metadata import (
@@ -1081,7 +1082,7 @@ def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
 def _exclusion_policy(
     config: OpenTelemetryV2Config, *, clear_null_list: bool = False
 ) -> tuple[frozenset[str], ExcludedServicesScope]:
-    settings: Final = as_str_mapping((litellm.callback_settings or {}).get("otel")) or {}
+    settings: Final = otel_v2_yaml_settings((litellm.callback_settings or {}).get("otel"))
     configured_services: Final = settings.get("excluded_services")
     return (
         excluded_db_systems_from(configured_services)
