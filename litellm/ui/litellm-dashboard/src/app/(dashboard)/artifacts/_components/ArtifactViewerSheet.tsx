@@ -51,7 +51,12 @@ export function ArtifactViewerSheet({ artifact, onClose, onShareClick }: Artifac
                   <Copy />
                   {t("artifacts.viewer.copyLink")}
                 </Button>
-                <Button variant="outline" size="sm" render={<a href={url} target="_blank" rel="noopener noreferrer" />}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  nativeButton={false}
+                  render={<a href={url} target="_blank" rel="noopener noreferrer" />}
+                >
                   <ExternalLink />
                   {t("artifacts.viewer.openInNewTab")}
                 </Button>

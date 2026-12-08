@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -8,7 +10,7 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.access import Viewer
 from litellm.proxy.artifacts.endpoints import ARTIFACT_PAGE_HEADERS, router
-from litellm.proxy.artifacts.service import PublishRequest
+from litellm.proxy.artifacts.service import ArtifactSettings, ArtifactSummary, PublishRequest, Refused
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.state_cache import StateCache
 from litellm.proxy.mcp_server import byok_oauth_endpoints
@@ -20,7 +22,7 @@ INTO_A_FRAME = {"sec-fetch-dest": "iframe"}
 
 
 @pytest.fixture
-def gateway(monkeypatch):
+def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """A gateway with artifacts on and database storage. ``sign_in(user_id)`` sets who the browser session is."""
     prisma = fake_prisma()
     session: dict[str, object] = {"user_id": None, "metadata": {}}
@@ -43,15 +45,19 @@ def gateway(monkeypatch):
     return client
 
 
-def _keep_organizations_apart(gateway, monkeypatch) -> None:
+def _keep_organizations_apart(gateway: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """What an admin saving ``scope_user_search_to_org`` does: the stored setting changes and its cache with it."""
     gateway.prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
     monkeypatch.setattr(proxy_server, "ui_settings_cache", StateCache())
 
 
-async def _publish(prisma, config=None, **fields):
+async def _publish(
+    prisma: SimpleNamespace, config: ArtifactSettings | None = None, **fields: object
+) -> ArtifactSummary:
     request = PublishRequest.model_validate({"html": PAGE, "title": "Report", **fields})
-    return await service.publish_artifact(prisma, config or db_settings(), OWNER, request)
+    published = await service.publish_artifact(prisma, config or db_settings(), OWNER, request)
+    assert not isinstance(published, Refused), published.reason
+    return published
 
 
 @pytest.mark.asyncio
@@ -311,14 +317,15 @@ async def test_organizations_kept_apart_turn_sharing_with_everyone_off_for_every
     shared_again = gateway.patch(path, json={"visibility": "org"})
     gateway.sign_in("root")
     for_admin = gateway.get("/artifact/list").json()
-    shared_by_admin = gateway.patch(path, json={"visibility": "org"})
+    someone_elses_by_admin = gateway.patch(path, json={"visibility": "org"})
 
     assert (for_other["artifacts"], for_other["allow_sharing_with_everyone"]) == ([], False)
     assert opened_by_other.status_code == 404
     assert for_owner["allow_sharing_with_everyone"] is False
     assert (made_private.status_code, shared_again.status_code) == (200, 400)
     assert "only a proxy admin can share a page with every signed-in user" in shared_again.json()["detail"]
-    assert (for_admin["allow_sharing_with_everyone"], shared_by_admin.status_code) == (True, 200)
+    assert (for_admin["allow_sharing_with_everyone"], someone_elses_by_admin.status_code) == (True, 400)
+    assert "and only a page of their own" in someone_elses_by_admin.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -326,16 +333,19 @@ async def test_a_page_a_proxy_admin_shares_with_everyone_opens_by_its_link_on_a_
     gateway, monkeypatch
 ):
     admin = Viewer(user_id="root", is_admin=True)
-    request = PublishRequest.model_validate({"html": PAGE, "title": "Notice", "visibility": "org"})
+    request = PublishRequest.model_validate({"html": PAGE, "title": "Notice"})
     _keep_organizations_apart(gateway, monkeypatch)
     notice = await service.publish_artifact(gateway.prisma, db_settings(), admin, request)
 
+    gateway.sign_in("root")
+    shared = gateway.patch(f"/artifact/{notice.artifact_id}", json={"visibility": "org"})
     gateway.sign_in("out")
     opened = gateway.get(f"/artifacts/{notice.artifact_id}/content", headers=INTO_A_FRAME)
     listed = gateway.get("/artifact/list").json()["artifacts"]
     gateway.sign_in(None)
     anonymous = gateway.get(f"/artifacts/{notice.artifact_id}")
 
+    assert shared.status_code == 200, shared.text
     assert (opened.status_code, opened.text, listed, anonymous.status_code) == (200, PAGE, [], 303)
 
 
@@ -480,3 +490,22 @@ async def test_a_gateway_limited_to_allowed_routes_serves_artifact_pages_only_wh
     opened = gateway.get(f"/artifacts/{published.artifact_id}")
 
     assert (refused.status_code, opened.status_code) == (403, 200)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/artifacts/{id}", "/artifacts/{id}/content"])
+async def test_an_artifact_route_marked_admin_only_opens_for_a_proxy_admin_alone(gateway, monkeypatch, path):
+    published = await _publish(gateway.prisma, visibility="org")
+    url = path.format(id=published.artifact_id)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifact_settings": {}, "admin_only_routes": ["/artifacts/{artifact_id}"]}
+    )
+
+    gateway.sign_in("mate")
+    by_user = gateway.get(url, headers=INTO_A_FRAME)
+    gateway.sign_in("root")
+    by_admin = gateway.get(url, headers=INTO_A_FRAME)
+
+    assert (by_user.status_code, by_admin.status_code) == (403, 200)
+    assert PAGE not in by_user.text

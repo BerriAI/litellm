@@ -574,6 +574,7 @@ async def _delete_users_on_current_teams(
 
 
 async def _after_users_deleted(
+    prisma_client: PrismaClient,
     deletion: _UserBatchDeletion,
     user_ids: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth,
@@ -594,12 +595,11 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
-    from litellm.proxy.proxy_server import general_settings_view, prisma_client, spend_counter_store
+    from litellm.proxy.proxy_server import general_settings_view, spend_counter_store
 
-    if prisma_client is not None and deletion.artifact_pages:
-        await discard_artifact_pages(
-            prisma_client, load_artifact_settings(general_settings_view()), deletion.artifact_pages
-        )
+    await discard_artifact_pages(
+        prisma_client, load_artifact_settings(general_settings_view()), deletion.artifact_pages
+    )
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
     for removal in deletion.removals.values():
         _emit_team_members_metric(removal.team)
@@ -629,7 +629,13 @@ async def delete_users_from_current_teams(
     if isinstance(deletion, str):
         return deletion
     await _after_users_deleted(
-        deletion, unique_ids, user_api_key_dict, user_api_key_cache, proxy_logging_obj, litellm_changed_by
+        prisma_client,
+        deletion,
+        unique_ids,
+        user_api_key_dict,
+        user_api_key_cache,
+        proxy_logging_obj,
+        litellm_changed_by,
     )
     return deletion.deleted_users
 
@@ -657,7 +663,7 @@ async def _delete_users(
         verbose_proxy_logger.error("users/bulk_delete: failed to delete users %s: %s", sorted(user_ids), deletion)
         return deletion
     await _after_users_deleted(
-        deletion, user_ids, user_api_key_dict, user_api_key_cache, proxy_logging_obj, litellm_changed_by
+        prisma_client, deletion, user_ids, user_api_key_dict, user_api_key_cache, proxy_logging_obj, litellm_changed_by
     )
     audit_outcomes: Final = await _bounded(
         UserManagementEventHooks.create_internal_user_audit_log(

@@ -326,7 +326,12 @@ class AzureBlobStorageBackend(BaseFileStorageBackend, AzureBlobStorageLogger):
             file_system_client: Final = service_client.get_file_system_client(
                 file_system=self.azure_storage_file_system
             )
-            _ = await file_system_client.get_file_client(file_path).delete_file()
+            from azure.core.exceptions import ResourceNotFoundError
+
+            try:
+                _ = await file_system_client.get_file_client(file_path).delete_file()
+            except ResourceNotFoundError:
+                pass
             return
         await self.set_valid_azure_ad_token()
 

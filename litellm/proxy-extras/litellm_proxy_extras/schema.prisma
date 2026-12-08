@@ -2065,6 +2065,7 @@ model LiteLLM_ArtifactTable {
 
   @@index([user_id])
   @@index([team_id])
+  @@index([shared_with_user_ids], type: Gin)
 }
 
 // Per-(router, request_type, model) Beta posterior for the adaptive router.

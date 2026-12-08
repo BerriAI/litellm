@@ -12,7 +12,7 @@ Both routes authenticate the dashboard session cookie themselves, since a browse
 
 from collections.abc import Mapping
 from html import escape
-from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
 from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -28,10 +28,10 @@ from litellm.proxy.artifacts.service import (
     ARTIFACT_NOT_FOUND,
     MAX_SEARCH_LENGTH,
     MAX_TAG_LENGTH,
-    ArtifactError,
     ArtifactSettings,
     ArtifactSharingUpdate,
     ArtifactSummary,
+    Refused,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -170,10 +170,13 @@ async def _opened(
     and one the viewer may not open both answer 404, and a browser with no session is sent to sign in for every
     id, so neither answer says whether the id exists. With public links off, a browser with no session is turned
     away before the database is read. A frame is told to sign in instead of being sent there: the sign-in pages
-    refuse to render in a frame, and visiting them drops a dashboard session this route could not see."""
+    refuse to render in a frame, and visiting them drops a dashboard session this route could not see. A route
+    listed in ``admin_only_routes`` opens for proxy admins alone, as it does on the shared auth path."""
     prisma_client, settings = _enabled()
     _refuse_what_the_shared_auth_path_refuses(request)
     viewer, session = await _viewer(request, prisma_client)
+    if not viewer.is_admin:
+        RouteChecks.custom_admin_only_route_check(route=_PAGE_ROUTE)
     artifact: Final = (
         await service.viewable_artifact(prisma_client, settings, viewer, artifact_id)
         if viewer.user_id is not None or settings.allow_public_links
@@ -220,9 +223,8 @@ class ArtifactListResponse(BaseModel):
     allow_sharing_with_everyone: bool
 
 
-def _refused(error: ArtifactError) -> HTTPException:
-    message: Final = str(error)
-    return HTTPException(status_code=404 if message == ARTIFACT_NOT_FOUND else 400, detail=message)
+def _raise_public(refused: Refused) -> NoReturn:
+    raise HTTPException(status_code=404 if refused.not_found else 400, detail=refused.reason)
 
 
 @router.get("/artifact/list", tags=["artifacts"])
@@ -264,10 +266,10 @@ async def update_artifact(
     """Change who can open an artifact. Only its owner or a proxy admin may."""
     prisma_client, settings = _enabled()
     viewer: Final = await _api_viewer(prisma_client, user_api_key_dict)
-    try:
-        return await service.update_artifact(prisma_client, settings, viewer, artifact_id, data)
-    except ArtifactError as error:
-        raise _refused(error) from error
+    updated: Final = await service.update_artifact(prisma_client, settings, viewer, artifact_id, data)
+    if isinstance(updated, Refused):
+        _raise_public(updated)
+    return updated
 
 
 @router.delete("/artifact/{artifact_id}", tags=["artifacts"])
@@ -281,10 +283,9 @@ async def delete_artifact(
     """Delete an artifact and its stored page. Only its owner or a proxy admin may."""
     prisma_client, settings = _enabled()
     viewer: Final = await _api_viewer(prisma_client, user_api_key_dict)
-    try:
-        await service.delete_artifact(prisma_client, settings, viewer, artifact_id)
-    except ArtifactError as error:
-        raise _refused(error) from error
+    refused: Final = await service.delete_artifact(prisma_client, settings, viewer, artifact_id)
+    if refused is not None:
+        _raise_public(refused)
     return {"artifact_id": artifact_id}
 
 

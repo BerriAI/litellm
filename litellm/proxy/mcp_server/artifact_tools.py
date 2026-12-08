@@ -14,11 +14,11 @@ from litellm.proxy.artifacts.access import ArtifactVisibility, Viewer
 from litellm.proxy.artifacts.service import (
     MAX_SEARCH_LENGTH,
     MAX_TAG_LENGTH,
-    ArtifactError,
     ArtifactSettings,
     ArtifactSummary,
     ListScope,
     PublishRequest,
+    Refused,
 )
 
 if TYPE_CHECKING:
@@ -205,8 +205,11 @@ async def _run(
 ) -> CallToolResult:
     match call:
         case PublishRequest():
-            return _result(
-                _listed(await service.publish_artifact(prisma_client, settings, viewer, call)).model_dump_json()
+            published: Final = await service.publish_artifact(prisma_client, settings, viewer, call)
+            return (
+                _result(published.reason, is_error=True)
+                if isinstance(published, Refused)
+                else _result(_listed(published).model_dump_json())
             )
         case _ListArguments():
             listed: Final = await service.list_artifacts(
@@ -224,8 +227,12 @@ async def _run(
                 ).model_dump_json()
             )
         case _DeleteArguments():
-            await service.delete_artifact(prisma_client, settings, viewer, call.artifact_id)
-            return _result(f"Deleted artifact {call.artifact_id}")
+            refused: Final = await service.delete_artifact(prisma_client, settings, viewer, call.artifact_id)
+            return (
+                _result(f"Deleted artifact {call.artifact_id}")
+                if refused is None
+                else _result(refused.reason, is_error=True)
+            )
 
 
 async def dispatch_artifact_tool(
@@ -268,8 +275,6 @@ async def dispatch_artifact_tool(
             return await _run(_parsed(name, guarded_arguments), prisma_client, settings, viewer)
         except ValidationError as error:
             return _invalid(name, error)
-        except ArtifactError as error:
-            return _result(str(error), is_error=True)
 
     return await call_gateway_native_tool(
         name=name,

@@ -22,3 +22,6 @@ CREATE INDEX IF NOT EXISTS "LiteLLM_ArtifactTable_user_id_idx" ON "LiteLLM_Artif
 
 -- CreateIndex
 CREATE INDEX IF NOT EXISTS "LiteLLM_ArtifactTable_team_id_idx" ON "LiteLLM_ArtifactTable"("team_id");
+
+-- CreateIndex
+CREATE INDEX IF NOT EXISTS "LiteLLM_ArtifactTable_shared_with_user_ids_idx" ON "LiteLLM_ArtifactTable" USING GIN ("shared_with_user_ids");

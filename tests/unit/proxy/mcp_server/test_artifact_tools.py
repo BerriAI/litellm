@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -15,7 +16,7 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 
 
 @pytest.fixture
-def prisma(monkeypatch):
+def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
@@ -29,12 +30,13 @@ def _session_key_scoped_to(*server_ids: str) -> UserAPIKeyAuth:
     return key
 
 
-def _text(result) -> str:
+def _text(result: CallToolResult | None) -> str:
+    assert result is not None
     (content,) = result.content
     return content.text
 
 
-async def _publish(key=OWNER_KEY, **arguments):
+async def _publish(key: UserAPIKeyAuth = OWNER_KEY, **arguments: object) -> dict[str, object]:
     result = await dispatch_artifact_tool(
         "publish_artifact", {"html": "<p>v1</p>", "title": "Report", **arguments}, key
     )
@@ -291,7 +293,7 @@ async def test_publish_refuses_arguments_that_try_to_name_the_owner(prisma, fiel
     assert prisma.db.litellm_artifacttable.rows == {}
 
 
-async def _listed_titles(key, **arguments):
+async def _listed_titles(key: UserAPIKeyAuth, **arguments: object) -> list[str]:
     listed = json.loads(_text(await dispatch_artifact_tool("list_artifacts", arguments, key)))
     return sorted(item["title"] for item in listed["artifacts"])
 

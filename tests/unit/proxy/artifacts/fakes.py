@@ -1,11 +1,11 @@
 """An in-memory artifact table and user table shaped like the Prisma client the artifact service reads."""
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
 
 from litellm.proxy.artifacts.service import ArtifactSettings
-from litellm.proxy.management_helpers.access_group_team_sync import TEAM_ADVISORY_LOCK_SQL
 from tests.unit.llms.base_llm.files.fake_s3 import FAKE_S3_ENDPOINT
 
 UPDATED_AT: Final = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -39,7 +39,7 @@ def _field_matches(value: object, condition: object) -> bool:
     raise AssertionError(f"unsupported filter {condition}")
 
 
-def matches(row: SimpleNamespace, where: dict[str, object] | None) -> bool:
+def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
     """Evaluate the Prisma ``where`` shapes the artifact service sends, so a wrong filter returns wrong rows."""
     return all(
         all(matches(row, clause) for clause in condition)
@@ -58,17 +58,23 @@ class FakeArtifactTable:
         self.rows: dict[str, SimpleNamespace] = {}
         self.fail_next_update = False
 
-    async def find_unique(self, where):
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
         return self.rows.get(where["artifact_id"])
 
-    async def find_many(self, where=None, order=None, take=None, skip=None):
+    async def find_many(
+        self,
+        where: Mapping[str, object] | None = None,
+        order: Sequence[Mapping[str, str]] | None = None,
+        take: int | None = None,
+        skip: int | None = None,
+    ) -> list[SimpleNamespace]:
         found = [row for row in self.rows.values() if matches(row, where)][skip or 0 :]
         return found if take is None else found[:take]
 
-    async def count(self, where=None):
+    async def count(self, where: Mapping[str, object] | None = None) -> int:
         return len([row for row in self.rows.values() if matches(row, where)])
 
-    async def create(self, data):
+    async def create(self, data: Mapping[str, object]) -> SimpleNamespace:
         defaults = {
             "description": None,
             "tags": [],
@@ -79,7 +85,7 @@ class FakeArtifactTable:
         self.rows[row.artifact_id] = row
         return row
 
-    async def update(self, where, data):
+    async def update(self, where: Mapping[str, str], data: Mapping[str, object]) -> SimpleNamespace:
         if self.fail_next_update:
             self.fail_next_update = False
             raise RuntimeError("database unavailable")
@@ -87,7 +93,7 @@ class FakeArtifactTable:
         self.rows[row.artifact_id] = row
         return row
 
-    async def update_many(self, where, data):
+    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int:
         if self.fail_next_update:
             self.fail_next_update = False
             raise RuntimeError("database unavailable")
@@ -96,10 +102,10 @@ class FakeArtifactTable:
             self.rows[row.artifact_id] = SimpleNamespace(**{**vars(row), **data})
         return len(found)
 
-    async def delete(self, where):
+    async def delete(self, where: Mapping[str, str]) -> SimpleNamespace:
         return self.rows.pop(where["artifact_id"])
 
-    async def delete_many(self, where):
+    async def delete_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> int:
         return len([self.rows.pop(artifact_id) for artifact_id in where["artifact_id"]["in"]])
 
 
@@ -107,7 +113,7 @@ class FakeTeamTable:
     def __init__(self) -> None:
         self.team_ids = {"team-a", "team-b"}
 
-    async def find_unique(self, where):
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
         return SimpleNamespace(team_id=where["team_id"]) if where["team_id"] in self.team_ids else None
 
 
@@ -121,13 +127,13 @@ class FakeTransaction:
         self.locked: list[str] = database.locked
         self.users: dict[str, dict[str, object]] = database.litellm_usertable.users
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "FakeTransaction":
         return self
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, *_: object) -> bool:
         return False
 
-    async def query_raw(self, query, *args):
+    async def query_raw(self, query: str, *args: Sequence[str] | str | None) -> list[dict[str, object]]:
         if "pg_advisory_xact_lock" in query:
             self.locked.append(args[0])
             return [{"locked": True}]
@@ -155,7 +161,7 @@ class FakeTransaction:
             if user_id in self.users and (inviter is None or orgs & set(self.users[user_id].get("orgs", ())))
         ]
 
-    async def execute_raw(self, _query, user_ids):
+    async def execute_raw(self, _query: str, user_ids: Sequence[str]) -> int:
         for row in self.litellm_artifacttable.rows.values():
             row.shared_with_user_ids = [kept for kept in row.shared_with_user_ids if kept not in user_ids]
         return 0
@@ -165,7 +171,7 @@ class FakeUserTable:
     def __init__(self, users: dict[str, dict[str, object]]) -> None:
         self.users = users
 
-    async def find_unique(self, where):
+    async def find_unique(self, where: Mapping[str, str]) -> dict[str, object] | None:
         user = self.users.get(where["user_id"])
         return None if user is None else {"user_id": where["user_id"], **user}
 
@@ -174,24 +180,24 @@ class FakeUISettingsTable:
     def __init__(self) -> None:
         self.ui_settings: dict[str, object] = {}
 
-    async def find_unique(self, where):
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace:
         return SimpleNamespace(ui_settings=dict(self.ui_settings))
 
 
 class FakeFileContentTable:
     def __init__(self) -> None:
-        self.rows: dict[str, bytes] = {}
+        self.rows: dict[str, str] = {}
 
-    async def create(self, data):
+    async def create(self, data: Mapping[str, bytes]) -> SimpleNamespace:
         row_id = f"content-{len(self.rows) + 1}-{id(data)}"
         self.rows[row_id] = data["content"].decode()
         return SimpleNamespace(id=row_id)
 
-    async def find_unique(self, where):
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
         content = self.rows.get(where["id"])
         return None if content is None else SimpleNamespace(content=SimpleNamespace(decode=lambda: content))
 
-    async def delete(self, where):
+    async def delete(self, where: Mapping[str, str]) -> None:
         self.rows.pop(where["id"], None)
 
 

@@ -119,6 +119,16 @@ class _TeamTable:
         return team
 
 
+class _StoredPages:
+    """The table artifact pages are stored in by default, keyed by the id their storage url names."""
+
+    def __init__(self, page_ids: Sequence[str]) -> None:
+        self.rows = set(page_ids)
+
+    async def delete(self, where: Mapping[str, str]) -> None:
+        self.rows.discard(where["id"])
+
+
 class _Db:
     def __init__(
         self,
@@ -129,7 +139,12 @@ class _Db:
         invitations: Sequence[Mapping[str, object]] = (),
         org_memberships: Sequence[Mapping[str, object]] = (),
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
+        artifacts: Sequence[Mapping[str, object]] = (),
     ) -> None:
+        self.artifacts: list[dict[str, object]] = [dict(a) for a in artifacts]
+        self.litellm_managedfilecontenttable = _StoredPages(
+            [str(a["storage_url"]).removeprefix("litellm_db://") for a in artifacts]
+        )
         self.litellm_usertable = _UserTable(users, after_user_read)
         self.litellm_teamtable = _TeamTable(teams)
         self.litellm_teammembership = _Rows([{"team_id": t, "user_id": u} for t, u in memberships])
@@ -163,6 +178,11 @@ class _Tx:
         self.user_locks: list[dict[str, list[str]]] = []
 
     async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
+        if 'DELETE FROM "LiteLLM_ArtifactTable"' in sql:
+            owners = cast(Sequence[str], args[0])
+            deleted = [a for a in self._db.artifacts if a["user_id"] in owners]
+            self._db.artifacts = [a for a in self._db.artifacts if a["user_id"] not in owners]
+            return [{"storage_url": a["storage_url"]} for a in deleted]
         if 'ORDER BY user_id COLLATE "C" FOR UPDATE' in sql:
             self._on_user_lock(self._db)
             user_ids = [str(user_id) for user_id in cast(Sequence[object], args[0])]
@@ -184,8 +204,18 @@ class _Tx:
             return []
         return [{"members_with_roles": json.dumps([m.model_dump() for m in team.members_with_roles])}]
 
-    async def execute_raw(self, sql: str, team_id: str, user_ids: Sequence[str]) -> int:
+    async def execute_raw(self, sql: str, *args: object) -> int:
+        if 'UPDATE "LiteLLM_ArtifactTable"' in sql:
+            withdrawn = cast(Sequence[str], args[0])
+            for artifact in self._db.artifacts:
+                artifact["shared_with_user_ids"] = [
+                    invited
+                    for invited in cast(Sequence[str], artifact["shared_with_user_ids"])
+                    if invited not in withdrawn
+                ]
+            return 0
         assert "array_remove(teams, $1)" in sql
+        team_id, user_ids = str(args[0]), cast(Sequence[str], args[1])
         rows = self.litellm_usertable.rows
         detached = [user_id for user_id in user_ids if user_id in rows]
         for user_id in detached:
@@ -207,8 +237,9 @@ class _FakePrisma:
         fail_commit: bool = False,
         on_user_lock: Callable[[_Db], None] = lambda _: None,
         after_user_read: Callable[[dict[str, _UserRow]], None] = lambda _: None,
+        artifacts: Sequence[Mapping[str, object]] = (),
     ) -> None:
-        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read)
+        self.db = _Db(users, teams, memberships, tokens, invitations, org_memberships, after_user_read, artifacts)
         self._on_lock = on_lock
         self._on_user_lock = on_user_lock
         self._fail_locks = fail_locks
@@ -617,6 +648,41 @@ async def test_bulk_delete_rolls_back_every_user_row_and_reports_it_per_row_when
     assert [t["token"] for t in prisma.db.litellm_verificationtoken.rows] == ["k1"]
     assert prisma.db.litellm_deletedverificationtoken.rows == []
     assert cache.get_cache(key=AuthObject.virtual_key("k1")) is not None
+
+
+def _artifacts() -> list[dict[str, object]]:
+    return [
+        {"artifact_id": "owned", "user_id": "u1", "storage_url": "litellm_db://page-owned", "shared_with_user_ids": []},
+        {
+            "artifact_id": "shared",
+            "user_id": "keep",
+            "storage_url": "litellm_db://page-shared",
+            "shared_with_user_ids": ["u1", "u2"],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bulk_delete_removes_the_users_artifacts_their_stored_pages_and_the_invites_made_out_to_them():
+    """A user id can be given to someone else once the user is gone, and that person must start with nothing."""
+    prisma = _FakePrisma(users=[_user("u1"), _user("u2"), _user("keep")], artifacts=_artifacts())
+
+    results = await _delete(prisma, ["u1"])
+
+    assert [(r.user_id, r.success) for r in results] == [("u1", True)]
+    assert [(a["artifact_id"], a["shared_with_user_ids"]) for a in prisma.db.artifacts] == [("shared", ["u2"])]
+    assert prisma.db.litellm_managedfilecontenttable.rows == {"page-shared"}
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_delete_that_rolls_back_keeps_the_users_artifacts_invites_and_stored_pages():
+    prisma = _FakePrisma(users=[_user("u1"), _user("u2"), _user("keep")], artifacts=_artifacts(), fail_commit=True)
+
+    results = await _delete(prisma, ["u1"])
+
+    assert [(r.user_id, r.success) for r in results] == [("u1", False)]
+    assert prisma.db.artifacts == _artifacts()
+    assert prisma.db.litellm_managedfilecontenttable.rows == {"page-owned", "page-shared"}
 
 
 @pytest.mark.asyncio

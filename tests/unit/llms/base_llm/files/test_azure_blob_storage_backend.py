@@ -1,7 +1,10 @@
+import base64
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from azure.core.exceptions import ResourceNotFoundError
 
 from litellm.llms.base_llm.files.azure_blob_storage_backend import (
     AzureBlobStorageBackend,
@@ -350,6 +353,42 @@ async def test_delete_file_treats_a_missing_blob_as_deleted_and_surfaces_other_f
     mock_env_vars, status_code, outcome
 ):
     assert await _delete_outcome(status_code) == outcome
+
+
+class _AccountKeyStore:
+    """Stands in for the Azure SDK's Data Lake clients: deleting a file that is not there raises as the SDK does."""
+
+    def __init__(self, *paths: str) -> None:
+        self.files = set(paths)
+
+    def get_file_system_client(self, *, file_system: str) -> "_AccountKeyStore":
+        return self
+
+    def get_file_client(self, file_path: str) -> SimpleNamespace:
+        async def delete_file() -> None:
+            if file_path not in self.files:
+                raise ResourceNotFoundError("The specified path does not exist.")
+            self.files.remove(file_path)
+
+        return SimpleNamespace(delete_file=delete_file)
+
+
+@pytest.mark.asyncio
+async def test_delete_file_with_an_account_key_deletes_the_named_file_and_treats_one_already_gone_as_deleted(
+    mock_env_vars, monkeypatch
+):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", base64.b64encode(b"test-key").decode())
+    store = _AccountKeyStore("pages/kept.html", "pages/doomed.html")
+    doomed = "https://test-account.blob.core.windows.net/test-container/pages/doomed.html"
+
+    with patch.dict(
+        sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lambda **_: store)}
+    ):
+        backend = AzureBlobStorageBackend()
+        await backend.delete_file(doomed)
+        await backend.delete_file(doomed)
+
+    assert store.files == {"pages/kept.html"}
 
 
 @pytest.mark.asyncio
