@@ -476,9 +476,14 @@ class PreCallFacts:
             or _caps_below_catalog(self._registry, self._model, record, self._windows[id])
         )
 
-    def _estimated(self, models: Mapping[str, str | None]) -> frozenset[str]:
-        stand_ins: Final = (id for id, model in models.items() if model is None)
-        return frozenset(id for id in stand_ins if not self._window_is_exact(id))
+    def _overflows_an_exact_window(self, id: str, count: _DeploymentCount) -> bool:  # a deployment id
+        return count.estimated and _overflows(self._windows[id], count.tokens) and self._window_is_exact(id)
+
+    def _with_exact_windows(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, _DeploymentCount]:
+        return {
+            id: _DeploymentCount(count.tokens, estimated=False) if self._overflows_an_exact_window(id, count) else count
+            for id, count in counts.items()
+        }
 
     def _candidate_records(self) -> Sequence[Mapping[str, object]]:
         return tuple(self._record(id) for id in self._candidates)
@@ -635,24 +640,26 @@ class PreCallFacts:
         models: Final = self._openai_models()
         keys: Final = {id: _token_count_key(model) for id, model in models.items()}
         counted: Final = {key: self._count(model) for key, model in _model_by_key(models, keys).items()}
-        counts: Final = _deployment_counts(keys, counted, self._estimated(models))
+        counts: Final = _deployment_counts(keys, counted, _stand_ins(models))
         repriced: Final = self._pdf_repriced(models, counts)
-        return self._audio_repriced(
-            models, _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
+        return self._with_exact_windows(
+            self._audio_repriced(
+                models, _repriced(counts, repriced, self._stand_in_single_image_pdf_delta() if repriced else None)
+            )
         )
 
     async def _counts_async(self) -> Mapping[str, _DeploymentCount]:
         models: Final = self._openai_models()
         keys: Final = {id: _token_count_key(model) for id, model in models.items()}
         counted: Final = {key: await self._count_async(model) for key, model in _model_by_key(models, keys).items()}
-        counts: Final = _deployment_counts(keys, counted, self._estimated(models))
+        counts: Final = _deployment_counts(keys, counted, _stand_ins(models))
         repriced: Final = self._pdf_repriced(models, counts)
         delta: Final = await offload_token_count(self._stand_in_single_image_pdf_delta)() if repriced else None
         priced: Final = _repriced(counts, repriced, delta)
         sent: Final = self._messages if self._messages is not None else self._input
         if not messages_contain_input_audio_content_blocks(sent):
-            return priced
-        return await offload_token_count(self._audio_repriced)(models, priced)
+            return self._with_exact_windows(priced)
+        return self._with_exact_windows(await offload_token_count(self._audio_repriced)(models, priced))
 
     def _answer(self, counts: Mapping[str, _DeploymentCount]) -> Mapping[str, object]:
         if not self._has_input:
@@ -695,6 +702,10 @@ class PreCallFacts:
     async def answer_async(self) -> Mapping[str, object]:
         """The facts on the async path: the prompt is counted off the event loop."""
         return self._answer(await self._counts_async() if self._needs_count() else {})
+
+
+def _stand_ins(models: Mapping[str, str | None]) -> frozenset[str]:
+    return frozenset(id for id, model in models.items() if model is None)
 
 
 def _model_by_key(
