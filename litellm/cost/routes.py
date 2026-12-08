@@ -3,7 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, TypeAlias
 
-from litellm.cost.shared.constants import A2A_CALL_TYPES, MCP_CALL_TYPE, RERANK_CALL_TYPES, SEARCH_CALL_TYPES
+from litellm.cost.shared.constants import (
+    A2A_CALL_TYPES,
+    MCP_CALL_TYPE,
+    RERANK_CALL_TYPES,
+    SEARCH_CALL_TYPES,
+    SPEECH_CALL_TYPES,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,16 +33,22 @@ class RerankRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class SpeechRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | RerankRoute | UnroutedCall
+CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | RerankRoute | SpeechRoute | UnroutedCall
 
 _A2A: Final = A2ARoute()
 _MCP: Final = McpRoute()
 _SEARCH: Final = SearchRoute()
 _RERANK: Final = RerankRoute()
+_SPEECH: Final = SpeechRoute()
 _UNROUTED: Final = UnroutedCall()
 
 
@@ -49,4 +61,6 @@ def cost_route(call_type: str) -> CostRoute:
         return _SEARCH
     if call_type in RERANK_CALL_TYPES:
         return _RERANK
+    if call_type in SPEECH_CALL_TYPES:
+        return _SPEECH
     return _UNROUTED
