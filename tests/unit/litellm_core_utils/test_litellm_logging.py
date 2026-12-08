@@ -17063,20 +17063,20 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
         custom_llm_provider="openai",
     )
 
-    await logging_obj.async_success_handler(
-        result=LiteLLMBatch(
-            id="batch_abc",
-            completion_window="24h",
-            created_at=1,
-            endpoint="/v1/chat/completions",
-            input_file_id="file-in",
-            object="batch",
-            status="completed",
-            output_file_id="file-out",
-        )
+    batch_sent_to_the_client: Final = LiteLLMBatch(
+        id="batch_abc",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="completed",
+        output_file_id="file-out",
     )
+    await logging_obj.async_success_handler(result=batch_sent_to_the_client)
 
     assert handle_completed_batch.await_count == (1 if priced else 0)
+    assert priced or batch_sent_to_the_client.usage is None
     assert recorder.costs == (0.42,)
     assert recorder.models == ("gpt-4o-mini",)
     assert recorder.total_tokens == (38,)

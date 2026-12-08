@@ -5328,6 +5328,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 return
 
             recorded_cost: Final = self._recorded_batch_cost()
+            if recorded_cost is not None:
+                result = result.model_copy()
             batch_cost: Final = recorded_cost.cost if recorded_cost else kwargs.get("batch_cost", None)
             batch_usage = recorded_cost.usage if recorded_cost else kwargs.get("batch_usage", None)
             batch_models = list(recorded_cost.models) if recorded_cost else kwargs.get("batch_models", None)
