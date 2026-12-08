@@ -3123,6 +3123,7 @@ async def _vertex_cache_check(
     endpoints: ContextCachingEndpoints | None = None,
     vertex_auth_header: str | None = "test-token",
     extra_headers: Mapping[str, str] | None = None,
+    vertex_project: str = "test-project",
 ) -> tuple[tuple[list[AllMessageValues], dict, str | None], list[httpx.Request]]:
     calls: Final[list[httpx.Request]] = []
     transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
@@ -3136,7 +3137,7 @@ async def _vertex_cache_check(
         "timeout": timeout,
         "logging_obj": MagicMock(),
         "custom_llm_provider": "vertex_ai",
-        "vertex_project": "test-project",
+        "vertex_project": vertex_project,
         "vertex_location": "us-central1",
         "vertex_auth_header": vertex_auth_header,
         "extra_headers": extra_headers,
@@ -3575,27 +3576,116 @@ async def test_a_web_video_the_proxy_cannot_fetch_is_not_fetched_again_until_the
     assert missing_images == [video_url, video_url]
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_one_vertex_project_cannot_fetch_is_still_fetched_for_another_project(
+    local_model_cost_map: None, missing_images: list[str], use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/two-projects-{use_async}.mp4"
+    endpoints: Final = ContextCachingEndpoints(failed_downloads=FailedCacheDownloads())
+    conversation: Final = [
+        {"role": "system", "content": "house rules " * 3000},
+        *_video_link_opening(video_url),
+        _CACHED_NOTES,
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "What happens first?"},
+    ]
+
+    for project in ("project-a", "project-a", "project-b"):
+        await _vertex_cache_check(
+            list(conversation), {}, "gemini-2.5-flash", use_async, endpoints=endpoints, vertex_project=project
+        )
+
+    assert missing_images == [video_url, video_url]
+
+
+def _video_served_once_another_request_fails_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Callable[[], Awaitable[None]], Callable[[], None]]:
+    fetched: Final[list[str]] = []
+    first_download_started: Final = threading.Event()
+    second_download_failed: Final = threading.Event()
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        fetched.append(str(request.url))
+        return httpx.Response(
+            404 if len(fetched) == 2 else 200, content=_SERVED_IMAGE, headers={"content-type": "video/mp4"}
+        )
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        response: Final = reply(request)
+        if len(fetched) == 1:
+            first_download_started.set()
+            second_download_failed.wait(5)
+        return response
+
+    async def async_serve(request: httpx.Request) -> httpx.Response:
+        response: Final = reply(request)
+        if len(fetched) == 1:
+            first_download_started.set()
+            await asyncio.to_thread(second_download_failed.wait, 5)
+        return response
+
+    async def first_download_is_running() -> None:
+        await asyncio.to_thread(first_download_started.wait, 5)
+
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(serve))))
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=httpx.MockTransport(async_serve)))
+    return first_download_is_running, second_download_failed.set
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_full_cache_created_by_a_request_in_flight_clears_a_failed_download_of_its_prefix(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/in-flight-{use_async}.mp4"
+    first_download_is_running, release_first_download = _video_served_once_another_request_fails_it(monkeypatch)
+    endpoints: Final = ContextCachingEndpoints(failed_downloads=FailedCacheDownloads())
+    conversation: Final = [
+        {"role": "system", "content": "house rules " * 3000},
+        *_video_link_opening(video_url),
+        _CACHED_NOTES,
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "What happens first?"},
+    ]
+
+    def ask() -> Awaitable[tuple[tuple[list[AllMessageValues], dict, str | None], list[httpx.Request]]]:
+        return _vertex_cache_check(list(conversation), {}, "gemini-2.5-flash", use_async, endpoints=endpoints)
+
+    first: Final = asyncio.create_task(ask()) if use_async else asyncio.create_task(asyncio.to_thread(asyncio.run, ask()))
+    await first_download_is_running()
+    await ask()
+    release_first_download()
+    await first
+    (uncached, _, _), _ = await ask()
+
+    assert uncached == conversation[-2:]
+
+
 def test_a_failed_cache_download_is_recalled_until_its_seconds_pass() -> None:
     clock: Final = MagicMock(return_value=1_000.0)
     failed: Final = FailedCacheDownloads(clock=clock)
-    failed.remember("key", 300)
+    project: Final = ("https://aiplatform.example/cachedContents", "project-a/us-central1")
+    failed.remember(project, "key", 300)
 
-    assert failed.recalls("key")
-    assert not failed.recalls("other-key")
+    assert failed.recalls(project, "key")
+    assert not failed.recalls(project, "other-key")
+    assert not failed.recalls(("https://aiplatform.example/cachedContents", "project-b/us-central1"), "key")
     clock.return_value = 1_299.0
-    assert failed.recalls("key")
+    assert failed.recalls(project, "key")
     clock.return_value = 1_300.0
-    assert not failed.recalls("key")
+    assert not failed.recalls(project, "key")
 
 
 def test_failed_cache_downloads_forget_the_oldest_key_once_full() -> None:
     failed: Final = FailedCacheDownloads(clock=MagicMock(return_value=1_000.0))
+    project: Final = ("https://aiplatform.example/cachedContents", "project-a/us-central1")
     for index in range(MAX_FAILED_CACHE_DOWNLOADS + 1):
-        failed.remember(f"key-{index}", 300)
+        failed.remember(project, f"key-{index}", 300)
 
-    assert not failed.recalls("key-0")
-    assert failed.recalls("key-1")
-    assert failed.recalls(f"key-{MAX_FAILED_CACHE_DOWNLOADS}")
+    assert not failed.recalls(project, "key-0")
+    assert failed.recalls(project, "key-1")
+    assert failed.recalls(project, f"key-{MAX_FAILED_CACHE_DOWNLOADS}")
 
 
 @pytest.mark.parametrize(("request_timeout", "download_seconds"), [(None, NON_LLM_CONNECTION_TIMEOUT), (2.0, 2.0)])

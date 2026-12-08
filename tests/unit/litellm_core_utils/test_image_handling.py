@@ -731,10 +731,17 @@ PNG_BODY: Final = b"\x89PNG\r\n\x1a\n" + b"0" * 64
 
 
 @pytest.fixture
-def two_png_links(monkeypatch):
-    transport: Final = MockTransport(
-        lambda request: Response(200, content=PNG_BODY, headers={"content-type": "image/png"})
-    )
+def png_requests():
+    return []
+
+
+@pytest.fixture
+def two_png_links(monkeypatch, png_requests):
+    def serve(request):
+        png_requests.append(str(request.url))
+        return Response(200, content=PNG_BODY, headers={"content-type": "image/png"})
+
+    transport: Final = MockTransport(serve)
     monkeypatch.setattr(litellm, "user_url_validation", False)
     monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=transport)))
     monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
@@ -755,6 +762,17 @@ async def test_inline_remote_media_downloads_every_link_when_their_total_fits_th
     assert [part["image_url"]["url"] for part in inlined[0]["content"]] == [
         f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
     ] * 2
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_refuses_a_link_it_downloaded_before_once_it_passes_the_budget(
+    two_png_links, png_requests, mode
+):
+    await _inline_remote_media(mode, two_png_links)
+
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * len(PNG_BODY) - 1)
+    assert len(png_requests) == 2
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as DownloadTimeoutError
 from functools import partial
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 import httpx
 from pydantic import ConfigDict, RootModel, with_config
@@ -113,24 +113,47 @@ class _CacheCannotDownloadWebMediaError(Exception):
 MAX_FAILED_CACHE_DOWNLOADS: Final = 1_000
 
 
+CacheScope: TypeAlias = tuple[str, str]
+
+
+def cache_scope(
+    url: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    headers: Mapping[str, str],
+    vertex_project: str | None,
+    vertex_location: str | None,
+) -> CacheScope:
+    if custom_llm_provider != "gemini":
+        return (url, f"{vertex_project}/{vertex_location}")
+    sent_keys: Final = [value for name, value in headers.items() if name.lower() == "x-goog-api-key"]
+    return (url, sent_keys[-1] if sent_keys else "")
+
+
 class FailedCacheDownloads:
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock: Final = clock
         self._lock: Final = threading.Lock()
-        self._retry_at: Mapping[str, float] = MappingProxyType({})
+        self._retry_at: Mapping[tuple[CacheScope, str], float] = MappingProxyType({})
 
-    def remember(self, cache_key: str, seconds: float) -> None:
+    def remember(self, scope: CacheScope, cache_key: str, seconds: float) -> None:
         now: Final = self._clock()
+        failed: Final = (scope, cache_key)
         with self._lock:
             unexpired: Final = tuple(
-                (key, retry_at) for key, retry_at in self._retry_at.items() if retry_at > now and key != cache_key
+                (key, retry_at) for key, retry_at in self._retry_at.items() if retry_at > now and key != failed
             )
             self._retry_at = MappingProxyType(
-                dict((*unexpired[1 - MAX_FAILED_CACHE_DOWNLOADS :], (cache_key, now + seconds)))
+                dict((*unexpired[1 - MAX_FAILED_CACHE_DOWNLOADS :], (failed, now + seconds)))
             )
 
-    def recalls(self, cache_key: str) -> bool:
-        return self._retry_at.get(cache_key, 0.0) > self._clock()
+    def forget(self, scope: CacheScope, cache_key: str) -> None:
+        cached: Final = (scope, cache_key)
+        with self._lock:
+            if cached in self._retry_at:
+                self._retry_at = MappingProxyType({key: at for key, at in self._retry_at.items() if key != cached})
+
+    def recalls(self, scope: CacheScope, cache_key: str) -> bool:
+        return self._retry_at.get((scope, cache_key), 0.0) > self._clock()
 
 
 failed_cache_downloads: Final = FailedCacheDownloads()
@@ -689,7 +712,8 @@ class ContextCachingEndpoints(VertexBase):
         generated_cache_key: Final = _cache_key(
             cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
-        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(generated_cache_key):
+        scope: Final = cache_scope(url, custom_llm_provider, headers, vertex_project, vertex_location)
+        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(scope, generated_cache_key):
             return without_web_media_downloads()
         google_cache_name: Final = self.check_cache(
             cache_key=generated_cache_key,
@@ -721,7 +745,7 @@ class ContextCachingEndpoints(VertexBase):
             verbose_logger.debug(
                 "Vertex AI context caching: %s So the cache stops before the web media Gemini fetches itself.", error
             )
-            self._failed_downloads.remember(generated_cache_key, _fallback_seconds(ttl))
+            self._failed_downloads.remember(scope, generated_cache_key, _fallback_seconds(ttl))
             return without_web_media_downloads()
         tools: Final = optional_params.pop("tools", None)
         tool_choice: Final = optional_params.pop("tool_choice", None)
@@ -771,6 +795,7 @@ class ContextCachingEndpoints(VertexBase):
 
         raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
         _record_cache_creation_tokens(logging_obj, raw_response_cached)
+        self._failed_downloads.forget(scope, generated_cache_key)
         return (
             non_cached_messages,
             optional_params,
@@ -909,7 +934,8 @@ class ContextCachingEndpoints(VertexBase):
         generated_cache_key: Final = _cache_key(
             cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
-        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(generated_cache_key):
+        scope: Final = cache_scope(url, custom_llm_provider, headers, vertex_project, vertex_location)
+        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(scope, generated_cache_key):
             return await without_web_media_downloads()
         google_cache_name: Final = await self.async_check_cache(
             cache_key=generated_cache_key,
@@ -941,7 +967,7 @@ class ContextCachingEndpoints(VertexBase):
             verbose_logger.debug(
                 "Vertex AI context caching: %s So the cache stops before the web media Gemini fetches itself.", error
             )
-            self._failed_downloads.remember(generated_cache_key, _fallback_seconds(ttl))
+            self._failed_downloads.remember(scope, generated_cache_key, _fallback_seconds(ttl))
             return await without_web_media_downloads()
         tools: Final = optional_params.pop("tools", None)
         tool_choice: Final = optional_params.pop("tool_choice", None)
@@ -998,6 +1024,7 @@ class ContextCachingEndpoints(VertexBase):
 
         raw_response_cached: Final = _CreatedCachedContentRoot.model_validate(response.json()).root
         _record_cache_creation_tokens(logging_obj, raw_response_cached)
+        self._failed_downloads.forget(scope, generated_cache_key)
         return (
             non_cached_messages,
             optional_params,
