@@ -4620,6 +4620,15 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
     )
 
 
+def _soniox_has_deployment_quota(deployment: DeploymentTypedDict) -> bool:
+    minute_limits: Final = ("rpm", "tpm", "itpm", "otpm")
+    model_info: Final = as_str_mapping(deployment["model_info"]) if "model_info" in deployment else None
+    for section in (as_str_mapping(deployment), as_str_mapping(deployment["litellm_params"]), model_info):
+        if section is not None and any(section.get(limit) is not None for limit in minute_limits):
+            return True
+    return False
+
+
 def _soniox_deployment_matches_upstream(
     deployment: DeploymentTypedDict, target: str, api_key: str, default_parallel_limit: int | None
 ) -> bool:
@@ -4633,6 +4642,8 @@ def _soniox_deployment_matches_upstream(
     )
     unsupported_settings: Final = ("litellm_credential_name", "max_budget", "rpd", "tpd")
     if parallel_limit or any(raw_params.get(setting) is not None for setting in unsupported_settings):
+        return False
+    if _soniox_has_deployment_quota(deployment):
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:

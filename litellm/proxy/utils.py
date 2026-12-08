@@ -6368,9 +6368,8 @@ class ProxyLogging:
 
     async def arelease_request_parallel_slot(self) -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
-        if not isinstance(limiter, ParallelRequestLimiterHook):
-            return
-        await limiter.async_release_request_parallel_slot()
+        if isinstance(limiter, (ParallelRequestLimiterHook, _PROXY_MaxParallelRequestsHandler)):
+            await limiter.async_release_request_parallel_slot()
 
     async def arelease_slot_before_logging(self, logging_obj: "LiteLLMLoggingObj") -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
