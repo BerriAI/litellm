@@ -8,7 +8,7 @@ from mcp.types import CallToolResult, TextContent
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions, dispatch_artifact_tool
-from tests.unit.proxy.artifacts.fakes import fake_prisma
+from tests.unit.proxy.artifacts.fakes import fake_prisma, stored_pages
 
 OWNER_KEY = UserAPIKeyAuth(user_id="owner", team_id="team-a")
 OTHER_KEY = UserAPIKeyAuth(user_id="out")
@@ -103,7 +103,7 @@ async def test_a_pre_mcp_call_guardrail_that_rewrites_arguments_decides_what_is_
 
     await _publish(html="<p>secret</p>")
 
-    assert [row.html for row in prisma.db.litellm_artifacttable.rows.values()] == ["<p>[REDACTED]</p>"]
+    assert stored_pages(prisma) == ["<p>[REDACTED]</p>"]
 
 
 @pytest.mark.asyncio
@@ -289,7 +289,7 @@ async def test_publish_with_an_artifact_id_keeps_the_link(prisma):
     second = await _publish(artifact_id=first["artifact_id"], html="<p>v2</p>")
 
     assert second["url"] == first["url"]
-    assert [row.html for row in prisma.db.litellm_artifacttable.rows.values()] == ["<p>v2</p>"]
+    assert stored_pages(prisma) == ["<p>v2</p>"]
 
 
 @pytest.mark.asyncio
@@ -354,7 +354,7 @@ async def test_another_key_cannot_update_or_delete_and_cannot_tell_the_artifact_
     missing = await dispatch_artifact_tool("delete_artifact", {"artifact_id": "does-not-exist"}, OTHER_KEY)
 
     assert [(r.is_error, _text(r)) for r in (update, delete, missing)] == [(True, "Artifact not found")] * 3
-    assert [row.html for row in prisma.db.litellm_artifacttable.rows.values()] == ["<p>v1</p>"]
+    assert stored_pages(prisma) == ["<p>v1</p>"]
 
 
 @pytest.mark.asyncio

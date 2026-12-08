@@ -132,13 +132,16 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}})
     once_links_are_off = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
 
+    malformed = gateway.get("/public/artifact", params={"artifact_id": "a\x00b\nforged log line"})
+
     assert (opened.status_code, opened.json()["html"], opened.json()["shared_with"], opened.json()["can_edit"]) == (
         200,
         PAGE,
         [],
         False,
     )
-    assert (refused.status_code, once_links_are_off.status_code) == (404, 404)
+    assert opened.json()["team_id"] is None
+    assert (refused.status_code, once_links_are_off.status_code, malformed.status_code) == (404, 404, 404)
 
 
 @pytest.mark.asyncio
@@ -177,7 +180,7 @@ async def test_every_route_answers_404_while_artifacts_are_off_or_misconfigured(
 async def test_a_page_that_cannot_be_read_from_storage_answers_502_without_the_storage_error(gateway, monkeypatch):
     published = await _publish(gateway.prisma)
     row = gateway.prisma.db.litellm_artifacttable.rows[published.artifact_id]
-    row.html, row.storage_url = None, "s3://secret-bucket/artifacts/page.html"
+    row.pages, row.storage_url = [], "s3://secret-bucket/artifacts/page.html"
 
     response = gateway.get(f"/artifact/{published.artifact_id}")
 

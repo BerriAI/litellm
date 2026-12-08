@@ -1,6 +1,6 @@
-"""An in-memory stand-in for the Prisma client the artifact service uses. It keeps the two things the real
-database guarantees and the service relies on: a row cannot name a user or team that does not exist, and
-deleting a user removes that user's artifacts and invites."""
+"""An in-memory stand-in for the Prisma client the artifact service uses. It keeps the things the real database
+guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
+removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -64,6 +64,8 @@ class FakeArtifacts:
         self.users = users
         self.team_ids = team_ids
         self.fail_next_write = False
+        self.lookups = 0
+        self.page_reads = 0
 
     def _share(self, user_id: str) -> SimpleNamespace:
         if user_id not in self.users:
@@ -76,6 +78,23 @@ class FakeArtifacts:
         kept = [] if "deleteMany" in nested else list(current)
         return kept + [self._share(share["user_id"]) for share in nested.get("create", ())]
 
+    @staticmethod
+    def _pages(current: Sequence[SimpleNamespace], nested: Mapping[str, object] | None) -> list[SimpleNamespace]:
+        if nested is None:
+            return list(current)
+        kept = [] if "deleteMany" in nested else list(current)
+        pages = kept + [SimpleNamespace(html=page["html"]) for page in nested.get("create", ())]
+        assert len(pages) <= 1, "an artifact has one page row at most"
+        return pages
+
+    def _read(self, row: SimpleNamespace | None, include: Mapping[str, object] | None) -> SimpleNamespace | None:
+        """A relation that was not included comes back as None, as from Prisma."""
+        if row is None:
+            return None
+        with_page = "pages" in (include or {})
+        self.page_reads += with_page
+        return SimpleNamespace(**{**vars(row), "pages": row.pages if with_page else None})
+
     def _checked(self, row: SimpleNamespace) -> SimpleNamespace:
         if self.fail_next_write:
             self.fail_next_write = False
@@ -84,46 +103,46 @@ class FakeArtifacts:
             raise ForeignKeyViolationError({"user_facing_error": {"message": "owner or team", "meta": {}}})
         return row
 
-    async def find_unique(self, where: Mapping[str, str], include: object = None) -> SimpleNamespace | None:
-        return self.rows.get(where["artifact_id"])
+    async def find_unique(
+        self, where: Mapping[str, str], include: Mapping[str, object] | None = None
+    ) -> SimpleNamespace | None:
+        self.lookups += 1
+        return self._read(self.rows.get(where["artifact_id"]), include)
 
     async def find_many(
         self,
         where: Mapping[str, object] | None = None,
-        include: object = None,
+        include: Mapping[str, object] | None = None,
         order: object = None,
         take: int | None = None,
         skip: int | None = None,
     ) -> list[SimpleNamespace]:
-        found = [row for row in self.rows.values() if matches(row, where)][skip or 0 :]
+        found = [self._read(row, include) for row in self.rows.values() if matches(row, where)][skip or 0 :]
         return found if take is None else found[:take]
 
     async def count(self, where: Mapping[str, object] | None = None) -> int:
         return len([row for row in self.rows.values() if matches(row, where)])
 
-    async def create(self, data: Mapping[str, object], include: object = None) -> SimpleNamespace:
-        fields = {key: value for key, value in data.items() if key != "shares"}
-        defaults = {
-            "team_id": None,
-            "visibility": "private",
-            "html": None,
-            "storage_url": None,
-            "updated_at": UPDATED_AT,
-        }
-        row = self._checked(SimpleNamespace(**{**defaults, **fields}, shares=self._shares((), data.get("shares"))))
+    async def create(self, data: Mapping[str, object], include: Mapping[str, object] | None = None) -> SimpleNamespace:
+        fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
+        defaults = {"team_id": None, "visibility": "private", "storage_url": None, "updated_at": UPDATED_AT}
+        related = {"shares": self._shares((), data.get("shares")), "pages": self._pages((), data.get("pages"))}
+        row = self._checked(SimpleNamespace(**{**defaults, **fields, **related}))
         self.rows[row.artifact_id] = row
-        return row
+        return self._read(row, include)
 
     async def update(
-        self, where: Mapping[str, str], data: Mapping[str, object], include: object = None
+        self, where: Mapping[str, str], data: Mapping[str, object], include: Mapping[str, object] | None = None
     ) -> SimpleNamespace:
         current = self.rows[where["artifact_id"]]
-        fields = {key: value for key, value in data.items() if key != "shares"}
-        row = self._checked(
-            SimpleNamespace(**{**vars(current), **fields, "shares": self._shares(current.shares, data.get("shares"))})
-        )
+        fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
+        related = {
+            "shares": self._shares(current.shares, data.get("shares")),
+            "pages": self._pages(current.pages, data.get("pages")),
+        }
+        row = self._checked(SimpleNamespace(**{**vars(current), **fields, **related}))
         self.rows[row.artifact_id] = row
-        return row
+        return self._read(row, include)
 
     async def delete(self, where: Mapping[str, str], include: object = None) -> SimpleNamespace:
         return self.rows.pop(where["artifact_id"])
@@ -184,3 +203,8 @@ def delete_user(prisma: SimpleNamespace, user_id: str) -> None:
     table.rows = {artifact_id: row for artifact_id, row in table.rows.items() if row.user_id != user_id}
     for row in table.rows.values():
         row.shares = [share for share in row.shares if share.user_id != user_id]
+
+
+def stored_pages(prisma: SimpleNamespace) -> list[str]:
+    """The HTML held in page rows, in the order the artifacts were created."""
+    return [page.html for row in prisma.db.litellm_artifacttable.rows.values() for page in row.pages]
