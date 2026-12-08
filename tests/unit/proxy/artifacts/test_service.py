@@ -1,3 +1,4 @@
+from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
 
@@ -382,6 +383,20 @@ async def test_public_and_team_sharing_are_refused_when_the_gateway_or_the_key_c
     assert _refusal(team) == "Team sharing needs an artifact published with a key that belongs to a team"
     assert await _page(prisma, None, allowed.artifact_id, db_settings(allow_public_links=True)) == "<p>v1</p>"
     assert await _page(prisma, None, allowed.artifact_id) is None
+
+
+@pytest.mark.asyncio
+async def test_team_sharing_follows_the_team_an_artifact_was_published_in_not_the_key_that_updates_it():
+    prisma = fake_prisma()
+    personal_key = replace(OWNER, key_team_id=None)
+    in_team = await _publish(prisma)
+    personal = await _publish(prisma, personal_key)
+
+    by_personal_key = await _try_publish(prisma, personal_key, artifact_id=in_team.artifact_id, visibility="team")
+    by_team_key = await _try_publish(prisma, OWNER, artifact_id=personal.artifact_id, visibility="team")
+
+    assert (by_personal_key.visibility, by_personal_key.team_id) == ("team", "team-a")
+    assert "Team sharing needs" in _refusal(by_team_key)
 
 
 @pytest.mark.asyncio
