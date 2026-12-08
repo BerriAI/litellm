@@ -44,6 +44,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from litellm_enterprise.proxy.common_utils.check_batch_cost import CheckBatchCost
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 
 import litellm
@@ -3403,8 +3404,54 @@ _BEDROCK_BATCH_DEPLOYMENTS: Final = (
 )
 
 
-def _managed_bedrock_job(unified_object_id: str = _BEDROCK_JOB_UNIFIED_ID) -> SimpleNamespace:
-    return SimpleNamespace(unified_object_id=unified_object_id, model_object_id=_BEDROCK_JOB_ARN, file_purpose="batch")
+def _managed_bedrock_job(
+    unified_object_id: str = _BEDROCK_JOB_UNIFIED_ID, status: str = "in_progress", batch_processed: bool = False
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        unified_object_id=unified_object_id,
+        model_object_id=_BEDROCK_JOB_ARN,
+        file_purpose="batch",
+        status=status,
+        batch_processed=batch_processed,
+    )
+
+
+def _scheduler_running(poller: CheckBatchCost | None) -> SimpleNamespace:
+    job: Final = None if poller is None else SimpleNamespace(func=poller.check_batch_cost)
+    return SimpleNamespace(get_job=lambda _job_id: job)
+
+
+def _managed_batch_cost_poller() -> CheckBatchCost:
+    poller: Final = CheckBatchCost(proxy_logging_obj=MagicMock(), prisma_client=MagicMock(), llm_router=MagicMock())
+    poller.batch_processed_support_confirmed = True
+    return poller
+
+
+_PROXY_CREATED_BATCH_READS: Final = (
+    pytest.param(_managed_bedrock_job(), True, (True, None), id="while_the_poller_bills_it"),
+    pytest.param(
+        _managed_bedrock_job(status="cancelled", batch_processed=True),
+        True,
+        (True, None),
+        id="after_the_poller_billed_it",
+    ),
+    pytest.param(
+        _managed_bedrock_job(status="cancelled"),
+        True,
+        (None, None),
+        id="saved_as_cancelled_before_the_poller_billed_it",
+    ),
+    pytest.param(
+        _managed_bedrock_job(unified_object_id=_BEDROCK_JOB_MODEL_ENCODED_ID),
+        True,
+        (None, None),
+        id="keyed_by_an_id_the_poller_does_not_poll",
+    ),
+    pytest.param(_managed_bedrock_job(), False, (None, None), id="without_a_poller"),
+    pytest.param(
+        _managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN), True, (None, None), id="created_outside_the_proxy"
+    ),
+)
 
 
 def _batch_read_accounting(metadata: Mapping[str, object]) -> tuple[object, object]:
@@ -3420,16 +3467,8 @@ def _router_call_metadata(harness: RetrieveHarness) -> Mapping[str, object]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("managed_batch", "poller_active", "accounting"),
-    (
-        (_managed_bedrock_job(), True, (True, None)),
-        (_managed_bedrock_job(), False, (None, None)),
-        (_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN), True, (None, None)),
-    ),
-    ids=("proxy_created_while_the_poller_bills_it", "proxy_created_without_a_poller", "created_outside_the_proxy"),
-)
-async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while_the_poller_bills_it(
+@pytest.mark.parametrize(("managed_batch", "poller_active", "accounting"), _PROXY_CREATED_BATCH_READS)
+async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while_the_poller_accounts_for_it(
     retrieve_harness: RetrieveHarness,
     managed_batch: SimpleNamespace,
     poller_active: bool,
@@ -3439,8 +3478,13 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while
         id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
     )
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=poller_active)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True),
+        patch.object(
+            proxy_server,
+            "scheduler",
+            _scheduler_running(_managed_batch_cost_poller() if poller_active else None),
+            create=True,
+        ),
         patch.object(proxy_server, "prisma_client", _batch_accounting_db(managed_batches=(managed_batch,))),
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
@@ -3449,16 +3493,8 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_free_only_while
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("managed_batch", "poller_active", "accounting"),
-    (
-        (_managed_bedrock_job(), True, (True, None)),
-        (_managed_bedrock_job(), False, (None, None)),
-        (_managed_bedrock_job(unified_object_id=_BEDROCK_JOB_ARN), True, (None, None)),
-    ),
-    ids=("proxy_created_while_the_poller_bills_it", "proxy_created_without_a_poller", "created_outside_the_proxy"),
-)
-async def test_retrieve__model_encoded_read_of_a_proxy_created_batch_leaves_its_charge_to_the_poller(
+@pytest.mark.parametrize(("managed_batch", "poller_active", "accounting"), _PROXY_CREATED_BATCH_READS)
+async def test_retrieve__model_encoded_read_of_a_proxy_created_batch_is_free_only_while_the_poller_accounts_for_it(
     retrieve_harness: RetrieveHarness,
     managed_batch: SimpleNamespace,
     poller_active: bool,
@@ -3468,8 +3504,13 @@ async def test_retrieve__model_encoded_read_of_a_proxy_created_batch_leaves_its_
         id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
     )
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=poller_active)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(litellm.constants, "PROXY_BATCH_POLLING_ENABLED", True),
+        patch.object(
+            proxy_server,
+            "scheduler",
+            _scheduler_running(_managed_batch_cost_poller() if poller_active else None),
+            create=True,
+        ),
         patch.object(proxy_server, "prisma_client", _batch_accounting_db(managed_batches=(managed_batch,))),
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_MODEL_ENCODED_ID)
