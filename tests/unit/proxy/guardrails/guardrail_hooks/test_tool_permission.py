@@ -4242,10 +4242,12 @@ def _sse_frame(event: dict[str, object], name: str | None = None) -> bytes:
     return f"event: {name or event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
 
-def _tool_start(index: int, name: str, tool_input: dict[str, object] | None = None) -> dict[str, object]:
+def _tool_start(
+    index: int, name: str, tool_input: dict[str, object] | None = None, tool_id: str | None = None
+) -> dict[str, object]:
     block: Final = {
         "type": "tool_use",
-        "id": f"tu_{index}",
+        "id": tool_id or f"tu_{index}",
         "name": name,
         "input": tool_input or {},
         "caller": {"type": "direct"},
@@ -4298,10 +4300,14 @@ def _stream(*call_frames: bytes) -> tuple[bytes, ...]:
     return (*_OPENING, *call_frames, *_CLOSING)
 
 
-def _call_frames(index: int, name: str, tool_input: dict[str, str]) -> tuple[bytes, ...]:
+def _call_frames(index: int, name: str, tool_input: dict[str, str], tool_id: str | None = None) -> tuple[bytes, ...]:
     return tuple(
         _sse_frame(event)
-        for event in (_tool_start(index, name), _input_delta(index, json.dumps(tool_input)), _block_stop(index))
+        for event in (
+            _tool_start(index, name, tool_id=tool_id),
+            _input_delta(index, json.dumps(tool_input)),
+            _block_stop(index),
+        )
     )
 
 
@@ -4677,6 +4683,14 @@ _READ_AND_LS_OUT_OF_BLOCK_ORDER: Final = {
         )
     ),
 }
+_HOSTS: Final = {"file_path": "/etc/hosts"}
+_HOSTNAME: Final = {"file_path": "/etc/hostname"}
+_READ_HOSTS_AT_BLOCK_0: Final = _call_frames(0, "Read", _HOSTS, "tu_hosts")
+_RM_RF_AT_BLOCK_0: Final = _call_frames(0, "Bash", _RM_RF, "tu_rm")
+_DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0: Final = {
+    "denied-call-restarts-the-index": (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *_RM_RF_AT_BLOCK_0, *_CLOSING),
+    "allowed-call-restarts-the-index": (_OPENING[0], *_RM_RF_AT_BLOCK_0, *_READ_HOSTS_AT_BLOCK_0, *_CLOSING),
+}
 _UNSTOPPED_WEB_SEARCH_BEFORE_A_TEXT_BLOCK: Final = (
     _OPENING[0],
     *(
@@ -4935,6 +4949,32 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
 
         calls: Final = [block for block in _sdk_message(out).content if block.type == "tool_use"]
         assert [(call.id, call.input) for call in calls] == [(kept_id, _LS)]
+
+    @pytest.mark.asyncio
+    async def test_allowed_calls_that_restart_a_block_index_reach_the_client_each_with_its_own_input(self):
+        chunks: Final = (
+            _OPENING[0],
+            *_READ_HOSTS_AT_BLOCK_0,
+            *_call_frames(0, "Read", _HOSTNAME, "tu_hostname"),
+            *_CLOSING,
+        )
+
+        out: Final = await self._drain(self._bash_ls_only("block"), chunks)
+
+        calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
+        assert calls == [("tu_hosts", _HOSTS), ("tu_hostname", _HOSTNAME)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks", _DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0.values(), ids=_DENIED_AND_ALLOWED_CALLS_AT_BLOCK_0
+    )
+    async def test_of_two_calls_at_one_block_index_only_the_allowed_one_reaches_the_client_with_its_own_input(
+        self, chunks: tuple[bytes, ...]
+    ):
+        out: Final = await self._drain(self._bash_ls_only("rewrite"), chunks)
+
+        calls: Final = [(block.id, block.input) for block in _sdk_message(out).content if block.type == "tool_use"]
+        assert calls == [("tu_hosts", _HOSTS)]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("chunks", _ALLOWED_CALL_SHAPES.values(), ids=_ALLOWED_CALL_SHAPES)

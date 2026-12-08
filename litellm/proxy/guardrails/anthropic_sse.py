@@ -407,6 +407,15 @@ def _denial_frames(
     return _denial_block(max(kept_indexes, default=-1) + 1, replacement.denial)
 
 
+def _starts_a_block_twice(frames: Sequence[AnthropicSseFrame]) -> bool:
+    indexes: Final = tuple(
+        index
+        for frame in frames
+        if frame.event.get("type") == "content_block_start" and isinstance(index := frame.event.get("index"), int)
+    )
+    return len(indexes) != len(frozenset(indexes))
+
+
 def anthropic_sse_chunks_with_calls_replaced(
     source_chunks: Sequence[object], replacement_texts: Mapping[str, str]
 ) -> tuple[bytes, ...] | None:
@@ -422,15 +431,15 @@ def anthropic_sse_chunks_with_calls_replaced(
     code run goes with that run, and a removed call made from inside a code run takes the run and its other calls,
     since the next turn is refused for a call whose run is gone or a run left without its result. The blocks after
     it move up, ``message_delta`` keeps only the verdicts on calls the client still gets, and a ``tool_use`` stop
-    reason becomes ``end_turn`` once no ``tool_use`` block is left. None when some named call is not in the stream
-    or some client would read the result differently from the guardrail.
+    reason becomes ``end_turn`` once no ``tool_use`` block is left. None when some named call is not in the stream,
+    the stream starts a block index twice, or some client would read the result differently from the guardrail.
     """
     frames_as_read: Final = anthropic_sse_frames_as_read(source_chunks)
+    frames: Final = anthropic_sse_frames(frames_as_read)
     started: Final = anthropic_sse_started_blocks(frames_as_read)
-    replacement: Final = _call_replacement(started, replacement_texts)
+    replacement: Final = None if _starts_a_block_twice(frames) else _call_replacement(started, replacement_texts)
     if replacement is None:
         return None
-    frames: Final = anthropic_sse_frames(frames_as_read)
     content_end: Final = next(
         (position for position, frame in enumerate(frames) if _ends_the_content(frame)), len(frames)
     )

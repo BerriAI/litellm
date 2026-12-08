@@ -1,4 +1,5 @@
 import json
+from itertools import chain
 from typing import Final
 
 import pytest
@@ -639,7 +640,7 @@ def test_overlapped_blocks_read_alike_and_assemble_by_index(chunks: tuple[bytes,
     ]
 
 
-def test_a_delta_at_a_reused_index_assembles_onto_the_block_at_that_list_position_as_the_sdks_apply_it():
+def test_a_delta_at_a_restarted_index_assembles_onto_the_block_that_last_started_there():
     assembled: Final = assemble_anthropic_sse_stream(
         _message(
             _block_start(0, _TEXT_BLOCK),
@@ -654,7 +655,45 @@ def test_a_delta_at_a_reused_index_assembles_onto_the_block_at_that_list_positio
         )
     )
     assert assembled is not None and isinstance(assembled.choices[0], Choices)
-    assert assembled.choices[0].message.content == "Call noonthe office at "
+    assert assembled.choices[0].message.content == "Call the office at noon"
+
+
+def _read_call(index: int, call_id: str, file_path: str) -> tuple[bytes, ...]:
+    return (
+        _block_start(index, {"type": "tool_use", "id": call_id, "name": "Read", "input": {}}),
+        _tool_input(index, json.dumps({"file_path": file_path})),
+        _stop(index),
+    )
+
+
+@pytest.mark.parametrize("indexes", [(0, 0), (0, 0, 1), (0, 1, 0)], ids=["0-0", "0-0-1", "0-1-0"])
+def test_tool_calls_at_a_restarted_index_each_assemble_whole(indexes: tuple[int, ...]):
+    calls: Final = tuple((f"toolu_{position}", f"/etc/file_{position}") for position in range(len(indexes)))
+    frames: Final = chain.from_iterable(
+        _read_call(index, call_id, file_path) for index, (call_id, file_path) in zip(indexes, calls, strict=True)
+    )
+
+    assembled: Final = assemble_anthropic_sse_stream(_message(*frames))
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    assert [
+        (call.id, call.function.name, call.function.arguments) for call in assembled.choices[0].message.tool_calls or ()
+    ] == [(call_id, "Read", json.dumps({"file_path": file_path})) for call_id, file_path in calls]
+
+
+def test_a_tool_call_that_restarts_a_text_blocks_index_keeps_its_input():
+    assembled: Final = assemble_anthropic_sse_stream(
+        _message(
+            _block_start(0, _TEXT_BLOCK), _text(0, "Reading."), _stop(0), *_read_call(0, "toolu_hosts", "/etc/hosts")
+        )
+    )
+
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    message: Final = assembled.choices[0].message
+    assert message.content == "Reading."
+    assert [(call.id, call.function.arguments) for call in message.tool_calls or ()] == [
+        ("toolu_hosts", json.dumps({"file_path": "/etc/hosts"}))
+    ]
 
 
 _BLOCKS_CLIENTS_READ_DIFFERENTLY: Final = {

@@ -1,6 +1,7 @@
 import codecs
 import json
-from collections.abc import Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType
@@ -856,11 +857,11 @@ def _streamed_input_indexes(events: Sequence[Mapping[str, object]]) -> frozenset
 _BLOCK_EVENT_TYPES: Final = frozenset({"content_block_start", "content_block_delta", "content_block_stop"})
 
 
-def _positions_by_block(events: Sequence[Mapping[str, object]], event_type: str) -> Mapping[int, tuple[int, ...]]:
+def _positions_by_block(events: Sequence[_StreamItem], event_type: str) -> Mapping[int, tuple[int, ...]]:
     indexed: Final = sorted(
         (index, position)
         for position, event in enumerate(events)
-        if event.get("type") == event_type and (index := _block_index(event)) is not None
+        if isinstance(event, Mapping) and event.get("type") == event_type and (index := _block_index(event)) is not None
     )
     return MappingProxyType(
         {
@@ -922,18 +923,36 @@ def _event_type(item: _StreamItem) -> object:
     return item.get("type") if isinstance(item, Mapping) else None
 
 
-def _block_order_key(starts: Sequence[int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
-    """Sorts a delta or stop right after the start of the block at its ``index``, as both Anthropic SDKs apply it."""
+def _latest_start(index_starts: Sequence[int], position: int) -> int:
+    start_count: Final = bisect_right(index_starts, position)
+    return index_starts[start_count - 1] if start_count else position
+
+
+def _block_order_key(block_start: Callable[[int, int], int], position: int, item: _StreamItem) -> tuple[int, bool, int]:
     index: Final = (
         item.get("index") if isinstance(item, Mapping) and _event_type(item) in _BLOCK_CONTENT_EVENT_TYPES else None
     )
-    block_start: Final = starts[index] if type(index) is int and 0 <= index < len(starts) else position
-    return min(block_start, position), _event_type(item) == "content_block_stop", position
+    start: Final = block_start(index, position) if type(index) is int else position
+    return min(start, position), _event_type(item) == "content_block_stop", position
 
 
 def _in_block_order(items: Sequence[_StreamItem]) -> tuple[_StreamItem, ...]:
+    """The items with each delta and stop right after the start of its block.
+
+    A delta or stop is of the block at the list position its ``index`` names, as both Anthropic SDKs apply it. A stream
+    that starts an index twice never reads alike, so it is always rebuilt, and there an event is of the block that
+    last started at its index, the one reading that keeps every block's content.
+    """
     starts: Final = tuple(position for position, item in enumerate(items) if _event_type(item) == "content_block_start")
-    ordered: Final = sorted(enumerate(items), key=lambda positioned: _block_order_key(starts, *positioned))
+    starts_by_index: Final = _positions_by_block(items, "content_block_start")
+    restarts_an_index: Final = any(len(index_starts) > 1 for index_starts in starts_by_index.values())
+
+    def block_start(index: int, position: int) -> int:
+        if restarts_an_index:
+            return _latest_start(starts_by_index.get(index, ()), position)
+        return starts[index] if 0 <= index < len(starts) else position
+
+    ordered: Final = sorted(enumerate(items), key=lambda positioned: _block_order_key(block_start, *positioned))
     return tuple(item for _, item in ordered)
 
 
