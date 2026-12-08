@@ -4176,8 +4176,19 @@ class _ResponsesUpstreamThatAnswers:
         return None
 
 
+class _SpendRowsRecordedLate(_SpendRows):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        await asyncio.sleep(0.05)
+        await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
+
+
 @pytest.mark.asyncio
-async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_once(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("spend_rows_type", [_SpendRows, _SpendRowsRecordedLate], ids=["recorded_at_once", "recorded_late"])
+async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_once(
+    monkeypatch: pytest.MonkeyPatch, spend_rows_type: type[_SpendRows]
+) -> None:
     from litellm.caching.caching import DualCache
     from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import (
         AnthropicResponsesStreamWrapper,
@@ -4187,13 +4198,15 @@ async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_on
     from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 
     class RefusingAfterLastChunk(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
             async for chunk in response:
                 yield chunk
             raise HTTPException(status_code=400, detail="refused after the last chunk")
 
     monkeypatch.setattr(litellm, "callbacks", [RefusingAfterLastChunk()])
-    spend_rows: Final = _SpendRows()
+    spend_rows: Final = spend_rows_type()
     logging_obj: Final = Logging(
         model="gpt-5.4-mini",
         messages=[{"role": "user", "content": "Repeat my phone number"}],
