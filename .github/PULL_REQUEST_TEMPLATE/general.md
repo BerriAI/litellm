@@ -111,7 +111,7 @@ After: the same request comes back with real token counts, so the dashboard show
 
 ## Delays in PR merge?
 
-If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slack (#pr-review)](https://join.slack.com/t/litellmossslack/shared_invite/zt-3o7nkuyfr-p_kbNJj8taRfXGgQI1~YyA) or [Discord (#oss-contributions)](https://discord.gg/H5YdBW9tq).
+If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slack (#pr-review)](https://join.slack.com/t/litellmossslack/shared_invite/zt-3o7nkuyfr-p_kbNJj8taRfXGgQI1~YyA) or [Discord (#oss-contributions)](https://discord.gg/WaTJpg66fX).
 
 ## Screenshots / Proof of Fix
 
