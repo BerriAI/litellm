@@ -301,6 +301,10 @@ def get_model_from_request_context(
     llm_router: litellm.Router | None = None,
     team_id: str | None = None,
 ) -> str | list[str] | None:
+    if route == "/queue/chat/completions":
+        from litellm.proxy.proxy_server import queued_completion_model
+
+        return queued_completion_model(request, request_data, request.query_params.get("model") if request else None)
     request_headers: Final[Mapping[str, object]] = safe_get_request_headers(request=request)
     request_query_params: Final[Mapping[str, object]] = safe_get_request_query_params(request=request)
     return get_model_from_request(
@@ -3429,8 +3433,18 @@ async def _reserve_budget_after_common_checks(
         )
 
         reservation_path_params: Final = read_request_path_params(request)
+        selected_model: Final = (
+            get_model_from_request_context(dict(request_data), route, request)
+            if route == "/queue/chat/completions"
+            else None
+        )
+        reservation_body: Final = (
+            {**request_data, "model": selected_model}
+            if selected_model is not None and selected_model != request_data.get("model")
+            else request_data
+        )
         user_api_key_auth_obj.budget_reservation = await reserve_budget_for_request(
-            request_body=request_data,
+            request_body=reservation_body,
             route=route,
             llm_router=llm_router,
             valid_token=user_api_key_auth_obj,
@@ -3447,7 +3461,7 @@ async def _reserve_budget_after_common_checks(
                 or user_api_key_auth_obj.billing_agent_policy is not None
                 or bool(user_api_key_auth_obj.budget_scope_counters)
             ),
-            raw_body=await read_raw_json_body(request=request),
+            raw_body=await read_raw_json_body(request=request) if reservation_body is request_data else None,
             path_params=reservation_path_params,
             request=request,
             only_pattern_tags=only_pattern_tags,
@@ -3712,6 +3726,11 @@ async def _authorize_authenticated_request_checks(
             )
             if baggage_route or billable_mcp_route:
                 LiteLLMProxyRequestSetup.pre_seed_litellm_metadata_for_route(request_data=authorized_data, route=route)
+                queued_model: Final = (
+                    get_model_from_request_context(authorized_data, route, request)
+                    if route == "/queue/chat/completions"
+                    else None
+                )
                 await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
                     request=request,
                     request_data=authorized_data,
@@ -3719,6 +3738,11 @@ async def _authorize_authenticated_request_checks(
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     include_baggage=baggage_route,
+                    additional_pattern_body=(
+                        {**authorized_data, "model": queued_model}
+                        if queued_model is not None and queued_model != authorized_data.get("model")
+                        else None
+                    ),
                 )
         await run_centralized_common_checks(
             user_api_key_auth_obj=user_api_key_auth_obj,

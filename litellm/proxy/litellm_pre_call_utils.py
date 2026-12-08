@@ -2852,6 +2852,7 @@ class LiteLLMProxyRequestSetup:
         *,
         include_baggage: bool = True,
         pattern_headers: Mapping[str, str] | None = None,
+        additional_pattern_body: Mapping[str, object] | None = None,
     ) -> None:
         """Resolve configured request tags before the existing tag-budget gate."""
         from litellm.proxy.common_utils.request_tag_mappings import (
@@ -2880,7 +2881,13 @@ class LiteLLMProxyRequestSetup:
                 if not is_system_tag(tag)
             )
             headers: Final = request.headers if pattern_headers is None else pattern_headers
-            mapped: Final = (*baggage_tags, *resolve_pattern_tag_mappings(headers, request_data, patterns))
+            pattern_tags: Final = resolve_pattern_tag_mappings(headers, request_data, patterns)
+            additional_tags: Final = (
+                resolve_pattern_tag_mappings(headers, additional_pattern_body, patterns)
+                if additional_pattern_body is not None
+                else ()
+            )
+            mapped: Final = tuple(dict.fromkeys((*baggage_tags, *pattern_tags, *additional_tags)))
         except ProxyException:
             _detach_auth_metadata_from_client_body(request, request_data)
             raise

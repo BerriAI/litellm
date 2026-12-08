@@ -68,6 +68,74 @@ def _make_perm(**kwargs: Any) -> LiteLLM_ObjectPermissionTable:
     return LiteLLM_ObjectPermissionTable(object_permission_id="test", **kwargs)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uses_embeddings,over_budget", [(False, True), (True, True), (True, False)])
+async def test_streamable_search_checks_and_carries_pattern_budgets_only_when_it_runs_a_model(
+    monkeypatch: pytest.MonkeyPatch, uses_embeddings: bool, over_budget: bool
+) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.tag import LiteLLM_TagTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.mcp_server import mcp_server_manager, operations
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.redis.stores.auth_cache import AuthObject
+    from tests.unit.proxy._prisma import prisma_with_empty_config
+
+    tag: Final = "litellm:budget:search"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.tag(tag),
+        value=LiteLLM_TagTable(
+            tag_name=tag,
+            spend=2.0 if over_budget else 0.0,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="search", max_budget=1.0),
+        ),
+        model_type=LiteLLM_TagTable,
+    )
+    model: Final = "qa-search-embedding"
+    router: Final = litellm.Router(model_list=[{"model_name": model, "litellm_params": {"model": f"openai/{model}"}}])
+
+    async def embed(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> object:
+        assert metadata["tags"] == [tag]
+        return SimpleNamespace(model_dump=lambda: {"data": [{"embedding": [1.0]} for _ in input]})
+
+    embedding: Final = AsyncMock(side_effect=embed)
+    monkeypatch.setattr(router, "aembedding", embedding)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    prisma: Final = prisma_with_empty_config()
+    prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    manager: Final = mcp_server_manager.MCPServerManager()
+    monkeypatch.setattr(mcp_server_manager, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": model} if uses_embeddings else {})
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": "*", "tag": tag}]},
+    )
+    tool: Final = with_mcp_proxy_identity(Tool(name="budget-echo", description="Echo text", inputSchema={}), "qa")
+    catalog: Final = AggregateToolListing(tools=[tool], outcomes={})
+    monkeypatch.setattr(  # test-quality-ok: inject the upstream catalog while real search and budget checks run
+        operations, "_list_mcp_tools", AsyncMock(return_value=catalog)
+    )
+
+    result: Final = await operations.GatewayOperations().execute(
+        CallToolRequest(params=CallToolRequestParams(name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": "echo"})),
+        OperationContext(UserAPIKeyAuth(api_key="qa-key"), mcp_proxy_mode=True),
+    )
+
+    assert isinstance(result, CallToolResult)
+    assert result.is_error is (uses_embeddings and over_budget)
+    if result.is_error:
+        assert f"Tag={tag}" in result.content[0].text
+    assert embedding.await_count == int(uses_embeddings and not over_budget)
+
+
 SAMPLE_TOOLS = _make_tools(
     [
         ("github-create_issue", "Create a new issue in a GitHub repository"),

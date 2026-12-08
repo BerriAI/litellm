@@ -2986,6 +2986,7 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
     [
         ("/v1/chat/completions", b'{"model":"qa-model"}', False, False),
         ("/v1/chat/completions", b'{"model":"qa-model"}', False, True),
+        ("/queue/chat/completions", b'{"model":"qa-free-model"}', False, False),
         ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"paid"}', False, False),
         ("/mcp-rest/tools/call", b'{"server_id":"qa_tools","name":"free"}', True, False),
     ],
@@ -3031,11 +3032,17 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(proxy_server, "premium_user", public)
+    queued: Final = path == "/queue/chat/completions"
+    rule: Final = (
+        {"source": "body", "field": "model", "pattern": "qa-paid-model", "tag": tag}
+        if queued
+        else {"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}
+    )
     monkeypatch.setattr(
         proxy_server,
         "general_settings",
         {
-            "request_pattern_tag_mappings": [{"source": "header", "field": "user-agent", "pattern": "qa/*", "tag": tag}],
+            "request_pattern_tag_mappings": [rule],
             "public_routes": [path] if public else [],
         },
     )
@@ -3048,6 +3055,7 @@ async def test_custom_auth_still_enforces_pattern_budgets_without_common_checks(
             "type": "http",
             "method": "POST",
             "path": path,
+            "query_string": b"model=qa-paid-model" if queued else b"",
             "headers": [(b"content-type", b"application/json"), (b"user-agent", b"qa/1")],
         },
         receive,

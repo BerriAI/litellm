@@ -13,7 +13,7 @@ from pydantic import ConfigDict
 from litellm.constants import LITELLM_CLIENT_DISCONNECT_DETAIL
 from litellm.litellm_core_utils.redact_messages import MESSAGE_REDACTION_ENABLE_HEADERS
 from litellm.litellm_core_utils.total_deadline import within_deadline
-from litellm.proxy.common_utils.semantic_text_index import embedding_spend_metadata
+from litellm.proxy.common_utils.semantic_text_index import SearchSpendMetadata, embedding_spend_metadata
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CallTypes
 
@@ -208,6 +208,8 @@ def router_reranker(
     request_headers: Mapping[str, str],
     logging_fields: Mapping[str, object],
     timeout_seconds: float = RERANK_TIMEOUT_SECONDS,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> Reranker:
     """Reranks once the caller may use the model, running the pre-call and failure hooks /rerank runs.
 
@@ -253,6 +255,9 @@ def router_reranker(
         verdict: Final = await within_deadline(deadline, caller_gate(rerank_model))
         if verdict != "allowed":
             return RerankFailed(reason=f"the caller may not use {rerank_model} ({verdict})")
+        spend_metadata: Final = (
+            await within_deadline(deadline, spend_metadata_for(rerank_model)) if spend_metadata_for is not None else {}
+        )
         request: Final = {
             **logging_fields,
             "model": rerank_model,
@@ -262,6 +267,7 @@ def router_reranker(
                 **embedding_spend_metadata(user_api_key_dict),
                 **_model_budget_metadata(user_api_key_dict),
                 **_caller_request_metadata(user_api_key_dict, request_headers),
+                **spend_metadata,
             },
         }
         await within_deadline(

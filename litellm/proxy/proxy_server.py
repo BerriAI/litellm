@@ -20356,6 +20356,22 @@ async def alerting_settings(
 _QUEUE_BODY: Final = TypeAdapter(dict[str, object])
 
 
+def queued_completion_model(
+    request: Request | None, body: Mapping[str, object], route_model: str | None = None
+) -> str | None:
+    if request is not None:
+        admitted_model: Final = getattr(request.state, "litellm_queued_completion_model", None)
+        if isinstance(admitted_model, str):
+            return admitted_model
+    cli_model: Final[object] = user_model
+    selected: Final = general_settings_view().get("completion_model") or cli_model or route_model or body.get("model")
+    if not isinstance(selected, str) or not selected:
+        return None
+    if request is not None:
+        request.state.litellm_queued_completion_model = selected  # rebind-ok: dispatch uses the admission decision
+    return selected
+
+
 @router.post(
     "/queue/chat/completions",
     tags=["experimental"],
@@ -20395,12 +20411,7 @@ async def async_queue_request(
             "body": copy.copy(data),  # use copy instead of deepcopy
         }
 
-        queued_model: Final = _require_queued_chat_model(
-            general_settings.get("completion_model", None)  # server default
-            or user_model  # model name passed via cli args
-            or model  # for azure deployments
-            or data.get("model", None)  # default passed in http request
-        )
+        queued_model: Final = _require_queued_chat_model(queued_completion_model(request, data, model))
         data["model"] = queued_model
 
         # users can pass in 'user' param to /chat/completions. Don't override it
@@ -20521,8 +20532,8 @@ async def async_queue_request(
         raise failure from e
 
 
-def _require_queued_chat_model(model: object) -> str:
-    if not isinstance(model, str) or not model:
+def _require_queued_chat_model(model: str | None) -> str:
+    if model is None:
         raise HTTPException(status_code=400, detail="A model is required for queued chat completions")
     return model
 

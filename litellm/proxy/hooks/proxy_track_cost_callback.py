@@ -1531,7 +1531,7 @@ def unattributed_pattern_budget_tags(
         _tracked_app_id(metadata),
         end_user_id,
     )
-    if any(value is not None for value in identity):
+    if any(value not in (None, "") for value in identity):
         return ()
     params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
     return tuple(

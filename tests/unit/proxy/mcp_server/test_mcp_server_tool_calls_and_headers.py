@@ -175,9 +175,17 @@ async def test_mcp_server_tool_call_body_contains_request_data(_mcp_request_ctx)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_name,proxy_mode", [("qa_paid", False), ("get_tool_schema", True)])
+@pytest.mark.parametrize(
+    "tool_name,proxy_mode,pattern,expected_error",
+    [
+        ("qa_paid", False, "qa_paid", "Tag="),
+        ("get_tool_schema", True, "*", "Unknown or unauthorized tool_id"),
+        ("call_tool", True, "qa_tools-paid", "Tag="),
+        ("call_tool", True, "call_tool", "Tag="),
+    ],
+)
 async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(
-    monkeypatch: pytest.MonkeyPatch, tool_name: str, proxy_mode: bool
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, proxy_mode: bool, pattern: str, expected_error: str
 ) -> None:
     from mcp.types import CallToolRequest, CallToolRequestParams
 
@@ -218,19 +226,22 @@ async def test_mcp_streamable_tool_call_checks_the_assigned_pattern_budget(
     monkeypatch.setattr(
         proxy_server,
         "general_settings",
-        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": "*", "tag": tag}]},
+        {"request_pattern_tag_mappings": [{"source": "body", "field": "params.name", "pattern": pattern, "tag": tag}]},
+    )
+    resolved_tool: Final = Tool(name="qa_tools-paid", inputSchema={})
+    monkeypatch.setattr(  # test-quality-ok: the catalog is upstream of the operation and the budget check stays real
+        mcp_operations, "find_mcp_proxy_tool", AsyncMock(return_value=resolved_tool)
     )
     result: Final = await mcp_operations.GatewayOperations().execute(
-        CallToolRequest(params=CallToolRequestParams(name=tool_name)),
+        CallToolRequest(
+            params=CallToolRequestParams(name=tool_name, arguments={"tool_id": "paid"} if tool_name == "call_tool" else {})
+        ),
         OperationContext(UserAPIKeyAuth(api_key="qa-key"), mcp_servers=("qa_tools",), mcp_proxy_mode=proxy_mode),
     )
     assert isinstance(result, CallToolResult) and result.is_error
     content: Final = result.content[0]
     assert isinstance(content, TextContent)
-    if proxy_mode:
-        assert content.text == "Unknown or unauthorized tool_id"
-    else:
-        assert f"Tag={tag}" in content.text
+    assert (f"Tag={tag}" if expected_error == "Tag=" else expected_error) in content.text
 
 
 @pytest.mark.asyncio

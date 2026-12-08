@@ -33,6 +33,9 @@ class Embedder(Protocol):
     def __call__(self, texts: Sequence[str]) -> Awaitable[Sequence[Vector]]: ...
 
 
+SearchSpendMetadata: TypeAlias = Callable[[str], Awaitable[Mapping[str, object]]]
+
+
 @dataclass(frozen=True, slots=True)
 class EmbeddingFailed:
     reason: str
@@ -89,7 +92,12 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 
 
 def router_embedder(
-    router: Router, embedding_model: str, user_api_key_dict: UserAPIKeyAuth, proxy_logging_obj: ProxyLogging
+    router: Router,
+    embedding_model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> Embedder:
     """Embeds through the router after the same key rate-limit, budget and guardrail pre-call hooks /embeddings runs."""
 
@@ -97,7 +105,10 @@ def router_embedder(
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": {
+                **embedding_spend_metadata(user_api_key_dict),
+                **(await spend_metadata_for(embedding_model) if spend_metadata_for is not None else {}),
+            },
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(

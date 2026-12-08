@@ -34,6 +34,7 @@ from litellm.proxy.common_utils.rerank_shortlist import (
 from litellm.proxy.common_utils.semantic_text_index import (
     Embedder,
     EmbeddingFailed,
+    SearchSpendMetadata,
     SemanticTextIndex,
     router_embedder,
 )
@@ -470,6 +471,7 @@ def _reranker_for(
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
     request_headers: Mapping[str, str] | None,
+    spend_metadata_for: SearchSpendMetadata | None,
 ) -> Reranker | None:
     from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
     from litellm.proxy.proxy_server import proxy_config
@@ -484,6 +486,7 @@ def _reranker_for(
         proxy_logging_obj,
         request_headers or {},
         key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
+        spend_metadata_for=spend_metadata_for,
     )
 
 
@@ -707,6 +710,8 @@ async def handle_mcp_tool_search(
     mcp_server_auth_headers: dict[str, dict[str, str]] | None = None,
     oauth2_headers: dict[str, str] | None = None,
     raw_headers: dict[str, str] | None = None,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> CallToolResult:
     from litellm.proxy.mcp_server.operations import (
         _list_mcp_tools,
@@ -726,7 +731,13 @@ async def handle_mcp_tool_search(
         return _missing_router_result(missing_router)
     ranker: Final = (
         SemanticToolRanker(
-            embed=router_embedder(llm_router, settings.embedding_model, user_api_key_dict, proxy_logging_obj),
+            embed=router_embedder(
+                llm_router,
+                settings.embedding_model,
+                user_api_key_dict,
+                proxy_logging_obj,
+                spend_metadata_for=spend_metadata_for,
+            ),
             embedding_model=settings.embedding_model,
             index=global_mcp_tool_search_index,
         )
@@ -749,7 +760,7 @@ async def handle_mcp_tool_search(
         top_k,
         settings,
         ranker,
-        _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers),
+        _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers, spend_metadata_for),
     )
     if isinstance(results, EmbeddingFailed):
         return _text_tool_result(results.reason, is_error=True)
@@ -770,6 +781,8 @@ async def handle_mcp_proxy_tool(
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     guardrail_auth: UserAPIKeyAuth | None = None,
     resolved_tool: Tool | None | EllipsisType = ...,
+    *,
+    spend_metadata_for: SearchSpendMetadata | None = None,
 ) -> CallToolResult:
     from fastapi import HTTPException
 
@@ -804,7 +817,13 @@ async def handle_mcp_proxy_tool(
             return _missing_router_result(missing_router)
         ranker: Final = (
             SemanticToolRanker(
-                embed=router_embedder(llm_router, settings.embedding_model, user_api_key_dict, proxy_logging_obj),
+                embed=router_embedder(
+                    llm_router,
+                    settings.embedding_model,
+                    user_api_key_dict,
+                    proxy_logging_obj,
+                    spend_metadata_for=spend_metadata_for,
+                ),
                 embedding_model=settings.embedding_model,
                 index=global_mcp_tool_search_index,
             )
@@ -817,7 +836,7 @@ async def handle_mcp_proxy_tool(
             5,
             settings,
             ranker,
-            _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers),
+            _reranker_for(settings, llm_router, user_api_key_dict, proxy_logging_obj, raw_headers, spend_metadata_for),
         )
         if isinstance(results, EmbeddingFailed):
             return _text_tool_result(results.reason, is_error=True)

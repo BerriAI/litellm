@@ -537,6 +537,7 @@ async def _dispatch_virtual_mcp_tool(
     mcp_proxy_mode: bool = False,
     incoming_bearer_token: SecretStr | None | EllipsisType = ...,
     pattern_request_for: Callable[[str], Awaitable[Request]] | None = None,
+    search_spend_metadata_for: Callable[[str], Awaitable[Mapping[str, object]]] | None = None,
 ) -> CallToolResult | None:
     """Handle the mcp_tool_search / mcp_tool_call virtual tools.
 
@@ -640,6 +641,7 @@ async def _dispatch_virtual_mcp_tool(
                 incoming_bearer_token=incoming_bearer_token,
                 guardrail_auth=proxy_guardrail_auth,
                 resolved_tool=proxy_target_tool if name == MCP_PROXY_CALL_TOOL_NAME else ...,
+                spend_metadata_for=search_spend_metadata_for,
             )
         except Exception as exc:
             if proxy_logging_obj is not None:
@@ -696,6 +698,7 @@ async def _dispatch_virtual_mcp_tool(
             mcp_server_auth_headers=mcp_server_auth_headers,
             oauth2_headers=oauth2_headers,
             raw_headers=raw_headers,
+            spend_metadata_for=search_spend_metadata_for,
         )
 
     if name == AGENT_SEARCH_TOOL_NAME:
@@ -3691,7 +3694,7 @@ async def _discover_tools_listing(
 async def _mcp_request_with_pattern_budget(
     params: CallToolRequestParams,
     context: OperationContext,
-    tool_name: str,
+    tool_name: str | None,
 ) -> Request:
     from starlette.datastructures import Headers
 
@@ -3710,7 +3713,12 @@ async def _mcp_request_with_pattern_budget(
         params=params.model_dump(mode="json", by_alias=True, exclude_none=True),
         mcp_servers=context.mcp_servers or (),
     )
-    if is_zero_cost_mcp_tool_call("/mcp", {**body, "params": {"name": tool_name}}):
+    resolved_body: Final = (
+        {**body, "params": params.model_copy(update={"name": tool_name}).model_dump(mode="json", by_alias=True)}
+        if tool_name is not None and tool_name != params.name
+        else None
+    )
+    if tool_name is not None and is_zero_cost_mcp_tool_call("/mcp", resolved_body or body):
         return request
     headers: Final = Headers(raw=list(context.http_headers)) if context.http_headers is not None else request.headers
     await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
@@ -3721,6 +3729,7 @@ async def _mcp_request_with_pattern_budget(
         user_api_key_cache,
         include_baggage=False,
         pattern_headers=headers,
+        additional_pattern_body=resolved_body,
     )
     user_api_key_auth: Final = context.user_api_key_auth
     try:
@@ -3732,10 +3741,28 @@ async def _mcp_request_with_pattern_budget(
             user_api_key_auth,
         )
     except BudgetExceededError as error:
-        if user_api_key_auth is None or user_api_key_auth.api_key is None:
+        if user_api_key_auth is None or not user_api_key_auth.api_key:
             raise HTTPException(error.status_code, "Request budget exceeded") from None
         raise HTTPException(error.status_code, error.message) from None
     return request
+
+
+async def _mcp_search_spend_metadata(
+    params: CallToolRequestParams, context: OperationContext, model: str
+) -> Mapping[str, object]:
+    from litellm.proxy.auth.auth_checks import is_model_cost_zero
+    from litellm.proxy.proxy_server import llm_router
+
+    if is_model_cost_zero(model, llm_router):
+        return {}
+    request: Final = await _mcp_request_with_pattern_budget(params, context, tool_name=None)
+    if not LiteLLMProxyRequestSetup.authenticated_mapped_tags(request):
+        return {}
+    caller: Final = context.user_api_key_auth
+    inherited: Final = LiteLLMProxyRequestSetup.get_inherited_tags(caller) if caller is not None else ()
+    metadata: Final = dict[str, object](tags=list(inherited))
+    LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, {"metadata": metadata}, metadata_key="metadata")
+    return metadata
 
 
 async def _execute_mcp_server_tool_call(
@@ -3781,6 +3808,7 @@ async def _execute_mcp_server_tool_call(
             mcp_proxy_mode=context.mcp_proxy_mode,
             incoming_bearer_token=context.incoming_bearer_token,
             pattern_request_for=pattern_request_for,
+            search_spend_metadata_for=partial(_mcp_search_spend_metadata, params, context),
         )
         if virtual_tool_result is not None:
             return virtual_tool_result

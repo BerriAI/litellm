@@ -3826,7 +3826,11 @@ async def test_track_cost_callback_only_debits_trusted_pattern_budgets_without_i
         "call_type": call_type,
         "model": "qa-model",
         "litellm_params": {
-            "metadata": {BAGGAGE_MAPPED_TAGS_METADATA_KEY: stamp, "tags": [tag, "unrelated"]},
+            "metadata": {
+                BAGGAGE_MAPPED_TAGS_METADATA_KEY: stamp,
+                "tags": [tag, "unrelated"],
+                **({"user_api_key": ""} if call_type == CallTypes.call_mcp_tool.value else {}),
+            },
             "litellm_metadata": {"guardrails": ["qa-guardrail"]},
         },
         "standard_logging_object": {"response_cost": 0.5, "request_tags": [tag, "unrelated"]},
@@ -3836,7 +3840,7 @@ async def test_track_cost_callback_only_debits_trusted_pattern_budgets_without_i
     async def record_charge(
         *, token: str | None, tags: list[str] | None, response_cost: float, **other: object
     ) -> None:
-        charges.append((token, tags, response_cost))
+        charges.append((token or None, tags, response_cost))
 
     with (
         patch("litellm.proxy.proxy_server.increment_spend_counters", new=record_charge),
