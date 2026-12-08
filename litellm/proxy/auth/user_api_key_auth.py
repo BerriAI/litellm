@@ -144,11 +144,9 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
     CustomerIdentityHeaderNames,
-    check_customer_hierarchy_access,
-    current_customer_spend,
     customer_identity_from_request,
-    get_bound_customer_organization_hierarchy,
     resolve_customer_hierarchy,
+    resolve_key_bound_customer_hierarchy,
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
@@ -3600,7 +3598,6 @@ async def _authorize_authenticated_request_checks(
         from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
         from litellm.proxy.proxy_server import (
             general_settings,
-            get_current_spend,
             litellm_jwtauth,
             llm_model_list,  # pyright: ignore[reportUnknownVariableType]  # proxy global has untyped deployment entries
             llm_router,
@@ -3634,11 +3631,6 @@ async def _authorize_authenticated_request_checks(
             request_model: Final = get_model_from_request_context(
                 request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
             )
-            bound_org_id: Final = (
-                key_metadata.get("customer_org_id")
-                if request.scope.get("litellm_fixed_model_websocket") is True
-                else None
-            )
             try:
                 if customer_identity is not None and has_customer:
                     with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
@@ -3660,27 +3652,22 @@ async def _authorize_authenticated_request_checks(
                             header_names=customer_header_names,
                         )
                     user_api_key_auth_obj.customer_hierarchy = hierarchy  # rebind-ok: request state
-                if bound_org_id is not None and user_api_key_auth_obj.customer_hierarchy is None:
-                    organization: Final = (
-                        await get_bound_customer_organization_hierarchy(bound_org_id, prisma_client)
-                        if isinstance(bound_org_id, str) and prisma_client is not None
-                        else None
-                    )
-                    if organization is None:
-                        raise HTTPException(403, "The API key's customer organization could not be resolved")
-                    user_api_key_auth_obj.customer_hierarchy = (
-                        await check_customer_hierarchy_access(  # rebind-ok: request state
-                            await current_customer_spend(organization, get_current_spend),
-                            llm_router,
-                            request_model,
-                            route,
-                            key_metadata,
-                            member_header=customer_header_names.member_id,
-                        )
-                    )
-                if user_api_key_auth_obj.customer_hierarchy is not None or RouteChecks.runs_inference_checks(route):
-                    app_hierarchy: Final = await resolve_app_hierarchy(
+                admitted_hierarchy: Final = (
+                    await resolve_key_bound_customer_hierarchy(
                         user_api_key_auth_obj.customer_hierarchy,
+                        key_metadata,
+                        prisma_client,
+                        llm_router,
+                        request_model,
+                        route,
+                        member_header=customer_header_names.member_id,
+                    )
+                    if request.scope.get("litellm_fixed_model_websocket") is True
+                    else user_api_key_auth_obj.customer_hierarchy
+                )
+                if admitted_hierarchy is not None or RouteChecks.runs_inference_checks(route):
+                    app_hierarchy: Final = await resolve_app_hierarchy(
+                        admitted_hierarchy,
                         request_headers,
                         key_metadata,
                         prisma_client,
@@ -3693,10 +3680,6 @@ async def _authorize_authenticated_request_checks(
             except CustomerBudgetExceededError as error:
                 user_api_key_auth_obj.customer_hierarchy = error.customer_hierarchy  # rebind-ok: request state
                 raise
-            if bound_org_id is not None:
-                customer: Final = user_api_key_auth_obj.customer_hierarchy
-                if customer is None or customer.customer_org_id != bound_org_id:
-                    raise HTTPException(403, "This API key requires a matching customer identity")
 
         grants: Final = await access_group_ids_for_identity(user_api_key_auth_obj)
         user_api_key_auth_obj.apply_access_group_rule_grants(grants)

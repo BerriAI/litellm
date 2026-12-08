@@ -913,6 +913,40 @@ async def check_customer_hierarchy_access(
     return measured
 
 
+async def resolve_key_bound_customer_hierarchy(
+    hierarchy: CustomerHierarchyAuth | None,
+    key_metadata: Mapping[str, object],
+    prisma_client: "PrismaClient | None",
+    llm_router: "RegistryReader | None",
+    request_model: str | Sequence[str] | None,
+    route: str,
+    *,
+    member_header: str,
+) -> CustomerHierarchyAuth | None:
+    bound_org_id: Final = key_metadata.get("customer_org_id")
+    if bound_org_id is None:
+        return hierarchy
+    if hierarchy is not None:
+        if hierarchy.customer_org_id != bound_org_id:
+            raise HTTPException(403, "This API key requires a matching customer identity")
+        return hierarchy
+    if not isinstance(bound_org_id, str) or prisma_client is None:
+        raise HTTPException(403, "The API key's customer organization could not be resolved")
+    organization: Final = await get_bound_customer_organization_hierarchy(bound_org_id, prisma_client)
+    if organization is None:
+        raise HTTPException(403, "The API key's customer organization could not be resolved")
+    from litellm.proxy.proxy_server import get_current_spend
+
+    return await check_customer_hierarchy_access(
+        await current_customer_spend(organization, get_current_spend),
+        llm_router,
+        request_model,
+        route,
+        key_metadata,
+        member_header=member_header,
+    )
+
+
 def check_customer_hierarchy_key_scope(
     hierarchy: CustomerHierarchyAuth,
     key_metadata: Mapping[str, object],

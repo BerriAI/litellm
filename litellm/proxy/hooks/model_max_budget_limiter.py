@@ -1351,14 +1351,19 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         return healthy_deployments
 
     @with_service_target("model_budgets")
-    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         """
         Track spend for virtual key + model in DualCache
 
         Example: key=$LITELLM_API_KEY, model=gpt-4o, max_budget=100, time_period=1d
         """
         verbose_proxy_logger.debug("in RouterBudgetLimiting.async_log_success_event")
-        standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
+        standard_logging_payload: Final = cast(
+            "StandardLoggingPayload | None",
+            kwargs.get("standard_logging_object"),  # cast-ok: internal callback payload
+        )
         if standard_logging_payload is None:
             verbose_proxy_logger.debug(
                 "Skipping _PROXY_VirtualKeyModelMaxBudgetLimiter.async_log_success_event: standard_logging_payload is None"
@@ -1429,7 +1434,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         entity_budgets: Final = (
             (
                 Litellm_EntityType.KEY,
-                payload_metadata.get("user_api_key_hash"),
+                _metadata_string_value(payload_metadata, "user_api_key_hash"),
                 key_model_max_budget,
             ),
             (
@@ -1449,12 +1454,12 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
             (
                 Litellm_EntityType.USER,
-                payload_metadata.get("user_api_key_user_id"),
+                team_member_user_id,
                 _metadata.get("user_api_key_user_model_max_budget"),
             ),
             (
                 Litellm_EntityType.END_USER,
-                end_user or payload_metadata.get("user_api_key_end_user_id"),
+                end_user or _metadata_string_value(payload_metadata, "user_api_key_end_user_id"),
                 _metadata.get("user_api_key_end_user_model_max_budget"),
             ),
             (
@@ -1481,9 +1486,9 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             return _entity_budgets_for(
                 budget_model,
                 model,
-                entity_budgets,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                entity_budgets,
                 team_model_max_budget,
-                key_model_max_budget,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                key_model_max_budget,
             )
 
         delegated_costs: Final = _live_delegated_costs(

@@ -3589,6 +3589,21 @@ def _log_session_usage(logging_obj: LiteLLMLoggingObj, usage: WebSocketSessionUs
     logging_obj.model_call_details["response_cost"] = usage.response_cost  # rebind-ok: same
 
 
+async def _record_websocket_failure_usage(
+    logging_obj: LiteLLMLoggingObj, kwargs: Mapping[str, object], usage: WebSocketSessionUsage
+) -> None:
+    from litellm.proxy.proxy_server import model_max_budget_limiter
+
+    _log_session_usage(logging_obj, usage)
+    logging_obj.model_call_details["combined_usage_object"] = Usage(total_tokens=0)
+    try:
+        await model_max_budget_limiter.record_passthrough_failure_spend(
+            kwargs, model=usage.model, response_cost=usage.response_cost
+        )
+    except Exception:  # noqa: BLE001 - spend logging and socket cleanup must run if the model counter write fails
+        verbose_proxy_logger.exception("Failed to debit WebSocket model budgets")
+
+
 async def websocket_passthrough_request(
     websocket: WebSocket,
     target: str,
@@ -4222,17 +4237,7 @@ async def websocket_passthrough_request(
             else None
         )
         if recovered_usage is not None:
-            _log_session_usage(logging_obj, recovered_usage)
-            logging_obj.model_call_details["combined_usage_object"] = Usage(total_tokens=0)
-            if recovered_usage.response_cost:
-                from litellm.proxy.proxy_server import model_max_budget_limiter
-
-                try:
-                    await model_max_budget_limiter.record_passthrough_failure_spend(
-                        kwargs, model=recovered_usage.model, response_cost=recovered_usage.response_cost
-                    )
-                except Exception:
-                    verbose_proxy_logger.exception("Failed to debit WebSocket model budgets")
+            await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage)
 
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
