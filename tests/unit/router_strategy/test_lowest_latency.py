@@ -1970,6 +1970,7 @@ def _gemini_image_deployment(name: str, tpm: int | None) -> Mapping[str, object]
     }
 
 
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 async def test_latency_routing_counts_an_image_refusal_from_a_fallback_after_an_outage(
     monkeypatch: pytest.MonkeyPatch,

@@ -1,12 +1,10 @@
 import asyncio, copy, importlib, os, time
-from collections.abc import Iterator
 from datetime import datetime
 from typing import Final
 
 import httpx
 import pytest
 import respx
-import time_machine
 
 import litellm
 from litellm.caching.caching import DualCache
@@ -115,12 +113,6 @@ async def test_async_log_success_event_counts_a_response_with_no_completion_toke
 PRICIER_DEPLOYMENT_ID: Final = "pricier"
 
 
-@pytest.fixture
-def frozen_minute() -> Iterator[None]:
-    with time_machine.travel(datetime(2026, 7, 15, 10, 17, 30), tick=False):
-        yield
-
-
 def _priced_deployment(deployment_id: str, cost_per_token: float, limit: dict[str, int]) -> dict[str, object]:
     return {
         "model_name": "gpt-5.5-pool",
@@ -148,7 +140,7 @@ def _failure(total_tokens: int) -> dict[str, object]:
     }
 
 
-@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
@@ -492,6 +484,7 @@ def _gemini_image_deployment(name: str, tpm: int | None) -> dict[str, object]:
     }
 
 
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 async def test_cost_based_routing_counts_an_image_refusal_from_a_fallback_after_an_outage(
     monkeypatch: pytest.MonkeyPatch,

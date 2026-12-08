@@ -1,12 +1,10 @@
 import asyncio
-from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Final
 
 import httpx
 import pytest
 import respx
-import time_machine
 
 import litellm
 from litellm import Router, token_counter
@@ -219,12 +217,6 @@ def test_usage_based_routing_v1_rejects_a_deployment_that_reached_its_recorded_r
         router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
 
 
-@pytest.fixture
-def frozen_minute() -> Iterator[None]:
-    with time_machine.travel(datetime(2026, 7, 15, 10, 17, 30), tick=False):
-        yield
-
-
 def _billed_failure(deployment_id: str, total_tokens: int) -> dict[str, object]:
     from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
     return {
@@ -239,7 +231,7 @@ def _billed_failure(deployment_id: str, total_tokens: int) -> dict[str, object]:
     }
 
 
-@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
@@ -290,6 +282,7 @@ def _gemini_image_deployment(name: str, tpm: int | None) -> DeploymentTypedDict:
     }
 
 
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 async def test_usage_based_routing_v1_counts_an_image_refusal_from_a_fallback_after_an_outage(
     monkeypatch: pytest.MonkeyPatch,

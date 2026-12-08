@@ -23,7 +23,6 @@ from unittest.mock import patch
 import httpx
 import pytest
 import respx
-import time_machine
 from PIL import Image
 
 import litellm
@@ -1390,12 +1389,6 @@ _POOL_DEPLOYMENTS: Final = [
 ]
 
 
-@pytest.fixture
-def frozen_minute() -> Iterator[None]:
-    with time_machine.travel(datetime(2026, 7, 15, 10, 17, 30, tzinfo=timezone.utc), tick=False):
-        yield
-
-
 def _logged_call(
     deployment_id: str, total_tokens: int, extra: Dict[str, object] | None = None, **metadata: object
 ) -> Dict[str, object]:
@@ -1434,7 +1427,7 @@ def _picked(handler: LowestTPMLoggingHandler) -> object:
     )["model_info"]["id"]
 
 
-@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
@@ -1451,7 +1444,7 @@ async def test_a_failure_counts_its_billed_tokens_toward_the_deployment_tpm(
     assert _picked(handler) == picked
 
 
-@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_a_retried_success_counts_only_the_tokens_its_failed_attempt_did_not_already_count(
@@ -1468,7 +1461,7 @@ async def test_a_retried_success_counts_only_the_tokens_its_failed_attempt_did_n
     assert _picked(handler) == _BUSY
 
 
-@pytest.mark.usefixtures("frozen_minute")
+@pytest.mark.usefixtures("start_of_a_minute")
 @pytest.mark.asyncio
 async def test_a_billed_failure_counts_only_the_tokens_its_websocket_turn_had_not_already_counted() -> None:
     usage: Final = _memory_usage()
