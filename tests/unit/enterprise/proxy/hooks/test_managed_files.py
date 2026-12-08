@@ -6683,6 +6683,8 @@ def _gemini_batch_output_row() -> LiteLLM_ManagedFileTable:
         ("tool", "image"),
         ("responses-tool", "file"),
         ("responses-tool", "image"),
+        ("responses-tool-without-call-id", "file"),
+        ("responses-tool-without-call-id", "image"),
     ],
 )
 @pytest.mark.parametrize("has_access", [True, False], ids=["owner", "different-key"])
@@ -6699,14 +6701,20 @@ async def test_chat_file_references_use_managed_file_access(
     file: Final = {"file_id": uri, "format": "application/pdf"}
     image_url: Final = {"url": uri, "format": "image/png"}
     model: Final = "gemini/gemini-4-argon"
-    call_type: Final = "aresponses" if role == "responses-tool" else "acompletion"
-    if role == "responses-tool":
+    call_type: Final = "aresponses" if role.startswith("responses-tool") else "acompletion"
+    if role.startswith("responses-tool"):
         output_part: Final = (
             {"type": "input_file", **file} if media == "file" else {"type": "input_image", "image_url": image_url}
         )
         request: Final[dict[str, object]] = {
             "model": model,
-            "input": [{"type": "function_call_output", "call_id": "call_1", "output": [output_part]}],
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1" if role == "responses-tool" else None,
+                    "output": [output_part],
+                }
+            ],
         }
     elif role == "assistant-image-string":
         request = {"model": model, "messages": [{"role": "assistant", "images": [{"image_url": uri}]}]}
