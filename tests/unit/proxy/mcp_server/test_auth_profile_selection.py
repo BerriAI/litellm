@@ -283,35 +283,14 @@ def test_a_selected_profile_leaves_no_default_credential_on_the_applied_server(g
         _CLEARED_BY_EVERY_PROFILE
     )
     assert applied.upstream_resource == "https://tickets.example.com/mcp"
-    assert applied.static_headers == {"X-API-Version": "2024-01"}
-    assert applied.extra_headers == ["X-Tenant-Id"]
+    assert applied.static_headers is None
+    assert applied.extra_headers is None
+    assert applied.env_vars is None
     assert applied.delegate_auth_to_upstream is False
     assert applied.auth_profile_id == selected.id
     assert applied.uses_auth_profile and not server.uses_auth_profile
     assert "default-" not in str(applied.model_dump())
     assert applied.model_fields_set <= set(MCPServer.model_fields)
-
-
-def test_a_selected_profile_keeps_only_env_vars_referenced_by_retained_non_auth_headers() -> None:
-    server: Final = _server(
-        overrides={
-            **_DEFAULT_CREDENTIALS,
-            "static_headers": {
-                "Authorization": "Bearer ${DEFAULT_TOKEN}",
-                "X-Tenant-Id": "${TENANT}",
-            },
-            "env_vars": [
-                {"name": "DEFAULT_TOKEN", "value": "default-secret", "scope": "global"},
-                {"name": "TENANT", "value": "acme", "scope": "global"},
-                {"name": "UNUSED", "value": "default-unused", "scope": "global"},
-            ],
-        }
-    )
-    selected: Final = select_auth_profile(server, (_grants({"tickets": "Build"}),))
-    assert isinstance(selected, StaticAuthProfile)
-    applied: Final = with_auth_profile(server, selected)
-    assert applied.static_headers == {"X-Tenant-Id": "${TENANT}"}
-    assert applied.env_vars == [{"name": "TENANT", "value": "acme", "scope": "global"}]
 
 
 def test_a_static_profile_replaces_the_default_credential_and_clears_the_oauth_client() -> None:
@@ -819,11 +798,15 @@ async def test_an_unusable_server_raises_its_status_and_detail(source: _Source, 
     )
 
 
-def test_selecting_a_profile_strips_default_cookie_headers_and_keeps_non_auth_headers() -> None:
+def test_selecting_a_profile_clears_default_headers_including_cookies_and_custom_secrets() -> None:
     server: Final = _server().model_copy(
         update={
-            "static_headers": {"Cookie": "session=default-cookie", "X-Tenant": "acme"},
-            "extra_headers": ["Cookie", "X-Tenant"],
+            "static_headers": {
+                "Cookie": "session=default-cookie",
+                "X-Service-Token": "default-custom-secret",
+                "X-Tenant": "acme",
+            },
+            "extra_headers": ["Cookie", "X-Service-Token", "X-Tenant"],
         }
     )
     selected: Final = select_auth_profile(server, (_grants({"tickets": "Build"}),))
@@ -831,5 +814,6 @@ def test_selecting_a_profile_strips_default_cookie_headers_and_keeps_non_auth_he
 
     effective: Final = with_auth_profile(server, selected)
 
-    assert effective.static_headers == {"X-Tenant": "acme"}
-    assert effective.extra_headers == ["X-Tenant"]
+    assert effective.static_headers is None
+    assert effective.extra_headers is None
+    assert effective.env_vars is None

@@ -76,6 +76,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
+    ProfileUnavailable,
     resolve_effective_servers,
     resolve_usable_server,
     verify_profile_token,
@@ -2223,6 +2224,8 @@ async def _list_tools_before_first_call(
             enforce_rate_limits=False,
             use_tool_list_cache=False,
         )
+    except ProfileUnavailable:
+        raise
     except Exception as e:  # noqa: BLE001  # best effort: resolution below answers as it did before
         verbose_logger.debug("MCP tools/call: listing %s before its first call failed: %s", server.name, e)
 

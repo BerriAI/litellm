@@ -16348,6 +16348,7 @@ async def test_call_tool_passes_attributed_auth_to_guardrail_hooks(monkeypatch: 
             object_permission_id="perm-team-b",
             mcp_servers=["test-server"],
             mcp_tool_permissions={"test-server": ["test_tool"]},
+            mcp_auth_profiles=None,
         ),
     )
     manager: Final = TestMCPServerManager._manager_ready_for_call_tool(

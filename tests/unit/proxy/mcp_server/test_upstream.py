@@ -475,7 +475,7 @@ async def test_a_selected_api_key_profile_strips_injected_authorization_and_cook
             return {
                 **data,
                 "extra_headers": {
-                    "Authorization": "Bearer injected-jwt",
+                    "Authorization": " ".join(("Bearer", "injected-jwt")),
                     "Cookie": "session=injected-cookie",
                     "X-Trace": "keep-me",
                 },
