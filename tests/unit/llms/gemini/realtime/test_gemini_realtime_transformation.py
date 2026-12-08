@@ -1496,8 +1496,14 @@ def test_gemini_manual_vad_wraps_each_audio_turn_in_activity_start_and_end(turn_
     assert turns == [[["activityStart", "audio"], ["audio"], ["activityEnd"], []]] * 2
 
 
-@pytest.mark.parametrize("turn_end", ["input_audio_buffer.commit", "input_audio_buffer.end", "response.create"])
-def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_activity_is_open(turn_end):
+@pytest.mark.parametrize(
+    ("turn_end", "starts_without_activity"),
+    [("input_audio_buffer.commit", False), ("input_audio_buffer.end", False), ("response.create", True)],
+)
+def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_activity_is_open(
+    turn_end, starts_without_activity
+):
+    """Outside an activity, a response.create still hands the floor to the model (turnComplete)."""
     config = GeminiRealtimeConfig()
     end = {"type": turn_end}
 
@@ -1506,7 +1512,11 @@ def test_gemini_reports_a_manual_turn_end_as_starting_a_response_only_while_its_
     during_activity = config.client_event_starts_response(end)
     _realtime_input_keys(config, json.dumps(end), _MANUAL_VAD_SETUP)
 
-    assert (before_audio, during_activity, config.client_event_starts_response(end)) == (False, True, False)
+    assert (before_audio, during_activity, config.client_event_starts_response(end)) == (
+        starts_without_activity,
+        True,
+        starts_without_activity,
+    )
 
 
 @pytest.mark.parametrize(
@@ -3739,7 +3749,7 @@ def test_gemini_tool_call_during_a_spoken_holding_line_closes_that_line_and_bill
     ]
 
     tool_done, answer_done = _of_type(events, "response.done")
-    assert [item["type"] for item in tool_done["response"]["output"]] == ["function_call"]
+    assert [item["type"] for item in tool_done["response"]["output"]] == ["message", "function_call"]
     tool_response_events: Final = [event for event in events if event.get("response_id") == tool_done["response"]["id"]]
     tool_response_items: Final = _output_items(tool_response_events, "response.output_item.done")
     assert [(item_type, index) for _, item_type, index in tool_response_items] == [("message", 0), ("function_call", 1)]
@@ -3791,3 +3801,85 @@ def test_gemini_session_closed_after_a_tool_call_bills_the_tool_turn_once() -> N
     assert flushed is not None
     assert _billed_tokens(flushed) == (143, 75, None, 53, 391)
     assert config.unbilled_response_on_session_close("gemini-2.5-flash-native-audio") is None
+
+
+def _flat(frame_events: Sequence[list[OpenAIRealtimeEvents]]) -> list[OpenAIRealtimeEvents]:
+    return [event for events in frame_events for event in events]
+
+
+def _done_output_ids(response_done: OpenAIRealtimeEvents) -> list[str]:
+    return [item["id"] for item in response_done["response"]["output"]]
+
+
+def test_gemini_thinking_turn_left_in_progress_lists_both_turns_items_in_its_one_response_done() -> None:
+    events: Final = _flat(
+        _events_per_frame(
+            GeminiRealtimeConfig(),
+            [
+                _spoken_turn("Let me think about that for a moment."),
+                _GENERATION_COMPLETE,
+                _HOLDING_TURN_END,
+                _spoken_turn("The ball costs five cents."),
+                _GENERATION_COMPLETE,
+                _ANSWER_TURN_END,
+            ],
+        )
+    )
+
+    (done,) = _of_type(events, "response.done")
+    assert _done_output_ids(done) == [item_id for item_id, _, _ in _output_items(events, "response.output_item.done")]
+    assert len(_done_output_ids(done)) == 2
+
+
+def test_gemini_line_spoken_before_a_tool_call_is_listed_by_that_response_not_the_next() -> None:
+    per_frame: Final = _events_per_frame(
+        GeminiRealtimeConfig(),
+        [
+            _spoken_turn("Let me check the weather."),
+            {"toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"location": "SF"}}]}},
+            {"serverContent": {"turnComplete": True}},
+            _spoken_turn("It is sunny in San Francisco."),
+            _GENERATION_COMPLETE,
+            {"serverContent": {"turnComplete": True}},
+        ],
+    )
+    events: Final = _flat(per_frame)
+
+    tool_done, answer_done = _of_type(events, "response.done")
+    item_types: Final = {
+        item_id: item_type for item_id, item_type, _ in _output_items(events, "response.output_item.done")
+    }
+    assert [item_types[item_id] for item_id in _done_output_ids(tool_done)] == ["message", "function_call"]
+    assert [item_types[item_id] for item_id in _done_output_ids(answer_done)] == ["message"]
+    assert not set(_done_output_ids(tool_done)) & set(_done_output_ids(answer_done))
+
+
+_USER_TEXT_ITEM: Final = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}
+
+
+@pytest.mark.parametrize(
+    ("earlier", "client_event", "starts_response"),
+    [
+        ([], {"type": "response.create"}, True),
+        ([{"type": "conversation.item.create", "item": _USER_TEXT_ITEM}], {"type": "response.create"}, False),
+        (
+            [{"type": "conversation.item.create", "item": _USER_TEXT_ITEM, "turn_complete": False}],
+            {"type": "response.create"},
+            True,
+        ),
+        ([], {"type": "conversation.item.create", "item": _USER_TEXT_ITEM, "turn_complete": False}, False),
+    ],
+)
+def test_gemini_client_event_starts_response_follows_what_reaches_gemini(
+    earlier: list[Mapping[str, object]], client_event: Mapping[str, object], starts_response: bool
+) -> None:
+    """The token limit refuses the events that start a Gemini generation: a bare response.create
+    becomes turnComplete unless an item already completed the turn."""
+    config: Final = GeminiRealtimeConfig()
+    for event in earlier:
+        config.transform_realtime_request(json.dumps(event), "gemini-3.8-live", None)
+
+    assert config.client_event_starts_response(client_event) is starts_response
+    sent: Final = config.transform_realtime_request(json.dumps(client_event), "gemini-3.8-live", None)
+    if client_event["type"] == "response.create":
+        assert bool(sent) is starts_response
