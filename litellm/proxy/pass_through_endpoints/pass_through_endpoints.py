@@ -3880,8 +3880,8 @@ async def websocket_passthrough_request(
         )
         async with upstream_connection as upstream_ws:
             if configured_session is not None:
-                configured_session.opened()
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
+                configured_session.started()
             verbose_proxy_logger.info(
                 "WebSocket passthrough (%s): Upstream connection established successfully", endpoint
             )

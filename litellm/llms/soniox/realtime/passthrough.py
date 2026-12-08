@@ -36,14 +36,15 @@ class SonioxPassthroughSession:
         self._clock: Final = clock
         self._rate: Final = rate
         self._started: float | None = None
+        self._ended: float | None = None
         self._provider_error: int | None = None
 
     @property
     def provider_error(self) -> int | None:
         return self._provider_error
 
-    def opened(self) -> None:
-        # Soniox bills the open stream, including pauses and time waiting for final results.
+    def started(self) -> None:
+        # Soniox usage starts at the configuration message, even if audio arrives later.
         self._started = self._clock()
 
     def received(self, frame: str | bytes) -> None:
@@ -56,9 +57,15 @@ class SonioxPassthroughSession:
         error_code: Final = message.get("error_code")
         if type(error_code) is int and error_code != 0:
             self._provider_error = error_code if 400 <= error_code < 600 else 502
+        # Soniox marks completed streams before it closes the WebSocket transport.
+        if self._ended is None and (message.get("finished") is True or self._provider_error is not None):
+            self._ended = self._clock()
 
     def usage(self) -> WebSocketSessionUsage:
-        seconds: Final = 0.0 if self._started is None else self._clock() - self._started
+        seconds = 0.0  # rebind-ok: only sent configurations incur a charge
+        if self._started is not None:
+            ended: Final = self._ended if self._ended is not None else self._clock()
+            seconds = ended - self._started
         return WebSocketSessionUsage(
             model=SONIOX_REALTIME_REGISTRY_KEY,
             custom_llm_provider="soniox",

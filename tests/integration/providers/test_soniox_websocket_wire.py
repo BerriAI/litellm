@@ -24,6 +24,7 @@ PROVIDER_KEY: Final = "<Soniox API key>"
 PEER_ADDRESS: Final = TypeAdapter(tuple[str, int])
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 IDLE_SECONDS: Final = 0.3
+TERMINAL_CLOSE_DELAY: Final = 1.0
 LOCAL_COST_MAP: Final = Path(__file__).resolve().parents[3] / "litellm" / "model_prices_and_context_window_backup.json"
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
@@ -83,6 +84,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             await upstream.close(code=close_code, reason="Service unavailable")
         else:
             await upstream.send(terminal)
+            await asyncio.sleep(TERMINAL_CLOSE_DELAY)
 
     async with serve(soniox, "127.0.0.1", 0) as peer:
         _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
@@ -153,6 +155,8 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             spend: Final = row["spend"]
             assert isinstance(spend, (int, float)), row
             assert IDLE_SECONDS * rate <= spend <= (elapsed + 0.5) * rate, row
+            if terminal is not None:
+                assert spend / rate <= elapsed - TERMINAL_CLOSE_DELAY / 2, row
             tags: Final = row["request_tags"]
             assert isinstance(tags, list) and "soniox-wire" in tags
             eventually(
