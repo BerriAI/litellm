@@ -2815,6 +2815,8 @@ async def _run_post_mcp_call_guardrails(
     original_auth: UserAPIKeyAuth | None,
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
+    *,
+    policy_model: str | None = None,
 ) -> CallToolResult:
     """Run ``post_mcp_call`` guardrails over an executed tool result.
 
@@ -2864,7 +2866,10 @@ async def _run_post_mcp_call_guardrails(
         if post_auth is not None and post_auth.project_metadata is not None
         else {}
     )
-    auth_guardrail_data: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: resolver writes metadata
+    auth_guardrail_data: Final[dict[str, object]] = {  # mutable-ok: resolver writes metadata
+        "metadata": {},
+        "model": policy_model,
+    }
     if post_auth is not None:
         auth_for_guardrail_resolution: Final = post_auth.model_copy(
             update={

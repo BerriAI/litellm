@@ -2355,6 +2355,12 @@ class MCPRequestHandler:
                     team_id=team_id,
                     org_id=team_obj.organization_id or auth.org_id,
                     carry_user_grants=False,
+                ).model_copy(
+                    update={
+                        "team_metadata": TypeAdapter(Mapping[str, object]).validate_python(
+                            team_obj.model_dump().get("metadata") or {}
+                        )
+                    }
                 )
             )
         return sources
