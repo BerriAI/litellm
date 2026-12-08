@@ -16076,9 +16076,21 @@ async def test_a_late_passthrough_block_on_a_route_without_a_block_stream_still_
 
 
 @pytest.mark.asyncio
-async def test_a_late_passthrough_block_whose_block_stream_fails_ends_the_stream_without_a_second_audit():
+@pytest.mark.parametrize(
+    "block_failure",
+    [
+        pytest.param(RuntimeError("block stream unavailable"), id="runtime_error"),
+        pytest.param(
+            HTTPException(status_code=403, detail={"error": "block stream unavailable", "deployment": "eu-internal-2"}),
+            id="http_exception_with_structured_detail",
+        ),
+    ],
+)
+async def test_a_late_passthrough_block_whose_block_stream_fails_ends_the_stream_without_a_second_audit(
+    block_failure: Exception,
+):
     release: Final = asyncio.Event()
-    broken_block_stream: Final = AsyncMock(side_effect=RuntimeError("block stream unavailable"))
+    broken_block_stream: Final = AsyncMock(side_effect=block_failure)
     record_failure: Final = AsyncMock(return_value=None)
 
     response: Final = await open_sse_before_first_byte(
@@ -16090,8 +16102,11 @@ async def test_a_late_passthrough_block_whose_block_stream_fails_ends_the_stream
     collected: Final = await _drain_releasing(response, release)
 
     assert collected[0] == TTFT_PING
-    assert "error" in json.loads(collected[-2].decode().removeprefix("data: ").strip())
-    assert "block stream unavailable" not in collected[-2].decode()
+    error_frame: Final = collected[-2].decode()
+    error: Final = json.loads(error_frame.removeprefix("data: ").strip())["error"]
+    assert (error["message"], error["code"]) == ("Error processing stream start", "500")
+    assert "block stream unavailable" not in error_frame
+    assert "eu-internal-2" not in error_frame
     assert collected[-1] == b"data: [DONE]\n\n"
     record_failure.assert_not_awaited()
 

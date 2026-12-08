@@ -1823,6 +1823,9 @@ def _client_disconnected_response(headers: Mapping[str, str] | None) -> JSONResp
     )
 
 
+STREAM_START_FAILURE_DETAIL: Final = "Error processing stream start"
+
+
 def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     """Build the ProxyException-shaped ``{"error": ...}`` body used in SSE error frames.
 
@@ -1831,7 +1834,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
     """
     # Preserve status code from HTTPException (e.g. guardrail blocks)
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    raw_detail: Final = attribute_of(exc, "detail", "Error processing stream start")
+    raw_detail: Final = attribute_of(exc, "detail", STREAM_START_FAILURE_DETAIL)
     message, structured_fields = serialize_http_exception_detail(raw_detail)
 
     existing_fields: Final = getattr(exc, "provider_specific_fields", None) or {}
@@ -2256,7 +2259,7 @@ async def _late_block_or_failure(
             "the guardrail block could not be streamed after its SSE keepalive had opened the response: %s",
             block_failure,
         )
-        return block_failure
+        return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=STREAM_START_FAILURE_DETAIL)
 
 
 async def _sanitized_late_failure(
@@ -2309,7 +2312,7 @@ async def open_sse_before_first_byte(
     A passthrough guardrail block is not a failure: when the route passes
     `on_passthrough_block`, the stream it builds for the block is relayed. That
     builder audits the block itself, so a builder that raises ends the stream
-    with an error frame without a second `on_late_failure` audit.
+    with a generic 500 error frame and no second `on_late_failure` audit.
     """
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
