@@ -4171,7 +4171,7 @@ async def make_call(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
-        exception_string: Final = (await e.response.aread()).decode("utf-8", errors="replace")
+        exception_string: Final = str(await e.response.aread())
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
         raise VertexAIError(
             status_code=e.response.status_code,
@@ -4252,7 +4252,7 @@ def make_sync_call(
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
             status_code=response.status_code,
-            message=response.read().decode("utf-8", errors="replace"),
+            message=str(response.read()),
             headers=response.headers,
         )
 
