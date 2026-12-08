@@ -6510,7 +6510,7 @@ class TestCancelOnDisconnect:
                 messages=[{"role": "user", "content": "write a long story"}],
                 stream=True,
                 call_type="aresponses",
-                start_time=datetime.datetime.now(),
+                start_time=datetime.datetime(2026, 1, 1),
                 litellm_call_id="cut-mid-answer",
                 function_id="cut-mid-answer",
             ),
