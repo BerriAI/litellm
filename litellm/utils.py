@@ -5507,8 +5507,6 @@ def get_optional_params_image_gen(
     return optional_params
 
 
-# OpenAI SDKs send encoding_format="float" on every embeddings call. These providers only return float lists, so
-# "float" is a no-op for them, while other values (e.g. "base64") stay on the unsupported-param path.
 _FLOAT_ONLY_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "triton", "databricks"})
 
 

@@ -5469,8 +5469,8 @@ class TestVertexEmbeddingEncodingFormat:
 
 
 @pytest.mark.parametrize("provider", ["triton", "databricks"])
-def test_float_only_embedding_provider_accepts_default_encoding_format(provider):
-    optional_params = litellm.utils.get_optional_params_embeddings(
+def test_float_only_embedding_provider_accepts_default_encoding_format(provider: str) -> None:
+    optional_params: Final = litellm.utils.get_optional_params_embeddings(
         model="my-embedding-model",
         encoding_format="float",
         custom_llm_provider=provider,
@@ -5479,7 +5479,7 @@ def test_float_only_embedding_provider_accepts_default_encoding_format(provider)
 
 
 @pytest.mark.parametrize("provider", ["triton", "databricks"])
-def test_float_only_embedding_provider_rejects_base64_encoding_format(provider):
+def test_float_only_embedding_provider_rejects_base64_encoding_format(provider: str) -> None:
     with pytest.raises(litellm.UnsupportedParamsError, match="encoding_format"):
         litellm.utils.get_optional_params_embeddings(
             model="my-embedding-model",
