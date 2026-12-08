@@ -778,15 +778,16 @@ def test_unblock_customer_updates_the_configured_list_and_skips_ids_it_does_not_
 ):
     """
     An id blocked through /customer/block lives only in the database, so unblocking it must not
-    fail because the configured in-memory list does not contain it.
+    fail because the configured in-memory list does not contain it. A numeric id from YAML matches
+    its string form.
     """
-    monkeypatch.setattr(litellm, "blocked_user_list", ["listed-1", "listed-2"])
+    monkeypatch.setattr(litellm, "blocked_user_list", ["listed-1", "listed-2", 1234])
     mock_prisma_client.db.litellm_endusertable.update_many = AsyncMock(return_value=1)
 
     with _patched_end_user_cache_eviction():
         response = client.post(
             "/customer/unblock",
-            json={"user_ids": ["listed-1", "db-only-1"]},
+            json={"user_ids": ["listed-1", "db-only-1", "1234"]},
             headers={"Authorization": "Bearer test-key"},
         )
 
@@ -794,7 +795,7 @@ def test_unblock_customer_updates_the_configured_list_and_skips_ids_it_does_not_
     assert response.json() == {"blocked_users": ["listed-2"]}
     assert litellm.blocked_user_list == ["listed-2"]
     mock_prisma_client.db.litellm_endusertable.update_many.assert_awaited_once_with(
-        where={"user_id": {"in": ["listed-1", "db-only-1"]}, "blocked": True},
+        where={"user_id": {"in": ["listed-1", "db-only-1", "1234"]}, "blocked": True},
         data={"blocked": False},
     )
 
@@ -812,7 +813,8 @@ def test_unblock_customer_refuses_a_file_backed_list_before_writing_anything(
         headers={"Authorization": "Bearer test-key"},
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 500
+    assert response.json()["detail"] == {"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."}
     mock_prisma_client.db.litellm_endusertable.update_many.assert_not_awaited()
 
 

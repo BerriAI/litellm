@@ -242,8 +242,8 @@ async def unblock_user(data: BlockUsers) -> Mapping[str, tuple[str, ...]]:
     blocked_user_list: Final[str | list[object] | None] = litellm.blocked_user_list  # mutable-ok: hook shares it
     if isinstance(blocked_user_list, str):
         raise HTTPException(
-            status_code=400,
-            detail={"error": "`blocked_user_list` is loaded from a file and can't be updated. Edit the file instead."},
+            status_code=500,
+            detail={"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."},
         )
     if prisma_client is None and blocked_user_list is None:
         raise HTTPException(
@@ -261,7 +261,7 @@ async def unblock_user(data: BlockUsers) -> Mapping[str, tuple[str, ...]]:
     if blocked_user_list is None:
         return {"blocked_users": ()}
     unblocked_ids: Final = frozenset(data.user_ids)
-    blocked_user_list[:] = [user_id for user_id in blocked_user_list if user_id not in unblocked_ids]
+    blocked_user_list[:] = [user_id for user_id in blocked_user_list if str(user_id) not in unblocked_ids]
     return {"blocked_users": tuple(str(user_id) for user_id in blocked_user_list)}
 
 
