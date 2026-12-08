@@ -3212,6 +3212,11 @@ async def run_centralized_common_checks(
             request=request,
             request_data=tag_target,
             user_api_key_dict=user_api_key_auth_obj,
+            passthrough_key_header=(
+                (as_str_mapping(general_settings) or {}).get("litellm_key_header_name") or ""
+                if route == "/soniox"
+                else None
+            ),
         )
 
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)

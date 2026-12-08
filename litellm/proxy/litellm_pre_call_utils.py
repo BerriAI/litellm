@@ -2978,6 +2978,8 @@ class LiteLLMProxyRequestSetup:
         request: Request,
         request_data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
+        *,
+        passthrough_key_header: object = None,
     ) -> None:
         """
         Merge ``x-litellm-tags`` header tags into ``request_data`` BEFORE
@@ -2998,8 +3000,16 @@ class LiteLLMProxyRequestSetup:
         # No allow_client_tags opt-in: caller-supplied tags always flow
         # into metadata.tags (see add_litellm_data_to_request). The pre-auth
         # merge mirrors that so _tag_max_budget_check sees the same tags.
-        headers: Final = safe_get_request_headers(request=request)
-        raw_header_tags: Final = headers.get("x-litellm-tags")
+        key_header: Final = passthrough_key_header.lower() if isinstance(passthrough_key_header, str) else ""
+        raw_header_tags: Final[object] = (
+            safe_get_request_headers(request=request).get("x-litellm-tags")
+            if passthrough_key_header is None
+            else ",".join(
+                value
+                for name in ("tags", "x-litellm-tags")
+                if name != key_header and (value := request.headers.get(name))
+            )
+        )
         if not raw_header_tags:
             return
 

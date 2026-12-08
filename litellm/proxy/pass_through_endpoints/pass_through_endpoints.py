@@ -138,6 +138,7 @@ from litellm.proxy.common_request_processing import (
     refuse_s3_media_the_key_may_not_read,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.customer_usage import (
     CUSTOMER_USAGE_METADATA_KEY,
@@ -858,6 +859,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _metadata = _update_metadata_with_tags_in_header(
             request=request,
             metadata=_metadata,
+            strip_system_tags=user_api_key_dict.request_route == "/soniox",
         )
 
         # Set internal keys after merging client-supplied metadata so a request
@@ -2706,7 +2708,9 @@ def _apply_key_team_project_controls(
 _METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 
 
-def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> dict[str, object]:
+def _update_metadata_with_tags_in_header(
+    request: Request, metadata: dict, *, strip_system_tags: bool = False
+) -> dict[str, object]:
     """
     If tags are in the request headers, add them to the metadata
 
@@ -2725,10 +2729,13 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
         tags_to_add.extend([tag.strip() for tag in _tags.split(",")])
 
     # Only add tags key if there are tags to add
-    if tags_to_add:
+    caller_tags: Final = (
+        [tag for tag in tags_to_add if tag and not is_system_tag(tag)] if strip_system_tags else tags_to_add
+    )
+    if caller_tags:
         metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
             request_tags=metadata.get("tags"),
-            tags_to_add=tags_to_add,
+            tags_to_add=caller_tags,
         )
 
     restored_metadata: Final = _METADATA_ADAPTER.validate_python(metadata)
@@ -3163,7 +3170,6 @@ def _upstream_close_to_relay(task_results: Iterable[object], *, relay_normal_clo
 
 
 _WEBSOCKET_FORWARDED_HEADERS: Final = frozenset(("x-goog-user-project",))
-_CALLER_TAG_HEADERS: Final = frozenset(("tags", "x-litellm-tags"))
 # Leave headroom for the PostgreSQL index on spend log session IDs.
 _WEBSOCKET_SESSION_ID_MAX_BYTES: Final = 1024
 
@@ -3617,7 +3623,7 @@ def _log_session_usage(logging_obj: LiteLLMLoggingObj, usage: WebSocketSessionUs
 
 
 async def _record_websocket_failure_usage(
-    logging_obj: LiteLLMLoggingObj, kwargs: Mapping[str, object], usage: WebSocketSessionUsage
+    logging_obj: LiteLLMLoggingObj, kwargs: Mapping[str, object], usage: WebSocketSessionUsage, model_group: str | None
 ) -> None:
     from litellm.proxy.proxy_server import model_max_budget_limiter, proxy_logging_obj
 
@@ -3626,7 +3632,7 @@ async def _record_websocket_failure_usage(
     logging_obj.model_call_details["combined_usage_object"] = combined  # rebind-ok: for failure spend logging
     try:
         await model_max_budget_limiter.record_passthrough_failure_spend(
-            kwargs, model=usage.model, response_cost=usage.response_cost or 0.0
+            kwargs, model=model_group or usage.model, response_cost=usage.response_cost or 0.0
         )
     except Exception:  # noqa: BLE001 - spend logging and socket cleanup must run if the model counter write fails
         verbose_proxy_logger.exception("Failed to debit WebSocket model budgets")
@@ -3753,20 +3759,13 @@ async def websocket_passthrough_request(
             return f"DummyRequest(url={self.url}, method={self.method})"
 
     configured_key_header: Final = current_general_settings().get("litellm_key_header_name")
-    native_excluded_headers: Final = (
-        _CALLER_TAG_HEADERS | {configured_key_header.lower()}
-        if isinstance(configured_key_header, str)
-        else _CALLER_TAG_HEADERS
-    )
-    request_headers: Final = websocket.headers if prepare_session is None else dict(websocket.headers)
+    request_headers: Final = dict(websocket.headers)
+    if prepare_session is not None and isinstance(configured_key_header, str):
+        request_headers.pop(configured_key_header.lower(), None)
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
-        headers={
-            name: value
-            for name, value in request_headers.items()
-            if prepare_session is None or name.lower() not in native_excluded_headers
-        },
+        headers=request_headers,
     )
     session_id: Final = get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
     if session_id is not None and websocket_message_exceeds_limit(session_id, _WEBSOCKET_SESSION_ID_MAX_BYTES):
@@ -3799,7 +3798,7 @@ async def websocket_passthrough_request(
     ) -> dict[str, object]:  # mutable-ok: the Vertex relay stamps the model from setup frames into these kwargs
         return HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
             user_api_key_dict=token,
-            _parsed_body={},  # WebSocket doesn't have a traditional request body
+            _parsed_body={"model": model} if prepare_session is not None and model is not None else {},
             passthrough_logging_payload=call_payload,
             litellm_call_id=call_id,
             request=dummy_request,
@@ -3977,7 +3976,7 @@ async def websocket_passthrough_request(
                 if deadline is not None and deadline <= asyncio.get_running_loop().time():
                     await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
                     await upstream_ws.close()
-                    await websocket.close(code=1000, reason="Maximum session duration reached")
+                    await websocket.close(code=4001, reason="Maximum session duration reached")
                     return
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
                 configured_session.started()
@@ -4221,7 +4220,7 @@ async def websocket_passthrough_request(
                 await upstream_ws.close()
             session_usage: Final = configured_session.usage() if configured_session is not None else None
             if session_expired and _client_socket_is_open(websocket):
-                await websocket.close(code=1000, reason="Maximum session duration reached")
+                await websocket.close(code=4001, reason="Maximum session duration reached")
             elif upstream_close is not None and _client_socket_is_open(websocket):
                 await websocket.close(
                     code=upstream_close.code,
@@ -4301,7 +4300,7 @@ async def websocket_passthrough_request(
             else None
         )
         if recovered_usage is not None:
-            await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage)
+            await _record_websocket_failure_usage(logging_obj, kwargs, recovered_usage, model)
 
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
@@ -4317,6 +4316,7 @@ async def websocket_passthrough_request(
                     else UpstreamReportedUsage(response_cost=recovered_usage.response_cost, total_tokens=None)
                 ),
                 url=httpx.URL(target),
+                upstream_model=None if recovered_usage is None else recovered_usage.model,
                 builtin_provider_route=builtin_provider_route,
                 websocket_session_id=session_id,
             ),

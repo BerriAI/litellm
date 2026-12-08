@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
+from litellm.litellm_core_utils import model_cost_table
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.soniox.realtime.transformation import build_soniox_realtime_url
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
@@ -24,9 +26,21 @@ def soniox_passthrough_url(api_base: str | None) -> str:
     return target
 
 
-def soniox_realtime_second_rate() -> float | None:
-    catalog: Final = GetModelCostMap.loaded_model_cost_map()
-    rate: Final = catalog.get(SONIOX_REALTIME_REGISTRY_KEY, {}).get("input_cost_per_second")
+def soniox_realtime_second_rate(model: str, deployment_rate: object = None) -> float | None:
+    if not model.startswith("soniox/") or model.endswith("/*"):
+        return None
+    original: Final = GetModelCostMap.loaded_model_cost_map().get(model, {})
+    registered: Final = as_str_mapping(model_cost_table.published().get(model)) or original
+    # A deployment can register its own endpoint restrictions on a known model.
+    # Those restrictions are checked at admission, separately from provider capability.
+    endpoints: Final = original.get("supported_endpoints", registered.get("supported_endpoints"))
+    if not isinstance(endpoints, (list, tuple)) or "/v1/realtime" not in endpoints:
+        return None
+    rate: Final = (
+        deployment_rate
+        if deployment_rate is not None
+        else registered.get("input_cost_per_second", original.get("input_cost_per_second"))
+    )
     if not isinstance(rate, (int, float)) or isinstance(rate, bool):
         return None
     return float(rate) if rate > 0 and isfinite(rate) else None
@@ -39,13 +53,14 @@ class SonioxPassthroughSession:
         api_key: str,
         rate: float,
         *,
+        model: str = SONIOX_REALTIME_REGISTRY_KEY,
         clock: Callable[[], float] = monotonic,
         max_client_message_bytes: int | None = None,
         deadline: float | None = None,
     ) -> None:
         fields: Final = _JSON_OBJECT.validate_json(config)
-        if fields.get("model") != SONIOX_REALTIME_MODEL:
-            raise ValueError(f"Soniox configuration must use {SONIOX_REALTIME_MODEL}")
+        if fields.get("model") != model.removeprefix("soniox/"):
+            raise ValueError("Soniox setup model does not match the authorized deployment")
         if fields.get("context") not in (None, {}) or fields.get("translation") is not None:
             raise ValueError("Soniox bills custom context and translation separately from stream time")
         agent_text_input: Final = fields.get("enable_agent_text_input")
@@ -56,6 +71,7 @@ class SonioxPassthroughSession:
         self.deadline: Final = deadline
         self._clock: Final = clock
         self._rate: Final = rate
+        self._model: Final = model
         self._started: float | None = None
         self._ended: float | None = None
         self._provider_error: int | None = None
@@ -93,7 +109,7 @@ class SonioxPassthroughSession:
         ended: Final = self._ended
         seconds: Final = 0.0 if started is None else (ended if ended is not None else self._clock()) - started
         return WebSocketSessionUsage(
-            model=SONIOX_REALTIME_REGISTRY_KEY,
+            model=self._model,
             custom_llm_provider="soniox",
             response_cost=seconds * self._rate,
         )

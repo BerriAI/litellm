@@ -236,6 +236,81 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             assert calls.empty()
 
 
+async def test_soniox_alias_and_v6_honor_model_access_price_and_caller_tag_budgets(tmp_path: Path) -> None:
+    setup_models: Final = asyncio.Queue[str]()
+
+    async def soniox(upstream: ServerConnection) -> None:
+        frame: Final = JSON_OBJECT.validate_json(await upstream.recv())
+        setup_models.put_nowait(string_value(frame["model"]))
+        await upstream.recv()
+        await upstream.send(FINISHED)
+
+    async with serve(soniox, "127.0.0.1", 0) as peer:
+        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
+        provider_env: Final = {
+            "SONIOX_API_KEY": PROVIDER_KEY,
+            "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        }
+        with (
+            gateway_from_environment() as base,
+            owned_proxy(base, tmp_path, provider_env) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            alias: Final = scenario.model(name="soniox-rt", model=MODEL, api_key=None, api_base=None)
+            v6: Final = scenario.model(
+                model="soniox/stt-rt-v6",
+                api_key=None,
+                api_base=None,
+                input_cost_per_second=0.04,
+                model_info={"input_cost_per_second": 0.08},
+            )
+            endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+            key: Final = scenario.key(models=[alias, v6])
+            alias_key: Final = scenario.key(models=[alias])
+            with pytest.raises(InvalidStatus) as denied_v6:
+                async with connect(
+                    f"{endpoint}?model={v6}", additional_headers={"Authorization": f"Bearer {alias_key}"}
+                ):
+                    pytest.fail("A v5-only key upgraded with a v6 query")
+            assert denied_v6.value.response.status_code == 403
+            assert setup_models.empty()
+
+            async with connect(endpoint, additional_headers={"Authorization": f"Bearer {alias_key}"}) as native:
+                await native.send('{"model":"stt-rt-v5"}')
+                await native.send("")
+                assert await native.recv() == FINISHED
+                assert await setup_models.get() == "stt-rt-v5"
+
+            tag: Final = f"soniox-budget-{uuid4().hex}"
+            proxy.post("/tag/new", {"name": tag, "max_budget": 0.002})
+            headers: Final = {"Authorization": f"Bearer {key}", "tags": tag, "x-litellm-tags": "soniox-v6"}
+            async with connect(f"{endpoint}?model={v6}", additional_headers=headers) as native:
+                await native.send('{"model":"stt-rt-v6"}')
+                assert await setup_models.get() == "stt-rt-v6"
+                await asyncio.sleep(IDLE_SECONDS)
+                await native.send("")
+                assert await native.recv() == FINISHED
+
+            rows: Final = eventually(
+                lambda: proxy.rows(
+                    'SELECT model, spend, request_tags FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
+                    (hashlib.sha256(key.encode()).hexdigest(),),
+                ),
+                lambda values: len(values) == 1,
+                seconds=70,
+            )
+            assert rows[0]["model"] == "soniox/stt-rt-v6", rows
+            spend: Final = rows[0]["spend"]
+            assert isinstance(spend, (int, float)) and abs(spend - IDLE_SECONDS * 0.04) < 0.008, rows
+            tags: Final = rows[0]["request_tags"]
+            assert isinstance(tags, list) and {tag, "soniox-v6"} <= set(tags), rows
+            with pytest.raises(InvalidStatus) as exhausted:
+                async with connect(f"{endpoint}?model={v6}", additional_headers=headers):
+                    pytest.fail("A request carrying an exhausted tag budget upgraded")
+            assert exhausted.value.response.status_code == 403
+
+
 async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(tmp_path: Path) -> None:
     accepted: Final = asyncio.Queue[str | bytes]()
 
@@ -598,7 +673,7 @@ deployment_filter = SonioxDeploymentFilter()
                     "/model/new",
                     {
                         "model_name": MODEL,
-                        "litellm_params": {"model": MODEL, **overrides},
+                        "litellm_params": {"model": MODEL, "region_name": "us", **overrides},
                         "model_info": {"id": conflicting_id, **info},
                     },
                 )
@@ -666,7 +741,7 @@ deployment_filter = SonioxDeploymentFilter()
                     await expiring.send('{"model":"stt-rt-v5"}')
                     await expiring.wait_closed()
                     assert (expiring.close_code, expiring.close_reason) == (
-                        1008,
+                        4001,
                         "Credential expired before Soniox setup",
                     )
                 active_key: Final = scenario.key(models=[MODEL], duration="3s")
@@ -674,7 +749,7 @@ deployment_filter = SonioxDeploymentFilter()
                     await active.send('{"model":"stt-rt-v5","client_reference_id":"key-expiry"}')
                     assert await active.recv() == TRANSCRIPT
                     await asyncio.wait_for(active.wait_closed(), timeout=5)
-                    assert (active.close_code, active.close_reason) == (1000, "Maximum session duration reached")
+                    assert (active.close_code, active.close_reason) == (4001, "Maximum session duration reached")
                 async with connect(
                     endpoint,
                     additional_headers={

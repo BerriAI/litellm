@@ -4615,8 +4615,39 @@ async def deepgram_speak_websocket_route(
     )
 
 
-async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
-    return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
+@dataclass(frozen=True)
+class _SonioxAdmission:
+    auth: UserAPIKeyAuth
+    model_group: str
+
+
+def _soniox_default_group(llm_router: Router | None) -> str:
+    if llm_router is None:
+        return SONIOX_REALTIME_REGISTRY_KEY
+    registry: Final = llm_router.registry()
+    backends: Final = tuple(
+        (row["model_name"], backend)
+        for row in registry.deployments() or ()
+        if (backend := row["litellm_params"].get("model", "")).startswith("soniox/")
+        and _soniox_deployment_model_info(row).get("team_id") is None
+        and "*" not in row["model_name"]
+        and any(
+            named["litellm_params"].get("model") == backend
+            for named in registry.deployments(row["model_name"], source="named") or ()
+        )
+    )
+    groups: Final = frozenset(
+        name for name, backend in backends if backend == SONIOX_REALTIME_REGISTRY_KEY
+    ) or frozenset(name for name, backend in backends if soniox_realtime_second_rate(backend) is not None)
+    return next(iter(groups)) if len(groups) == 1 else SONIOX_REALTIME_REGISTRY_KEY
+
+
+async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
+    from litellm.proxy.proxy_server import llm_router
+
+    model_group: Final = websocket.query_params.get("model") or _soniox_default_group(llm_router)
+    auth: Final = await user_api_key_auth_websocket_for_model(websocket, model=model_group, fixed_model=True)
+    return _SonioxAdmission(auth, model_group)
 
 
 def _soniox_deployment_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
@@ -4626,7 +4657,7 @@ def _soniox_deployment_model_info(deployment: Mapping[str, object]) -> Mapping[s
 def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
     model_info: Final = _soniox_deployment_model_info(deployment)
     return (
-        deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
+        deployment["litellm_params"].get("model", "").startswith("soniox/")
         and model_info.get("blocked") is not True
         and model_info.get("team_id") is None
         and deployment_allows_native_endpoint(model_info, _SONIOX_WEBSOCKET_ROUTE)
@@ -4642,6 +4673,10 @@ def _soniox_has_deployment_quota(deployment: DeploymentTypedDict) -> bool:
     return False
 
 
+def _soniox_refuse(reason: str) -> None:
+    verbose_proxy_logger.warning("Soniox /soniox admission refused: %s", reason)
+
+
 def _soniox_deployment_matches_upstream(
     deployment: DeploymentTypedDict, target: str, api_key: str, default_parallel_limit: int | None
 ) -> bool:
@@ -4655,8 +4690,10 @@ def _soniox_deployment_matches_upstream(
     )
     unsupported_settings: Final = ("litellm_credential_name", "max_budget", "rpd", "tpd")
     if parallel_limit is not None or any(raw_params.get(setting) is not None for setting in unsupported_settings):
+        _soniox_refuse("deployment concurrency limit, budget, quota, or named credential")
         return False
     if _soniox_has_deployment_quota(deployment):
+        _soniox_refuse("deployment rate limit")
         return False
     configured_key: Final = params.get("api_key")
     if configured_key is not None:
@@ -4666,43 +4703,56 @@ def _soniox_deployment_matches_upstream(
             else resolve_local_oidc_reference(configured_key)
         )
         if not isinstance(key, str) or not hmac.compare_digest(key.encode(), api_key.encode()):
+            _soniox_refuse("deployment key differs from SONIOX_API_KEY")
             return False
     configured_base: Final = params.get("api_base")
     if configured_base is None:
         return True
     base: Final = get_secret_str(configured_base) if configured_base.startswith("os.environ/") else configured_base
     try:
-        return base is not None and soniox_passthrough_url(base) == target
+        if base is not None and soniox_passthrough_url(base) == target:
+            return True
     except ValueError:
-        return False
+        pass
+    _soniox_refuse("deployment URL differs from the native Soniox upstream")
+    return False
 
 
-async def _soniox_has_enabled_deployment(
+async def _soniox_deployment_price(
     llm_router: Router,
-    auth: UserAPIKeyAuth,
+    admission: _SonioxAdmission,
     target: str,
     api_key: str,
     caller_router_settings: Mapping[str, object],
-) -> bool:
+) -> tuple[str, float] | None:
     """Require a fixed upstream that honors the eligible deployments and the end user's region."""
     settings: Final = llm_router.settings()
     provider_budgets: Final = settings.provider_budget_config
     if provider_budgets is not None and "soniox" in provider_budgets:
-        return False
+        return _soniox_refuse("router provider budget")
+    auth: Final = admission.auth
+    model_group: Final = admission.model_group
     registry: Final = llm_router.registry()
-    deployments: Final = registry.deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
+    deployments: Final = registry.deployments(model_group, source="named")
+    if "*" in model_group or (
+        not deployments and registry.deployments(model_group, source="wildcard", team_id=auth.team_id)
+    ):
+        return _soniox_refuse("wildcard deployment")
+    if not deployments:
+        team_only: Final = registry.deployments(model_group, source="all", team_id=auth.team_id)
+        return _soniox_refuse("team-only deployment" if team_only else "no exact Soniox model group")
     # The fixed upstream cannot take part in the router's tag-based selection.
     if (
         settings.enable_tag_filtering
         or caller_router_settings.get("enable_tag_filtering") is True
         or any(_soniox_deployment_model_info(row).get("enable_tag_filtering") is True for row in deployments)
     ):
-        return False
+        return _soniox_refuse("router tag filtering")
     request: Final[Mapping[str, object]] = {
-        "model": SONIOX_REALTIME_REGISTRY_KEY,
+        "model": model_group,
         "metadata": {"user_api_key_auth": auth, "user_api_key_team_id": auth.team_id},
     }
-    routable: Final = registry.deployments(SONIOX_REALTIME_REGISTRY_KEY, source="routable", request=request)
+    routable: Final = registry.deployments(model_group, source="routable", request=request)
     allowed_ids: Final = frozenset(
         deployment_id
         for row in routable
@@ -4715,31 +4765,77 @@ async def _soniox_has_enabled_deployment(
         if _is_proxy_wide_soniox_deployment(deployment)
         and _soniox_deployment_model_info(deployment).get("id") in allowed_ids
     )
-    allowed_region: Final = auth.allowed_model_region
-    if not eligible or not all(
-        (allowed_region is None or deployment["litellm_params"].get("region_name") == allowed_region)
-        and _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests)
-        for deployment in eligible
-    ):
-        return False
+    if not eligible:
+        return _soniox_refuse("no proxy-wide deployment after access, blocked-model, or endpoint checks")
+    regions: Final = frozenset(row["litellm_params"].get("region_name") for row in eligible)
+    if len(regions) > 1 or (auth.allowed_model_region is not None and auth.allowed_model_region not in regions):
+        return _soniox_refuse("deployment region mismatch or multiple regions")
+    priced_models: Final[set[tuple[str, float]]] = set()
+    for deployment in eligible:
+        if not _soniox_deployment_matches_upstream(deployment, target, api_key, settings.default_max_parallel_requests):
+            return None
+        params = deployment["litellm_params"]
+        backend = params.get("model", "")
+        explicit_rate = params.get("input_cost_per_second")
+        rate = soniox_realtime_second_rate(
+            backend,
+            explicit_rate
+            if explicit_rate is not None
+            else _soniox_deployment_model_info(deployment).get("input_cost_per_second"),
+        )
+        if rate is None:
+            return _soniox_refuse("deployment has no supported Soniox realtime per-second price")
+        priced_models.add((backend, rate))
+    if len(priced_models) != 1:
+        return _soniox_refuse("deployments disagree on model or price")
     try:
-        return bool(await registry.filter_deployment_candidates(SONIOX_REALTIME_REGISTRY_KEY, eligible, request))
+        permitted: Final = await registry.filter_deployment_candidates(model_group, eligible, request)
     except ValueError:
         # The router budget filter raises when every candidate is over budget.
-        return False
+        return _soniox_refuse("router deployment filter or budget")
+    if not permitted:
+        return _soniox_refuse("router deployment filter")
+    return next(iter(priced_models))
 
 
-def _soniox_has_unsupported_content_controls() -> bool:
+async def _soniox_has_unsupported_content_controls(
+    auth: UserAPIKeyAuth, model_group: str, request: Request, key_header: object
+) -> bool:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.integrations.custom_logger_v2 import Hook
     from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
-    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.proxy.litellm_pre_call_utils import (
+        LiteLLMProxyRequestSetup,
+        add_guardrails_from_auth_metadata,
+        add_guardrails_from_policy_engine,
+    )
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    metadata: Final = LiteLLMProxyRequestSetup.add_team_and_project_level_controls(
+        auth, {"tags": list(LiteLLMProxyRequestSetup.get_inherited_tags(auth))}
+    )
+    data: Final = guardrail_request_data_with_streaming({"model": model_group, "metadata": metadata}, is_streaming=True)
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(request, data, auth, passthrough_key_header=key_header)
+    add_guardrails_from_auth_metadata(auth, data, "metadata")
+    await add_guardrails_from_policy_engine(data, "metadata", auth)
+    resolved: Final = as_str_mapping(data.get("metadata")) or {}
 
     capabilities: Final = ProxyLoggingType.callback_capabilities()
+    events: Final = (
+        GuardrailEventHooks.pre_call,
+        GuardrailEventHooks.during_call,
+        GuardrailEventHooks.post_call,
+        GuardrailEventHooks.realtime_input_transcription,
+    )
     return (
-        capabilities.has_guardrail
+        bool(resolved.get("guardrails") or resolved.get("applied_policies"))
+        or any(
+            isinstance(callback, CustomGuardrail)
+            and any(callback.should_run_guardrail(data, event) for event in events)
+            for callback in capabilities.resolved_callbacks
+        )
         or capabilities.has_content_enforcer
         or capabilities.has_moderation_override
-        or bool(get_policy_registry().get_all_policies())
         or (
             capabilities.has_v2
             and any(
@@ -4766,7 +4862,7 @@ def _soniox_auth_seconds_remaining(auth: UserAPIKeyAuth, now: datetime) -> float
 
 
 async def _prepare_soniox_session(
-    websocket: WebSocket, api_key: str, rate: float, auth: UserAPIKeyAuth, lease_deadline: float | None
+    websocket: WebSocket, api_key: str, model: str, rate: float, auth: UserAPIKeyAuth, lease_deadline: float | None
 ) -> SonioxPassthroughSession | None:
     from litellm.proxy.proxy_server import configured_max_request_size_mb, premium_user
 
@@ -4779,7 +4875,7 @@ async def _prepare_soniox_session(
             return None
         auth_remaining: Final = _soniox_auth_seconds_remaining(auth, datetime.now(timezone.utc))
         if auth_remaining is not None and auth_remaining <= 0:
-            await websocket.close(code=1008, reason="Credential expired before Soniox setup")
+            await websocket.close(code=4001, reason="Credential expired before Soniox setup")
             return None
         config: Final = message.get("text")
         if isinstance(config, str):
@@ -4791,14 +4887,20 @@ async def _prepare_soniox_session(
             )
             deadlines: Final = tuple(d for d in (auth_deadline, lease_deadline) if d is not None)
             return SonioxPassthroughSession(
-                config, api_key, rate, max_client_message_bytes=max_bytes, deadline=min(deadlines, default=None)
+                config,
+                api_key,
+                rate,
+                model=model,
+                max_client_message_bytes=max_bytes,
+                deadline=min(deadlines, default=None),
             )
     except WebSocketDisconnect:
         return None
     except (ValueError, asyncio.TimeoutError, RecursionError):
         pass
     await websocket.close(
-        code=1008, reason="Expected a Soniox stt-rt-v5 configuration without custom context or translation"
+        code=1008,
+        reason="Invalid Soniox setup: model must match the deployment and separately billed options are unsupported",
     )
     return None
 
@@ -4809,7 +4911,7 @@ _SONIOX_WEBSOCKET_ROUTE: Final = "/soniox"
 @router.websocket(_SONIOX_WEBSOCKET_ROUTE)
 async def soniox_websocket_route(
     websocket: WebSocket,
-    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
+    admission: Annotated[_SonioxAdmission, Depends(soniox_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
     from litellm.proxy.proxy_server import (
@@ -4821,56 +4923,64 @@ async def soniox_websocket_route(
     )
     from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 
+    user_api_key_dict: Final = admission.auth
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
     try:
-        if (
-            RouteChecks.matching_denied_passthrough_route(
-                _SONIOX_WEBSOCKET_ROUTE,
-                (as_str_mapping(attribute_or_none(user_api_key_dict, "metadata")), user_api_key_dict.team_metadata),
-            )
-            is not None
-            or _soniox_has_unsupported_content_controls()
+        if RouteChecks.matching_denied_passthrough_route(
+            _SONIOX_WEBSOCKET_ROUTE,
+            (as_str_mapping(attribute_or_none(user_api_key_dict, "metadata")), user_api_key_dict.team_metadata),
+        ) is not None or await _soniox_has_unsupported_content_controls(
+            user_api_key_dict,
+            admission.model_group,
+            Request({**websocket.scope, "type": "http", "method": "GET"}),
+            current_general_settings().get("litellm_key_header_name") or "",
         ):
+            _soniox_refuse("guardrail, moderation, or passthrough policy applies to this request")
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured policy")
             return
         api_key: Final = get_soniox_api_key()
-        rate: Final = soniox_realtime_second_rate()
-        if not api_key or rate is None:
-            await websocket.close(code=1011, reason="Soniox realtime credentials or pricing unavailable")
+        if not api_key:
+            _soniox_refuse("SONIOX_API_KEY is unset")
+            await websocket.close(code=1011, reason="Soniox realtime credentials unavailable")
             return
         try:
             target: Final = soniox_passthrough_url(get_secret_str("SONIOX_REALTIME_API_BASE"))
         except ValueError:
+            _soniox_refuse("invalid SONIOX_REALTIME_API_BASE")
             await websocket.close(code=1011, reason="Invalid Soniox upstream WebSocket URL")
             return
         caller_router_settings: Final = await proxy_config.get_hierarchical_router_settings(
             user_api_key_dict, prisma_client, proxy_logging_obj
         )
-        if llm_router is None or not await _soniox_has_enabled_deployment(
-            llm_router, user_api_key_dict, target, api_key, caller_router_settings or {}
-        ):
+        priced_model: Final = (
+            await _soniox_deployment_price(llm_router, admission, target, api_key, caller_router_settings or {})
+            if llm_router is not None
+            else _soniox_refuse("router is unavailable")
+        )
+        if priced_model is None:
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")
             return
+        backend, rate = priced_model
 
         # The v3 limiter prunes slots after one hour. Allow a minute for upstream close and cleanup.
         limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
         if current_general_settings().get("global_max_parallel_requests") is not None or (
             user_api_key_dict.max_parallel_requests is not None and not isinstance(limiter, ParallelRequestLimiterHook)
         ):
+            _soniox_refuse("global or legacy concurrency limit")
             await websocket.close(code=1008, reason="Soniox realtime requires a supported parallel request limit")
             return
-        lease_deadline: Final = asyncio.get_running_loop().time() + PARALLEL_REQUEST_SLOT_TTL_SECONDS - 60
+        lease_deadline: Final = (
+            asyncio.get_running_loop().time() + PARALLEL_REQUEST_SLOT_TTL_SECONDS - 60
+            if user_api_key_dict.max_parallel_requests is not None
+            else None
+        )
 
         async def prepare_session() -> SonioxPassthroughSession | None:
             nonlocal session
-            deadline: Final = (
-                lease_deadline
-                if isinstance(limiter, ParallelRequestLimiterHook) and limiter.holds_request_parallel_slot()
-                else None
-            )
             await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
             session = await _prepare_soniox_session(  # rebind-ok: setup completed
-                websocket, api_key, rate, user_api_key_dict, deadline
+                websocket, api_key, backend, rate, user_api_key_dict, lease_deadline
             )
             return session
 
@@ -4882,7 +4992,7 @@ async def soniox_websocket_route(
             forward_headers=False,
             endpoint=_SONIOX_WEBSOCKET_ROUTE,
             accept_websocket=False,
-            model=SONIOX_REALTIME_REGISTRY_KEY,
+            model=admission.model_group,
             prepare_session=prepare_session,
         )
     finally:

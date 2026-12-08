@@ -33,7 +33,11 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH, ANTHROPIC_MAX_USER_ID_LENGTH, DEFAULT_REQUEST_TIMEOUT_SECONDS
+from litellm.constants import (
+    ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
+    ANTHROPIC_MAX_USER_ID_LENGTH,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM
@@ -8043,7 +8047,7 @@ async def _pending_receive():
     await asyncio.Event().wait()
 
 
-def test_soniox_refuses_v2_moderation_but_allows_observers(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_soniox_refuses_v2_moderation_but_allows_observers(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Hook, on
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
 
@@ -8058,9 +8062,25 @@ def test_soniox_refuses_v2_moderation_but_allows_observers(monkeypatch: pytest.M
             return None
 
     monkeypatch.setattr(litellm, "callbacks", [Observer()])
-    assert not _soniox_has_unsupported_content_controls()
+    request = Request({"type": "http", "headers": []})
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
     monkeypatch.setattr(litellm, "callbacks", [Moderator()])
-    assert _soniox_has_unsupported_content_controls()
+    assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+
+
+async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail = CustomGuardrail(guardrail_name="team-only", event_hook=GuardrailEventHooks.during_call)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request = Request({"type": "http", "headers": []})
+
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
+    assert await _soniox_has_unsupported_content_controls(
+        UserAPIKeyAuth(team_metadata={"guardrails": ["team-only"]}), "soniox-rt", request, ""
+    )
 
 
 @pytest.mark.parametrize(
@@ -8187,7 +8207,7 @@ async def test_configured_websocket_closes_before_setup_and_releases_admission(
 
     upstream.send.assert_not_awaited()
     upstream.close.assert_awaited_once()
-    socket.close.assert_awaited_once_with(code=1000, reason="Maximum session duration reached")
+    socket.close.assert_awaited_once_with(code=4001, reason="Maximum session duration reached")
     proxy_logging.arelease_responses_websocket_slot.assert_awaited_once()
     assert store.get_local(counter) == pytest.approx(0.0)
 
@@ -10541,9 +10561,11 @@ DEEPGRAM_FINAL_FRAME = json.dumps(
 DEEPGRAM_METADATA_FRAME = json.dumps({"type": "Metadata", "request_id": "req-1", "duration": 2.5, "channels": 1})
 
 
-async def _relay_deepgram_listen(upstream_ws, client_receive):
+async def _relay_deepgram_listen(upstream_ws, client_receive, headers: Headers | None = None):
     """Runs the generic relay the way the Deepgram route does and returns (client websocket, success handler mock)"""
     websocket = _client_websocket(client_receive)
+    if headers is not None:
+        websocket.headers = headers
     with (
         _patched_websocket_passthrough_environment(upstream_ws),
         patch(  # test-quality-ok: pass_through_endpoint_logging is a module global read inside websocket_passthrough_request; there is no injection seam
@@ -10562,6 +10584,16 @@ async def _relay_deepgram_listen(upstream_ws, client_receive):
             accept_websocket=False,
         )
     return websocket, success_handler
+
+
+async def test_deepgram_websocket_passthrough_uses_first_repeated_tags_header() -> None:
+    upstream = FakeUpstreamWebSocket(DEEPGRAM_FINAL_FRAME)
+    headers = Headers(raw=[(b"tags", b"first"), (b"tags", b"second")])
+
+    _, success_handler = await _relay_deepgram_listen(upstream, _pending_receive, headers)
+
+    details = success_handler.call_args.kwargs["logging_obj"].model_call_details
+    assert details["litellm_params"]["metadata"]["tags"] == ["first"]
 
 
 @pytest.mark.asyncio
