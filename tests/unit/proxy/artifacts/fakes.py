@@ -2,8 +2,9 @@
 guarantees and the service relies on: a row cannot name a user or team that does not exist, deleting a user
 removes that user's artifacts and invites, and a read returns an artifact's page only when it asks for it."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from typing import Final
 
@@ -59,13 +60,22 @@ def matches(row: SimpleNamespace, where: Mapping[str, object] | None) -> bool:
 
 
 class FakeArtifacts:
+    """``before_write`` stands for another request that commits after this one's checks and just before its
+    write: it runs once, when a new artifact's owner is locked or an existing artifact is updated."""
+
     def __init__(self, users: dict[str, dict[str, object]], team_ids: set[str]) -> None:
         self.rows: dict[str, SimpleNamespace] = {}
+        self.before_write: Callable[[], Awaitable[None]] | None = None
         self.users = users
         self.team_ids = team_ids
         self.fail_next_write = False
         self.lookups = 0
         self.page_reads = 0
+
+    async def land_the_other_request(self) -> None:
+        landing, self.before_write = self.before_write, None
+        if landing is not None:
+            await landing()
 
     def _share(self, user_id: str) -> SimpleNamespace:
         if user_id not in self.users:
@@ -134,6 +144,7 @@ class FakeArtifacts:
     async def update(
         self, where: Mapping[str, str], data: Mapping[str, object], include: Mapping[str, object] | None = None
     ) -> SimpleNamespace:
+        await self.land_the_other_request()
         current = self.rows[where["artifact_id"]]
         fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
         related = {
@@ -166,9 +177,11 @@ class FakeUISettings:
 
 
 class FakeTransaction:
-    """Answers the one raw query the service sends: which of these users the inviter may invite."""
+    """A transaction on the same tables. Of the raw queries the service sends, the one that locks an owner's row
+    answers nothing, and the other says which of these users the inviter may invite."""
 
-    def __init__(self, users: dict[str, dict[str, object]]) -> None:
+    def __init__(self, artifacts: FakeArtifacts, users: dict[str, dict[str, object]]) -> None:
+        self.litellm_artifacttable = artifacts
         self.users = users
 
     async def __aenter__(self) -> "FakeTransaction":
@@ -177,7 +190,11 @@ class FakeTransaction:
     async def __aexit__(self, *_: object) -> bool:
         return False
 
-    async def query_raw(self, _query: str, user_ids: Sequence[str], inviter: str | None) -> list[dict[str, object]]:
+    async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        if "FOR NO KEY UPDATE" in query:
+            await self.litellm_artifacttable.land_the_other_request()
+            return []
+        user_ids, inviter = parameters
         orgs = set(self.users.get(inviter or "", {}).get("orgs", ()))
         return [
             {"user_id": user_id}
@@ -193,7 +210,8 @@ def fake_prisma(users: Mapping[str, Mapping[str, object]] | None = None) -> Simp
         litellm_usertable=FakeUsers(people),
         litellm_uisettings=FakeUISettings(),
     )
-    return SimpleNamespace(db=database, writer_db=database, tx=lambda: FakeTransaction(people), users=people)
+    transaction = partial(FakeTransaction, database.litellm_artifacttable, people)
+    return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 
 def delete_user(prisma: SimpleNamespace, user_id: str) -> None:

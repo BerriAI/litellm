@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, cast
 
 from pydantic import (
     BaseModel,
@@ -411,28 +411,58 @@ def _share_rows(invited: Sequence[str]) -> Sequence[Mapping[str, str]]:
     return [{"user_id": user_id} for user_id in invited]
 
 
-async def _saved(
+_OWNER_LOCK_SQL: Final = 'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR NO KEY UPDATE'
+_GONE: Final = Refused("The owner, the team or an invited user no longer exists. Check them and try again.")
+
+
+def _at_limit(limit: int) -> Refused:
+    return Refused(
+        f"You already have {limit} artifacts, the most this gateway allows. "
+        "Delete one, or update an existing artifact by passing its artifact_id."
+    )
+
+
+async def _created(
+    prisma_client: "PrismaClient", limit: int, fields: Mapping[str, object], invited: Sequence[str] | None
+) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
+    """One write for a new artifact, its page and its invites. The owner's row is locked first, so one user's
+    publishes land one at a time and a burst of them cannot pass the limit together. A foreign key refuses the
+    write when the owner, the team or an invited user was deleted meanwhile."""
+    from prisma.errors import ForeignKeyViolationError
+
+    invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
+    try:
+        async with prisma_client.tx() as tx:
+            table: Final = cast(  # cast-ok: the generated client types each table's arguments more narrowly
+                'TableActions["prisma_models.LiteLLM_ArtifactTable"]', tx.litellm_artifacttable
+            )
+            _ = await tx.query_raw(_OWNER_LOCK_SQL, fields["user_id"])
+            if await table.count(where={"user_id": fields["user_id"]}) >= limit:
+                return _at_limit(limit)
+            return await table.create(data={**fields, **invites}, include=_WITH_SHARES)
+    except ForeignKeyViolationError:
+        return _GONE
+
+
+async def _updated(
     prisma_client: "PrismaClient",
-    existing: "prisma_models.LiteLLM_ArtifactTable | None",
+    existing: "prisma_models.LiteLLM_ArtifactTable",
     fields: Mapping[str, object],
     invited: Sequence[str] | None,
 ) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
-    """One write for the row and its invites. A foreign key refuses it when the owner, the team or an invited user
-    was deleted meanwhile, which is what keeps a deleted user's id from keeping any access."""
+    """One write for the row, its page and its invites, refused by a foreign key when an invited user was deleted
+    meanwhile, which is what keeps a deleted user's id from keeping any access."""
     from prisma.errors import ForeignKeyViolationError
 
+    replaced: Final[Mapping[str, object]] = (
+        {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
+    )
     try:
-        if existing is None:
-            invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
-            return await _table(prisma_client).create(data={**fields, **invites}, include=_WITH_SHARES)
-        replaced: Final[Mapping[str, object]] = (
-            {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
-        )
         updated: Final = await _table(prisma_client).update(
             where={"artifact_id": existing.artifact_id}, data={**fields, **replaced}, include=_WITH_SHARES
         )
     except ForeignKeyViolationError:
-        return Refused("The owner, the team or an invited user no longer exists. Check them and try again.")
+        return _GONE
     return updated if updated is not None else NOT_FOUND
 
 
@@ -443,7 +473,6 @@ async def publish(
     and the team come from the viewer, never from the request."""
     if not viewer.has_user_row:
         return Refused(NO_USER)
-    table: Final = _table(prisma_client)
     existing: Final = None if request.artifact_id is None else await _found(prisma_client, request.artifact_id)
     if request.artifact_id is not None and (existing is None or not can_edit(existing, viewer)):
         return NOT_FOUND
@@ -456,23 +485,23 @@ async def publish(
     invited: Final = await _invited(prisma_client, request.share_with, viewer, sharing)
     if isinstance(invited, Refused):
         return invited
-    if existing is None and await table.count(where={"user_id": viewer.user_id}) >= settings.max_artifacts_per_user:
-        return Refused(
-            f"You already have {settings.max_artifacts_per_user} artifacts, the most this gateway allows. "
-            "Delete one, or update an existing artifact by passing its artifact_id."
-        )
+    limit: Final = settings.max_artifacts_per_user
+    if existing is None and await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
+        return _at_limit(limit)
     artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())
     stored: Final = await _stored(settings, artifact_id, request.html, replacing=existing is not None)
     if isinstance(stored, Refused):
         return stored
-    created: Final = (
-        {} if existing is not None else {"artifact_id": artifact_id, "user_id": viewer.user_id, "team_id": team_id}
-    )
-    saved: Final = await _saved(
-        prisma_client,
-        existing,
-        {**created, "title": request.title, **stored, **({"visibility": change.value} if change is not None else {})},
-        invited,
+    fields: Final = {
+        "title": request.title,
+        **stored,
+        **({"visibility": change.value} if change is not None else {}),
+    }
+    owned: Final = {"artifact_id": artifact_id, "user_id": viewer.user_id, "team_id": team_id}
+    saved: Final = (
+        await _created(prisma_client, limit, {**owned, **fields}, invited)
+        if existing is None
+        else await _updated(prisma_client, existing, fields, invited)
     )
     if isinstance(saved, Refused):
         await _discard(_url(stored), settings)
@@ -554,7 +583,7 @@ async def update_sharing(
     invited: Final = await _invited(prisma_client, request.share_with, viewer, sharing)
     if isinstance(invited, Refused):
         return invited
-    saved: Final = await _saved(
+    saved: Final = await _updated(
         prisma_client, existing, {"visibility": change.value} if change is not None else {}, invited
     )
     return saved if isinstance(saved, Refused) else _as_artifact(saved, viewer)

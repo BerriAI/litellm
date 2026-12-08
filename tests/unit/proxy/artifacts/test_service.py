@@ -464,22 +464,45 @@ async def test_the_viewer_is_the_keys_user_with_that_users_teams_and_the_keys_ow
 
 
 @pytest.mark.asyncio
-async def test_deleting_a_user_between_the_checks_and_the_write_refuses_the_publish(monkeypatch):
-    """The foreign keys refuse a row that names a user who is gone, so a deleted user's id keeps no access."""
+async def test_a_user_deleted_between_the_checks_and_the_write_is_refused_by_the_foreign_keys():
+    """A row cannot name a user who is gone, so a deleted user's id keeps no access."""
     prisma = fake_prisma()
-    invited_then_deleted = service._invited
+    table = prisma.db.litellm_artifacttable
+    published = await _publish(prisma)
 
-    async def invited_then_the_guest_is_deleted(*args: object) -> object:
-        checked = await invited_then_deleted(*args)
+    async def the_guest_is_deleted() -> None:
         delete_user(prisma, "guest")
-        return checked
 
-    monkeypatch.setattr(service, "_invited", invited_then_the_guest_is_deleted)
+    table.before_write = the_guest_is_deleted
+    new_with_invite = await _try_publish(prisma, share_with=["guest"])
+    prisma.users["guest"] = {}
+    table.before_write = the_guest_is_deleted
+    invite_added = await service.update_sharing(
+        prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate(share_with=("guest",))
+    )
 
-    refused = await _try_publish(prisma, share_with=["guest"])
+    assert ("no longer exists" in _refusal(new_with_invite), "no longer exists" in _refusal(invite_added)) == (
+        True,
+        True,
+    )
+    assert [(row.artifact_id, row.shares) for row in table.rows.values()] == [(published.artifact_id, [])]
 
-    assert "no longer exists" in _refusal(refused)
-    assert prisma.db.litellm_artifacttable.rows == {}
+
+@pytest.mark.asyncio
+async def test_a_publish_that_lands_between_the_limit_check_and_the_write_still_counts_against_the_limit():
+    """Publishes sent at the same moment all pass the first check. The count taken once the owner's row is locked
+    is the one that holds, so a burst cannot pass the limit together."""
+    prisma = fake_prisma()
+    limited = db_settings(max_artifacts_per_user=1)
+
+    async def another_publish_lands() -> None:
+        await _publish(prisma, config=limited, title="landed first")
+
+    prisma.db.litellm_artifacttable.before_write = another_publish_lands
+    refused = await _try_publish(prisma, config=limited, title="landed second")
+
+    assert "You already have 1 artifacts" in _refusal(refused)
+    assert [row.title for row in prisma.db.litellm_artifacttable.rows.values()] == ["landed first"]
 
 
 @pytest.mark.asyncio
