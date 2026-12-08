@@ -3464,7 +3464,9 @@ async def ui_view_request_response_for_request_id(
             if (
                 not caller_is_admin
                 and prisma_client is not None
-                and not _row_vouches_for_payload(custom_logger.reads_only_rows_without_stored_bodies, payload)
+                and not _row_vouches_for_payload(
+                    custom_logger.reads_only_rows_without_stored_bodies, payload, row_start_time
+                )
             ):
                 await _assert_user_owns_cold_storage_payload(
                     prisma_client=prisma_client,
@@ -5310,9 +5312,29 @@ def _cold_storage_payload_owner(payload: Mapping[str, object]) -> tuple[str | No
     )
 
 
-def _row_vouches_for_payload(reader_is_row_scoped: bool, payload: Mapping[str, object]) -> bool:
-    """A row-scoped reader's file that records no owner belongs to the row the caller was already authorized for"""
-    return reader_is_row_scoped and _cold_storage_payload_owner(payload) == (None, None)
+_ROW_START_SLACK_SECONDS: Final = 0.001
+
+
+def _payload_started_in_row_second(payload: Mapping[str, object], row_start_time: datetime | None) -> bool:
+    """The row's start time is read to the second, so the file's start must fall inside that second"""
+    started: Final = payload.get("startTime")
+    if row_start_time is None or isinstance(started, bool) or not isinstance(started, (int, float)):
+        return False
+    since_row_second: Final = started - row_start_time.timestamp()
+    return -_ROW_START_SLACK_SECONDS <= since_row_second < 1 + _ROW_START_SLACK_SECONDS
+
+
+def _row_vouches_for_payload(
+    reader_is_row_scoped: bool, payload: Mapping[str, object], row_start_time: datetime | None
+) -> bool:
+    """A row-scoped reader's file that records no owner belongs to the row the caller was already authorized for,
+    when it also records that row's start time. A partitioned spend log table can hold two rows with one request
+    id, and only one of them is the request the file was written for"""
+    return (
+        reader_is_row_scoped
+        and _cold_storage_payload_owner(payload) == (None, None)
+        and _payload_started_in_row_second(payload, row_start_time)
+    )
 
 
 async def _assert_user_owns_cold_storage_payload(
