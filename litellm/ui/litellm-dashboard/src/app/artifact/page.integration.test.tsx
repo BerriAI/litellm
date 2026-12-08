@@ -6,7 +6,7 @@ import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { renderWithProviders, testQueryClient } from "../../../tests/test-utils";
 
 const { session, link, redirectToLoginMock } = vi.hoisted(() => ({
-  session: { signedIn: true },
+  session: { signedIn: true, loading: false },
   link: { search: "?id=art-1" },
   redirectToLoginMock: vi.fn(),
 }));
@@ -15,8 +15,9 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   useSearchParams: () => new URLSearchParams(link.search),
 }));
-vi.mock("@/utils/cookieUtils", () => ({ getCookie: () => (session.signedIn ? "session-token" : null) }));
-vi.mock("@/utils/jwtUtils", () => ({ checkTokenValidity: (token: string | null) => token !== null }));
+vi.mock("@/contexts/AuthContext", () => ({
+  useAuth: () => ({ authLoading: session.loading, token: session.signedIn ? "session-token" : null }),
+}));
 vi.mock("@/app/(dashboard)/hooks/redirectToLogin", () => ({ redirectToLogin: redirectToLoginMock }));
 
 const PAGE = `<!doctype html><h1 id="q4">Q4</h1><script>document.title = "ran"</script>`;
@@ -52,6 +53,7 @@ describe("Artifact viewer page", () => {
     asked.length = 0;
     answers = {};
     session.signedIn = true;
+    session.loading = false;
     link.search = "?id=art-1";
     vi.stubGlobal("fetch", vi.fn(respond));
   });
@@ -66,6 +68,21 @@ describe("Artifact viewer page", () => {
     expect(frame).toHaveAttribute("srcdoc", artifactFrameDocument(PAGE));
     expect(screen.getByRole("note")).toHaveTextContent("Published through this gateway by user alice");
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
+    expect(asked).toEqual(["/artifact/art-1"]);
+  });
+
+  it("asks for the artifact only once the session and the gateway's address are known", async () => {
+    answers["/artifact/art-1"] = { status: 200, body: ARTIFACT };
+    session.loading = true;
+
+    const { rerender } = renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByText("Loading artifact…")).toBeInTheDocument();
+    const askedWhileLoading = [...asked];
+    session.loading = false;
+    rerender(<ArtifactPage />);
+
+    expect(await screen.findByTitle("Artifact: Q4 report")).toBeInTheDocument();
+    expect(askedWhileLoading).toEqual([]);
     expect(asked).toEqual(["/artifact/art-1"]);
   });
 

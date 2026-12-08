@@ -8,8 +8,7 @@ import { useTranslation } from "react-i18next";
 import { openArtifact } from "@/app/(dashboard)/artifacts/api";
 import { artifactFrameDocument } from "@/app/(dashboard)/artifacts/utils";
 import { redirectToLogin } from "@/app/(dashboard)/hooks/redirectToLogin";
-import { getCookie } from "@/utils/cookieUtils";
-import { checkTokenValidity } from "@/utils/jwtUtils";
+import { useAuth } from "@/contexts/AuthContext";
 import { uiHref } from "@/utils/uiHref";
 
 function Message({ title, body }: { title: string; body?: string }) {
@@ -28,11 +27,13 @@ function Message({ title, body }: { title: string; body?: string }) {
 function ArtifactViewer() {
   const { t } = useTranslation();
   const artifactId = useSearchParams()?.get("id") ?? "";
-  const signedIn = typeof document !== "undefined" && checkTokenValidity(getCookie("token"));
+  // The session and the gateway's address (its root path, or another origin) are known once auth has loaded.
+  const { authLoading, token } = useAuth();
+  const signedIn = !!token;
   const artifactQuery = {
     queryKey: ["artifact", artifactId, signedIn],
     queryFn: () => openArtifact(artifactId, signedIn),
-    enabled: !!artifactId,
+    enabled: !!artifactId && !authLoading,
     retry: false,
   };
   const opened = useQuery(artifactQuery);
@@ -43,7 +44,7 @@ function ArtifactViewer() {
   }, [mustSignIn]);
 
   if (!artifactId) return <Message title={t("artifacts.viewer.missingId")} />;
-  if (opened.isLoading || mustSignIn) {
+  if (authLoading || opened.isLoading || mustSignIn) {
     return <div className="flex min-h-screen items-center justify-center">{t("artifacts.viewer.loading")}</div>;
   }
   if (!opened.data) {
