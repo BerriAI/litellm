@@ -66,7 +66,7 @@ from litellm.types.llms.openai import (
     ChatCompletionUserMessage,
     OpenAIMessageContentListBlock,
 )
-from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, FunctionResponsePartType
+from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, BlobType, FunctionResponsePartType
 from litellm.types.llms.vertex_ai import FunctionCall as VertexFunctionCall
 from litellm.types.llms.vertex_ai import FunctionResponse as VertexFunctionResponse
 from litellm.types.llms.vertex_ai import PartType as VertexPartType
@@ -1888,6 +1888,18 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
     return inline | file | resolution | clip | selection
 
 
+def _gemini_tool_result_inline_image(content: str) -> BlobType | None:
+    data_uri: Final = parse_data_uri_leniently(content)
+    if data_uri is not None and data_uri.is_base64 and data_uri.media_type.startswith("image/"):
+        return BlobType(data=data_uri.data, mime_type=data_uri.media_type)
+    if content[:5].lower() != "data:":
+        return None
+    header, marker, data = content[5:].partition(";base64,")
+    if not (marker and header.startswith("image/")):
+        return None
+    return BlobType(data=data, mime_type=header.split(";")[0].strip())
+
+
 def convert_to_gemini_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     last_message_with_tool_calls: dict | None,
@@ -1926,8 +1938,6 @@ def convert_to_gemini_tool_call_result(
         ]
     }
     """
-    from litellm.types.llms.vertex_ai import BlobType
-
     content_str: str = ""
     media_parts: Final[list[VertexPartType]] = []
 
@@ -1937,9 +1947,9 @@ def convert_to_gemini_tool_call_result(
             # Detect data-URL images (e.g. from Anthropic tool_result with a single image block
             # that was serialised as a plain string by translate_anthropic_messages_to_openai)
             # and promote them to inline_data so Gemini receives actual image bytes.
-            data_uri: Final = parse_data_uri_leniently(content_str)
-            if data_uri is not None and data_uri.is_base64 and data_uri.media_type.startswith("image/"):
-                media_parts.append({"inline_data": BlobType(data=data_uri.data, mime_type=data_uri.media_type)})
+            inline_image: Final = _gemini_tool_result_inline_image(content_str)
+            if inline_image is not None:
+                media_parts.append({"inline_data": inline_image})
                 content_str = ""
         elif isinstance(message["content"], list):
             content_list: Final = message["content"]

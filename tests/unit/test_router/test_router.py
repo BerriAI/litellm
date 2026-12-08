@@ -4875,8 +4875,18 @@ def test_every_occurrence_of_a_pdf_is_repriced_for_the_deployment_it_fits(
         {"messages": [{"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": "document-tool", "content": _PDF_DOCUMENT_PROMPT[0]["content"]},
         ]}]},
+        {"messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/PDF", "data": _PDF_BASE64}},
+        ]}]},
     ],
-    ids=["anthropic_document", "responses_input_file", "document_url", "nested_document", "tool_result"],
+    ids=[
+        "anthropic_document",
+        "responses_input_file",
+        "document_url",
+        "nested_document",
+        "tool_result",
+        "anthropic_document_uppercase_media_type",
+    ],
 )
 @pytest.mark.parametrize("fitting", [_GEMINI_MODELS[0], "openai/gpt-6.1-sol"])
 def test_a_pdf_in_every_request_shape_reaches_the_deployment_its_own_pdf_price_fits(

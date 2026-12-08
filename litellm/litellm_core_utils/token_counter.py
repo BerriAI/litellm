@@ -64,7 +64,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
-from litellm.litellm_core_utils.prompt_templates.image_handling import pdf_data_uri_payload
+from litellm.litellm_core_utils.prompt_templates.image_handling import is_pdf_base64_source, pdf_data_uri_payload
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -2127,7 +2127,10 @@ def _inline_pdf_data_url(block: Mapping[str, object]) -> str | None:
             "source": {"type": "url", "url": str() as data},
         } if (payload := pdf_data_uri_payload(data)) is not None:
             return f"{PDF_DATA_URL_PREFIX}{payload}"
-        case {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": str() as data}}:
+        case {
+            "type": "document",
+            "source": {"type": "base64", "media_type": str() as media_type, "data": str() as data},
+        } if is_pdf_base64_source(media_type):
             return f"{PDF_DATA_URL_PREFIX}{data}"
         case _:
             return None

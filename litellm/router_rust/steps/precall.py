@@ -24,7 +24,7 @@ from litellm._logging import verbose_router_logger
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
-from litellm.litellm_core_utils.prompt_templates.image_handling import pdf_data_uri_payload
+from litellm.litellm_core_utils.prompt_templates.image_handling import is_pdf_base64_source, pdf_data_uri_payload
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
 from litellm.litellm_core_utils.token_counter import (
@@ -837,7 +837,10 @@ def _is_inline_pdf_part(value: object) -> bool:
             | {"type": "document", "source": {"type": "url", "url": str() as data}}
         ):
             return pdf_data_uri_payload(data) is not None
-        case {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": str() as data}}:
+        case {
+            "type": "document",
+            "source": {"type": "base64", "media_type": str() as media_type, "data": str() as data},
+        } if is_pdf_base64_source(media_type):
             return bool(data)
         case _:
             return False

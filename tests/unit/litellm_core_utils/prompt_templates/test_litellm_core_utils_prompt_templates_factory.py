@@ -11427,6 +11427,18 @@ def test_gemini_tool_result_promotes_a_data_uri_image_in_any_spelling(prefix: st
     assert converted(prefix + "iVBORw0KGgo=") == plain
 
 
+def test_gemini_tool_result_keeps_its_earlier_reading_of_a_comma_inside_a_parameter() -> None:
+    message: Final = cast(  # cast-ok: a tool message whose content is one data URI string
+        ChatCompletionToolMessage,
+        {"role": "tool", "name": "screenshot", "content": "data:image/png;name=a,b.png;base64,iVBORw0KGgo="},
+    )
+
+    converted: Final = convert_to_gemini_tool_call_result(message, None, custom_llm_provider="vertex_ai")
+
+    assert "'inline_data': {'data': 'iVBORw0KGgo=', 'mime_type': 'image/png'}" in str(converted)
+    assert "name=a" not in str(converted)
+
+
 _LONG_NAME: Final = "a" * 120
 
 

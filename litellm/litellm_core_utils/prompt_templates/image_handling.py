@@ -325,6 +325,10 @@ def pdf_data_uri_payload(data: str) -> str | None:
     return parsed.data if parsed is not None and parsed.is_base64 and parsed.media_type == "application/pdf" else None
 
 
+def is_pdf_base64_source(media_type: str) -> bool:
+    return pdf_data_uri_payload(f"data:{media_type};base64,") is not None
+
+
 def is_pdf_media_type(media_type: str) -> bool:
     return _bare_media_type(media_type) in _PDF_MEDIA_TYPES
 
