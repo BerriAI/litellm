@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     content_bytes,
     inline_remote_media,
     with_inlined_media_placeholders,
+    with_link_media_types,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     split_leading_system_run,
@@ -49,6 +50,7 @@ from ..gemini.transformation import (
     openai_messages_may_need_sync_gcs_metadata_fetch,
     reject_system_message_videos,
     should_inline_remote_media,
+    vertex_link_mime_type,
     web_media_gemini_fetches,
 )
 from ..vertex_llm_base import VertexBase
@@ -245,6 +247,14 @@ def _download_seconds(timeout: float | httpx.Timeout | None) -> float:
     return NON_LLM_CONNECTION_TIMEOUT if request_seconds is None else min(request_seconds, NON_LLM_CONNECTION_TIMEOUT)
 
 
+def _download_timed_out(seconds: float) -> str:
+    return f"The web media download did not finish within {seconds:g} s."
+
+
+def _cache_link_type(cache_inlines: Callable[[RemoteMedia], bool], media: RemoteMedia) -> str | None:
+    return vertex_link_mime_type(media) if cache_inlines(media) else None
+
+
 def _fallback_seconds(ttl: str | None) -> float:
     return (
         _VERTEX_DEFAULT_CACHE_TTL_SECONDS
@@ -262,9 +272,10 @@ def _inline_cached_turns(
     timeout: float | httpx.Timeout | None,
 ) -> tuple[AllMessageValues, ...]:
     turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
-    turns: Final = inline_remote_media(
+    inlined: Final = inline_remote_media(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
+    turns: Final = with_link_media_types(inlined, partial(_cache_link_type, cache_inlines))
     seconds: Final = _download_seconds(timeout)
     downloads: Final[Future[Sequence[AllMessageValues]]] = Future()
     threading.Thread(
@@ -284,8 +295,10 @@ def _inline_cached_turns(
     ).start()
     try:
         cache_turns: Final = downloads.result(timeout=seconds)
-    except (litellm.ImageFetchError, DownloadTimeoutError) as error:
+    except litellm.ImageFetchError as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
+    except DownloadTimeoutError as error:
+        raise _CacheCannotDownloadWebMediaError(_download_timed_out(seconds)) from error
     return (*cached_messages[:turns_start], *cache_turns)
 
 
@@ -305,9 +318,10 @@ async def _async_inline_cached_turns(
     timeout: float | httpx.Timeout | None,
 ) -> tuple[AllMessageValues, ...]:
     turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
-    turns: Final = await async_inline_remote_media(
+    inlined: Final = await async_inline_remote_media(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
+    turns: Final = with_link_media_types(inlined, partial(_cache_link_type, cache_inlines))
     seconds: Final = _download_seconds(timeout)
     try:
         cache_turns: Final = await asyncio.wait_for(
@@ -319,8 +333,10 @@ async def _async_inline_cached_turns(
             ),
             seconds,
         )
-    except (litellm.ImageFetchError, asyncio.TimeoutError) as error:
+    except litellm.ImageFetchError as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
+    except asyncio.TimeoutError as error:
+        raise _CacheCannotDownloadWebMediaError(_download_timed_out(seconds)) from error
     return (*cached_messages[:turns_start], *cache_turns)
 
 
@@ -705,8 +721,6 @@ class ContextCachingEndpoints(VertexBase):
         generated_cache_key: Final = _cache_key(
             cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
-        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(generated_cache_key):
-            return without_web_media_downloads()
         google_cache_name: Final = self.check_cache(
             cache_key=generated_cache_key,
             client=client,
@@ -720,6 +734,12 @@ class ContextCachingEndpoints(VertexBase):
             vertex_auth_header=vertex_auth_header,
             model=model,
         )
+        if (
+            not google_cache_name
+            and downloads_web_media_gemini_fetches
+            and self._failed_downloads.recalls(generated_cache_key)
+        ):
+            return without_web_media_downloads()
         try:
             inlined_turns: Final = (
                 ()
@@ -925,8 +945,6 @@ class ContextCachingEndpoints(VertexBase):
         generated_cache_key: Final = _cache_key(
             cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
-        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(generated_cache_key):
-            return await without_web_media_downloads()
         google_cache_name: Final = await self.async_check_cache(
             cache_key=generated_cache_key,
             client=client,
@@ -940,6 +958,12 @@ class ContextCachingEndpoints(VertexBase):
             vertex_auth_header=vertex_auth_header,
             model=model,
         )
+        if (
+            not google_cache_name
+            and downloads_web_media_gemini_fetches
+            and self._failed_downloads.recalls(generated_cache_key)
+        ):
+            return await without_web_media_downloads()
         try:
             cache_turns: Final = (
                 ()
