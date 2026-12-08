@@ -66,7 +66,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         self.request.settimeout(15)
         super().setup()
-        self.header_deadline: Final = Timer(_HEADER_DEADLINE_SECONDS, self._stop_reading_headers)
+        self.header_deadline: Timer = Timer(_HEADER_DEADLINE_SECONDS, self._stop_reading_headers)
         self.header_deadline.start()
 
     def finish(self) -> None:
