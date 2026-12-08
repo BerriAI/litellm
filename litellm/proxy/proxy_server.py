@@ -20382,9 +20382,7 @@ async def async_queue_request(
     try:
         request_body = await read_request_body(request=request)
         data: Final = dict(_GENERAL_SETTINGS_VIEW.validate_python(request_body))
-        requested_model: Final = data.get("model")
-        if not isinstance(requested_model, str) or not requested_model:
-            raise HTTPException(status_code=400, detail="A model is required for queued chat completions")
+        requested_model: Final = _require_queued_chat_model(data)
         data.pop("_litellm_strip_stream_usage", None)
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         await refuse_s3_media_the_key_may_not_read(
@@ -20522,6 +20520,13 @@ async def async_queue_request(
         if failure is e:
             raise
         raise failure from e
+
+
+def _require_queued_chat_model(data: Mapping[str, object]) -> str:
+    model: Final = data.get("model")
+    if not isinstance(model, str) or not model:
+        raise HTTPException(status_code=400, detail="A model is required for queued chat completions")
+    return model
 
 
 def _queued_call_failure(e: Exception) -> ProxyException:
