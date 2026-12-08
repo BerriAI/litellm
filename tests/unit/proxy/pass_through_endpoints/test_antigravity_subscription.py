@@ -162,8 +162,9 @@ def test_code_assist_rejects_a_padded_litellm_session_as_google_authorization(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [False, True])
 async def test_code_assist_filters_session_copies_from_logging_and_response_hooks(
-    monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], httpx_transport: None
+    monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], httpx_transport: None, malformed: bool
 ) -> None:
     session, padded = _padded_admin_session()
     logged_headers: Final[list[object]] = []
@@ -184,7 +185,7 @@ async def test_code_assist_filters_session_copies_from_logging_and_response_hook
     headers: Final = {
         **credentials,
         "x-litellm-api-key": session,
-        "x-goog-api-client": padded,
+        "x-goog-api-client": f"Bearer {LITELLM_SESSION_TOKEN_PREFIX}invalid!" if malformed else padded,
         "User-Agent": "antigravity",
     }
     with respx.mock as upstream:

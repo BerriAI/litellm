@@ -146,7 +146,6 @@ from litellm.proxy.common_request_processing import (
     resolve_litellm_call_id,
 )
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
-from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_bearer_token
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -3622,9 +3621,8 @@ def _is_presented_caller_credential(value: str, presented: str | None) -> bool:
     if presented is None:
         return False
     normalized: Final = _normalize_credential_value(value)
-    return hmac.compare_digest(normalized.encode(), presented.encode()) or (
-        normalized.startswith(LITELLM_SESSION_TOKEN_PREFIX)
-        and decrypt_bearer_token(normalized, LITELLM_SESSION_TOKEN_PREFIX) is not None
+    return normalized.startswith(LITELLM_SESSION_TOKEN_PREFIX) or hmac.compare_digest(
+        normalized.encode(), presented.encode()
     )
 
 
