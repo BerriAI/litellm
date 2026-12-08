@@ -648,13 +648,17 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: Mapping[str, 
     already been dispatched for this stream), so the caller can skip the
     explicit slot release and avoid a double release. Returns False when no
     success event fired (logging disabled, nothing streamed, assembly failed,
-    or a guardrail refused the stream, whose failure log is its only spend row)
-    and the caller must release the slot itself.
+    a guardrail refused the stream, or the provider cut it, either of whose
+    failure log is its only spend row) and the caller must release the slot itself.
     """
     if litellm.disable_streaming_logging is True:
         return False
     logging_obj: Final = request_data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
+    if (
+        not isinstance(logging_obj, LiteLLMLoggingObj)
+        or logging_obj.stream_success_refused
+        or logging_obj.failure_dispatched_for_current_attempt
+    ):
         return False
     if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
         # A natural end-of-stream success event already fired and released the
@@ -6181,6 +6185,11 @@ class ProxyBaseLLMRequestProcessing:
             # Starlette closes on disconnect, so the nested iterator hook (which
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
+            proxy_logging_obj.report_stream_failure_the_client_left(
+                request_data,  # pyright: ignore[reportUnknownArgumentType]  # legacy proxy request dict
+                user_api_key_dict,
+                timing_sink,
+            )
             await close_guarded_stream(guarded_stream)
             if (
                 not delivered_chunk

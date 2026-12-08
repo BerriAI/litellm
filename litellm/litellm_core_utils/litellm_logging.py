@@ -822,6 +822,13 @@ def same_attempt_marker(first: object, second: object) -> bool:
     return first is second or first == second
 
 
+def _weak_ref_to(exception: Exception) -> weakref.ref[Exception] | None:
+    try:
+        return weakref.ref(exception)
+    except TypeError:
+        return None
+
+
 _NO_DISPATCHED_ATTEMPT: Final = object()
 
 
@@ -1167,6 +1174,7 @@ class Logging(LiteLLMLoggingBaseClass):
     _on_failure_payload_built: "Callable[[], None] | None" = None
     _telemetry_failure_logged_attempt: object = None
     _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
+    _failure_dispatched: weakref.ref[Exception] | None = None
     _active_failure_handlers: int = 0
     _failure_exception_ref: weakref.ref[Exception] | None = None
     v2_scope: RequestScope | None = None
@@ -3619,6 +3627,7 @@ class Logging(LiteLLMLoggingBaseClass):
         attempt_marker: Final = self.model_call_details.get("current_attempt_api_call_start_time")
         attempt: Final = self.attempt_scoped_copy()
         self._failure_dispatched_attempt = attempt_marker
+        self._failure_dispatched = _weak_ref_to(exception)
 
         def publish() -> None:
             attempt_payload: Final = attempt.model_call_details.get("standard_logging_object")
@@ -3805,16 +3814,40 @@ class Logging(LiteLLMLoggingBaseClass):
             self._failure_dispatched_attempt, self.model_call_details.get("current_attempt_api_call_start_time")
         )
 
+    @property
+    def failure_for_current_attempt(self) -> Exception | None:
+        if self._failure_dispatched is None or not self.failure_dispatched_for_current_attempt:
+            return None
+        return self._failure_dispatched()
+
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""
         self.model_call_details["additional_args"] = {}
-        self.model_call_details.pop("raw_request_typed_dict", None)
+        if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
+            self._log_raw_request_of_no_provider_call()
+
+    def _log_raw_request_of_no_provider_call(self) -> None:
+        """The raw request ``pre_call`` logs when it has no provider request to show, so a failure log that withholds
+        the provider call keeps both raw request keys without the request or its headers."""
+        self.model_call_details["raw_request_typed_dict"] = RawRequestTypedDict(
+            raw_request_api_base="", raw_request_body={}, raw_request_headers={}, error=None
+        )
         logged_params: Final[object] = self.model_call_details.get("litellm_params")
         if not is_str_keyed_dict(logged_params):
             return
         logged_metadata: Final[object] = logged_params.get("metadata")
-        if is_str_keyed_dict(logged_metadata) and "raw_request" in logged_metadata:
-            logged_params["metadata"] = {key: value for key, value in logged_metadata.items() if key != "raw_request"}
+        if not is_str_keyed_dict(logged_metadata):
+            return
+        raw_request: Final = (
+            REDACTED_BY_LITELLM
+            if should_redact_message_logging(self.model_call_details)
+            else redact_string(
+                self._get_request_curl_command(  # pyright: ignore[reportUnknownMemberType]  # additional_args is a bare dict
+                    api_base="", headers={}, additional_args={}, data={}
+                )
+            )
+        )
+        logged_params["metadata"] = {**logged_metadata, "raw_request": raw_request}
 
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
@@ -5879,10 +5912,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         self.model_call_details["log_event_type"] = "failed_api_call"
         self.model_call_details["exception"] = exception
-        try:
-            self._failure_exception_ref = weakref.ref(exception)
-        except TypeError:
-            self._failure_exception_ref = None
+        self._failure_exception_ref = _weak_ref_to(exception)
         self.model_call_details["traceback_exception"] = (
             redact_string(traceback_exception) if isinstance(traceback_exception, str) else traceback_exception
         )

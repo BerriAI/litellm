@@ -6431,8 +6431,11 @@ class ProxyLogging:
         reporting: Awaitable[HTTPException | None], logging_obj: object
     ) -> HTTPException | None:
         """Await the ``post_call_failure_hook`` of an error that ended a stream. A refused stream's failure log is its
-        only record of the refusal, so a client disconnect does not cancel it."""
-        if not isinstance(logging_obj, Logging) or not logging_obj.stream_ended_by_refusal:
+        only record of the refusal, and a provider failure's is its only spend row, so a client disconnect cancels
+        neither."""
+        if not isinstance(logging_obj, Logging) or not (
+            logging_obj.stream_ended_by_refusal or logging_obj.failure_dispatched_for_current_attempt
+        ):
             return await reporting
         reported: Final = asyncio.ensure_future(reporting)
         try:
@@ -6440,6 +6443,31 @@ class ProxyLogging:
         except asyncio.CancelledError:
             ProxyLogging._detach_failure_report(reported)
             raise
+
+    def report_stream_failure_the_client_left(
+        self,
+        request_data: Mapping[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        logging_obj: object,
+        dispatched_call_type: str | None = None,
+    ) -> None:
+        """A client that hangs up while its stream records a provider failure ends the stream before the proxy reports
+        that failure, so report it apart from the hang-up, keeping its failure row and hook."""
+        if not isinstance(logging_obj, Logging):
+            return
+        failure: Final = logging_obj.failure_for_current_attempt
+        if failure is None or not logging_obj.claim_stream_failure_report():
+            return
+        ProxyLogging._detach_failure_report(
+            asyncio.ensure_future(
+                self.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # the hook's request_data parameter is a bare dict
+                    request_data=dict(request_data),
+                    original_exception=failure,
+                    user_api_key_dict=user_api_key_dict,
+                    dispatched_call_type=dispatched_call_type,
+                )
+            )
+        )
 
     @staticmethod
     def _detach_failure_report(reported: "asyncio.Future[HTTPException | None]") -> None:

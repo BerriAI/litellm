@@ -3253,6 +3253,42 @@ async def test_failure_callbacks_release_exception_without_losing_traceback(
 
 
 @pytest.mark.asyncio
+async def test_a_dispatched_attempt_failure_stays_reportable_while_raised_and_releases_the_request_body_after(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Body(str):
+        pass
+
+    class Failure(Exception):
+        pass
+
+    references: Final[asyncio.Queue[weakref.ReferenceType[Body]]] = asyncio.Queue()
+    reported: Final[asyncio.Queue[bool]] = asyncio.Queue()
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    async def failed_request() -> None:
+        body: Final = Body("x" * 1024**2)
+        references.put_nowait(weakref.ref(body))
+        try:
+            raise Failure("upstream failure")
+        except Failure as error:
+            await logging_obj.dispatch_attempt_failure_handlers(error, traceback.format_exc())
+            reported.put_nowait(logging_obj.failure_for_current_attempt is error)
+            raise
+
+    gc.disable()
+    try:
+        with pytest.raises(Failure, match="upstream failure"):
+            await failed_request()
+        assert reported.get_nowait() is True
+        assert references.get_nowait()() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.asyncio
 async def test_retry_failure_callbacks_keep_estimates_and_no_log_filtering_when_a_callback_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

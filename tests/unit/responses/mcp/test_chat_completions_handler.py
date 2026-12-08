@@ -9,6 +9,7 @@ import types
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
@@ -38,6 +39,7 @@ from litellm.responses.mcp import chat_completions_handler
 from litellm.responses.mcp.chat_completions_handler import (
     acompletion_with_mcp,
 )
+from litellm.responses.mcp.chat_stream_round_billing import ChatStreamRoundBilling
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
 )
@@ -1627,9 +1629,13 @@ class _ChatRoundRecorder(CustomLogger):
         await _settled()
 
 
+def _chat_round_response(body: Mapping[str, object]) -> ModelResponse:
+    return ModelResponse(**json.loads(json.dumps(body, default=dict)))
+
+
 def _chat_round_cost(body: Mapping[str, object]) -> float:
     return litellm.completion_cost(
-        completion_response=ModelResponse(**json.loads(json.dumps(body, default=dict))),
+        completion_response=_chat_round_response(body),
         model="gpt-5.6",
         custom_llm_provider="openai",
     )
@@ -2995,15 +3001,15 @@ async def test_stream_auto_execute_served_from_the_cache_and_refused_logs_a_cach
     assert recorder.failed[0]["completion_tokens"] > 0
 
 
-async def _forget_the_cached_round_one() -> None:
+async def _forget_the_cached_round(served: Mapping[str, object]) -> None:
     assert litellm.cache is not None
     local_cache: Final = litellm.cache.cache
     assert isinstance(local_cache, InMemoryCache)
-    cached_round_one: Final = tuple(
-        key for key in await local_cache.async_get_oldest_n_keys(2) if "call_echo" in str(local_cache.get_cache(key))
+    cached_round: Final = tuple(
+        key for key in await local_cache.async_get_oldest_n_keys(2) if served["id"] in str(local_cache.get_cache(key))
     )
-    assert len(cached_round_one) == 1
-    local_cache.delete_cache(cached_round_one[0])
+    assert len(cached_round) == 1
+    local_cache.delete_cache(cached_round[0])
 
 
 @pytest.mark.asyncio
@@ -3011,7 +3017,7 @@ async def test_stream_auto_execute_whose_cached_follow_up_a_guardrail_blocks_bil
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     await _cache_the_rounds(respx_mock, monkeypatch, (_CHAT_ROUND_ONE, _CHAT_ROUND_TWO))
-    await _forget_the_cached_round_one()
+    await _forget_the_cached_round(_CHAT_ROUND_ONE)
     provider_calls_to_cache_it: Final = len(respx_mock.calls)
     raised: Final = _blocked_by_a_streaming_guardrail()
 
@@ -3028,6 +3034,79 @@ async def test_stream_auto_execute_whose_cached_follow_up_a_guardrail_blocks_bil
     assert [(failed["cache_hit"] is True, failed["response_cost"]) for failed in recorder.failed] == [
         (False, pytest.approx(_chat_round_cost(_CHAT_ROUND_ONE)))
     ]
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_live_follow_up_a_guardrail_blocks_after_a_cached_round_one_bills_the_follow_up(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    await _cache_the_rounds(respx_mock, monkeypatch, (_CHAT_ROUND_ONE, _CHAT_ROUND_TWO))
+    await _forget_the_cached_round(_CHAT_ROUND_TWO)
+    provider_calls_to_cache_it: Final = len(respx_mock.calls)
+    raised: Final = _blocked_by_a_streaming_guardrail()
+
+    recorder: Final = await _ended_by_a_proxy_stream_hook(
+        respx_mock,
+        monkeypatch,
+        _EndsTheStreamFromItsIteratorHook(asyncio.Event(), raised),
+        str(raised),
+        first_round=_CHAT_ROUND_TWO,
+        cache=_USE_THE_CACHE,
+    )
+
+    assert len(respx_mock.calls) == provider_calls_to_cache_it + 1
+    assert recorder.logged == ()
+    assert len(recorder.failed) == 1
+    _assert_bills_only_a_partial_answer_after_a_cached_round_one(recorder.failed[0], respx_mock)
+
+
+def _assert_bills_only_a_partial_answer_after_a_cached_round_one(
+    row: StandardLoggingPayload, respx_mock: respx.MockRouter
+) -> None:
+    follow_up_request: Final = json.loads(respx_mock.calls.last.request.content)
+    partial_prompt, partial_completion = (row["prompt_tokens"] - 71, row["completion_tokens"] - 19)
+    assert partial_prompt == litellm.token_counter(
+        model="gpt-5.6", messages=follow_up_request["messages"], tools=follow_up_request.get("tools")
+    )
+    assert partial_completion > 0
+    assert row["cache_hit"] is not True
+    assert row["response_cost"] == pytest.approx(_priced_on_gpt_5_6(partial_prompt, partial_completion))
+
+
+@dataclass(frozen=True, slots=True)
+class _FollowUpTheProviderServed:
+    answer: ModelResponse
+
+    @property
+    def replays_a_cached_reply(self) -> bool:
+        return False
+
+    def partial_response(self) -> object:
+        return self.answer
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_refused_after_a_cached_round_one_bills_a_follow_up_its_logging_never_saw_reach_the_provider():
+    from litellm.proxy.utils import ProxyLogging
+
+    recorder: Final = _ChatRoundRecorder()
+    logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-follow-up-called-apart", stream=True)
+    logging_obj.update_environment_variables(
+        litellm_params={"custom_llm_provider": "openai"}, optional_params={}, model="gpt-5.6"
+    )
+    setattr(logging_obj, PARKED_DISPATCH, (_chat_round_response(_CHAT_ROUND_ONE), True))
+    round_billing: Final = ChatStreamRoundBilling(logging_obj)
+    round_billing.complete_first_round()
+    round_billing.follow_up_started(_FollowUpTheProviderServed(_chat_round_response(_CHAT_ROUND_TWO)))
+
+    await ProxyLogging.bill_stream_ended_by_chunk_hook_error(
+        {"litellm_logging_obj": logging_obj}, None, AsyncMock(return_value=None)
+    )
+    await logging_obj.async_failure_handler(exception=_blocked_by_a_streaming_guardrail(), traceback_exception="")
+    await recorder.settled(failed=1)
+
+    assert recorder.failed[0]["cache_hit"] is not True
+    assert recorder.failed[0]["response_cost"] == pytest.approx(_chat_round_cost(_CHAT_ROUND_TWO))
 
 
 _FLAT_CLIENT_TOOL_WITH_ITS_SCHEMA_AS_TEXT: Final = MappingProxyType(

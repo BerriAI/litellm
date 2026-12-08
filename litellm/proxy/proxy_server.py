@@ -11139,6 +11139,9 @@ async def async_data_generator(
         # (a nested iterator hook would only see GeneratorExit on GC).
         if not stream_completed:
             client_disconnected = True
+            proxy_logging_obj.report_stream_failure_the_client_left(
+                request_data, user_api_key_dict, stream_logging_obj, dispatched_call_type
+            )
         for guarded_layer in (stream_source, stream_iterator):
             if guarded_layer is not response:
                 await close_guarded_stream(guarded_layer)

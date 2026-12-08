@@ -13753,6 +13753,7 @@ class TestStreamingClientDisconnectBilling:
         logging_obj: Final = MagicMock(spec=LiteLLMLoggingObj)
         logging_obj.model_call_details = {}
         logging_obj.stream_success_refused = False
+        logging_obj.failure_dispatched_for_current_attempt = False
         stream: Final = _SlowPartialStream()
         other_request: Final = asyncio.create_task(_serve_other_request())
 
@@ -16462,6 +16463,34 @@ class TestDetachedStreamFailureHook:
         await stream.__anext__()
         await stream.__anext__()
         await stream.aclose()
+
+        assert [call["original_exception"] for call in recorder.calls] == [upstream_failure]
+
+    @pytest.mark.asyncio
+    async def test_a_failure_dispatched_and_held_by_the_stream_reaches_the_failure_hook_once_when_the_client_leaves(
+        self,
+    ) -> None:
+        recorder: Final = _FailureHookRecorder()
+        upstream_failure: Final = litellm.APIConnectionError(
+            message="upstream Responses stream failed", model="gpt-6.1-sol", llm_provider="openai"
+        )
+
+        def iterator_hook_for(logging_obj: LiteLLMLoggingObj):
+            async def iterator_hook(**_kwargs: object) -> AsyncGenerator[bytes, None]:
+                yield b"event: message_start\n\n"
+                logging_obj.dispatch_attempt_failure_handlers(upstream_failure, "").close()
+                await logging_obj.report_detached_stream_failure(upstream_failure)
+                yield b"event: error\n\n"
+
+            return iterator_hook
+
+        _, stream = self._armed_stream(recorder, iterator_hook_for)
+
+        await stream.__anext__()
+        await stream.__anext__()
+        await stream.aclose()
+        await asyncio.wait_for(recorder.reported.wait(), timeout=5)
+        await asyncio.sleep(0.1)
 
         assert [call["original_exception"] for call in recorder.calls] == [upstream_failure]
 

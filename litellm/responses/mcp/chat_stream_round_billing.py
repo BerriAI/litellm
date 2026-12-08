@@ -192,12 +192,13 @@ class ChatStreamRoundBilling:
         return partial(self._bill_rounds_for_failure, first.priced, follow_up)
 
     async def _bill_rounds_for_failure(self, first: _PricedRound, follow_up: FollowUpStream) -> None:
-        self._logging_obj.record_billed_rounds_for_failure(first.spend)
+        every_round_cached: Final = first.cache_hit and follow_up.replays_a_cached_reply
+        self._logging_obj.record_billed_rounds_for_failure(replace(first.spend, cache_hit=every_round_cached))
         final_round: Final = await _assembled_follow_up(follow_up)
         if final_round is None:
             return
         billed, cache_hit = self._billed_for_both_rounds(first, self._priced(final_round))
-        self._logging_obj.record_assembled_response_for_failure(billed, cache_hit=True if cache_hit else None)
+        self._logging_obj.record_assembled_response_for_failure(billed, cache_hit=cache_hit)
 
     async def bill_in_flight_round(self) -> None:
         follow_up: Final = self._follow_up
