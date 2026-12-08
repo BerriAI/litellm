@@ -17491,36 +17491,6 @@
         "supports_reasoning": true,
         "supports_function_calling": true
     },
-    "bineric/o1": {
-        "input_cost_per_token": 1.65e-05,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 200000,
-        "max_output_tokens": 16384,
-        "mode": "chat",
-        "output_cost_per_token": 6.6e-05,
-        "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true,
-        "supports_vision": true
-    },
-    "bineric/o3-mini": {
-        "input_cost_per_token": 1.21e-06,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 200000,
-        "max_output_tokens": 16384,
-        "mode": "chat",
-        "output_cost_per_token": 4.84e-06,
-        "source": "https://api.bineric.com/v1/models",
-        "supports_function_calling": true
-    },
-    "bineric/sonar-web-search": {
-        "input_cost_per_token": 1e-06,
-        "litellm_provider": "bineric",
-        "max_input_tokens": 128000,
-        "max_output_tokens": 4096,
-        "mode": "chat",
-        "output_cost_per_token": 1e-06,
-        "source": "https://api.bineric.com/v1/models"
-    },
     "bineric/zuse-27b": {
         "input_cost_per_token": 7.5e-07,
         "litellm_provider": "bineric",
