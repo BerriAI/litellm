@@ -2627,20 +2627,25 @@ class PrometheusLogger(CustomLogger):
                 _labels,
             )
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         verbose_logger.debug(
             "prometheus Logging - Enters failure logging function (kwargs keys: %s)",
             list(kwargs.keys()) if isinstance(kwargs, dict) else type(kwargs).__name__,
         )
 
-        standard_logging_payload: Final[StandardLoggingPayload] = kwargs.get("standard_logging_object", {})
+        standard_logging_payload: Final = cast(
+            StandardLoggingPayload, kwargs.get("standard_logging_object", {})
+        )  # cast-ok: failure logging builds the standard payload before dispatch
 
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
 
-        model: Final = kwargs.get("model", "")
+        configured_model: Final = kwargs.get("model")
+        model: Final = configured_model if isinstance(configured_model, str) else ""
 
-        litellm_params: Final = kwargs.get("litellm_params", {}) or {}
+        litellm_params: Final = dict(_logged_fields(kwargs.get("litellm_params")))
         get_end_user_id_for_cost_tracking: Final = get_cached_end_user_id_for_cost_tracking()
 
         end_user_id: Final = get_end_user_id_for_cost_tracking(litellm_params, service_type="prometheus")
