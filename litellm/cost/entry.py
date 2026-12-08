@@ -919,7 +919,7 @@ def _read_usage_once_per_candidate(completion_response: object, candidate_count:
     for attempt in range(candidate_count):
         try:
             response_token_counts(completion_response)
-        except Exception:  # noqa: BLE001, PERF203  # a first read can normalize the usage and fail, so each candidate reads again
+        except Exception:  # noqa: BLE001  # a first read can normalize the usage and fail, so each candidate reads again
             if attempt == candidate_count - 1:
                 raise
         else:
