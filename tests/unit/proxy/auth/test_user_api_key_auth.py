@@ -2941,7 +2941,7 @@ async def test_fixed_websocket_passes_its_server_model_to_auth():
 
     authorized = UserAPIKeyAuth(api_key="qa-key")
     websocket = _qa_websocket([])
-    websocket.scope["headers"].append((b"content-type", b"text/plain"))
+    websocket.scope["headers"].append((b"content-type", b"application/x-www-form-urlencoded"))
     with patch(
         "litellm.proxy.auth.user_api_key_auth.user_api_key_auth", new=AsyncMock(return_value=authorized)
     ) as http_auth:
