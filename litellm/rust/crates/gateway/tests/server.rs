@@ -263,6 +263,7 @@ async fn readiness_reports_a_configured_database_it_cannot_reach(
         pool: PoolLimits {
             max_connections: 1,
             acquire_timeout_seconds: Some(0.2),
+            connect_timeout_seconds: Some(5.0),
             idle_timeout_seconds: None,
             socket_timeout_seconds: None,
         },
