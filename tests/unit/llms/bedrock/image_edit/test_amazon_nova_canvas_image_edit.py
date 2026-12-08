@@ -21,6 +21,7 @@ from litellm.llms.bedrock.image_edit.stability_transformation import (
     BedrockStabilityImageEditConfig,
 )
 from litellm.types.images.main import ImageEditOptionalRequestParams
+from litellm.types.llms.openai import FileTypes
 
 
 @pytest.fixture(autouse=True)
@@ -366,7 +367,12 @@ def test_get_supported_openai_params_includes_outpainting_fields():
         "outpainting_without_prompt",
     ],
 )
-def test_image_edit_rejects_invalid_request_with_bad_request_error(image, prompt, optional_params, expected_message):
+def test_image_edit_rejects_invalid_request_with_bad_request_error(
+    image: FileTypes | None,
+    prompt: str | None,
+    optional_params: dict[str, str],
+    expected_message: str,
+) -> None:
     with respx.mock(assert_all_called=False) as bedrock:
         invoke = bedrock.post(url__regex=r"https://bedrock-runtime\..*").mock(return_value=httpx.Response(500))
         with pytest.raises(litellm.BadRequestError, match=re.escape(expected_message)) as exc_info:
