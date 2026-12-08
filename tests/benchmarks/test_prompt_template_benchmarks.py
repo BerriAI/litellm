@@ -3,7 +3,12 @@ from typing import Final
 
 import pytest
 
-from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_tools_pt, anthropic_messages_pt
+import litellm
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    _bedrock_tools_pt,
+    anthropic_messages_pt,
+    sanitize_messages_for_tool_calling,
+)
 
 LONG_RUN_OF_EMPTY_CACHED_USER_MESSAGES: Final[tuple[Mapping[str, object], ...]] = (
     {"role": "user", "content": "hi"},
@@ -39,3 +44,37 @@ def test_bedrock_tools_pt_claude_tool_with_a_long_chain_of_defs() -> None:
     )[0]["toolSpec"]["inputSchema"]["json"]
 
     assert sent["$defs"] == defs
+
+
+TOOL_CALLS_IN_ONE_TURN: Final = 2_000
+
+
+@pytest.mark.benchmark
+@pytest.mark.parametrize("answered", [False, True], ids=["unanswered", "answered"])
+def test_sanitize_messages_for_tool_calling_one_turn_with_many_tool_calls(
+    monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    tool_call_ids: Final = tuple(f"call_{index}" for index in range(TOOL_CALLS_IN_ONE_TURN))
+    answers: Final = (
+        tuple({"role": "tool", "tool_call_id": tool_call_id, "content": "18C"} for tool_call_id in tool_call_ids)
+        if answered
+        else ()
+    )
+    messages: Final = [
+        {"role": "user", "content": "Weather everywhere?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": tool_call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                for tool_call_id in tool_call_ids
+            ],
+        },
+        *answers,
+        {"role": "user", "content": "And now?"},
+    ]
+
+    sanitized: Final = sanitize_messages_for_tool_calling(messages)
+
+    assert tuple(message.get("tool_call_id") for message in sanitized[2:-1]) == tool_call_ids
