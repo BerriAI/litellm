@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 SESSION_BUDGET_SETTLEMENT_KEY: Final = "_litellm_session_budget_settlement"
@@ -12,6 +13,19 @@ SESSION_BUDGET_SETTLEMENT_KEY: Final = "_litellm_session_budget_settlement"
 @dataclass(frozen=True, slots=True)
 class SessionBudgetSettlement:
     cache_key: str
+
+
+def session_budget_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    """Read session fields from either logging bucket, favoring the proxy-stamped one."""
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata")) or {}
+    if not litellm_metadata:
+        return metadata
+    if not metadata:
+        return litellm_metadata
+    if isinstance(metadata.get("user_api_key_auth"), UserAPIKeyAuth):
+        return {**litellm_metadata, **metadata}
+    return {**metadata, **litellm_metadata}
 
 
 def session_limit_cache_key(namespace: str, session_id: str, counter: str, auth: UserAPIKeyAuth | None) -> str:

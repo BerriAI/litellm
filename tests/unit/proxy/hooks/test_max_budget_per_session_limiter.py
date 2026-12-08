@@ -540,15 +540,16 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("charge_type", "next_call_type", "outcome"),
+    ("charge_type", "next_call_type", "outcome", "metadata_bucket"),
     [
-        ("acompletion", "pass_through_endpoint", "success"),
-        ("pass_through_endpoint", "acompletion", "success"),
-        ("pass_through_endpoint", "acompletion", "failure"),
+        ("acompletion", "pass_through_endpoint", "success", "metadata"),
+        ("pass_through_endpoint", "acompletion", "success", "metadata"),
+        ("pass_through_endpoint", "acompletion", "failure", "metadata"),
+        ("acreate_interaction", "pass_through_endpoint", "success", "litellm_metadata"),
     ],
 )
 async def test_session_spend_follows_the_authenticated_owner_across_transports(
-    charge_type: str, next_call_type: str, outcome: str
+    charge_type: str, next_call_type: str, outcome: str, metadata_bucket: str
 ) -> None:
     cache: Final = DualCache()
     handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(cache))
@@ -560,7 +561,7 @@ async def test_session_spend_follows_the_authenticated_owner_across_transports(
         "call_type": charge_type,
         "response_cost": 1.5,
         "litellm_params": {
-            "metadata": {**request["metadata"], "agent_id": agent.agent_id, "user_api_key_auth": payer}
+            metadata_bucket: {**request["metadata"], "agent_id": agent.agent_id, "user_api_key_auth": payer}
         },
     }
     global_agent_registry.register_agent(agent)
