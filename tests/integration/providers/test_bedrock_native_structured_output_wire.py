@@ -648,6 +648,25 @@ def test_bedrock_native_model_with_no_thinking_param_gets_native_output(
 
 
 @pytest.mark.parametrize("route", ["converse", "invoke"])
+def test_thinking_disabled_on_a_bedrock_native_model_that_thinks_by_default_gets_native_output(
+    gateway: Gateway, route: str
+) -> None:
+    marker, marker_hex = _marker()
+    with wire_server(_bedrock) as wire, gateway.scenario() as scenario:
+        model: Final = _deployment(scenario, wire, route, _HAIKU)
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            _chat_body(model, marker, thinking={"type": "disabled"}, response_format=_response_format(_SCHEMA)),
+        )
+        assert _content_json(_chat_message(response)) == _payload(marker_hex), response.text
+        _, body = _one_call(wire, marker_hex)
+        invoke: Final = route == "invoke"
+        _assert_native_without_tools(body, invoke, _SCHEMA)
+        assert not _thinking_requested(body, invoke), body
+
+
+@pytest.mark.parametrize("route", ["converse", "invoke"])
 def test_json_schema_without_thinking_on_a_model_that_cannot_force_the_json_tool_gets_native_output(
     gateway: Gateway, route: str
 ) -> None:
