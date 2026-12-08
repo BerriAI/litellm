@@ -32,6 +32,7 @@ class AuthorizationServer:
     refresh_invalid_grant_release: threading.Event | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     mint: Callable[[str], str] | None = None
+    granted_scope: Callable[[str], str] | None = None
     authorization_code_expires_in: int | None = 3600
 
     @property
@@ -84,7 +85,7 @@ class AuthorizationServer:
             "token_type": "Bearer",
             **({"expires_in": expires_in} if expires_in is not None else {}),
             "refresh_token": refresh,
-            "scope": scope,
+            "scope": self.granted_scope(scope) if self.granted_scope is not None else scope,
         }
 
     def consume_refresh(self, refresh_token: str) -> tuple[bool, dict[str, str] | None]:
@@ -118,9 +119,11 @@ def oauth_server(
     *,
     scopes: tuple[str, ...] = ("tools.read", "tools.call"),
     mint: Callable[[str], str] | None = None,
+    granted_scope: Callable[[str], str] | None = None,
     authorization_code_expires_in: int | None = 3600,
 ) -> Iterator[AuthorizationServer]:
-    """``mint(grant)``, when given, chooses each issued access token instead of a random one."""
+    """``mint(grant)``, when given, chooses each issued access token instead of a random one.
+    ``granted_scope(requested)``, when given, is the ``scope`` the token response reports."""
     holder: list[AuthorizationServer] = []
 
     def respond(request: Request) -> Reply:
@@ -247,5 +250,12 @@ def oauth_server(
         return _json(404, {"error": "not_found", "path": path, "method": request.method})
 
     with wire_server(respond) as wire:
-        holder.append(AuthorizationServer(wire, mint=mint, authorization_code_expires_in=authorization_code_expires_in))
+        holder.append(
+            AuthorizationServer(
+                wire,
+                mint=mint,
+                granted_scope=granted_scope,
+                authorization_code_expires_in=authorization_code_expires_in,
+            )
+        )
         yield holder[0]
