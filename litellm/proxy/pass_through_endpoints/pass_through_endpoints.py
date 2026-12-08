@@ -3641,8 +3641,6 @@ async def websocket_passthrough_request(
 
     def observe_delivered_frame(frame: str | bytes) -> None:
         nonlocal forwarded_live_audio
-        if configured_session is not None:
-            configured_session.sent(frame)
         if is_vertex_live:
             forwarded_live_audio = combined_live_audio(  # rebind-ok: accumulate each delivered frame once
                 forwarded_live_audio, live_audio_of_client_frame(frame)
@@ -3849,9 +3847,10 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-    websocket_hook_data: Final = guardrail_request_data_with_streaming(
-        MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
-    )
+    hook_data: Final = {"litellm_call_id": litellm_call_id}
+    if configured_session is not None and model is not None:
+        hook_data["model"] = model
+    websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
     try:
         await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -3881,6 +3880,7 @@ async def websocket_passthrough_request(
         )
         async with upstream_connection as upstream_ws:
             if configured_session is not None:
+                configured_session.opened()
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
             verbose_proxy_logger.info(
                 "WebSocket passthrough (%s): Upstream connection established successfully", endpoint
@@ -4116,21 +4116,23 @@ async def websocket_passthrough_request(
             upstream_close: Final = _upstream_close_to_relay(
                 (task.result() for task in done), relay_normal_close=configured_session is not None
             )
+            if configured_session is not None:
+                await upstream_ws.close()
+            session_usage: Final = configured_session.usage() if configured_session is not None else None
             if upstream_close is not None and _client_socket_is_open(websocket):
                 await websocket.close(
                     code=upstream_close.code,
                     reason=truncated_close_reason(upstream_close.reason),
                 )
 
-            if configured_session is not None:
-                usage: Final = configured_session.usage()
+            if configured_session is not None and session_usage is not None:
                 provider_error: Final = configured_session.provider_error or (
                     502 if upstream_connection_failed.is_set() else None
                 )
                 if provider_error is not None:
-                    failed_session_usage = usage  # rebind-ok: pass the charge to the failure hook
+                    failed_session_usage = session_usage  # rebind-ok: pass the charge to the failure hook
                     raise HTTPException(status_code=provider_error, detail="Upstream WebSocket error")
-                _log_session_usage(logging_obj, usage)
+                _log_session_usage(logging_obj, session_usage)
                 log_turn(None, _every_frame)
 
             if meter is not None:
@@ -4184,6 +4186,16 @@ async def websocket_passthrough_request(
             verbose_proxy_logger.exception(
                 "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
             )
+        recovered_usage: Final = (
+            failed_session_usage
+            if failed_session_usage is not None
+            else configured_session.usage()
+            if configured_session is not None
+            else None
+        )
+        if recovered_usage is not None:
+            _log_session_usage(logging_obj, recovered_usage)
+            logging_obj.model_call_details["combined_usage_object"] = Usage(total_tokens=0)
 
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
@@ -4192,11 +4204,11 @@ async def websocket_passthrough_request(
                 parsed_body=None if model is None else {"model": model},
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None if failed_session_usage is None else failed_session_usage.custom_llm_provider,
+                custom_llm_provider=None if recovered_usage is None else recovered_usage.custom_llm_provider,
                 upstream_usage=(
                     None
-                    if failed_session_usage is None
-                    else UpstreamReportedUsage(response_cost=failed_session_usage.response_cost, total_tokens=None)
+                    if recovered_usage is None
+                    else UpstreamReportedUsage(response_cost=recovered_usage.response_cost, total_tokens=None)
                 ),
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,

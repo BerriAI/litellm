@@ -1594,7 +1594,7 @@ def _has_required_baggage_tag_mapping() -> bool:
 
 
 async def user_api_key_auth_websocket_for_model(
-    websocket: WebSocket, model: str, *, close_on_auth_error: bool = True
+    websocket: WebSocket, model: str, *, close_on_auth_error: bool = True, fixed_model: bool = False
 ) -> UserAPIKeyAuth:
     ws_scope: Final = websocket.scope or {}
     scope_headers: Final = list(ws_scope.get("headers") or [])
@@ -1647,6 +1647,20 @@ async def user_api_key_auth_websocket_for_model(
     # Note: You'll need to modify this to work with WebSocket context if needed
     try:
         authorized: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
+        if fixed_model:
+            from litellm.proxy.proxy_server import llm_router
+            from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+            authorized_body: Final = _KEY_METADATA_ADAPTER.validate_python(await read_request_body(request))
+            if (
+                authorized_body.get("model") != model
+                or model in (key_model_aliases_for_auth_check(authorized) or {})
+                or model in (team_model_aliases_for_auth_check(authorized) or {})
+                or model in litellm.model_alias_map
+                or (llm_router is not None and model in llm_router.registry().aliases())
+            ):
+                await release_or_invalidate_budget_reservation(authorized.budget_reservation)
+                raise HTTPException(403, "This WebSocket serves a fixed model and cannot use an alias or fallback")
         if _has_required_baggage_tag_mapping():
             raise HTTPException(
                 403, "Required baggage tag mappings need HTTP inference, WebSocket inference is disabled"

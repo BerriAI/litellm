@@ -36,20 +36,15 @@ class SonioxPassthroughSession:
         self._clock: Final = clock
         self._rate: Final = rate
         self._started: float | None = None
-        self._ended: float | None = None
-        self._processed_ms: int | None = None
         self._provider_error: int | None = None
 
     @property
     def provider_error(self) -> int | None:
         return self._provider_error
 
-    def sent(self, frame: str | bytes) -> None:
-        if frame in ("", b""):
-            if self._ended is None:
-                self._ended = self._clock()
-        elif isinstance(frame, bytes) and self._started is None and self._ended is None:
-            self._started = self._clock()
+    def opened(self) -> None:
+        # Soniox bills the open stream, including pauses and time waiting for final results.
+        self._started = self._clock()
 
     def received(self, frame: str | bytes) -> None:
         if not isinstance(frame, str):
@@ -58,17 +53,12 @@ class SonioxPassthroughSession:
             message: Final = _JSON_OBJECT.validate_json(frame)
         except (ValueError, RecursionError):
             return
-        duration: Final = message.get("total_audio_proc_ms")
-        if type(duration) is int and duration >= 0:
-            self._processed_ms = max(self._processed_ms or 0, duration)
         error_code: Final = message.get("error_code")
         if type(error_code) is int and error_code != 0:
             self._provider_error = error_code if 400 <= error_code < 600 else 502
 
     def usage(self) -> WebSocketSessionUsage:
-        end: Final = self._ended if self._ended is not None else self._clock()
-        elapsed: Final = 0.0 if self._started is None else end - self._started
-        seconds: Final = elapsed if self._processed_ms is None else self._processed_ms / 1000
+        seconds: Final = 0.0 if self._started is None else self._clock() - self._started
         return WebSocketSessionUsage(
             model=SONIOX_REALTIME_REGISTRY_KEY,
             custom_llm_provider="soniox",

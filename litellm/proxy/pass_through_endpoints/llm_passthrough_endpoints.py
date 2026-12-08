@@ -4596,7 +4596,19 @@ async def deepgram_speak_websocket_route(
 
 
 async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
-    return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY)
+    return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
+
+
+def _soniox_has_unsupported_content_controls() -> bool:
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+    capabilities: Final = ProxyLoggingType.callback_capabilities()
+    return (
+        capabilities.has_guardrail
+        or capabilities.has_content_enforcer
+        or capabilities.has_moderation_override
+        or bool(get_policy_registry().get_all_policies())
+    )
 
 
 async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: float) -> SonioxPassthroughSession | None:
@@ -4625,6 +4637,16 @@ async def soniox_websocket_route(
 
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
     try:
+        route: Final = normalize_route_for_root_path(websocket.url.path) or websocket.url.path
+        if (
+            RouteChecks.matching_denied_passthrough_route(
+                route, (user_api_key_dict.metadata, user_api_key_dict.team_metadata)
+            )
+            is not None
+            or _soniox_has_unsupported_content_controls()
+        ):
+            await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured policy")
+            return
         api_key: Final = get_soniox_api_key()
         rate: Final = soniox_realtime_second_rate()
         if not api_key or rate is None:

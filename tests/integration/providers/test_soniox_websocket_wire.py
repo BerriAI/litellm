@@ -1,8 +1,8 @@
 import asyncio
 import hashlib
 import json
-from math import isclose
 from pathlib import Path
+from time import monotonic
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -17,38 +17,38 @@ from websockets.exceptions import InvalidStatus
 MODEL: Final = "soniox/stt-rt-v5"
 AUDIO: Final = b"\x00\xfb\x00\xfc"
 FINALIZE: Final = '{ "type": "finalize" }'
+KEEPALIVE: Final = '{ "type": "keepalive" }'
 TRANSCRIPT: Final = '{ "tokens": [{"text": "hello", "is_final": true}], "total_audio_proc_ms": 2500 }'
 FINISHED: Final = '{"finished":true,"total_audio_proc_ms":2500}'
 PROVIDER_KEY: Final = "<Soniox API key>"
 PEER_ADDRESS: Final = TypeAdapter(tuple[str, int])
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
-EXPECTED_SPEND: Final = 2.5 * 0.00003333
+IDLE_SECONDS: Final = 0.3
+SECOND_RATE: Final = 0.00003333
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 
-def _matches_spend(spend: JsonValue) -> bool:
-    return isinstance(spend, (int, float)) and isclose(spend, EXPECTED_SPEND)
-
-
 @pytest.mark.parametrize(
-    ("end_of_stream", "terminal", "expected_status"),
+    ("end_of_stream", "terminal", "close_code", "expected_status"),
     [
-        pytest.param("", FINISHED, "success", id="empty_text"),
-        pytest.param(b"", FINISHED, "success", id="empty_binary"),
+        pytest.param("", FINISHED, 1000, "success", id="empty_text"),
+        pytest.param(b"", FINISHED, 1000, "success", id="empty_binary"),
         pytest.param(
             "",
             '{"error_code":503,"error_message":"Service unavailable","total_audio_proc_ms":2500}',
+            1000,
             "failure",
             id="provider_error_after_audio",
         ),
-        pytest.param("", None, "failure", id="provider_closes_abnormally"),
+        pytest.param("", None, 1011, "failure", id="provider_closes_abnormally"),
+        pytest.param(None, None, 1000, "success", id="client_disconnect"),
     ],
 )
 async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
-    tmp_path: Path, end_of_stream: str | bytes, terminal: str | None, expected_status: str
+    tmp_path: Path, end_of_stream: str | bytes | None, terminal: str | None, close_code: int, expected_status: str
 ) -> None:
     calls: Final = asyncio.Queue[
-        tuple[str, str | None, str | None, str | bytes, str | bytes, str | bytes, str | bytes]
+        tuple[str, str | None, str | None, str | bytes, str | bytes, str | bytes, str | bytes, str | bytes | None]
     ]()
     config: Final = {"model": "stt-rt-v5", "audio_format": "auto", "api_key": "<client value>"}
 
@@ -59,7 +59,8 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
         finalize: Final = await upstream.recv()
         await upstream.send(TRANSCRIPT)
         await upstream.send(AUDIO)
-        empty: Final = await upstream.recv()
+        keepalive: Final = await upstream.recv()
+        empty: Final = None if end_of_stream is None else await upstream.recv()
         calls.put_nowait(
             (
                 upstream.request.path,
@@ -68,11 +69,14 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
                 setup,
                 audio,
                 finalize,
+                keepalive,
                 empty,
             )
         )
-        if terminal is None:
-            await upstream.close(code=1011, reason="Service unavailable")
+        if end_of_stream is None:
+            await upstream.wait_closed()
+        elif terminal is None:
+            await upstream.close(code=close_code, reason="Service unavailable")
         else:
             await upstream.send(terminal)
 
@@ -91,31 +95,43 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             scenario.model(name=MODEL, model=MODEL)
             other: Final = scenario.model()
             restricted: Final = scenario.key(models=[other])
-            key: Final = scenario.key(models=[MODEL], max_budget=0.00005, metadata={"tags": ["soniox-wire"]})
+            aliased: Final = scenario.key(models=[other], aliases={MODEL: other})
+            route_denied: Final = scenario.key(models=[MODEL], metadata={"denied_passthrough_routes": ["/soniox"]})
+            key: Final = scenario.key(models=[MODEL], max_budget=0.000005, metadata={"tags": ["soniox-wire"]})
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
             headers: Final = {"Authorization": f"Bearer {key}"}
 
-            with pytest.raises(InvalidStatus) as denied:
-                async with connect(endpoint, additional_headers={"api-key": restricted}):
-                    pytest.fail("A key without Soniox access upgraded the socket")
-            assert denied.value.response.status_code == 403
+            for denied_key in (restricted, aliased, route_denied):
+                with pytest.raises(InvalidStatus) as denied:
+                    async with connect(endpoint, additional_headers={"api-key": denied_key}):
+                        pytest.fail("A key without Soniox access upgraded the socket")
+                assert denied.value.response.status_code == 403
 
             async with asyncio.timeout(15), connect(endpoint, additional_headers=headers) as client:
+                start: Final = monotonic()
                 await client.send(json.dumps(config))
                 await client.send(AUDIO)
                 await client.send(FINALIZE)
                 assert await client.recv() == TRANSCRIPT
                 assert await client.recv() == AUDIO
-                await client.send(end_of_stream)
-                if terminal is not None:
-                    assert await client.recv() == terminal
-                await client.wait_closed()
-                assert client.close_code == (1011 if terminal is None else 1000)
+                await asyncio.sleep(IDLE_SECONDS)
+                await client.send(KEEPALIVE)
+                if end_of_stream is None:
+                    await client.close()
+                else:
+                    await client.send(end_of_stream)
+                    if terminal is not None:
+                        assert await client.recv() == terminal
+                    await client.wait_closed()
+                assert client.close_code == close_code
+            elapsed: Final = monotonic() - start
 
-            path, bearer, api_key, setup, audio, finalize, empty = calls.get_nowait()
+            path, bearer, api_key, setup, audio, finalize, keepalive, empty = await asyncio.wait_for(
+                calls.get(), timeout=5
+            )
             assert (path, bearer, api_key) == ("/transcribe-websocket", None, None)
             assert JSON_OBJECT.validate_json(setup) == {**config, "api_key": PROVIDER_KEY}
-            assert (audio, finalize, empty) == (AUDIO, FINALIZE, end_of_stream)
+            assert (audio, finalize, keepalive, empty) == (AUDIO, FINALIZE, KEEPALIVE, end_of_stream)
             key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
             (row,) = eventually(
                 lambda: proxy.rows(
@@ -128,12 +144,14 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             )
             assert (row["model"], row["custom_llm_provider"]) == (MODEL, "soniox")
             assert row["status"] == expected_status, row
-            assert _matches_spend(row["spend"]), row
+            spend: Final = row["spend"]
+            assert isinstance(spend, (int, float)), row
+            assert IDLE_SECONDS * SECOND_RATE <= spend <= (elapsed + 0.5) * SECOND_RATE, row
             tags: Final = row["request_tags"]
             assert isinstance(tags, list) and "soniox-wire" in tags
             eventually(
                 lambda: proxy.rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s', (key_hash,)),
-                lambda rows: bool(rows) and _matches_spend(rows[0]["spend"]),
+                lambda rows: bool(rows) and rows[0]["spend"] == pytest.approx(spend),
                 seconds=70,
             )
             with pytest.raises(InvalidStatus) as exhausted:
