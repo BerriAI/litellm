@@ -157,19 +157,21 @@ def _catalog_candidates(name: str) -> tuple[str, ...]:
     return (f"ft:{parts[1]}", parts[1]) if parts[0].casefold() == "ft" and len(parts) > 1 else (bare,)
 
 
-def _is_listed_as_openai(name: str) -> bool:
-    """True when the loaded catalog lists the name as OpenAI's own, matched ignoring case as other catalog
-    lookups are. A key a concurrent catalog refresh just added has no row in this snapshot and is not a match."""
+def _catalog_providers(name: object) -> frozenset[object]:
+    """The providers the loaded catalog lists the name under, matched ignoring case as other catalog lookups
+    are. A key a concurrent catalog refresh just added has no row in this snapshot and lists nothing."""
     catalog: Final = GetModelCostMap.loaded_model_cost_map()
-    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in _catalog_candidates(name))
+    candidates: Final = _catalog_candidates(name) if isinstance(name, str) else ()
+    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(candidate) for candidate in candidates)
     rows: Final = (catalog.get(key) for key in keys if key is not None)
-    return any(row is not None and row.get("litellm_provider") == "openai" for row in rows)
+    return frozenset(row.get("litellm_provider") for row in rows if row is not None) - {None}
 
 
-def _is_openai_catalog_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
-    """True when the loaded catalog lists the model, or the deployment's ``base_model``, as OpenAI's own."""
-    base_model: Final = (deployment_model_info or {}).get("base_model")
-    return _is_listed_as_openai(model) or (isinstance(base_model, str) and _is_listed_as_openai(base_model))
+def _is_another_providers_catalog_model(model: str, deployment_model_info: Mapping[str, object] | None) -> bool:
+    """True when the loaded catalog lists the model, or the deployment's ``base_model``, under a provider other
+    than OpenAI and lists neither as OpenAI's own. A name the catalog does not know is not a match."""
+    providers: Final = _catalog_providers(model) | _catalog_providers((deployment_model_info or {}).get("base_model"))
+    return bool(providers) and LlmProviders.OPENAI.value not in providers
 
 
 def openai_compatible_backend_is_pinned_to_chat(
@@ -178,15 +180,16 @@ def openai_compatible_backend_is_pinned_to_chat(
     deployment_model_info: Mapping[str, object] | None,
     shared_model_info: Mapping[str, object],
 ) -> bool:
-    """True when an ``openai/`` deployment that is not OpenAI's own pins ``model_info.mode: chat`` and its
-    backend serves chat completions, so a route that only OpenAI's models need must leave it on chat.
+    """True when an ``openai/`` deployment serving another provider's model pins ``model_info.mode: chat`` and
+    its backend serves chat completions, so a route that only OpenAI's models need must leave it on chat.
 
-    A deployment is OpenAI's own when it targets an OpenAI host or names a model the catalog lists as
-    OpenAI's, which covers an OpenAI model reached through a gateway host."""
+    The deployment serves another provider's model when it targets a host other than OpenAI's and the catalog
+    lists its model, or its ``base_model``, under another provider. An OpenAI model reached through a gateway
+    host, and a custom name the catalog does not know, keep the route OpenAI's models need."""
     return (
         "responses/" not in model
         and not _targets_openai_api(api_base)
-        and not _is_openai_catalog_model(model, deployment_model_info)
+        and _is_another_providers_catalog_model(model, deployment_model_info)
         and deployment_routing_mode(deployment_model_info, "openai") == "chat"
         and backend_serves_chat_completions(shared_model_info)
     )

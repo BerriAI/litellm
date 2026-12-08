@@ -6884,7 +6884,8 @@ async def test_openai_thinking_on_the_chat_adapter_replays_the_reasoning_its_res
 
 
 _CHAT_ONLY_HOST: Final = "https://chat-only-thinking.example"
-_CHAT_ONLY_MODEL: Final = "openai/chat-only-thinker"
+_CHAT_ONLY_MODEL: Final = "openai/deepseek-flash"
+_UNLISTED_MODEL: Final = "openai/house-thinker"
 
 
 @pytest.mark.asyncio
@@ -6897,6 +6898,14 @@ _CHAT_ONLY_MODEL: Final = "openai/chat-only-thinker"
         pytest.param(_CHAT_ONLY_MODEL, _CHAT_ONLY_HOST, {"supports_reasoning": True}, "responses", id="unpinned"),
         pytest.param(
             _CHAT_ONLY_MODEL, "https://api.openai.com/v1", {"mode": "chat"}, "responses", id="openai_hosted_pinned_to_chat"
+        ),
+        pytest.param(_UNLISTED_MODEL, _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="unlisted_name_pinned_to_chat"),
+        pytest.param(
+            _UNLISTED_MODEL,
+            _CHAT_ONLY_HOST,
+            {"mode": "chat", "base_model": "deepseek-flash"},
+            "chat/completions",
+            id="unlisted_name_with_another_providers_base_model_pinned_to_chat",
         ),
         pytest.param(
             "openai/gpt-5.5", _CHAT_ONLY_HOST, {"mode": "chat"}, "responses", id="openai_model_behind_gateway_pinned_to_chat"
