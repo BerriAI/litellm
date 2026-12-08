@@ -20,7 +20,6 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
 from urllib.parse import quote, unquote, urlsplit
@@ -682,17 +681,22 @@ async def _enforce_gemini_passthrough_file_ownership(
     return hook if isinstance(hook, _ProviderFileListGuard) and lists_files else None
 
 
+def _decoded_and_normalized_forms(forms: frozenset[str]) -> frozenset[str]:
+    return forms | frozenset(unquote(form) for form in forms) | frozenset(posixpath.normpath(form) for form in forms)
+
+
 def _is_batch_create(method: str, path: str) -> bool | None:
     if method.upper() != "POST":
         return False
-    decode_rounds: Final = tuple(
-        accumulate(
-            range(_MAX_PATH_DECODE_ROUNDS), lambda current, _: unquote(current), initial=re.split("[?#]", path, 1)[0]
-        )
-    )
-    if unquote(decode_rounds[-1]) != decode_rounds[-1]:
+    raw_path: Final = re.split("[?#]", path, 1)[0]
+    if _fully_decoded_path(raw_path) is None:
         return None
-    return any(posixpath.normpath(path).lower().endswith("/batches") for path in decode_rounds)
+    reachable_forms: Final = reduce(
+        lambda forms, _: _decoded_and_normalized_forms(forms),
+        range(2 * _MAX_PATH_DECODE_ROUNDS),
+        frozenset((raw_path,)),
+    )
+    return any(form.lower().endswith("/batches") for form in reachable_forms)
 
 
 async def _enforce_batch_input_file_ownership(request: Request, path: str, user_api_key_dict: UserAPIKeyAuth) -> None:
