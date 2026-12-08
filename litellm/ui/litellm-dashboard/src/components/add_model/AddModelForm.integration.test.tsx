@@ -328,7 +328,9 @@ describe("AddModelForm", () => {
 
     expect(await screen.findByText("Inherited from gateway setting")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Zero Data Retention" })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: "Confirm this deployment is eligible for provider Zero Data Retention" })).not.toBeChecked();
+    expect(
+      screen.getByRole("checkbox", { name: "Confirm this deployment is eligible for provider Zero Data Retention" }),
+    ).not.toBeChecked();
   });
 
   it("should add a LiteLLM Gateway wildcard with its upstream URL and key when no catalog models are known", async () => {

@@ -100,6 +100,9 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
         if (value === "") {
           continue;
         }
+        if (key === "zdr" && value === undefined) {
+          continue;
+        }
         if (key === "litellm_credential_name" && value == null) {
           continue;
         }

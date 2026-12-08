@@ -568,7 +568,12 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 
             {isEditing ? (
               <>
-                <FormField control={form.control} name="zdr" label={t("zeroDataRetention.label")} orientation="horizontal">
+                <FormField
+                  control={form.control}
+                  name="zdr"
+                  label={t("zeroDataRetention.label")}
+                  orientation="horizontal"
+                >
                   {({ id, value, onChange, onBlur }) => (
                     <ZeroDataRetentionSwitch id={id} checked={value === true} onChange={onChange} onBlur={onBlur} />
                   )}

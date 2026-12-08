@@ -32,17 +32,25 @@ def _normalized_field(key: str) -> str:
 
 
 def _has_vertex_retention_feature(value: object) -> bool:
-    mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        return any(
-            item is not None
-            and (_normalized_field(key) in _VERTEX_RETENTION_FIELDS or _has_vertex_retention_feature(item))
-            for key, item in mapping.items()
-        )
-    entries: Final = as_object_list(value)
-    if isinstance(value, tuple):
-        return any(_has_vertex_retention_feature(item) for item in _OBJECT_TUPLE.validate_python(value))
-    return entries is not None and any(_has_vertex_retention_feature(item) for item in entries)
+    pending: Final[list[object]] = [value]  # mutable-ok: traverse nested request data without recursion
+    seen: Final[set[int]] = set()  # mutable-ok: track visited containers to avoid cycles
+    while pending:
+        node: Final = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        mapping: Final = as_str_mapping(node)
+        if mapping is not None:
+            if any(
+                item is not None and _normalized_field(key) in _VERTEX_RETENTION_FIELDS for key, item in mapping.items()
+            ):
+                return True
+            pending.extend(mapping.values())
+        elif isinstance(node, tuple):
+            pending.extend(_OBJECT_TUPLE.validate_python(node))
+        else:
+            pending.extend(as_object_list(node) or ())
+    return False
 
 
 class ZeroDataRetentionPolicy:

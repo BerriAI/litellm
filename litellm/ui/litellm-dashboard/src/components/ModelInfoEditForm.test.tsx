@@ -33,30 +33,30 @@ const renderForm = ({
 } = {}) =>
   render(
     <QueryClientProvider client={new QueryClient()}>
-    <ModelInfoEditForm
-      localModelData={{
-        model_name: "gpt-4o",
-        litellm_params: litellmParams,
-        model_info: {},
-      }}
-      modelData={{ model_info: {} }}
-      teamAlias={null}
-      accessToken="test-token"
-      isEditing={isEditing}
-      isSaving={false}
-      isWildcardModel={false}
-      ptuCostAttributionEnabled={false}
-      showCacheControl={false}
-      setShowCacheControl={vi.fn()}
-      onCancel={vi.fn()}
-      onSubmit={onSubmit}
-      modelAccessGroups={[]}
-      guardrailsList={[]}
-      tagsList={{}}
-      credentialsList={credentialsList}
-      healthCheckModelOptions={[]}
-      teams={[]}
-    />
+      <ModelInfoEditForm
+        localModelData={{
+          model_name: "gpt-4o",
+          litellm_params: litellmParams,
+          model_info: {},
+        }}
+        modelData={{ model_info: {} }}
+        teamAlias={null}
+        accessToken="test-token"
+        isEditing={isEditing}
+        isSaving={false}
+        isWildcardModel={false}
+        ptuCostAttributionEnabled={false}
+        showCacheControl={false}
+        setShowCacheControl={vi.fn()}
+        onCancel={vi.fn()}
+        onSubmit={onSubmit}
+        modelAccessGroups={[]}
+        guardrailsList={[]}
+        tagsList={{}}
+        credentialsList={credentialsList}
+        healthCheckModelOptions={[]}
+        teams={[]}
+      />
     </QueryClientProvider>,
   );
 
