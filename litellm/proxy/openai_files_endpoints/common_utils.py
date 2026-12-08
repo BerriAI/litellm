@@ -532,7 +532,7 @@ def get_team_provider_credentials(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
-) -> dict | None:
+) -> dict[str, object] | None:
     """
     Resolve upstream credentials for a provider-scoped file operation
     (e.g. GET /v1/files), which doesn't pin a model.
@@ -592,7 +592,7 @@ def get_team_provider_credentials(
             return True
         return public_model_name is not None and public_model_name in key_model_allowlist_set
 
-    def _provider_credentials(model_id: str) -> dict | None:
+    def _provider_credentials(model_id: str) -> dict[str, object] | None:
         credentials: Final = llm_router.get_deployment_credentials_with_provider(model_id=model_id, team_id=team_id)
         if credentials is not None and credentials.get("custom_llm_provider") == custom_llm_provider:
             return {key: value for key, value in credentials.items() if key != "model"}
@@ -653,21 +653,30 @@ def apply_team_provider_credentials(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
+    *,
+    only_for_aws_region: str | None = None,
 ) -> None:
     """
     Resolve credentials for a provider-only request (no model pinned) via
     ``get_team_provider_credentials`` and merge them into ``data`` in-place.
-    Leaves ``data`` untouched when no authorized deployment matches, so the
-    caller falls back to environment-variable credentials exactly as before.
+    Leaves ``data`` untouched when no authorized deployment matches, or when
+    ``only_for_aws_region`` is set and the deployment is set to another AWS
+    region, so the caller falls back to environment-variable credentials
+    exactly as before.
     """
     credentials: Final = get_team_provider_credentials(
         llm_router=llm_router,
         user_api_key_dict=user_api_key_dict,
         custom_llm_provider=custom_llm_provider,
     )
-    if credentials is None:
+    if credentials is None or _set_to_another_aws_region(credentials, only_for_aws_region):
         return
     prepare_data_with_credentials(data=data, credentials=credentials)
+
+
+def _set_to_another_aws_region(credentials: Mapping[str, object], aws_region: str | None) -> bool:
+    configured_region: Final = credentials.get("aws_region_name")
+    return aws_region is not None and isinstance(configured_region, str) and configured_region != aws_region
 
 
 def add_internal_model_credentials(

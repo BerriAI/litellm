@@ -13,7 +13,9 @@ from litellm import Router
 from litellm.constants import MANAGED_OBJECT_STALENESS_CUTOFF_DAYS
 from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
 from litellm.caching.caching import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
+    apply_team_provider_credentials,
     apply_unified_file_ids,
     batch_charged_under_any_id,
     batch_cost_already_charged,
@@ -1125,6 +1127,45 @@ async def test_batch_cancel_updates_database(caplog: pytest.LogCaptureFixture):
     assert "batch_processed" not in written
     assert json.loads(written["file_object"])["cancelled_at"] == 1234567999
     assert f"Updating batch {batch_id} status to cancelled after cancel" in caplog.messages
+
+
+@pytest.mark.parametrize(
+    ("deployment_region", "job_region", "gets_deployment_credentials"),
+    [
+        pytest.param("us-east-1", "us-west-2", False, id="deployment_set_to_another_region"),
+        pytest.param("us-west-2", "us-west-2", True, id="deployment_set_to_the_job_region"),
+        pytest.param(None, "us-west-2", True, id="deployment_with_no_region"),
+        pytest.param("us-east-1", None, True, id="no_region_asked_for"),
+    ],
+)
+def test_bedrock_credentials_apply_only_from_a_deployment_set_to_the_asked_region(
+    deployment_region: str | None, job_region: str | None, gets_deployment_credentials: bool
+):
+    region_params: Final = {} if deployment_region is None else {"aws_region_name": deployment_region}
+    data: Final[dict[str, object]] = {}
+
+    apply_team_provider_credentials(
+        data=data,
+        llm_router=Router(
+            model_list=[
+                {
+                    "model_name": "bedrock-batch",
+                    "litellm_params": {
+                        "model": "bedrock/us.amazon.nova-lite-v1:0",
+                        "aws_access_key_id": "test-access-key-id",
+                        **region_params,
+                    },
+                    "model_info": {"id": "bedrock-batch-deployment"},
+                }
+            ]
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        custom_llm_provider="bedrock",
+        only_for_aws_region=job_region,
+    )
+
+    assert (data.get("aws_access_key_id") == "test-access-key-id") is gets_deployment_credentials
+    assert data.get("aws_region_name") == (deployment_region if gets_deployment_credentials else None)
 
 
 
