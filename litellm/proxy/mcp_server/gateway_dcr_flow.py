@@ -1845,13 +1845,12 @@ class _ProxyCredentialIssuer:
         replayed: str,
         family: str | None = None,
     ) -> Response:
-        guard = self._guard
-        if principal.audience == PROXY_INFERENCE_AUDIENCE:
-            if not cli_local_proxy_enabled():
-                return _oauth_error(400, "invalid_grant", "local proxy sign-in is disabled on this gateway")
-            guard = guard.requiring_shared()
-            if not guard.has_shared_backend():
-                return _oauth_error(503, "temporarily_unavailable", "local proxy sign-in requires shared Redis")
+        inference_grant: Final = principal.audience == PROXY_INFERENCE_AUDIENCE
+        if inference_grant and not cli_local_proxy_enabled():
+            return _oauth_error(400, "invalid_grant", "local proxy sign-in is disabled on this gateway")
+        guard: Final = self._guard.requiring_shared() if inference_grant else self._guard
+        if inference_grant and not guard.has_shared_backend():
+            return _oauth_error(503, "temporarily_unavailable", "local proxy sign-in requires shared Redis")
         ended: Final = await _family_refusal(guard, family)
         if ended is not None:
             return ended

@@ -154,6 +154,13 @@ def _keyring_api(require_system_backend: bool = False) -> KeyringApi | KeyringUn
     return _system_keyring_api() if require_system_backend else api
 
 
+def _read_keychain_id(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="ascii")
+    except FileNotFoundError:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class KeyringVault:
     """The OS keychain, reached through the optional `keyring` package.
@@ -181,9 +188,7 @@ class KeyringVault:
 
     def _bound_api(self, api: KeyringApi, path: Path, *, for_write: bool) -> KeyringApi | KeyringUnreachable:
         try:
-            saved = path.read_text(encoding="ascii")
-        except FileNotFoundError:
-            saved = None
+            saved: Final = _read_keychain_id(path)
         except (OSError, UnicodeError):
             return KeyringUnreachable()
         if saved is None and not for_write:

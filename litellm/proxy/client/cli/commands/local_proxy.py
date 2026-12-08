@@ -327,9 +327,10 @@ def _route_allowed(method: str, target: str) -> bool:
 
 
 def _check_legacy_keychain(marker: Path, login: SecretRead) -> None:
+    if not isinstance(login, SecretMissing):
+        return
     if (
-        isinstance(login, SecretMissing)
-        and (marker.exists() or (_has_legacy_state(marker.parent) and not _logout_complete_marker().is_file()))
+        (marker.exists() or (_has_legacy_state(marker.parent) and not _logout_complete_marker().is_file()))
         and not _state_keychain_id().exists()
         and not isinstance(_LOCAL_KEY.read(), SecretFound)
         and not isinstance(_PENDING_REVOCATIONS.read(), SecretFound)
@@ -410,11 +411,21 @@ def clear_local_proxy_login() -> bool:
                 _state_keychain_id().unlink(missing_ok=True)
                 write_private_bytes(str(complete), b"")
             return cleared
-    except (OSError, Timeout) as error:
-        if isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-            # An unused read-only directory cannot hold a relay lock or any saved state.
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            # Ordinary logout can leave a state lock even if the relay never started.
             with suppress(OSError):
-                if not any(directory.iterdir()) and not any(isinstance(vault.read(), SecretFound) for vault in vaults):
+                relay_entries: Final = {
+                    _state_marker().name,
+                    _state_keychain_id().name,
+                    "relay.lock",
+                    "run.lock",
+                    "keychain-backend",
+                    _logout_complete_marker().name,
+                }
+                if relay_entries.isdisjoint(entry.name for entry in directory.iterdir()) and not any(
+                    isinstance(vault.read(), SecretFound) for vault in vaults
+                ):
                     return True
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
 

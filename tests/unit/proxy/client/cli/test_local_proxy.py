@@ -863,9 +863,19 @@ def test_local_logout_requires_the_keychain_used_for_sign_in(
     assert repeated.output == "Logged out successfully. Authentication token cleared.\n"
 
 
-@pytest.mark.parametrize("relay_path", ["missing", "file", "directory", "read-only directory"])
+@pytest.mark.parametrize(
+    ("relay_path", "directory_entry"),
+    [
+        ("missing", None),
+        ("file", None),
+        ("directory", None),
+        ("read-only directory", None),
+        ("read-only directory", "unrelated-file"),
+        ("read-only directory", "state.lock"),
+    ],
+)
 def test_file_only_logout_ignores_an_unused_relay_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relay_path: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relay_path: str, directory_entry: str | None
 ) -> None:
     monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
     token_file: Final = tmp_path / ".litellm" / "token.json"
@@ -877,6 +887,8 @@ def test_file_only_logout_ignores_an_unused_relay_path(
     elif relay_path in ("directory", "read-only directory"):
         state.mkdir()
     if relay_path == "read-only directory":
+        if directory_entry is not None:
+            (state / directory_entry).write_text("existing file")
 
         def refuse_lock(_lock: FileLock) -> None:
             raise OSError(errno.EROFS, "Read-only file system")
@@ -896,8 +908,33 @@ def test_file_only_logout_ignores_an_unused_relay_path(
         assert state.read_text() == "unrelated file"
     elif relay_path in ("directory", "read-only directory"):
         assert not local_proxy._state_marker().exists()
+        if directory_entry is not None:
+            assert (state / directory_entry).read_text() == "existing file"
     else:
         assert not state.exists()
+
+
+@pytest.mark.parametrize(
+    "entry", ["local-proxy-initialized", "keychain-id", "run.lock", "keychain-backend", "relay.lock"]
+)
+def test_logout_reports_unchecked_relay_state_when_a_read_only_state_lock_cannot_open(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+    directory: Final = local_proxy._state_directory()
+    directory.mkdir()
+    (directory / entry).touch()
+
+    def refuse_lock(_lock: FileLock) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(FileLock, "_acquire", refuse_lock)
+
+    result: Final = CliRunner().invoke(logout)
+
+    assert result.exit_code == 1
+    assert "Could not clear the local proxy login" in result.output
+    assert (directory / entry).is_file()
 
 
 @pytest.mark.parametrize("previous_logout", [False, True])

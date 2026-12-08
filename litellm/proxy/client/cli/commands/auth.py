@@ -1118,7 +1118,7 @@ def logout(ctx: click.Context) -> None:
 
     relay_cleared = False  # rebind-ok: ordinary cleanup reports whether relay cleanup completed
     try:
-        relay_cleared = clear_local_proxy_login()
+        relay_cleared = clear_local_proxy_login()  # rebind-ok: keep the false default if relay cleanup raises
     finally:
         _clear_ordinary_cli_login(context_secret_vault(ctx), relay_cleared=relay_cleared)
 
