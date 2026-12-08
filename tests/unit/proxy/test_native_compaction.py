@@ -149,7 +149,7 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
     ("parent_metadata", "counted_session"),
     (
         pytest.param(
-            {"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True}, None, id="minted-by-the-proxy"
+            {SESSION_ID_GENERATED_METADATA_KEY: True}, None, id="minted-by-the-proxy"
         ),
         pytest.param({"session_id": "parent-session"}, "parent-session", id="sent-by-the-caller"),
     ),

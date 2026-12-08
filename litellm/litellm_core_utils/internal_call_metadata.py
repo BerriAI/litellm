@@ -238,12 +238,15 @@ def parent_session_kwargs(request_kwargs: Mapping[str, object] | None) -> Mappin
 
 
 def minted_session_metadata(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
-    """A session the proxy minted for the parent, kept beside its marker so the sub-call's session totals and
-    OTel conversation id skip it as they do on the parent. Empty when the caller owns the session."""
     session_id: Final = parent_metadata.get("session_id")
     if parent_metadata.get(SESSION_ID_GENERATED_METADATA_KEY) is not True or not isinstance(session_id, str):
         return MappingProxyType({})
     return MappingProxyType({"session_id": session_id, SESSION_ID_GENERATED_METADATA_KEY: True})
+
+
+def minted_session_marker(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
+    minted: Final = parent_metadata.get(SESSION_ID_GENERATED_METADATA_KEY) is True
+    return MappingProxyType({SESSION_ID_GENERATED_METADATA_KEY: True} if minted else {})
 
 
 def inherits_parent_session(params: Mapping[str, object]) -> bool:

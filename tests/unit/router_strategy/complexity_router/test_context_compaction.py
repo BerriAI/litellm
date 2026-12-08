@@ -3,6 +3,7 @@ import json
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from functools import partial
+from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
@@ -12,7 +13,11 @@ import respx
 import litellm
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.llms import compaction as native
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandler
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
+from litellm.proxy.utils import InternalUsageCache
 from litellm.router_api import RoutingContext
 from litellm.router_rust.steps.precall import STAND_IN_OVERCOUNT_MARGIN, stand_in_tokenizer
 from litellm.router_strategy.complexity_router.config import ContextCompactionConfig
@@ -227,18 +232,9 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
     assert payload == original
 
 
-@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
-@pytest.mark.parametrize(
-    ("parent_metadata", "counted_session"),
-    [({"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True}, None), ({}, "parent-session")],
-    ids=["minted-by-the-proxy", "sent-by-the-caller"],
-)
-async def test_compaction_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
-    wire: tuple[respx.Route, respx.Route],
-    surface: Surface,
-    parent_metadata: Mapping[str, object],
-    counted_session: str | None,
-) -> None:
+async def _compaction_child(
+    surface: Surface, parent_metadata: Mapping[str, object]
+) -> tuple[native.CompactionProtocol, Mapping[str, object]]:
     router: Final = make_router(
         settings={"enable_context_window_escalation": True, "context_compaction": {"model": "large", "max_tokens": 512}}
     )
@@ -260,10 +256,39 @@ async def test_compaction_counts_the_parents_session_as_the_callers_only_when_th
         )
     finally:
         compaction_executor.reset(token)
-    protocol, child = children.get_nowait()
+    return children.get_nowait()
+
+
+_MINTED_PARENT: Final = MappingProxyType({"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True})
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("parent_metadata", "counted_session"),
+    [(_MINTED_PARENT, None), ({}, "parent-session")],
+    ids=["minted-by-the-proxy", "sent-by-the-caller"],
+)
+async def test_compaction_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
+    wire: tuple[respx.Route, respx.Route],
+    surface: Surface,
+    parent_metadata: Mapping[str, object],
+    counted_session: str | None,
+) -> None:
+    protocol, child = await _compaction_child(surface, parent_metadata)
     child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
     child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
     assert caller_session_for_accounting({"litellm_params": child_params}) == counted_session
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize("parent_metadata", [_MINTED_PARENT, {}], ids=["minted-by-the-proxy", "sent-by-the-caller"])
+async def test_compaction_never_uses_up_a_turn_of_the_parents_session(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, parent_metadata: Mapping[str, object]
+) -> None:
+    _, child = await _compaction_child(surface, parent_metadata)
+    limiter: Final = PROXY_MaxIterationsHandler(InternalUsageCache(DualCache()))
+    no_turns_left: Final = UserAPIKeyAuth(metadata={"max_iterations": 0})
+    assert await limiter.async_pre_call_hook(no_turns_left, DualCache(), dict(child), "acompletion") is None
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])

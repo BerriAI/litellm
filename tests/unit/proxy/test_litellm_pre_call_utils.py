@@ -10868,8 +10868,6 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
 async def test_client_supplied_generated_session_marker_keeps_the_callers_session_totals(
     path: str, metadata_key: str, sent_in: str, general_settings: dict[str, str]
 ):
-    """The generated-session marker is proxy-owned: only the missing-session policy sets it. A caller that sends it
-    beside its own session must not take that session out of its session spend totals."""
     updated = await add_litellm_data_to_request(
         data={
             "model": "gpt-4o",

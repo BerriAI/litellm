@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     initialize_standard_callback_dynamic_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import (
-    minted_session_metadata,
+    minted_session_marker,
     parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
@@ -468,7 +468,7 @@ async def _compact_to_fit(
     )
     metadata: Final = {
         **sanitized_forwardable_call_metadata(parent_metadata, "autorouter_compaction"),
-        **minted_session_metadata(parent_metadata),
+        **minted_session_marker(parent_metadata),
     }
     protocol: Final[CompactionProtocol] = "messages" if surface == "messages" else "chat"
     request: Final = MappingProxyType(
