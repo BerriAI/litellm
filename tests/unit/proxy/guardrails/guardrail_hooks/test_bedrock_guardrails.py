@@ -26,6 +26,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import ModifyResponseException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -1186,7 +1187,7 @@ def _chat_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[str, 
     }
 
 
-def _messages_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[str, object]:
+def _messages_request_loading_tools(declared_tool: str = "fig_lookup", loaded_tool: str | None = None) -> dict[str, object]:
     return {
         "model": "claude-sonnet-5-5",
         "tools": [{"name": declared_tool, "input_schema": {"type": "object"}, "defer_loading": True}],
@@ -1198,7 +1199,11 @@ def _messages_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[s
             {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": _loaded_tool_references(declared_tool)}
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": _loaded_tool_references(loaded_tool or declared_tool),
+                    }
                 ],
             },
             {"role": "assistant", "content": "Both tools are loaded."},
@@ -1238,8 +1243,12 @@ def _bedrock_anonymizing_ssns(request: httpx.Request) -> httpx.Response:
         (AnthropicMessagesHandler(), _messages_request_loading_tools()),
         (OpenAIChatCompletionsHandler(), _chat_request_loading_tools(_LONG_TOOL_NAME)),
         (AnthropicMessagesHandler(), _messages_request_loading_tools(_LONG_TOOL_NAME)),
+        (
+            AnthropicMessagesHandler(),
+            _messages_request_loading_tools(truncate_tool_name(_LONG_TOOL_NAME), loaded_tool=_LONG_TOOL_NAME),
+        ),
     ],
-    ids=["chat", "messages", "chat-long-tool-name", "messages-long-tool-name"],
+    ids=["chat", "messages", "chat-long-tool-name", "messages-long-tool-name", "messages-short-form-defined"],
 )
 async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
     handler: OpenAIChatCompletionsHandler | AnthropicMessagesHandler, request_body: dict[str, object]

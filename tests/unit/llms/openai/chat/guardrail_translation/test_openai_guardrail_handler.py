@@ -18,6 +18,7 @@ from openai.types.responses import ResponseFunctionWebSearch
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import StreamingScanKey
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.chat.guardrail_translation.handler import (
@@ -3179,6 +3180,28 @@ class TestContentFilterReadsLoadedToolNames:
                     "type": "function",
                     "name": "persimmon_lookup",
                     "function": {"name": "fig_lookup", "parameters": {"type": "object"}},
+                }
+            ],
+        }
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert blocked.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_a_defined_short_form_leaves_the_full_name_it_was_cut_from_scanned(self) -> None:
+        loaded_tool: Final = "mcp__orchard_inventory_service__look_up_a_fruit_variety__persimmon_by_catalog_id"
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="block-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)],
+        )
+        data: Final = {
+            **_tool_search_turn_loading(loaded_tool),
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": truncate_tool_name(loaded_tool), "parameters": {"type": "object"}},
                 }
             ],
         }

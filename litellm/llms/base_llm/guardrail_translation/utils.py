@@ -493,25 +493,49 @@ def anthropic_mcp_server_name(server: object) -> str | None:
 
 def _declared_tool_name(tool: object) -> str | None:
     names: Final = frozenset(anthropic_tool_names(tool))
-    return truncate_tool_name(next(iter(names))) if len(names) == 1 else None
+    return next(iter(names)) if len(names) == 1 else None
+
+
+def _tool_reference_name(part: object) -> str | None:
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)}:
+            return tool_name
+        case _:
+            return None
+
+
+def _block_and_tool_result_parts(block: object) -> tuple[object, ...]:
+    match block:
+        case {"type": "tool_result"}:
+            return (block, *list_field(block, "content"))
+        case _:
+            return (block,)
+
+
+def _referenced_tool_names(data: object) -> frozenset[str]:
+    blocks: Final = chain.from_iterable(list_field(message, "content") for message in list_field(data, "messages"))
+    parts: Final = chain.from_iterable(map(_block_and_tool_result_parts, blocks))
+    return frozenset(name for name in map(_tool_reference_name, parts) if name is not None)
 
 
 def declared_tool_names(data: object) -> frozenset[str]:
-    """Names of the tools a chat or /v1/messages request defines, in ``tools[]`` or inline, in the short form
-    the chat translation gives a long name. A tool whose flat ``name`` and ``function.name`` differ declares
-    neither, since the route decides which one the provider sees."""
+    """Names of the tools a chat or /v1/messages request defines, in ``tools[]`` or inline, each with the
+    short form the chat translation gives a long name. A tool whose flat ``name`` and ``function.name`` differ
+    declares neither, since the route decides which one the provider sees. A short form that an undefined
+    referenced name also shortens to declares nothing, so neither side of the translation trusts it."""
     tools: Final = chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data))
-    return frozenset(name for name in map(_declared_tool_name, tools) if name is not None)
+    names: Final = frozenset(name for name in map(_declared_tool_name, tools) if name is not None)
+    with_short_forms: Final = names | frozenset(map(truncate_tool_name, names))
+    undefined_references: Final = _referenced_tool_names(data) - with_short_forms
+    contested: Final = frozenset(map(truncate_tool_name, undefined_references)) & with_short_forms
+    return frozenset(name for name in with_short_forms if truncate_tool_name(name) not in contested)
 
 
 def undeclared_tool_reference_text(part: object, declared_tools: frozenset[str]) -> str | None:
-    """The ``Loaded tool <name>.`` line a guardrail reads for a tool_reference. A reference to a tool the
-    request defines is skipped like that tool's definition, so it reaches the provider unchanged. Names are
-    compared in their short form, so a reference reads the same before and after the chat translation."""
+    """The ``Loaded tool <name>.`` line a guardrail reads for a tool_reference. A reference whose exact name
+    the request defines is skipped like that tool's definition, so it reaches the provider unchanged."""
     match part:
-        case {"type": "tool_reference", "tool_name": str(tool_name)} if (
-            truncate_tool_name(tool_name) not in declared_tools
-        ):
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name not in declared_tools:
             return tool_reference_text(part)
         case _:
             return None
