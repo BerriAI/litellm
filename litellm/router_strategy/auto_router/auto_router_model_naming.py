@@ -28,6 +28,7 @@ from litellm.router_strategy.complexity_router.config import (
     configured_local_heuristic,
     normalize_classifier_config_aliases,
 )
+from litellm.router_strategy.switchyard_router.config import SwitchyardRouterConfig
 
 AUTO_ROUTER_MODEL_PREFIX: Final = "auto_router/"
 
@@ -147,6 +148,16 @@ def _semantic_route_dependencies(
     return tuple(StrategyRouterDependency(name, "tier") for name in names)
 
 
+def _switchyard_write_dependencies(
+    config: object,
+) -> tuple[StrategyRouterDependency, ...] | StrategyRouterDependencyFailure:
+    try:
+        models: Final = SwitchyardRouterConfig.model_validate(config).models
+    except ValidationError:
+        return StrategyRouterDependencyFailure("invalid_config")
+    return _named(models.capable, "tier") + _named(models.efficient, "tier") + _named(models.judge, "classifier")
+
+
 @overload
 def strategy_router_dependencies(
     litellm_params: Mapping[str, object], *, include_inline_targets: Literal[False] = False
@@ -177,8 +188,9 @@ def strategy_router_dependencies(
     the config default when there is no deployment override.
 
     Returns empty for a regular deployment. Management writes can opt into resolving
-    effective complexity defaults and enumerating inline semantic routes. The default path stays
-    defensive: health checks must not raise on a configuration the router would refuse.
+    effective complexity defaults, enumerating inline semantic routes, and normalizing
+    Switchyard targets. The default path stays defensive: health checks must not raise
+    on a configuration the router would refuse.
     """
     kind: Final = classify_strategy_router_model(str(litellm_params.get("model", "")))
     if kind is None:
@@ -186,7 +198,10 @@ def strategy_router_dependencies(
     if include_inline_targets and litellm_params.get("auto_router_config_path"):
         return StrategyRouterDependencyFailure("file_backed_config")
     if kind == "switchyard":
-        models: Final = _mapping(_mapping(litellm_params.get("switchyard_router_config")).get("models"))
+        config: Final = litellm_params.get("switchyard_router_config")
+        if include_inline_targets:
+            return _switchyard_write_dependencies(config)
+        models: Final = _mapping(_mapping(config).get("models"))
         return (
             _named(models.get("capable"), "tier")
             + _named(models.get("efficient"), "tier")

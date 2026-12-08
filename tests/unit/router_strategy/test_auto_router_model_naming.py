@@ -7,6 +7,7 @@ import litellm
 from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
+    StrategyRouterDependency,
     StrategyRouterDependencyFailure,
     capability_limit_violation,
     carries_complexity_router_settings,
@@ -534,10 +535,40 @@ def test_strategy_router_dependencies_never_raises_on_a_malformed_config(config)
 
 
 @pytest.mark.parametrize(
+    ("include_inline_targets", "expected"),
+    [
+        (False, (" capable ", " efficient ", " judge ")),
+        (True, ("capable", "efficient", "judge")),
+    ],
+)
+def test_switchyard_write_dependencies_use_runtime_model_names(
+    include_inline_targets: bool, expected: tuple[str, str, str]
+) -> None:
+    assert strategy_router_dependencies(
+        {
+            "model": "auto_router/switchyard",
+            "switchyard_router_config": {
+                "models": {"capable": " capable ", "efficient": " efficient ", "judge": " judge "},
+                "classifier": {"kind": "llm"},
+            },
+        },
+        include_inline_targets=include_inline_targets,
+    ) == (
+        StrategyRouterDependency(expected[0], "tier"),
+        StrategyRouterDependency(expected[1], "tier"),
+        StrategyRouterDependency(expected[2], "classifier"),
+    )
+
+
+@pytest.mark.parametrize(
     "params",
     [
         {"model": "auto_router/semantic", "auto_router_config": "{"},
         {"model": "auto_router/complexity_router", "complexity_router_config": {"tiers": {"SIMPLE": 7}}},
+        {
+            "model": "auto_router/switchyard",
+            "switchyard_router_config": {"models": {"capable": "same", "efficient": " same "}},
+        },
     ],
 )
 def test_strategy_router_write_dependencies_return_invalid_config_failure(params: Mapping[str, object]) -> None:

@@ -9257,6 +9257,11 @@ class TestTeamMemberAutoRouterWrites:
             ("adaptive_router", {"adaptive_router_config": {"available_models": ["target"]}}),
             ("quality_router", {"quality_router_config": {"available_models": ["allowed"], "default_model": "target"}}),
             ("switchyard", {"switchyard_router_config": {"models": {"capable": "target", "efficient": "allowed"}}}),
+            pytest.param(
+                "switchyard",
+                {"switchyard_router_config": {"models": {"capable": " target ", "efficient": "allowed"}}},
+                id="switchyard-padded-target",
+            ),
             ("semantic", {
                 "auto_router_config": '{"routes":[]}',
                 "auto_router_default_model": "target",
@@ -9283,7 +9288,11 @@ class TestTeamMemberAutoRouterWrites:
         model: Final = f"auto_router/{kind}"
         is_default_tier_case: Final = target_fields.get("complexity_router_config") == {}
         target: Final = "gpt-4o-mini" if is_default_tier_case else "target"
-        allowed: Final = ["allowed", "gpt-4o", "claude-sonnet-4-20250514"] if is_default_tier_case else ["allowed"]
+        allowed: Final = (
+            ["allowed", "gpt-4o", "claude-sonnet-4-20250514"]
+            if is_default_tier_case
+            else ["allowed", " target "] if kind == "switchyard" else ["allowed"]
+        )
         row: Final = self._row().model_copy(update={
             "created_by": "peer",
             "litellm_params": {"model": encrypt_value_helper(model), **{
