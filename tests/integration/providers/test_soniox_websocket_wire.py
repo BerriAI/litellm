@@ -296,6 +296,10 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 await waiting.wait_closed()
                 assert waiting.close_code == 1008
             assert accepted.qsize() == 2
+            async with asyncio.timeout(15), connect(endpoint, additional_headers=single_connection_headers) as capped:
+                await capped.send(setup)
+                assert await capped.recv() == FINISHED
+            assert accepted.qsize() == 3
 
 
 async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp_path: Path) -> None:

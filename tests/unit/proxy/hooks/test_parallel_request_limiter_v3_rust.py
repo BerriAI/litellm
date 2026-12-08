@@ -8575,6 +8575,26 @@ def _responses_websocket_limiter(cache: DualCache) -> tuple[PROXY_MaxParallelReq
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parallel_limit", [None, 1])
+async def test_soniox_admission_reports_whether_v3_holds_a_parallel_slot(parallel_limit: int | None) -> None:
+    cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(cache))
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-soniox-deadline"), max_parallel_requests=parallel_limit)
+    token: Final = _request_stash.set(None)
+    try:
+        assert not handler.holds_request_parallel_slot()
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={"model": "soniox/stt-rt-v5", "litellm_call_id": "soniox-socket"},
+            call_type=CallTypes.pass_through.value,
+        )
+        assert handler.holds_request_parallel_slot() is (parallel_limit is not None)
+    finally:
+        _request_stash.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_a_closed_responses_websocket_gives_back_its_slot_and_tpm_reservation_to_the_next_socket() -> None:
     cache: Final = DualCache()
     handler, proxy_logging_obj = _responses_websocket_limiter(cache)

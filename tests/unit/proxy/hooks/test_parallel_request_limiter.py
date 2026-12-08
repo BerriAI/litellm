@@ -8,6 +8,7 @@ import itertools
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final
+from unittest.mock import Mock
 
 import pytest
 from opentelemetry.trace import Span
@@ -15,6 +16,8 @@ from starlette.types import Message, Receive, Scope, Send
 
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_batch import Batch
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -33,6 +36,8 @@ from litellm.proxy.middleware.redis_request_batch_middleware import (
     legacy_parallel_slots,
 )
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
+from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
+from litellm.rust_bridge._rust import GaugesAcquired
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
@@ -181,6 +186,54 @@ async def test_http_request_releases_each_admitted_slot_on_response_or_disconnec
     assert released == ["child", "outer"]
     assert sent_after_release == ([()] if disconnected else [(), ("child", "outer")])
     assert legacy_parallel_slots.get() is None
+
+
+@pytest.mark.asyncio
+async def test_http_admission_releases_the_shared_slot_if_the_response_finishes_mid_acquire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis: Final = Mock(spec=RedisCache)
+    redis.async_batch_get_cache.return_value = {}
+    cache: Final = DualCache(redis_cache=redis)
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=_frozen_clock)
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("closed-admission"), max_parallel_requests=1)
+    acquire_started: Final = asyncio.Event()
+    response_finished: Final = asyncio.Event()
+    acquired: Final[list[str]] = []
+    released: Final[list[str]] = []
+
+    async def acquire(
+        scopes: tuple[tuple[RateLimitScope, int], ...], ttl: int, slot: str, *, batch: Batch
+    ) -> GaugesAcquired:
+        acquired.append(slot)
+        acquire_started.set()
+        await response_finished.wait()
+        return GaugesAcquired([1])
+
+    async def release(scopes: tuple[RateLimitScope, ...], slot: str, *, batch: Batch) -> None:
+        released.append(slot)
+
+    store: Final = Mock(spec=RateLimitStore, parallel_acquire=acquire, parallel_release=release)
+    monkeypatch.setitem(vars(handler), "_shared_rate_limits", store)
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        response_finished.set()
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        admission: Final = asyncio.create_task(handler.async_pre_call_hook(auth, cache, {}, "completion"))
+        async with asyncio.timeout(5):
+            await acquire_started.wait()
+            await send({"type": "http.response.body", "body": b""})
+            with pytest.raises(ProxyRateLimitError):
+                await admission
+
+    await RedisRequestBatchMiddleware(app)({"type": "http"}, receive, send)
+
+    assert len(acquired) == 1
+    assert released == acquired
 
 
 @pytest.mark.asyncio

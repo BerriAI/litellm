@@ -585,6 +585,12 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     native_websocket=websocket_slot is not None,
                     shared_parallel=shared_acquired,
                 )
+            if shared_slot is not None and websocket_slot is None and request_slots is not None:
+                if not request_slots.accepting_slots:
+                    self.raise_rate_limit_error(
+                        additional_details="Request closed during parallel admission", requested_model=_model
+                    )
+                request_slots.push_async_callback(self._release_shared_key, shared_slot)
             if websocket_slot is not None:
                 key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
                 if key is not None:
@@ -604,11 +610,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     shared_slot=shared_slot if websocket_slot is not None else None,
                 )
             )
-            if shared_slot is not None and websocket_slot is None and request_slots is not None:
-                if request_slots.accepting_slots:
-                    request_slots.push_async_callback(self._release_shared_key, shared_slot)
-                else:
-                    await self._release_shared_key(shared_slot)
         except BaseException:  # noqa: BLE001 - return the global slot on any incomplete admission, including cancellation
             if websocket_slot is not None:
                 self._global_websocket_slots.discard(websocket_slot)
