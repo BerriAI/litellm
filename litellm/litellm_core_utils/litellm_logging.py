@@ -4663,10 +4663,10 @@ class Logging(LiteLLMLoggingBaseClass):
             kwargs: Final = callback.redact_standard_logging_payload_from_model_call_details(
                 model_call_details=dict(self.model_call_details)
             )
-            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
-                callback.async_log_failure_event(kwargs, None, start_time, end_time)
-            )
-            return
+            event: Final = callback.prepare_billed_stream_failure_event(kwargs)
+            if event is not None:
+                GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(event)
+                return
         await callback.async_log_failure_event(self.model_call_details, None, start_time, end_time)
 
     def get_trace_id(self, service_name: Literal["langfuse"]) -> str | None:

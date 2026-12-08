@@ -580,6 +580,59 @@ async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logger_type", "usage_path", "cost_field"),
+    ((LagoLogger, ("event", "properties"), "response_cost"), (OpenMeterLogger, ("data",), "cost")),
+)
+async def test_prepared_refusal_events_keep_the_usage_at_preparation(
+    lago_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    logger_type: type[LagoLogger | OpenMeterLogger],
+    usage_path: tuple[str, ...],
+    cost_field: str,
+) -> None:
+    monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
+    monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
+    sent: Final[list[httpx.Request]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    usage: Final = Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17)
+    logger: Final = logger_type()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        logger.async_http_handler = AsyncHTTPHandler(client=client)
+        event: Final = logger.prepare_billed_stream_failure_event(
+            {
+                "stream_guardrail_refused": True,
+                "user": "end-user-1",
+                "litellm_params": {"proxy_server_request": {"body": {"user": "end-user-1"}}},
+                "model": "claude-haiku-5-5",
+                "litellm_call_id": "call-refused",
+                "combined_usage_object": usage,
+                "response_cost": 0.002,
+            }
+        )
+        assert event is not None
+        usage.prompt_tokens = 24
+        usage.total_tokens = 29
+        await event
+
+    (request,) = sent
+    payload = json.loads(request.content)
+    for key in usage_path:
+        payload = payload[key]
+    assert payload == {
+        "model": "claude-haiku-5-5",
+        "prompt_tokens": 12,
+        "completion_tokens": 5,
+        "total_tokens": 17,
+        cost_field: 0.002,
+    }
+
+
+@pytest.mark.asyncio
 async def test_distinct_billed_refusals_with_the_same_call_id_have_distinct_customer_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

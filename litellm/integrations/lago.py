@@ -3,7 +3,7 @@
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from typing import Final, Literal
 
 import httpx
@@ -155,10 +155,19 @@ class LagoLogger(CustomLogger):
     async def async_log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
-        if billed_stream_failure_usage(kwargs) is not None:
-            await self._send_event(kwargs, {})
+        event: Final = self.prepare_billed_stream_failure_event(kwargs)
+        if event is not None:
+            await event
+
+    def prepare_billed_stream_failure_event(self, kwargs: Mapping[str, object]) -> Coroutine[object, None, None] | None:
+        if billed_stream_failure_usage(kwargs) is None:
+            return None
+        return self._post_event(json.dumps(self._common_logic(kwargs, {})))
 
     async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
+        await self._post_event(json.dumps(self._common_logic(kwargs, response_obj)))
+
+    async def _post_event(self, event: str) -> None:
         try:
             verbose_logger.debug("ENTERS LAGO CALLBACK")
             _url = os.getenv("LAGO_API_BASE")
@@ -172,7 +181,6 @@ class LagoLogger(CustomLogger):
 
             api_key: Final = os.getenv("LAGO_API_KEY")
 
-            _data: Final = self._common_logic(kwargs=kwargs, response_obj=response_obj)
             _headers: Final = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
@@ -184,7 +192,7 @@ class LagoLogger(CustomLogger):
         try:
             response = await self.async_http_handler.post(
                 url=_url,
-                data=json.dumps(_data),
+                data=event,
                 headers=_headers,
             )
 
