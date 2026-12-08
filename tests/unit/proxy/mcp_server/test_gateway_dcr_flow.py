@@ -2146,10 +2146,11 @@ async def test_a_token_request_without_its_dpop_proof_never_looks_up_the_moyai_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example", "https://moyai.example/next"])
 async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(connected_now):
-    """A code an admin's disconnect overtakes buys no credential. The refusal spends nothing, so the
-    same code is redeemed once the deployment is connected again."""
+    """A code an admin's disconnect overtakes buys no credential, and neither does one overtaken by
+    a different deployment being connected, on another host or on the same one. The refusal spends
+    nothing, so the same code is redeemed once the deployment is connected again."""
     cache, minter = DualCache(), _Minter()
     client_id, code, grant = await _moyai_code(cache)
     grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
@@ -2169,11 +2170,12 @@ async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(conne
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example", "https://moyai.example/next"])
 async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
-    """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
-    holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
-    spends nothing: reconnecting the same deployment lets the same sign-in continue."""
+    """Once an admin disconnects Moyai, or connects a different deployment on another host or on the
+    same one, the sign-ins the old one holds stop renewing, so its access ends when the ten-minute
+    credential runs out. A refused renewal spends nothing: reconnecting the same deployment lets the
+    same sign-in continue."""
     cache, minter = DualCache(), _Minter()
     client_id, code, grant = await _moyai_code(cache)
     grant = {**grant, "cache": cache, "mint_proxy_credential": minter}

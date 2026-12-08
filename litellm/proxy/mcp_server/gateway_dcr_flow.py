@@ -436,6 +436,7 @@ class _ConnectFlow(_ServerScopedSealedModel):
     requested_scopes: tuple[str, ...] = ()
     upstream_scopes: tuple[UpstreamScope, ...] = ()
     unresolved_resource: Literal[True] | None = None
+    connected_app: str | None = None
 
 
 class _GatewayAuthCode(_ServerScopedSealedModel):
@@ -453,6 +454,7 @@ class _GatewayAuthCode(_ServerScopedSealedModel):
     exp: int
     audience: SessionAudience | None = None
     team_id: str | None = None
+    connected_app: str | None = None
 
 
 def is_gateway_dcr_client_id(client_id: str | None) -> bool:
@@ -818,6 +820,17 @@ async def _connected_app_for(
     return connected if origin and {_origin_only(uri) for uri in redirect_uris} == {origin} else None
 
 
+async def _still_connected(
+    issued_under: str | None,
+    redirect_uris: Iterable[str],
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
+) -> bool:
+    """Whether the hosted app connected now is the one a sign-in was issued under, so saving a
+    different deployment ends the sign-ins of the previous one even when both share an origin."""
+    connected: Final = await _connected_app_for(redirect_uris, lookup_hosted_redirect_origin)
+    return connected is not None and connected == issued_under
+
+
 async def native_client_authorize(
     request: Request,
     client_id: str,
@@ -846,10 +859,9 @@ async def native_client_authorize(
     base_url: Final = get_request_base_url(request)
     if session_user_id is None:
         return _login_redirect(base_url, request)
-    if (
-        not is_loopback_redirect_host(urlparse(redirect_uri))
-        and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
-    ):
+    hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
+    connected: Final = await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) if hosted else None
+    if hosted and connected is None:
         return _oauth_error(
             400,
             "invalid_request",
@@ -867,6 +879,7 @@ async def native_client_authorize(
         code_challenge=code_challenge or "",
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
+        connected_app=connected,
     )
     page: Final = render_native_client_consent_page(
         client_origin=_origin_only(redirect_uri),
@@ -986,6 +999,7 @@ def _new_connect_flow(
     requested_scopes: tuple[str, ...] = (),
     upstream_scopes: tuple[UpstreamScope, ...] = (),
     unresolved_resource: Literal[True] | None = None,
+    connected_app: str | None = None,
 ) -> _ConnectFlow:
     now: Final = datetime.now(timezone.utc)
     return _ConnectFlow(
@@ -1001,6 +1015,7 @@ def _new_connect_flow(
         requested_scopes=requested_scopes,
         upstream_scopes=upstream_scopes,
         unresolved_resource=unresolved_resource,
+        connected_app=connected_app,
     )
 
 
@@ -1405,6 +1420,7 @@ def _approved_flow_response(flow: _ConnectFlow, delivery: str | None, team_id: s
             resource_server_ids=flow.resource_server_ids,
             audience=flow.audience,
             team_id=(team_id or None) if flow.audience == PROXY_API_AUDIENCE else None,
+            connected_app=flow.connected_app,
         ),
     )
     callback_url: Final = _append_query_params(flow.redirect_uri, (("code", code), *_state_param(flow.state)))
@@ -2017,7 +2033,9 @@ async def _authorization_code_grant(
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
-    if hosted and await _connected_app_for((parsed.redirect_uri,), lookup_hosted_redirect_origin) is None:
+    if hosted and not await _still_connected(
+        parsed.connected_app, (parsed.redirect_uri,), lookup_hosted_redirect_origin
+    ):
         return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # The marker's TTL derives from the code's own remaining lifetime so it outlives
     # whichever lifetime the code was minted with.
@@ -2029,6 +2047,7 @@ async def _authorization_code_grant(
             audience=parsed.audience,
             team_id=parsed.team_id,
             dpop_jkt=None if proof is None else proof.jkt,
+            connected_app=parsed.connected_app,
         ),
         claim_key=f"{_USED_CODE_CACHE_PREFIX}{parsed.jti}",
         claim_ttl_seconds=parsed.exp - int(now.timestamp()) + _CLAIM_TTL_BUFFER_SECONDS,
@@ -2105,7 +2124,9 @@ async def _refresh_token_grant(
         return unproven
     if bound_key is not None:
         client: Final = open_gateway_dcr_client(client_id)
-        if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
+        if client is None or not await _still_connected(
+            opened.principal.connected_app, client.redirect_uris, lookup_hosted_redirect_origin
+        ):
             return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
