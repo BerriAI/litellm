@@ -318,7 +318,11 @@ async def _read_grants(caller: UserAPIKeyAuth | None, source: GrantSource) -> Gr
 
 
 async def verify_profile_token(server: MCPServer, caller: UserAPIKeyAuth | None) -> MCPServer:
-    if not server.uses_auth_profile or server.auth_type != MCPAuth.oauth2 or server.auth_profile_id is None:
+    if (
+        not server.uses_auth_profile
+        or server.auth_type != MCPAuth.oauth2
+        or not isinstance(server.auth_profile_id, str)
+    ):
         return server
     token_failure: Final = await _token_failure(server, caller)
     if token_failure is not None:
