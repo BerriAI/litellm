@@ -757,6 +757,12 @@ async def _inline_remote_media(mode, messages, **kwargs):
     return await async_inline_remote_media(messages, **kwargs)
 
 
+async def _convert_url(mode, url, **kwargs):
+    if mode == "sync":
+        return convert_url_to_base64(url, **kwargs)
+    return await async_convert_url_to_base64(url, **kwargs)
+
+
 @pytest.mark.parametrize("mode", ("sync", "async"))
 async def test_inline_remote_media_downloads_every_link_when_their_total_fits_the_budget(two_png_links, mode):
     inlined: Final = await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * _INLINED_PNG_BYTES)
@@ -833,3 +839,32 @@ async def test_inline_remote_media_refuses_a_compressed_response_to_a_download_w
 
     with pytest.raises(litellm.ImageFetchError, match="uncompressed response"):
         await _inline_remote_media(mode, links, max_total_bytes=10 * len(PNG_BODY))
+
+
+def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(monkeypatch):
+    def drip():
+        for byte in PNG_BODY:
+            time.sleep(0.05)
+            yield bytes([byte])
+
+    dripping: Final = Response(200, content=drip(), headers={"content-type": "image/png"})
+    links, _ = _serve_png_links(monkeypatch, dripping, f"http://img.example/{uuid.uuid4()}.png")
+    started: Final = time.monotonic()
+
+    with pytest.raises(litellm.ImageFetchError, match="did not finish"):
+        inline_remote_media(links, max_total_bytes=10 * _INLINED_PNG_BYTES, timeout=0.5)
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_a_cached_image_is_held_to_the_same_byte_limit_as_its_download(monkeypatch, mode):
+    url: Final = f"http://img.example/{uuid.uuid4()}.png"
+    _, fetched = _serve_png_links(
+        monkeypatch, Response(200, content=PNG_BODY, headers={"content-type": "image/png"}), url
+    )
+    downloaded: Final = await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+
+    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == downloaded
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _convert_url(mode, url, max_bytes=len(PNG_BODY) - 1)
+    assert len(fetched) == 1
