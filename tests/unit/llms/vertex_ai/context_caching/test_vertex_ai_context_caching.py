@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
@@ -3631,6 +3632,43 @@ async def test_a_web_video_host_that_never_answers_holds_the_cache_check_no_long
     assert uncached == turns
     assert read_timeouts
     assert max(read_timeouts) <= download_seconds
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_host_that_holds_the_connection_past_its_timeout_holds_the_cache_check_no_longer_than_the_download_timeout(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    released: Final = threading.Event()
+
+    def hang(request: httpx.Request) -> httpx.Response:
+        released.wait(30)
+        raise httpx.ConnectTimeout("no answer", request=request)
+
+    async def async_hang(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        raise httpx.ConnectTimeout("no answer", request=request)
+
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(hang)))
+    )
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=httpx.MockTransport(async_hang)))
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(
+        *_video_link_opening(f"https://videos.example.com/held-open-{use_async}.mp4")
+    )
+    started: Final = time.monotonic()
+
+    try:
+        (uncached, _, cache_name), _ = await _vertex_cache_check(
+            [system, *turns], {}, "gemini-2.5-flash", use_async, timeout=0.5
+        )
+    finally:
+        released.set()
+
+    assert time.monotonic() - started < 5
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
