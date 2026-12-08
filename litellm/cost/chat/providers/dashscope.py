@@ -12,7 +12,6 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 
-from litellm.cost.shared.model_resolution import raw_cost_map_entry, url_hostname
 from litellm.cost.shared.utils import (
     billed_cache_read_rate,
     calculate_cache_writing_cost,
@@ -20,34 +19,9 @@ from litellm.cost.shared.utils import (
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
 )
-from litellm.llms.dashscope.common_utils import DASHSCOPE_DEFAULT_ORIGIN
-from litellm.llms.dashscope.qwen_ai_platform import QWEN_AI_PLATFORM_API_BASE
-from litellm.llms.dashscope.qwencloud import QWENCLOUD_API_BASE
 from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import CacheCreationTokenDetails, Usage
 from litellm.utils import get_model_info
-
-_PRICING_PROVIDER_BY_HOST: Final = MappingProxyType(
-    {
-        "dashscope.aliyuncs.com": "qwen_ai_platform",
-        "dashscope-intl.aliyuncs.com": "qwencloud",
-    }
-)
-_DEFAULT_API_BASE_BY_PROVIDER: Final = MappingProxyType(
-    {
-        "dashscope": DASHSCOPE_DEFAULT_ORIGIN,
-        "qwen_ai_platform": QWEN_AI_PLATFORM_API_BASE,
-        "qwencloud": QWENCLOUD_API_BASE,
-    }
-)
-
-
-def regional_pricing_provider(model: str, custom_llm_provider: str, api_base: str | None) -> str:
-    host: Final = url_hostname(api_base or _DEFAULT_API_BASE_BY_PROVIDER.get(custom_llm_provider))
-    regional_provider: Final = _PRICING_PROVIDER_BY_HOST.get(host or "")
-    if regional_provider is None or raw_cost_map_entry(f"{regional_provider}/{model}") is None:
-        return custom_llm_provider
-    return regional_provider
 
 
 @dataclass(frozen=True, slots=True)

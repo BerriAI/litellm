@@ -427,7 +427,7 @@ def cost_per_token(
     elif custom_llm_provider == "tencent":
         from litellm.cost.chat.providers.tencent import cost_per_token as tencent_cost_per_token
 
-        return tencent_cost_per_token(model=model_without_prefix, usage=usage_block, api_base=api_base)
+        return tencent_cost_per_token(model=model, usage=usage_block)
     elif custom_llm_provider == "perplexity":
         from litellm.cost.chat.providers.perplexity import cost_per_token as perplexity_cost_per_token
 
@@ -444,18 +444,8 @@ def cost_per_token(
         from litellm.cost.chat.providers.dashscope import (
             cost_per_token as dashscope_cost_per_token,
         )
-        from litellm.cost.chat.providers.dashscope import regional_pricing_provider
 
-        dashscope_pricing_provider: Final = regional_pricing_provider(
-            model_without_prefix, custom_llm_provider, api_base
-        )
-        return dashscope_cost_per_token(
-            model=model
-            if dashscope_pricing_provider == custom_llm_provider
-            else f"{dashscope_pricing_provider}/{model_without_prefix}",
-            usage=usage_block,
-            custom_llm_provider=dashscope_pricing_provider,
-        )
+        return dashscope_cost_per_token(model=model, usage=usage_block, custom_llm_provider=custom_llm_provider)
     elif custom_llm_provider == "azure_ai":
         from litellm.cost.chat.providers.azure_ai import cost_per_token as azure_ai_cost_per_token
 

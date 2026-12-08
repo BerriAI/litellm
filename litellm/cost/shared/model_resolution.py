@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias, cast
-from urllib.parse import urlparse
 
 from pydantic import TypeAdapter
 
@@ -539,15 +538,6 @@ def priced_candidates_before_unpriced_rules(candidates: tuple[_CostCandidate, ..
         *(candidate for candidate, is_unpriced in zip(candidates, unpriced, strict=True) if not is_unpriced),
         *(candidate for candidate, is_unpriced in zip(candidates, unpriced, strict=True) if is_unpriced),
     )
-
-
-def url_hostname(url: str | None) -> str | None:
-    if not url:
-        return None
-    try:
-        return urlparse(url).hostname
-    except ValueError:
-        return None
 
 
 def raw_cost_map_entry(key: str) -> Mapping[str, object] | None:
