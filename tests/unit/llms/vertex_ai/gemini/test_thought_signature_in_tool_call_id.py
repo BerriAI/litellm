@@ -825,7 +825,9 @@ async def test_tool_output_sent_with_previous_response_id_answers_the_stored_sig
     assert [call["thoughtSignature"] for call in calls] == [LONG_SIGNATURE]
     assert [response["name"] for response in responses] == ["get_weather"]
     assert responses[0]["id"] == calls[0]["function_call"]["id"]
-    tool_message_ids: Final = [str(message.get("tool_call_id")) for message in request["messages"] if message.get("role") == "tool"]
+    tool_message_ids: Final = [
+        str(message.get("tool_call_id")) for message in request["messages"] if message.get("role") == "tool"
+    ]
     assert sum(LONG_SIGNATURE in tool_message_id for tool_message_id in tool_message_ids) == 1
 
 
