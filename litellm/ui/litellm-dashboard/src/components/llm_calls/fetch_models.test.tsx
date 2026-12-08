@@ -130,6 +130,19 @@ describe("fetchAutoRouterModels", () => {
     expect(modelAvailableCallMock).not.toHaveBeenCalled();
   });
 
+  it("leaves out A2A agents, which cannot be saved as tier models", async () => {
+    modelHubCallMock.mockResolvedValue({
+      data: [
+        { model_group: "team-byok", providers: ["anthropic"] },
+        { model_group: "a2a/support-agent", mode: "chat", providers: ["a2a"] },
+      ],
+    });
+
+    expect(await fetchAutoRouterModels("token", "destination")).toEqual([
+      { model_group: "team-byok", providers: ["anthropic"] },
+    ]);
+  });
+
   it("lists nothing without a team and propagates a failed team listing", async () => {
     expect(await fetchAutoRouterModels("token", null)).toEqual([]);
     expect(modelHubCallMock).not.toHaveBeenCalled();
