@@ -1966,7 +1966,9 @@ def build_tracer_provider(
         provider.add_span_processor(_processor_for(exporter, use_simple_processor))
         return provider
 
-    excluded_db_systems: Final = operator_excluded_db_systems_from_env() if tenant_overrides else frozenset()
+    excluded_db_systems: Final[frozenset[str]] = (
+        operator_excluded_db_systems_from_env() if tenant_overrides else frozenset()
+    )
     langfuse_mapped: Final = _maps_langfuse(config)
     # ``config._normalize`` guarantees at least one spec (it folds the top-level
     # ``exporter``/``endpoint``/``headers`` fields in when ``exporters`` is empty).
