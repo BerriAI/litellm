@@ -14,7 +14,7 @@ from litellm.llms.soniox.realtime.passthrough import (
 
 def test_soniox_session_omits_empty_string_context() -> None:
     session: Final = SonioxPassthroughSession('{"model":"stt-rt-v5","context":""}', "test-key", 0.001)
-    assert session.initial_message.get_secret_value() == '{"model": "stt-rt-v5", "api_key": "test-key"}'
+    assert session.initial_message.get_secret_value() == '{"model": "stt-rt-v5"}'
 
 
 @pytest.mark.parametrize(
@@ -73,6 +73,8 @@ def test_soniox_session_prices_stream_time_when_transport_closes(frame: str) -> 
     assert session.usage().response_cost == 0
     session.started()
     session.received(frame)
+    session.stopped()
+    session.stopped()
     assert session.usage().response_cost == pytest.approx(0.002)
 
 

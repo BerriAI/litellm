@@ -3565,6 +3565,13 @@ async def _reject_oversized_client_frame(
     return True
 
 
+async def _deny_websocket_upgrade(websocket: WebSocket, detail: str, *, status_code: int) -> None:
+    denial: Final = JSONResponse({"detail": detail}, status_code=status_code)
+    # The WebSocket handshake server supplies its own Content-Length for denials.
+    del denial.headers["content-length"]
+    await websocket.send_denial_response(denial)
+
+
 async def _relay_client_frame(
     websocket: WebSocket,
     upstream_ws: ClientConnection,
@@ -3765,7 +3772,8 @@ async def websocket_passthrough_request(
         def __str__(self):
             return f"DummyRequest(url={self.url}, method={self.method})"
 
-    configured_key_header: Final = current_general_settings().get("litellm_key_header_name")
+    general_settings: Final = current_general_settings()
+    configured_key_header: Final = general_settings.get("litellm_key_header_name")
     request_headers: Final = dict(websocket.headers)
     if prepare_session is not None:
         request_headers.pop("sec-websocket-protocol", None)
@@ -3777,6 +3785,9 @@ async def websocket_passthrough_request(
         headers=request_headers,
     )
     session_id: Final = get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
+    if prepare_session is not None and session_id is None and general_settings.get("missing_session_id") == "reject":
+        await _deny_websocket_upgrade(websocket, "Send an x-litellm-session-id header", status_code=400)
+        return
     if session_id is not None and websocket_message_exceeds_limit(session_id, _WEBSOCKET_SESSION_ID_MAX_BYTES):
         await websocket.close(code=1008, reason="Session ID exceeds the 1024-byte limit")
         return
@@ -3961,10 +3972,7 @@ async def websocket_passthrough_request(
         if prepare_session is None:
             await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         elif error_status_code(exc, 500) == 429:
-            denial: Final = JSONResponse({"detail": "WebSocket rate limit exceeded"}, status_code=429)
-            # The WebSocket handshake server supplies its own Content-Length for denials.
-            del denial.headers["content-length"]
-            await websocket.send_denial_response(denial)
+            await _deny_websocket_upgrade(websocket, "WebSocket rate limit exceeded", status_code=429)
             return
         raise
     if (
@@ -3992,7 +4000,10 @@ async def websocket_passthrough_request(
             if configured_session is None
             else _DirectWebSocketConnect(
                 target,
-                additional_headers=upstream_headers,
+                additional_headers={
+                    **upstream_headers,
+                    "Authorization": configured_session.upstream_authorization.get_secret_value(),
+                },
                 proxy=None if urlparse(target).scheme == "ws" else True,
                 logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
             )
@@ -4007,6 +4018,12 @@ async def websocket_passthrough_request(
                     return
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
                 configured_session.started()
+
+            async def close_upstream() -> None:
+                if configured_session is not None:
+                    configured_session.stopped()
+                await upstream_ws.close()
+
             verbose_proxy_logger.info(
                 "WebSocket passthrough (%s): Upstream connection established successfully", endpoint
             )
@@ -4110,14 +4127,14 @@ async def websocket_passthrough_request(
                                 break
                             observe_delivered_frame(bytes_data)
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
-                        await upstream_ws.close()
+                        await close_upstream()
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     verbose_proxy_logger.exception(
                         "WebSocket passthrough (%s): error forwarding client message", endpoint
                     )
-                    await upstream_ws.close()
+                    await close_upstream()
 
             def _extract_vertex_live_model_from_setup_response(setup_response: Mapping[str, object]) -> None:
                 extracted_model: Final = _extract_model_from_vertex_ai_setup(setup_response)
@@ -4174,7 +4191,7 @@ async def websocket_passthrough_request(
                     configured_session.received(upstream_message)
                 if not _client_socket_is_open(websocket):
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
-                        await upstream_ws.close()
+                        await close_upstream()
                     return
                 try:
                     if isinstance(upstream_message, bytes):
@@ -4218,6 +4235,8 @@ async def websocket_passthrough_request(
 
             remaining: Final = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
             completed, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if configured_session is not None:
+                configured_session.stopped()
             session_expired: Final = not completed
             if client_task.done() and _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                 await asyncio.wait((upstream_task,), timeout=walkout_turn_drain_seconds)

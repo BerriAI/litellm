@@ -74,8 +74,11 @@ class SonioxPassthroughSession:
         agent_text_input: Final = fields.get("enable_agent_text_input")
         if agent_text_input is not None and agent_text_input is not False:
             raise ValueError("Soniox bills agent text separately from stream time")
-        setup: Final = {key: value for key, value in fields.items() if key != "context" or value != ""}
-        self.initial_message: Final = SecretStr(json.dumps({**setup, "api_key": api_key}))
+        setup: Final = {
+            key: value for key, value in fields.items() if key != "api_key" and (key != "context" or value != "")
+        }
+        self.initial_message: Final = SecretStr(json.dumps(setup))
+        self.upstream_authorization: Final = SecretStr(f"Bearer {api_key}")
         self.max_client_message_bytes: Final = max_client_message_bytes
         self.deadline: Final = deadline
         self._clock: Final = clock
@@ -98,8 +101,12 @@ class SonioxPassthroughSession:
         # Soniox usage starts at the configuration message, even if audio arrives later.
         self._started = self._clock()
 
+    def stopped(self) -> None:
+        if self._ended is None:
+            self._ended = self._clock()
+
     def received(self, frame: str | bytes) -> None:
-        if self._ended is not None or not isinstance(frame, str):
+        if self._finished or self._provider_error is not None or not isinstance(frame, str):
             return
         try:
             message: Final = _JSON_OBJECT.validate_json(frame)
@@ -111,7 +118,7 @@ class SonioxPassthroughSession:
         # Soniox marks completed streams before it closes the WebSocket transport.
         self._finished = message.get("finished") is True and self._provider_error is None
         if self._finished or self._provider_error is not None:
-            self._ended = self._clock()
+            self.stopped()
 
     def usage(self) -> WebSocketSessionUsage:
         started: Final = self._started

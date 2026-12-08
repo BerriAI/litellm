@@ -1558,6 +1558,7 @@ async def common_checks(
             allowed_routes=LiteLLMRoutes.agent_inference_routes.value,
         )
         or pass_through_route
+        or (route == "/soniox" and is_fixed_model_websocket(request))
     )
     team_trace_id_gate_applies: Final = (
         team_object is not None

@@ -88,6 +88,9 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
         await upstream.send(AUDIO)
         keepalive: Final = await upstream.recv()
         empty: Final = None if end_of_stream is None else await upstream.recv()
+        if empty == b"":
+            await upstream.send(empty)
+            assert await upstream.recv() == ""
         calls.put_nowait(
             (
                 upstream.request.path,
@@ -192,6 +195,9 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
                     await client.close()
                 else:
                     await client.send(end_of_stream)
+                    if end_of_stream == b"":
+                        assert await client.recv() == b""
+                        await client.send("")
                     if terminal is not None:
                         assert await client.recv() == terminal
                     await client.wait_closed()
@@ -201,8 +207,8 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             path, bearer, api_key, setup, audio, finalize, keepalive, empty = await asyncio.wait_for(
                 calls.get(), timeout=5
             )
-            assert (path, bearer, api_key) == ("/transcribe-websocket", None, None)
-            assert JSON_OBJECT.validate_json(setup) == {**config, "api_key": PROVIDER_KEY}
+            assert (path, bearer, api_key) == ("/transcribe-websocket", f"Bearer {PROVIDER_KEY}", None)
+            assert JSON_OBJECT.validate_json(setup) == {"model": "stt-rt-v5", "audio_format": "auto"}
             assert (audio, finalize, keepalive, empty) == (AUDIO, FINALIZE, KEEPALIVE, end_of_stream)
             key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
             (row,) = eventually(
@@ -470,10 +476,14 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
             "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
         }
+        proxy_config: Final = tmp_path / "proxy.yaml"
+        proxy_config.write_text(
+            PROXY_CONFIG.read_text().replace("general_settings:\n", "general_settings:\n  missing_session_id: reject\n")
+        )
         with (
             gateway_from_environment() as base,
             wire_server(chat) as chat_peer,
-            owned_proxy(base, tmp_path, provider_env) as proxy,
+            owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
             proxy.scenario() as scenario,
         ):
             scenario.model(name=MODEL, model=MODEL, api_key=None, api_base=None)
@@ -494,7 +504,11 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> N
             next_trace: Final = uuid4().hex
             request: Final = {"model": chat_model, "messages": [{"role": "user", "content": "hello"}]}
             http_first: Final = {"Authorization": f"Bearer {key}", "x-litellm-trace-id": first_trace}
-            socket_first: Final = {**http_first, "x-litellm-trace-id": next_trace}
+            socket_first: Final = {"Authorization": f"Bearer {key}", "x-litellm-session-id": next_trace}
+            with pytest.raises(InvalidStatus) as missing_session:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {key}"}):
+                    pytest.fail("The proxy requires a session ID for Soniox")
+            assert missing_session.value.response.status_code == 400
             async with httpx.AsyncClient(base_url=str(proxy.client.base_url)) as client:
                 accepted: Final = await client.post("/v1/chat/completions", json=request, headers=http_first)
                 assert accepted.status_code == 200, accepted.text
