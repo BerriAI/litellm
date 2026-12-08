@@ -4035,6 +4035,70 @@ async def test_a_billed_refusal_after_a_5xx_settled_the_reservation_still_counts
     assert int(await local_cache.async_get_cache(key=otpm_key) or 0) == 7
 
 
+@pytest.mark.asyncio
+async def test_a_stream_refused_after_its_success_was_logged_keeps_its_usage_on_key_tpm_and_project_itpm_otpm_v3():
+    _api_key: Final = hash_token("sk-refused-after-success")
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key=_api_key,
+        tpm_limit=10_000,
+        project_id="proj-refused-after-success",
+        project_metadata={
+            "model_itpm_limit": {"gpt-4o-mini": 10_000},
+            "model_otpm_limit": {"gpt-4o-mini": 10_000},
+        },
+    )
+    await handler.async_pre_call_hook(
+        user_api_key_dict=user_api_key_dict,
+        cache=local_cache,
+        data={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 50,
+            "litellm_call_id": "refused-after-success",
+        },
+        call_type="completion",
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None and stash.reserved_tokens > 0 and stash.itpm_reserved_tokens > 0
+    tokens_key: Final = handler.create_rate_limit_keys(key="api_key", value=_api_key, rate_limit_type="tokens")
+    itpm_key: Final = handler.create_rate_limit_keys(
+        key="model_per_project_itpm", value="proj-refused-after-success:gpt-4o-mini", rate_limit_type="tokens"
+    )
+    otpm_key: Final = handler.create_rate_limit_keys(
+        key="model_per_project_otpm", value="proj-refused-after-success:gpt-4o-mini", rate_limit_type="tokens"
+    )
+    callback_kwargs: Final = {
+        "litellm_call_id": "refused-after-success",
+        "model": "gpt-4o-mini",
+        "standard_logging_object": {"metadata": {"user_api_key_hash": _api_key}},
+    }
+    refusal: Final = HTTPException(status_code=400, detail="Blocked by the output guardrail")
+
+    await handler.async_log_success_event(
+        kwargs=callback_kwargs,
+        response_obj=ModelResponse(usage=Usage(prompt_tokens=400, completion_tokens=600, total_tokens=1000)),
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+    await handler.async_post_call_failure_hook(
+        request_data={"model": "gpt-4o-mini", "litellm_call_id": "refused-after-success"},
+        original_exception=refusal,
+        user_api_key_dict=user_api_key_dict,
+    )
+    await handler.async_log_failure_event(
+        kwargs={**callback_kwargs, "exception": refusal},
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    assert int(await local_cache.async_get_cache(key=tokens_key) or 0) == 1000
+    assert int(await local_cache.async_get_cache(key=itpm_key) or 0) == 400
+    assert int(await local_cache.async_get_cache(key=otpm_key) or 0) == 600
+
+
 # ----------------------- Per-MCP-server rate limiting (v3) -----------------------
 
 
