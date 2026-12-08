@@ -3594,9 +3594,14 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
 
 
 def caller_headers_without_litellm_secrets(
-    request: Request, user_api_key_dict: UserAPIKeyAuth, never_forwarded: frozenset[str]
+    request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    never_forwarded: frozenset[str],
+    *,
+    presented_credential: str | None = None,
 ) -> Mapping[str, str]:
     incoming: Final = safe_get_request_headers(request)
+    presented: Final = None if presented_credential is None else _normalize_credential_value(presented_credential)
     dropped_by_name: Final = never_forwarded.union(
         (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
     )
@@ -3604,7 +3609,12 @@ def caller_headers_without_litellm_secrets(
         {
             name: value
             for name, value in incoming.items()
-            if name not in dropped_by_name and not _is_authenticated_caller_secret(value, user_api_key_dict)
+            if name not in dropped_by_name
+            and (
+                presented is None
+                or not hmac.compare_digest(_normalize_credential_value(value).encode(), presented.encode())
+            )
+            and not _is_authenticated_caller_secret(value, user_api_key_dict)
         }
     )
 

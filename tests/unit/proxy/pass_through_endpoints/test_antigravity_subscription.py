@@ -16,7 +16,8 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy import proxy_server
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponse
 from tests._master_key import MASTER_KEY
@@ -113,6 +114,25 @@ def test_code_assist_requires_authentication_even_in_no_auth_mode(
         result: Final = TestClient(proxy_server.app).post(_PROXY + "loadCodeAssist", headers=credentials, json={})
     assert result.status_code == 401, result.text
     assert not google.called
+
+
+def test_code_assist_accepts_admin_cli_session_without_relaying_its_credential(
+    credentials: dict[str, str], httpx_transport: None
+) -> None:
+    admin: Final = LiteLLM_UserTable(user_id="cli-admin", user_role=LitellmUserRoles.PROXY_ADMIN.value)
+    session: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(admin)
+    with respx.mock as upstream:
+        google: Final = upstream.post(_UPSTREAM + "loadCodeAssist").respond(200, json={"done": True})
+        result: Final = TestClient(proxy_server.app).post(
+            _PROXY + "loadCodeAssist",
+            headers={**credentials, "x-litellm-api-key": session, "x-goog-api-client": session},
+            json={},
+        )
+        assert result.status_code == 200, result.text
+        assert result.json() == {"done": True}
+        assert google.calls.last.request.headers["authorization"] == credentials["Authorization"]
+        assert "x-litellm-api-key" not in google.calls.last.request.headers
+        assert "x-goog-api-client" not in google.calls.last.request.headers
 
 
 @pytest.mark.asyncio

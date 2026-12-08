@@ -26,7 +26,8 @@ async def _authenticate(request: Request) -> UserAPIKeyAuth:
     if isinstance(override, str) and override.lower() != "x-litellm-api-key" and override in request.headers:
         raise HTTPException(400, "Conflicting LiteLLM authentication headers.")
     auth: Final = await user_api_key_auth(request, keys[0], None, None, None, None, keys[0])
-    if auth.api_key is None or (
+    has_cli_session: Final = auth.is_session_token and bool(auth.token)
+    if (auth.api_key is None and not has_cli_session) or (
         is_no_auth_dev_mode(master_key, general_settings_view()) and not auth.authenticated_by_custom_auth
     ):
         raise HTTPException(401, "An authenticated LiteLLM key is required.")
@@ -42,7 +43,9 @@ async def status() -> Response:
 
 
 async def _relay(request: Request, auth: UserAPIKeyAuth, path: str) -> Response:
-    incoming: Final = caller_headers_without_litellm_secrets(request, auth, frozenset())
+    incoming: Final = caller_headers_without_litellm_secrets(
+        request, auth, frozenset(), presented_credential=request.headers["x-litellm-api-key"]
+    )
     authorization: Final = incoming.get("authorization", "")
     scheme, _, token = authorization.partition(" ")
     if len(request.headers.getlist("authorization")) != 1 or scheme.lower() != "bearer" or not token.strip():
