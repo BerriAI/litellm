@@ -70,6 +70,7 @@ def _deployment(name: str, api_base: str, deadline: Mapping[str, float]) -> Mapp
 async def test_a_messages_stream_cut_at_its_first_output_deadline_after_message_start_logs_only_the_fallback_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await GLOBAL_LOGGING_WORKER.flush()
     attempt_log: Final = _AttemptLog()
     monkeypatch.setattr(litellm, "_async_success_callback", [attempt_log])
     monkeypatch.setattr(litellm, "_async_failure_callback", [attempt_log])

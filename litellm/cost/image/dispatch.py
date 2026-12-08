@@ -75,10 +75,6 @@ def _model_priced_image_cost_calculator(
             )
 
             return cometapi_image_cost_calculator
-        case litellm.LlmProviders.RUNWAYML.value:
-            from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
-
-            return runwayml_image_cost_calculator
         case litellm.LlmProviders.TENCENT.value:
             from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
             from litellm.llms.tencent.image_generation.transformation import is_tokenhub_image_model
@@ -262,6 +258,16 @@ class CostCalculatorUtils:
                 image_response=completion_response,
                 optional_params=optional_params,
                 model_info=pricing,
+            )
+        elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
+            from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
+
+            return runwayml_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                optional_params=optional_params,
+                model_info=pricing,
+                size=size or completion_response.size or _requested_image_size(optional_params),
             )
         elif (
             custom_llm_provider == litellm.LlmProviders.OPENAI.value
