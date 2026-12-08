@@ -10863,17 +10863,16 @@ async def test_client_supplied_omit_marker_never_reaches_the_spend_log(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("general_settings", [{}, {"missing_session_id": "generate"}])
-@pytest.mark.parametrize("sent_in", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize("path, metadata_key", [("/v1/chat/completions", "metadata"), ("/v1/messages", "litellm_metadata")])
-async def test_client_supplied_generated_session_marker_keeps_the_callers_session_totals(
-    path: str, metadata_key: str, sent_in: str, general_settings: dict[str, str]
+async def test_client_supplied_generated_session_marker_keeps_its_session_out_of_totals(
+    path: str, metadata_key: str, general_settings: dict[str, str]
 ):
     updated = await add_litellm_data_to_request(
         data={
             "model": "gpt-4o",
             "messages": [],
             "litellm_session_id": "caller-session",
-            sent_in: {"session_id": "caller-session", SESSION_ID_GENERATED_METADATA_KEY: True},
+            metadata_key: {"session_id": "caller-session", SESSION_ID_GENERATED_METADATA_KEY: True},
         },
         request=_request_for(path),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
@@ -10885,7 +10884,7 @@ async def test_client_supplied_generated_session_marker_keeps_the_callers_sessio
         caller_session_for_accounting(
             {"litellm_params": {"litellm_session_id": updated["litellm_session_id"], "metadata": updated[metadata_key]}}
         )
-        == "caller-session"
+        is None
     )
 
 

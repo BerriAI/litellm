@@ -2764,7 +2764,6 @@ def _without_untrusted_metadata(key: str, value: object) -> object:
         and name not in _CLIENT_PRICING_METADATA_FIELDS
         and name not in ROUTER_RESERVED_METADATA_FIELDS
         and name not in ("headers", "pii_tokens", _GUARDRAIL_INFORMATION_KEY, *_CLIENT_GUARDRAIL_SELECTORS)
-        and name not in (SESSION_ID_GENERATED_METADATA_KEY, SESSION_ID_OMITTED_METADATA_KEY)
     }
 
 

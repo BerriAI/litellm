@@ -480,7 +480,6 @@ from litellm.proxy.pricing_currency import (
     usd_request_prices,
 )
 from litellm.router import Router
-from litellm.router_strategy.complexity_router.context_compaction import is_native_compaction_call
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.litellm_params import (
     AGENTIC_LOOP_KWARG_NAMES,
@@ -1344,15 +1343,9 @@ def apply_missing_session_id_policy(
     general_settings: Mapping[str, object] | None,
     request: Request,
 ) -> None:
-    untrusted_markers: Final = (
-        (SESSION_ID_OMITTED_METADATA_KEY,)
-        if is_native_compaction_call()
-        else (SESSION_ID_OMITTED_METADATA_KEY, SESSION_ID_GENERATED_METADATA_KEY)
-    )
     for metadata_key in ("metadata", "litellm_metadata"):
         if isinstance(client_metadata := data.get(metadata_key), dict):
-            for untrusted_marker in untrusted_markers:
-                client_metadata.pop(untrusted_marker, None)
+            client_metadata.pop(SESSION_ID_OMITTED_METADATA_KEY, None)
     metadata: Final = data.get(_metadata_variable_name)
     policy: Final = general_settings.get("missing_session_id") if general_settings else None
     if policy is None or not _is_llm_inference_route(request):
