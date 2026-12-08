@@ -291,7 +291,7 @@ async def list_applied_budgets(
         --header "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
     """
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store"  # rebind-ok: the injected Response is how FastAPI takes a header
     try:
         return await handle_list(
             spec=APPLIED_BUDGETS_LIST_SPEC,
@@ -321,7 +321,7 @@ async def count_applied_budgets(
     Budgets tab. Takes the same `q` and `filter[entity_type][in]` as
     `/management/v1/applied-budgets`, and the same roles may read it.
     """
-    response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store"  # rebind-ok: the injected Response is how FastAPI takes a header
     try:
         plan: Final = build_query_plan(
             spec=APPLIED_BUDGETS_LIST_SPEC, params=request.query_params, caller=user_api_key_dict
