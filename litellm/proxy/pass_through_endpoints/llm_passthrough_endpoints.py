@@ -4728,6 +4728,8 @@ async def _soniox_has_enabled_deployment(
 
 
 def _soniox_has_unsupported_content_controls() -> bool:
+    from litellm.integrations.custom_logger_v2 import Hook
+    from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
     capabilities: Final = ProxyLoggingType.callback_capabilities()
@@ -4736,6 +4738,13 @@ def _soniox_has_unsupported_content_controls() -> bool:
         or capabilities.has_content_enforcer
         or capabilities.has_moderation_override
         or bool(get_policy_registry().get_all_policies())
+        or (
+            capabilities.has_v2
+            and any(
+                entry.subscription.may_abort and not entry.subscription.legacy
+                for entry in hook_subscribers(Hook.during_call, capabilities.hook_callbacks).entries
+            )
+        )
     )
 
 

@@ -8043,6 +8043,26 @@ async def _pending_receive():
     await asyncio.Event().wait()
 
 
+def test_soniox_refuses_v2_moderation_but_allows_observers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Hook, on
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+
+    class Moderator(CustomLoggerV2):
+        @on(Hook.during_call, may_abort=True)
+        async def moderate(self, _context: object) -> None:
+            return None
+
+    class Observer(CustomLoggerV2):
+        @on(Hook.during_call)
+        async def observe(self, _context: object) -> None:
+            return None
+
+    monkeypatch.setattr(litellm, "callbacks", [Observer()])
+    assert not _soniox_has_unsupported_content_controls()
+    monkeypatch.setattr(litellm, "callbacks", [Moderator()])
+    assert _soniox_has_unsupported_content_controls()
+
+
 @pytest.mark.parametrize(
     ("key_expiry_seconds", "jwt_expiry_seconds", "expected_seconds"),
     (
