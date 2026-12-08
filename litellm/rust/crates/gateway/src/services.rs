@@ -37,23 +37,20 @@ pub(crate) struct DatabaseEvents {
 
 impl Observer for DatabaseEvents {
     fn record(&self, event: QueryEvent) {
-        let failure = match &event.outcome {
-            Outcome::Succeeded => None,
-            Outcome::Failed(failure) => Some(failure.as_str()),
-        };
+        let failed = matches!(event.outcome, Outcome::Failed(_));
         tracing::debug!(
             call = event.call.call_type,
             table = event.call.table,
             duration = ?event.duration,
-            failure,
+            failed,
             "database operation"
         );
         let Some(services) = &self.services else {
             return;
         };
-        let outcome = match failure {
-            None => ServiceOutcome::Succeeded,
-            Some(_) => ServiceOutcome::Failed {
+        let outcome = match failed {
+            false => ServiceOutcome::Succeeded,
+            true => ServiceOutcome::Failed {
                 error_class: DATABASE_ERROR_CLASS,
                 function_name: event.call.call_type,
             },
@@ -157,5 +154,52 @@ mod tests {
         assert!(
             text.contains("litellm_postgres_total_requests_total{postgres=\"postgres\"} 1.0\n")
         );
+    }
+
+    #[derive(Default)]
+    struct Fields(parking_lot::Mutex<Vec<String>>);
+
+    impl tracing::field::Visit for &Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.lock().push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    struct Logged(Arc<Fields>);
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.0.as_ref());
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn a_failed_database_call_is_logged_without_its_error_text() {
+        let fields = Arc::new(Fields::default());
+        tracing::subscriber::with_default(Logged(fields.clone()), || {
+            DatabaseEvents { services: None }.record(QueryEvent {
+                call: Call {
+                    call_type: "find_unique",
+                    table: Some("LiteLLM_VerificationToken"),
+                    operation: None,
+                },
+                started_at: std::time::SystemTime::UNIX_EPOCH,
+                duration: Duration::from_millis(4),
+                outcome: Outcome::Failed("duplicate key value (someone@example.test)".to_owned()),
+            });
+        });
+        let logged = fields.0.lock().join(" ");
+        assert!(logged.contains("failed=true"), "{logged}");
+        assert!(!logged.contains("someone@example.test"), "{logged}");
     }
 }
