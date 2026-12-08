@@ -22,7 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    convert_text_parts_to_str,
+    convert_content_list_to_str,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
@@ -499,7 +499,7 @@ class PurviewGuardrailBase:
         parts: Final[list[str]] = []
         for msg in messages:
             segments: list[str] = []
-            content = convert_text_parts_to_str(message=msg).strip()
+            content = convert_content_list_to_str(message=msg).strip()
             if content:
                 segments.append(content)
             segments.extend(self._extract_tool_call_args_from_message(msg))
