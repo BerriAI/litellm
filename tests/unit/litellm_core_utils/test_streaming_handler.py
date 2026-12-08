@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
-from typing import AsyncIterator, Callable, Final, Iterator, Literal, NoReturn, Optional, cast
+from typing import AsyncIterator, Awaitable, Callable, Final, Iterator, Literal, NoReturn, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import anyio
@@ -5392,6 +5392,7 @@ def _wrapper_with_partial_chunks(
     usage: Optional[Usage] = None,
     model: str = "gpt-4o-mini",
     custom_llm_provider: str = "openai",
+    failure_callbacks: list[str | Callable[..., object] | CustomLogger] | None = None,
 ) -> tuple:
     logging_obj = Logging(
         model=model,
@@ -5401,6 +5402,7 @@ def _wrapper_with_partial_chunks(
         start_time=time.time(),
         litellm_call_id="partial-usage-alias",
         function_id="1245",
+        dynamic_async_failure_callbacks=failure_callbacks,
     )
     logging_obj.model_call_details["custom_llm_provider"] = custom_llm_provider
     logging_obj.optional_params = {}
@@ -5456,6 +5458,108 @@ def test_record_partial_usage_for_failure_counts_prompt_tokens_from_request_mess
 
     stashed = logging_obj.model_call_details["combined_usage_object"]
     assert stashed.prompt_tokens > 0
+
+
+class _FailureUsageRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_failure_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = cast(Mapping[str, Mapping[str, object]], kwargs)["standard_logging_object"]
+        self.failures = (*self.failures, (payload["prompt_tokens"], payload["completion_tokens"]))
+        self.logged.set()
+
+
+async def _interrupted_stream(upstream_error: Exception) -> AsyncIterator[None]:
+    yield None
+    raise upstream_error
+
+
+@pytest.mark.parametrize(
+    "upstream_error",
+    (httpx.ReadTimeout("upstream stalled"), httpx.ReadError("upstream stream closed"), ValueError("bad upstream frame")),
+    ids=("timeout", "connection-dropped", "other-error"),
+)
+async def test_async_stream_failure_counts_partial_usage_with_request_tools_while_the_event_loop_keeps_serving(
+    monkeypatch: pytest.MonkeyPatch, upstream_error: Exception
+) -> None:
+    recorder: Final = _FailureUsageRecorder()
+    wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini", failure_callbacks=[recorder])
+    logging_obj.optional_params = {"tools": [_ORCHARD_FACT_TOOL]}
+    inline, inline_logging = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini")
+    inline_logging.optional_params = {"tools": [_ORCHARD_FACT_TOOL]}
+    _ = inline._record_partial_usage_for_failure()
+    inline_usage: Final = inline_logging.model_call_details["combined_usage_object"]
+    loop: Final = asyncio.get_running_loop()
+    loop_served: Final = threading.Event()
+    served_while_building: Final = queue.SimpleQueue[bool]()
+    build_chunks: Final = litellm.stream_chunk_builder
+
+    def builder_that_needs_the_loop(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        _ = loop.call_soon_threadsafe(loop_served.set)
+        served_while_building.put(loop_served.wait(5))
+        return build_chunks(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", builder_that_needs_the_loop)
+    wrapper.completion_stream = _interrupted_stream(upstream_error)
+
+    with pytest.raises(MidStreamFallbackError):
+        await anext(wrapper)
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert served_while_building.get_nowait() is True
+    assert recorder.failures == ((inline_usage.prompt_tokens, inline_usage.completion_tokens),)
+
+
+async def _cancel_with_task_cancel(request_next_chunk: Callable[[], Awaitable[object]], building: threading.Event) -> None:
+    request: Final = asyncio.create_task(request_next_chunk())
+    assert await asyncio.to_thread(building.wait, 10)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+
+async def _cancel_with_cancel_scope(request_next_chunk: Callable[[], Awaitable[object]], building: threading.Event) -> None:
+    async with anyio.create_task_group() as request:
+        request.start_soon(request_next_chunk)
+        assert await asyncio.to_thread(building.wait, 10)
+        request.cancel_scope.cancel()
+
+
+@pytest.mark.parametrize(
+    "cancel_request",
+    (_cancel_with_task_cancel, _cancel_with_cancel_scope),
+    ids=("task-cancel", "anyio-cancel-scope"),
+)
+async def test_client_cancel_during_threaded_partial_usage_logs_the_failure_with_its_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_request: Callable[[Callable[[], Awaitable[object]], threading.Event], Awaitable[None]],
+) -> None:
+    recorder: Final = _FailureUsageRecorder()
+    wrapper, _logging_obj = _wrapper_with_partial_chunks(
+        chunk_model="gpt-4o-mini",
+        usage=Usage(prompt_tokens=11, completion_tokens=1, total_tokens=12),
+        failure_callbacks=[recorder],
+    )
+    building: Final = threading.Event()
+    build_chunks: Final = litellm.stream_chunk_builder
+
+    def slow_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        building.set()
+        time.sleep(0.3)
+        return build_chunks(*args, **kwargs)
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", slow_builder)
+    wrapper.completion_stream = _interrupted_stream(httpx.ReadError("upstream stream closed"))
+
+    await cancel_request(wrapper.__anext__, building)
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert recorder.failures == ((11, 1),)
 
 
 _ORCHARD_FACT_TOOL: Final[ChatCompletionToolParam] = {

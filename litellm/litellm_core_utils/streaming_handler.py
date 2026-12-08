@@ -23,7 +23,7 @@ from typing_extensions import NotRequired, TypedDict
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_items, object_mapping
 from litellm.litellm_core_utils.model_response_utils import (
@@ -2444,22 +2444,19 @@ class CustomStreamWrapper:
             traceback_exception = traceback.format_exc()
             ## ADD DEBUG INFORMATION - E.G. LITELLM REQUEST TIMEOUT
             traceback_exception += f"\nLiteLLM Default Request Timeout - {litellm.request_timeout}"
-            if self.logging_obj is not None:
-                _ = self._record_partial_usage_for_failure()
-                ## LOGGING
-                self._failure_logging = asyncio.create_task(
-                    self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
-                )
-            await self.aclose()
+            try:
+                await self._dispatch_stream_failure(e, traceback_exception)
+            finally:
+                await self.aclose()
             self._handle_stream_fallback_error(e)
         except (httpx.ReadError, httpx.RemoteProtocolError) as e:
             if self.received_finish_reason is None:
                 await self.aclose()
-                self._log_stream_failure_and_raise(e)
+                await self._log_stream_failure_and_raise(e)
             return await self._finalize_completed_stream(cache_hit=cache_hit)
         except Exception as e:
             await self.aclose()
-            self._log_stream_failure_and_raise(e)
+            await self._log_stream_failure_and_raise(e)
 
     async def _finalize_completed_stream(self, cache_hit: bool) -> "ModelResponseStream":
         if self.sent_last_chunk is True:
@@ -2574,16 +2571,23 @@ class CustomStreamWrapper:
             # relies on aclose() or the best-effort __del__ guard.
             return processed_chunk
 
-    def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
+    async def _log_stream_failure_and_raise(self, e: Exception) -> NoReturn:
         surfaced_error: Final = self._surfaced_error(e)
-        traceback_exception: Final = traceback.format_exc()
-        if self.logging_obj is not None:
-            _ = self._record_partial_usage_for_failure()
-            ## LOGGING
-            self._failure_logging = asyncio.create_task(
-                self.logging_obj.dispatch_attempt_failure_handlers(surfaced_error, traceback_exception)
-            )
+        await self._dispatch_stream_failure(surfaced_error, traceback.format_exc())
         self._handle_stream_fallback_error(surfaced_error)
+
+    async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        from litellm.litellm_core_utils.token_counter import offload_token_count
+
+        if self.logging_obj is None:
+            return
+        try:
+            if self.has_streamed_usage_to_record:
+                await finish_even_if_cancelled(offload_token_count(self._record_partial_usage_for_failure)())
+        finally:
+            self._failure_logging = asyncio.create_task(
+                self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
+            )
 
     @property
     def has_dispatched_failure_logging(self) -> bool:

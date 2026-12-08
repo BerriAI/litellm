@@ -24,7 +24,7 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -1299,6 +1299,41 @@ async def test_a_refused_chat_stream_logs_its_provider_call_without_the_deployme
     assert _LUNA_DEPLOYMENT_KEY not in json.dumps(logged_call, default=str)
     assert refusal["standard_logging_object"]["api_base"] == "https://chat.example.com/v1"
     assert logged.failures_without_a_provider_call == (False,)
+
+
+_CUSTOM_AUTH_VALUE: Final = "-".join(("orchard", "gate", "pass", "7731"))
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_keeps_its_raw_provider_request_out_of_the_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    failure_inputs: Final = _FailureCallbackInputs()
+    logged: Final = _LoggedEvents()
+    deployment: Final = {
+        **_CHAT_API_DEPLOYMENT,
+        "api_key": _LUNA_DEPLOYMENT_KEY,
+        "extra_headers": {"x-custom-auth": _CUSTOM_AUTH_VALUE},
+    }
+
+    response, database = await _open_a_proxy_stream(
+        monkeypatch,
+        _luna_router(deployment),
+        [_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")), failure_inputs],
+        logged,
+    )
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    _ = await _logged_spend_rows(logged, database)
+
+    (refusal,) = failure_inputs.inputs
+    logged_metadata: Final = cast(Mapping[str, object], refusal["litellm_params"])["metadata"]
+    raw_request_snapshots: Final = (refusal.get("raw_request_typed_dict"), logged_metadata)
+    assert respx_mock.calls.last.request.headers["x-custom-auth"] == _CUSTOM_AUTH_VALUE
+    assert _CUSTOM_AUTH_VALUE not in json.dumps(raw_request_snapshots, default=str)
 
 
 class _RefusedStreamMarks(CustomLogger):
