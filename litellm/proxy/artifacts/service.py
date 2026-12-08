@@ -696,7 +696,10 @@ async def publish_artifact(
         if request.artifact_id
         else _published(prisma_client, settings, viewer, audience, request, content)
     )
-    return saved if isinstance(saved, Refused) else (await _summaries(prisma_client, [saved], viewer))[0]
+    if isinstance(saved, Refused):
+        return saved
+    settled: Final = await _without_invites_of_users_deleted_meanwhile(prisma_client, saved, request.share_with)
+    return (await _summaries(prisma_client, [settled], viewer))[0]
 
 
 def _scope_filter(viewer: Viewer, audience: Audience, scope: ListScope) -> Mapping[str, object] | None:
@@ -779,7 +782,34 @@ async def update_artifact(
         where={"artifact_id": artifact_id},
         data={**_visibility_fields(change, viewer), **shared},
     )
-    return NOT_FOUND if updated is None else (await _summaries(prisma_client, [updated], viewer))[0]
+    if updated is None:
+        return NOT_FOUND
+    settled: Final = await _without_invites_of_users_deleted_meanwhile(prisma_client, updated, request.share_with)
+    return (await _summaries(prisma_client, [settled], viewer))[0]
+
+
+_INVITED_STILL_THERE_SQL: Final = (
+    'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[]) ORDER BY user_id COLLATE "C" FOR KEY SHARE'
+)
+
+
+async def _without_invites_of_users_deleted_meanwhile(
+    prisma_client: "PrismaClient", saved: "prisma_models.LiteLLM_ArtifactTable", invited: Sequence[str] | None
+) -> "prisma_models.LiteLLM_ArtifactTable":
+    """An invite list is checked before the page is stored and saved after it. A user deleted in between had
+    their invites withdrawn before this one existed, so whoever is next given that user id would inherit it.
+    Reading the invited rows under a lock waits for a deletion still in flight, and anyone gone by then is
+    withdrawn the way the deletion withdraws them."""
+    if not invited:
+        return saved
+    wanted: Final = sorted(set(invited))
+    async with prisma_client.tx() as tx:
+        there: Final = _INVITABLE_USERS.validate_python(await tx.query_raw(_INVITED_STILL_THERE_SQL, wanted))
+        gone: Final = sorted(set(wanted) - {user.user_id for user in there})
+        if not gone:
+            return saved
+        _ = await tx.execute_raw(_WITHDRAW_INVITES_SQL, gone)
+    return await _table(prisma_client).find_unique(where={"artifact_id": saved.artifact_id}) or saved
 
 
 async def _delete_row_then_page(

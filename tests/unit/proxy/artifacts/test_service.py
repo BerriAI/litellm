@@ -821,6 +821,56 @@ async def test_deleting_an_artifact_republished_meanwhile_discards_the_page_it_a
         assert objects == {}
 
 
+async def _delete_the_user(prisma: SimpleNamespace, user_id: str) -> None:
+    del prisma.db.litellm_usertable.users[user_id]
+    async with prisma.tx() as deletion:
+        _ = await service.forget_users(deletion, [user_id])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("republish", [False, True], ids=["a new page", "a republish"])
+async def test_an_invite_for_a_user_deleted_while_the_page_was_being_stored_is_not_left_behind(monkeypatch, republish):
+    """Deleting a user withdraws the invites that exist at that moment. One saved just after it would open the
+    page for whoever is next given that user id."""
+    prisma = fake_prisma()
+    pages = prisma.db.litellm_managedfilecontenttable
+    replaced = {"artifact_id": (await _publish(prisma, config=db_settings())).artifact_id} if republish else {}
+    store = pages.create
+
+    async def store_while_the_recipient_is_deleted(data):
+        await _delete_the_user(prisma, "guest")
+        return await store(data)
+
+    monkeypatch.setattr(pages, "create", store_while_the_recipient_is_deleted)
+    published = await _publish(prisma, config=db_settings(), share_with=["guest", "mate"], **replaced)
+
+    row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
+    assert (row.shared_with_user_ids, [invited.user_id for invited in published.shared_with]) == (["mate"], ["mate"])
+
+
+@pytest.mark.asyncio
+async def test_an_invite_for_a_user_deleted_while_the_sharing_was_being_saved_is_not_left_behind(monkeypatch):
+    prisma = fake_prisma()
+    table = prisma.db.litellm_artifacttable
+    page = (await _publish(prisma, config=db_settings())).artifact_id
+    update = table.update
+
+    async def update_once_the_recipient_is_deleted(where, data):
+        await _delete_the_user(prisma, "guest")
+        return await update(where, data)
+
+    monkeypatch.setattr(table, "update", update_once_the_recipient_is_deleted)
+    shared = await service.update_artifact(
+        prisma, db_settings(), OWNER, page, ArtifactSharingUpdate.model_validate({"share_with": ["guest", "mate"]})
+    )
+
+    assert not isinstance(shared, Refused), shared.reason
+    assert (table.rows[page].shared_with_user_ids, [invited.user_id for invited in shared.shared_with]) == (
+        ["mate"],
+        ["mate"],
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_publish_its_caller_cancels_once_the_page_is_stored_still_saves_the_row_that_tracks_the_page(
     monkeypatch,
