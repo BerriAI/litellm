@@ -18,7 +18,7 @@ from litellm.proxy.db.native_database import (
     writer_token_rotation,
 )
 from litellm.repositories import rust_database
-from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -159,6 +159,13 @@ async def refuse_unreachable(
             failure.cause,
         )
     for failure in unreachable:
+        if isinstance(failure.cause, RustDatabaseFailure) and failure.cause.tls_rejected:
+            verbose_proxy_logger.error(
+                "The %s database pool failed its TLS handshake, which does not resolve on its own, "
+                "so allow_requests_on_db_unavailable does not keep the proxy booting",
+                failure.pool,
+            )
+            raise failure.cause
         raise_unless_tolerated(failure.cause)
 
 

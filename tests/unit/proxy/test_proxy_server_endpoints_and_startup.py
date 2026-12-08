@@ -2267,6 +2267,7 @@ def _unreachable_pool_failure(pool: str) -> Exception:
         return httpx.ConnectError("All connection attempts failed")
     failure: Final = RustDatabaseFailure("database query failed: connection refused")
     failure.unavailable = True
+    failure.tls_rejected = pool == "Rust TLS"
     return failure
 
 
@@ -2282,24 +2283,32 @@ def _boot_with_one_unreachable_pool(
         prisma.health_check.side_effect = failure
     monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server_module, "store_model_in_db", False)
-    monkeypatch.setattr(RustDatabase, "health_check", AsyncMock(side_effect=failure if pool == "Rust" else None))
+    monkeypatch.setattr(RustDatabase, "health_check", AsyncMock(side_effect=None if pool == "Prisma" else failure))
     monkeypatch.setenv("DATABASE_URL", "postgresql://litellm@db.invalid/proxy")
     monkeypatch.delenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", raising=False)
     return failure
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pool", ["Prisma", "Rust"])
+@pytest.mark.parametrize(
+    ("pool", "general_settings"),
+    [
+        pytest.param("Prisma", {}, id="Prisma"),
+        pytest.param("Rust", {}, id="Rust"),
+        pytest.param("Rust TLS", {"allow_requests_on_db_unavailable": True}, id="Rust TLS with outages tolerated"),
+    ],
+)
 async def test_proxy_startup_refuses_a_database_one_pool_cannot_reach(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pool: str, general_settings: Mapping[str, bool]
 ) -> None:
     """Key reads run on the Rust pool and most other queries on Prisma, so a proxy that boots without either
-    fails requests while the other pool makes it look healthy."""
+    fails requests while the other pool makes it look healthy. A TLS failure never clears on its own, so the
+    outage opt-in does not cover it."""
     from fastapi import FastAPI
 
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    failure: Final = _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, {})
+    failure: Final = _boot_with_one_unreachable_pool(monkeypatch, tmp_path, pool, general_settings)
 
     with pytest.raises(type(failure)) as refused:
         async with proxy_startup_event(FastAPI()):

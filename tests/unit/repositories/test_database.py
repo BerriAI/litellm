@@ -151,9 +151,16 @@ def _rust_pool(ping: AsyncMock) -> MagicMock:
     return MagicMock(health_check=ping)
 
 
+def _rust_failure(message: str, *, tls_rejected: bool = False) -> RustDatabaseFailure:
+    failure: Final = RustDatabaseFailure(message)
+    failure.unavailable = True
+    failure.tls_rejected = tls_rejected
+    return failure
+
+
 @pytest.mark.asyncio
 async def test_boot_refuses_an_unreachable_rust_pool(caplog: pytest.LogCaptureFixture) -> None:
-    failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    failure: Final = _rust_failure("database query failed: connection refused")
     database: Final = Database(prisma=_prisma(), native=_rust_pool(AsyncMock(side_effect=failure)))
 
     with (
@@ -181,7 +188,7 @@ async def test_boot_refuses_an_unreachable_prisma_pool_even_without_a_rust_pool(
 @pytest.mark.asyncio
 async def test_boot_hands_every_unreachable_pool_to_the_caller() -> None:
     prisma_failure: Final = httpx.ConnectError("All connection attempts failed")
-    rust_failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    rust_failure: Final = _rust_failure("database query failed: connection refused")
     database: Final = Database(
         prisma=_prisma(health_check=AsyncMock(side_effect=prisma_failure)),
         native=_rust_pool(AsyncMock(side_effect=rust_failure)),
@@ -191,6 +198,23 @@ async def test_boot_hands_every_unreachable_pool_to_the_caller() -> None:
     await refuse_unreachable(database, raise_unless_tolerated=raise_unless_tolerated)
 
     assert [call.args for call in raise_unless_tolerated.call_args_list] == [(prisma_failure,), (rust_failure,)]
+
+
+@pytest.mark.asyncio
+async def test_boot_refuses_a_rust_pool_whose_tls_handshake_fails_even_when_outages_are_tolerated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rejected: Final = _rust_failure("database query failed: received fatal alert: HandshakeFailure", tls_rejected=True)
+    database: Final = Database(prisma=_prisma(), native=_rust_pool(AsyncMock(side_effect=rejected)))
+
+    with (
+        caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name),
+        pytest.raises(RustDatabaseFailure) as refused,
+    ):
+        await refuse_unreachable(database, raise_unless_tolerated=lambda _: None)
+
+    assert refused.value is rejected
+    assert any("failed its TLS handshake" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio

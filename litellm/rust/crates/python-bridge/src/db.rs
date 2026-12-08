@@ -131,7 +131,7 @@ pyo3::create_exception!(
     _rust,
     RustDatabaseFailure,
     pyo3::exceptions::PyException,
-    "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable and requeue_safe are the error's is_unavailable and is_requeue_safe."
+    "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable, requeue_safe and tls_rejected are the error's is_unavailable, is_requeue_safe and is_tls_rejection."
 );
 
 const TRAILING_DOT_GUIDANCE: &str = "The server certificate names the host with a trailing dot, which hostname verification never matches. Reissue it with the host name the database URL dials, without the trailing dot";
@@ -152,7 +152,8 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
         let value = failure.value(py);
         value.setattr("kind", kind)?;
         value.setattr("unavailable", error.is_unavailable())?;
-        value.setattr("requeue_safe", error.is_requeue_safe())
+        value.setattr("requeue_safe", error.is_requeue_safe())?;
+        value.setattr("tls_rejected", error.is_tls_rejection())
     });
     match decided {
         Ok(()) => failure,

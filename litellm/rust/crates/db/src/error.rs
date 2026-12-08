@@ -63,6 +63,18 @@ impl Error {
         matches!(self.kind(), ErrorKind::Unreachable | ErrorKind::Capacity)
     }
 
+    /// The TLS handshake with the server failed, so retrying against the same server and certificate never helps.
+    pub fn is_tls_rejection(&self) -> bool {
+        match self {
+            Self::Query(sqlx::Error::Tls(_)) => true,
+            Self::Query(sqlx::Error::Io(error)) => rustls_error(error).is_some(),
+            Self::Query(_)
+            | Self::ConnectProbe(_)
+            | Self::InvalidDuration(_)
+            | Self::TransactionTimedOut => false,
+        }
+    }
+
     pub fn certificate_names_host_with_trailing_dot(&self) -> bool {
         match self {
             Self::Query(sqlx::Error::Io(error)) => names_host_with_trailing_dot(error),
@@ -84,13 +96,17 @@ impl Error {
     }
 }
 
+fn rustls_error(error: &io::Error) -> Option<&rustls::Error> {
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<rustls::Error>())
+}
+
 fn names_host_with_trailing_dot(error: &io::Error) -> bool {
     let Some(rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
         expected,
         presented,
-    })) = error
-        .get_ref()
-        .and_then(|cause| cause.downcast_ref::<rustls::Error>())
+    })) = rustls_error(error)
     else {
         return false;
     };
@@ -195,6 +211,28 @@ mod tests {
             Error::from(error).certificate_names_host_with_trailing_dot(),
             trailing_dot
         );
+    }
+
+    #[rstest]
+    #[case::certificate_rejected(name_mismatch("db.example.com", "other.example.com"), true)]
+    #[case::handshake_alert(
+        sqlx::Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+        )),
+        true
+    )]
+    #[case::tls_setup(sqlx::Error::Tls("server does not support TLS".into()), true)]
+    #[case::connection_reset(sqlx::Error::Io(io::ErrorKind::ConnectionReset.into()), false)]
+    #[case::other_io_cause(sqlx::Error::Io(io::Error::other("socket closed")), false)]
+    #[case::pool_timeout(sqlx::Error::PoolTimedOut, false)]
+    fn recognizes_a_failed_tls_handshake(#[case] error: sqlx::Error, #[case] rejected: bool) {
+        assert_eq!(Error::from(error).is_tls_rejection(), rejected);
+    }
+
+    #[test]
+    fn a_connection_probe_failure_is_not_a_tls_rejection() {
+        assert!(!Error::ConnectProbe(io::ErrorKind::ConnectionRefused.into()).is_tls_rejection());
     }
 
     #[rstest]
