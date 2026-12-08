@@ -272,7 +272,7 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
         ("https://example.com/a.png", None),
     ],
 )
-def test_parse_data_uri(url: str, expected: DataUri | None):
+def test_parse_data_uri(url: str, expected: DataUri | None) -> None:
     assert parse_data_uri(url) == expected
 
 
@@ -283,11 +283,13 @@ def test_parse_data_uri(url: str, expected: DataUri | None):
         ("\x01 data: image/png ; charset=utf-8 ; base64 ,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
         ("data:image/jpeg;base64;x=y,/9j/", DataUri("image/jpeg", "/9j/", True)),
         ("data:image/png" + ";" * 10_000 + ";base64,AAAA", DataUri("image/png", "AAAA", True)),
+        ("data:application/pdf;name=a,b.pdf;base64,JVBERi0=", DataUri("application/pdf", "JVBERi0=", True)),
+        ("data:image/png;base64;name=a,b.png;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
         ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
         ("https://example.com/a.png", None),
     ],
 )
-def test_parse_data_uri_leniently_reads_every_spelling_a_provider_might_accept(url: str, expected: DataUri | None):
+def test_parse_data_uri_leniently_reads_every_spelling_a_provider_might_accept(url: str, expected: DataUri | None) -> None:
     assert parse_data_uri_leniently(url) == expected
 
 
@@ -1058,7 +1060,7 @@ async def test_format_pdf_links_leaves_messages_without_pdf_links_alone(probe_se
 
 
 @pytest.mark.parametrize("read", [parse_data_uri, parse_data_uri_leniently])
-def test_a_huge_data_uri_header_is_read_without_copying_it_many_times(read: Callable[[str], DataUri | None]):
+def test_a_huge_data_uri_header_is_read_without_copying_it_many_times(read: Callable[[str], DataUri | None]) -> None:
     url: Final = "data:image/png" + ";" * 1_000_000 + ";base64,AAAA"
     tracemalloc.start()
     try:

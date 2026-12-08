@@ -6777,6 +6777,7 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
         "DATA:application/pdf;base64,{}",
         "data:application/pdf;BASE64,{}",
         " data:application/pdf;charset=utf-8;base64,{}",
+        "data:application/pdf;name=a,b.pdf;base64,{}",
     ],
 )
 def test_any_data_uri_spelling_a_provider_accepts_is_scanned(file_data_template: str) -> None:

@@ -8356,7 +8356,7 @@ def test_bedrock_tool_calling_pt():
         ("data:image/PNG;base64,1234", "image/png"),
     ],
 )
-def test_base64_image_input(url: str, expected_media_type: str):
+def test_base64_image_input(url: str, expected_media_type: str) -> None:
     response = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
 
     assert response["media_type"] == expected_media_type
@@ -8371,7 +8371,7 @@ def test_base64_image_input(url: str, expected_media_type: str):
         " data:image/png;base64,iVBORw0KGgo=",
     ],
 )
-def test_anthropic_and_bedrock_converse_agree_on_data_uri_media_type(url: str):
+def test_anthropic_and_bedrock_converse_agree_on_data_uri_media_type(url: str) -> None:
     anthropic_image = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
     bedrock_image = BedrockImageProcessor.process_image_sync(url)["image"]
 
@@ -8387,12 +8387,12 @@ def test_anthropic_and_bedrock_converse_agree_on_data_uri_media_type(url: str):
         "data:image/png; base64,iVBORw0KGgo=",
     ],
 )
-def test_anthropic_rejects_data_uris_the_rate_limiter_cannot_read(url: str):
+def test_anthropic_rejects_data_uris_the_rate_limiter_cannot_read(url: str) -> None:
     with pytest.raises(Exception, match="Image url not in expected format"):
         convert_to_anthropic_image_obj(openai_image_url=url, format=None)
 
 
-def test_bedrock_converse_fetches_an_http_image_url_that_mentions_base64(monkeypatch: pytest.MonkeyPatch):
+def test_bedrock_converse_fetches_an_http_image_url_that_mentions_base64(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
     png_bytes: Final = base64.b64decode("iVBORw0KGgo=")
     image_url: Final = f"https://images.example.com/base64/{uuid.uuid4()}.png"
@@ -11427,10 +11427,14 @@ def test_gemini_tool_result_promotes_a_data_uri_image_in_any_spelling(prefix: st
     assert converted(prefix + "iVBORw0KGgo=") == plain
 
 
-def test_gemini_tool_result_keeps_its_earlier_reading_of_a_comma_inside_a_parameter() -> None:
+@pytest.mark.parametrize(
+    "content",
+    ["data:image/png;name=a,b.png;base64,iVBORw0KGgo=", "data:image/png;base64;name=a,b.png;base64,iVBORw0KGgo="],
+)
+def test_gemini_tool_result_reads_the_payload_after_a_comma_inside_a_parameter(content: str) -> None:
     message: Final = cast(  # cast-ok: a tool message whose content is one data URI string
         ChatCompletionToolMessage,
-        {"role": "tool", "name": "screenshot", "content": "data:image/png;name=a,b.png;base64,iVBORw0KGgo="},
+        {"role": "tool", "name": "screenshot", "content": content},
     )
 
     converted: Final = convert_to_gemini_tool_call_result(message, None, custom_llm_provider="vertex_ai")
@@ -11449,7 +11453,7 @@ _LONG_NAME: Final = "a" * 120
         (f"data:image/png;name={_LONG_NAME};base64,iVBORw0KGgo=", f"image/png;name={_LONG_NAME}"),
     ],
 )
-def test_anthropic_reader_keeps_its_earlier_reading_outside_the_strict_spelling(url: str, media_type: str):
+def test_anthropic_reader_keeps_its_earlier_reading_outside_the_strict_spelling(url: str, media_type: str) -> None:
     assert parse_data_uri(url) is None
     assert convert_to_anthropic_image_obj(openai_image_url=url, format=None) == {
         "type": "base64",
@@ -11468,7 +11472,7 @@ def test_anthropic_reader_keeps_its_earlier_reading_outside_the_strict_spelling(
         "data:image /png;base64,iVBORw0KGgo=",
     ],
 )
-def test_bedrock_converse_keeps_its_earlier_reading_outside_the_strict_spelling(url: str):
+def test_bedrock_converse_keeps_its_earlier_reading_outside_the_strict_spelling(url: str) -> None:
     image: Final = BedrockImageProcessor.process_image_sync(url)["image"]
 
     assert parse_data_uri(url) is None or not parse_data_uri(url).is_base64
