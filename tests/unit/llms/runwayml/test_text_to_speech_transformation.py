@@ -182,20 +182,30 @@ def test_speech_polls_the_configured_api_base_when_the_task_creation_is_redirect
     assert "rw-key" in poll.calls.last.request.headers["Authorization"]
 
 
-def _mock_runwayml_task_whose_audio_is_on(respx_mock: respx.MockRouter, audio_url: str) -> respx.Route:
-    respx_mock.post("https://gateway.example.com/v1/text_to_speech").mock(
+def _mock_runwayml_task_whose_audio_is_on(
+    respx_mock: respx.MockRouter, audio_url: str, gateway: str = "https://gateway.example.com"
+) -> respx.Route:
+    respx_mock.post(f"{gateway}/v1/text_to_speech").mock(
         return_value=httpx.Response(200, json={"id": "task_1", "status": "PENDING"})
     )
-    respx_mock.get("https://gateway.example.com/v1/tasks/task_1").mock(
+    respx_mock.get(f"{gateway}/v1/tasks/task_1").mock(
         return_value=httpx.Response(200, json={"id": "task_1", "status": "SUCCEEDED", "output": [audio_url]})
     )
     return respx_mock.get(audio_url).mock(return_value=httpx.Response(200, content=b"internal"))
 
 
+@pytest.mark.parametrize(
+    "gateway",
+    [
+        "https://gateway.example.com",
+        "https://api.dev.runwayml.com.gateway.example.com",
+        "https://gateway.example.com/api.dev.runwayml.com",
+    ],
+)
 def test_speech_refuses_to_download_audio_from_a_private_address(
-    respx_mock: respx.MockRouter, httpx_transport: None
+    respx_mock: respx.MockRouter, httpx_transport: None, gateway: str
 ) -> None:
-    download: Final = _mock_runwayml_task_whose_audio_is_on(respx_mock, "http://127.0.0.1:8500/v1/agent/self")
+    download: Final = _mock_runwayml_task_whose_audio_is_on(respx_mock, "http://127.0.0.1:8500/v1/agent/self", gateway)
 
     with pytest.raises((SSRFError, litellm.APIConnectionError), match="blocked address"):
         litellm.speech(
@@ -203,7 +213,7 @@ def test_speech_refuses_to_download_audio_from_a_private_address(
             input="Hello.",
             voice="alloy",
             api_key="rw-key",
-            api_base="https://gateway.example.com",
+            api_base=gateway,
         )
 
     assert download.call_count == 0, "the private address was fetched"
