@@ -6814,6 +6814,13 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                 )
             )
 
+    def test_non_string_attribute_name_reports_unknown_name(self):
+        for list_key in ("include_list", "exclude_list"):
+            for bad_name in (123, None):
+                with self.subTest(list_key=list_key, bad_name=bad_name):
+                    with self.assertRaisesRegex(ValueError, r"unknown attribute name\(s\)"):
+                        OpenTelemetry(attributes={list_key: [bad_name]})
+
     def test_dict_attributes_kwarg_path_validates(self):
         """The YAML/kwargs entry point (a plain dict) flows through
         _build_metric_attribute_filter and hits the same validation."""

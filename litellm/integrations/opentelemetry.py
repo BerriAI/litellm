@@ -276,9 +276,11 @@ VALID_METRIC_ATTRIBUTE_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 
-def is_deep_metadata_attribute(name: str) -> bool:
+def is_deep_metadata_attribute(name: object) -> bool:
     """``metadata.<field>.<path>`` names one value inside a metadata field, resolved by
     dot path the way ``custom_prometheus_metadata_labels`` resolves its labels."""
+    if not isinstance(name, str):
+        return False
     root, _, rest = name.partition(".")
     field_name, _, path = rest.partition(".")
     return root == "metadata" and field_name in METRIC_METADATA_KEYS and bool(path)
