@@ -2858,7 +2858,7 @@ def test_explicit_content_wins_without_mutating_form_fields():
 
 
 STREAMED_ERROR_BODY: Final = '{"error": {"code": 429, "message": "quota exceeded for é at /v1?key=' + "abc" + '"}}'
-STREAMED_ERROR_TEXT: Final = '{"error": {"code": 429, "message": "quota exceeded for é at /v1?key=[REDACTED_API_KEY]'
+STREAMED_ERROR_TEXT: Final = '{"error": {"code": 429, "message": "quota exceeded for é at /v1?key=[REDACTED_API_KEY]"}}'
 
 
 def _streamed_error_transport() -> httpx.MockTransport:

@@ -14933,3 +14933,24 @@ async def test_gemini_streamed_error_body_does_not_echo_a_key_from_the_upstream_
         _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **_gemini_call(stream=True))]
     assert echoed_key not in str(sync_streamed.value) + str(async_streamed.value)
     assert "upstream gateway failed" in str(sync_streamed.value) and "upstream gateway failed" in str(async_streamed.value)
+
+
+@pytest.mark.asyncio
+async def test_gemini_streamed_error_keeps_its_inner_429_after_a_key_is_masked():
+    echoed_key: Final = "abc" + "123"
+    body: Final = (
+        '{"error": {"code": 429, "message": "quota exceeded calling /v1beta/models?key='
+        + echoed_key
+        + ' for this project", "status": "RESOURCE_EXHAUSTED"}}'
+    )
+    sync_client: Final = HTTPHandler()
+    sync_client.client._transport = _gemini_503_transport(body)
+    async_client: Final = AsyncHTTPHandler()
+    async_client.client._transport = _gemini_503_transport(body)
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as sync_streamed:
+        list(litellm.completion(client=sync_client, **_gemini_call(stream=True)))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as async_streamed:
+        _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **_gemini_call(stream=True))]
+    assert (sync_streamed.value.status_code, async_streamed.value.status_code) == (429, 429)
+    assert echoed_key not in str(sync_streamed.value) + str(async_streamed.value)
+    assert "for this project" in str(sync_streamed.value) and "for this project" in str(async_streamed.value)
