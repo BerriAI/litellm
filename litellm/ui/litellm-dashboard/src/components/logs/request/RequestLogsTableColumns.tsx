@@ -5,7 +5,6 @@ import type { TFunction } from "i18next";
 import { Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { isUnknownSubscriptionPrice } from "@/components/shared/clientUsage";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
 import { useRequestLogTimeZone } from "./RequestLogTimeZone";
 import { CellTooltip, DateCell, IdCell, MoneyCell, StatusBadge } from "@/components/shared/table_cells";
@@ -18,7 +17,6 @@ import { getBatchIdFromRequestId, getBatchRequestCounts, isBatchCallType } from 
 import type { LogEntry } from "../types";
 import { customerLogIdentity } from "../customerIdentity";
 import { AGENT_CALL_TYPES, MCP_CALL_TYPES } from "../constants";
-import { RequestClient } from "../RequestClient";
 import { readMetaString } from "../detail/utils";
 import { AgentBadge, AgentIcon, BatchBadge, LlmBadge, McpBadge, SparkleIcon, WrenchIcon } from "./TypeBadges";
 
@@ -226,9 +224,6 @@ export const getRequestLogsTableColumns = (
     meta: { numeric: true, skeleton: "twoLine" },
     cell: ({ row }) => {
       const log = row.original;
-      if (isUnknownSubscriptionPrice(log.call_type, log.metadata?.subscription_price_unknown)) {
-        return <span>{t("logs.requestClient.unknownPrice")}</span>;
-      }
       const mcpCount = log.mcp_tool_call_count || 0;
       const mcpSpend = log.mcp_tool_call_spend || 0;
       const isMultiCallSession = (log.session_total_count || 1) > 1;
@@ -362,11 +357,9 @@ export const getRequestLogsTableColumns = (
       const latestModel = log.model || sessionModels[0] || "";
       const otherModels = sessionModels.filter((model) => model !== latestModel);
       const models = [latestModel, ...otherModels].filter((model) => model !== "");
-      if (models.length === 0) {
-        return <RequestClient log={log} />;
-      }
+      if (models.length === 0) return <span className="text-muted-foreground">-</span>;
       return (
-        <div className="flex min-w-0 flex-col items-start gap-1">
+        <div className="flex min-w-0 items-center">
           <CellTooltip
             content={
               <div className="flex max-w-[280px] flex-col gap-0.5">
@@ -399,7 +392,6 @@ export const getRequestLogsTableColumns = (
               </span>
             }
           />
-          <RequestClient log={log} />
         </div>
       );
     },

@@ -33,7 +33,6 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     carries_explicit_credentials,
     team_deployment_the_caller_may_use,
 )
-from litellm.proxy.spend_tracking.subscription_estimates import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
 from litellm.router import router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
@@ -260,7 +259,6 @@ GENERATE_CONTENT_SPEND_ENDPOINTS: Final = MappingProxyType(
     {
         "agenerate_content": "/models/{model}:generateContent",
         "agenerate_content_stream": "/models/{model}:streamGenerateContent",
-        ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE: "Antigravity subscription (Gemini list-price estimate)",
     }
 )
 _SPEND_ENDPOINT_BY_CALL_TYPE: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, **GENERATE_CONTENT_SPEND_ENDPOINTS})

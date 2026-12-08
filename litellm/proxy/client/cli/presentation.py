@@ -165,7 +165,7 @@ def select(
     )
     if section or separate_back and unicode:
         control: Final = prompt.content_control  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # Optional CLI dependency outside the typecheck environment.
-        fragments: Final[object] = getattr(control, "text", None)
+        fragments: Final[object] = getattr(control, "text", None)  # pyright: ignore[reportUnknownArgumentType]  # The optional CLI object's callable is checked below.
         if callable(fragments):
 
             def render() -> Sequence[tuple[str, str]]:

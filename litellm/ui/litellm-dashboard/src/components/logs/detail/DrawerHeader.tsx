@@ -9,7 +9,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { LogEntry } from "../types";
-import { RequestClient } from "../RequestClient";
 import { AutoRouterTag } from "@/components/shared/table_cells";
 import { ClassifyTag } from "./ClassifyTag";
 import { SidebarToggle } from "./SidebarToggle";
@@ -52,8 +51,8 @@ export function DrawerHeader({
 
   return (
     <div className="sticky top-0 z-chrome border-b border-border bg-background px-6 py-4">
-      {/* Row 0: Model + Provider + Client */}
-      <div className="mb-2 flex flex-wrap items-center gap-2">
+      {/* Row 0: Model + Provider with Logo */}
+      <div className="mb-2 flex items-center gap-2">
         {showToggleWithProvider && <SidebarToggle isCollapsed onToggle={onToggleSidebar} />}
         <ModelProviderSection
           model={log.model}
@@ -62,7 +61,6 @@ export function DrawerHeader({
           providerLogo={providerInfo?.logo}
           providerName={providerInfo?.displayName}
         />
-        <RequestClient log={log} />
       </div>
 
       {/* Row 1: Request ID + Actions */}

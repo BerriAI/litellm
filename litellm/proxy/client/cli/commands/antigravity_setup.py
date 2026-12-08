@@ -111,7 +111,7 @@ def launch_antigravity_subscription(url: str, key: str, args: tuple[str, ...], *
         save_antigravity_subscription_profile(url)
         click.echo("Setup saved.")
     click.echo("Launching agy with your Google subscription.")
-    click.echo("LiteLLM reports a Gemini list-price estimate, not a Google billing charge.")
+    click.echo("LiteLLM tracks usage. Google manages your subscription quota.")
     if save_setup and interactive_terminal():
         show_next("03")
     env: Final = {

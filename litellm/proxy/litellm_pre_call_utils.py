@@ -652,8 +652,6 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "used_client_oauth_token",
     "claude_subscription_usage",
-    "authenticated_with_virtual_key",
-    "subscription_price_unknown",
     "disable_global_guardrails",
     "disable_global_guardrail",
     "opted_out_global_guardrails",
@@ -1975,12 +1973,6 @@ class TenantLoggingMetadata(TypedDict):
     user_api_key_team_metadata: ReadOnly[Mapping[str, object] | None]
 
 
-class _CustomerAppLoggingMetadata(TypedDict, total=False):
-    user_api_key_app_id: ReadOnly[str]
-    user_api_key_app_group_id: ReadOnly[str]
-    user_api_key_app_alias: ReadOnly[str]
-
-
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
@@ -2167,7 +2159,7 @@ class LiteLLMProxyRequestSetup:
                 user_api_key_dict=user_api_key_dict
             )
             for k, v in litellm_logging_metadata_headers.items():
-                if v is None or k == "authenticated_with_virtual_key":
+                if v is None:
                     continue
                 # httpx requires header values to be str or bytes; coerce numbers/bools
                 # to str and JSON-encode dict/list (e.g. user_api_key_spend is float,
@@ -2425,15 +2417,6 @@ class LiteLLMProxyRequestSetup:
         stripped_metadata: Final = strip_callback_config(user_api_key_dict.metadata)
         auth_metadata: Final = cast("dict[str, str] | None", stripped_metadata)  # cast-ok: metadata is free-form JSON
         customer: Final = user_api_key_dict.customer_hierarchy
-        app_metadata: Final = (
-            _CustomerAppLoggingMetadata(
-                user_api_key_app_id=customer.app_id,
-                user_api_key_app_alias=customer.app_alias,
-                **({"user_api_key_app_group_id": customer.app_group_id} if customer.app_group_id is not None else {}),
-            )
-            if customer is not None and customer.app_id is not None and customer.app_alias is not None
-            else _CustomerAppLoggingMetadata()
-        )
         user_api_key_logged_metadata: Final = StandardLoggingUserAPIKeyMetadata(
             user_api_key_hash=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
             user_api_key_alias=user_api_key_dict.key_alias,
@@ -2459,7 +2442,19 @@ class LiteLLMProxyRequestSetup:
             user_api_key_customer_member_alias=(customer.customer_member_alias if customer else None),
             user_api_key_customer_budget_scopes=customer_budget_scopes_metadata(customer),
             user_api_key_customer_hierarchy=(customer.model_dump(mode="json") if customer else None),
-            **app_metadata,
+            **(
+                {
+                    "user_api_key_app_id": customer.app_id,
+                    **(
+                        {"user_api_key_app_group_id": customer.app_group_id}
+                        if customer.app_group_id is not None
+                        else {}
+                    ),
+                    "user_api_key_app_alias": customer.app_alias,
+                }
+                if customer is not None and customer.app_id is not None and customer.app_alias is not None
+                else {}
+            ),
             user_api_key_user_email=user_api_key_dict.user_email,
             user_api_key_request_route=user_api_key_dict.request_route,
             user_api_key_budget_reset_at=(
@@ -2467,14 +2462,6 @@ class LiteLLMProxyRequestSetup:
             ),
             user_api_key_auth_metadata=auth_metadata,
         )
-        authenticated_with_virtual_key: Final = (
-            user_api_key_dict.via_virtual_key
-            and not user_api_key_dict.jwt_claims
-            and not user_api_key_dict.is_session_token
-            and user_api_key_dict.api_key not in (None, LITELLM_PROXY_MASTER_KEY_ALIAS)
-        )
-        if authenticated_with_virtual_key:
-            return {**user_api_key_logged_metadata, "authenticated_with_virtual_key": True}
         return user_api_key_logged_metadata
 
     @staticmethod
@@ -2554,8 +2541,6 @@ class LiteLLMProxyRequestSetup:
             "user_api_key_app_alias",
             "user_api_key_app_group_id",
             "agent_actor_chain",
-            "authenticated_with_virtual_key",
-            "subscription_price_unknown",
         )
         if any(key in data[_metadata_variable_name] for key in protected_keys):
             incoming_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(data[_metadata_variable_name])

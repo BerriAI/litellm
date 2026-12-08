@@ -2673,54 +2673,6 @@ async def test_shutdown_drain_finishes_the_rollups_update_database_started():
 
 
 @pytest.mark.asyncio
-async def test_subscription_estimate_keeps_usage_without_debiting_budgets(monkeypatch):
-    from litellm.proxy import proxy_server
-    from litellm.proxy.spend_tracking.subscription_estimates import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
-
-    writer = DBSpendUpdateWriter()
-    prisma = _tool_usage_prisma()
-    prisma.get_request_status = MagicMock(return_value="success")
-    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
-    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    when = datetime(2026, 7, 25, 10, tzinfo=timezone.utc)
-    charged = await writer.update_database(
-        token="test-key-id",
-        user_id="test-user",
-        end_user_id=None,
-        team_id="test-team",
-        org_id=None,
-        kwargs={
-            "model": "gemini-2.5-flash",
-            "custom_llm_provider": "gemini",
-            "call_type": ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE,
-            "litellm_call_id": "subscription-estimate",
-            "response_cost": 0.25,
-            "litellm_params": {"metadata": {"user_api_key_user_id": "test-user", "user_api_key_team_id": "test-team"}},
-        },
-        completion_response={"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
-        start_time=when,
-        end_time=when,
-        response_cost=0.25,
-    )
-    await drain_logging_tasks()
-
-    assert charged is False
-    (row,) = prisma.spend_log_transactions
-    assert (row["spend"], row["user"], row["team_id"], row["total_tokens"]) == (0.25, "test-user", "test-team", 15)
-    spend = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
-    assert not spend["key_list_transactions"]
-    assert not spend["user_list_transactions"]
-    assert not spend["team_list_transactions"]
-    daily_user = await writer.daily_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
-    daily_team = await writer.daily_team_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
-    assert daily_user and daily_team
-    (user_row,) = daily_user.values()
-    (team_row,) = daily_team.values()
-    assert (user_row["api_requests"], user_row["spend"]) == (1, 0.25)
-    assert (team_row["api_requests"], team_row["spend"]) == (1, 0.25)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("response_cost", [float("nan"), float("inf"), float("-inf")])
 async def test_update_database_records_a_non_finite_response_cost_as_zero(response_cost: float) -> None:
     db_writer: Final = DBSpendUpdateWriter()

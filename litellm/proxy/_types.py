@@ -2659,15 +2659,6 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
-    antigravity_subscription_google_client_ids: tuple[str, ...] = Field(
-        (),
-        description="Allowed Google OAuth client IDs for Antigravity subscription relay. Empty disables the relay.",
-    )
-    antigravity_subscription_use_daily_upstream: bool = Field(
-        False,
-        description="Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.",
-    )
-
     return_raw_model_name: bool = Field(
         False,
         description=(
@@ -4141,8 +4132,6 @@ class SpendLogsMetadata(TypedDict):
     additional_usage_values: dict | None  # covers provider-specific usage information - e.g. prompt caching
     user_api_key: str | None
     user_api_key_alias: str | None
-    authenticated_with_virtual_key: ReadOnly[NotRequired[bool | None]]
-    subscription_price_unknown: ReadOnly[NotRequired[bool | None]]
     user_api_key_team_id: str | None
     user_api_key_project_id: str | None
     user_api_key_project_alias: str | None

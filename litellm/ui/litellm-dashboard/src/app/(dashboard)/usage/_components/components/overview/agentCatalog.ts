@@ -12,7 +12,7 @@ import type { ParseKeys, TFunction } from "i18next";
 import type { components } from "@/lib/http/schema";
 import i18n from "@/i18n/i18n";
 import type { DailyData, SpendMetrics } from "@/components/UsagePage/types";
-import { AI_TOOLS, aiToolForDisplay, type AIToolId } from "@/components/shared/aiTools";
+import { AI_TOOLS, type AIToolId } from "@/components/shared/aiTools";
 
 /** One row of `GET /tag/summary`. */
 export type TagSummaryRow = components["schemas"]["TagSummaryMetrics"];
@@ -67,7 +67,8 @@ const TOOL_DESCRIPTIONS: Record<AIToolId, ParseKeys> = {
 
 /**
  * Most specific first. Coding agents beat the SDK they are built on, so `codex_sdk_ts` lands on
- * Codex and only a bare `OpenAI/...` client falls through to the OpenAI SDK.
+ * Codex and only a bare `OpenAI/...` client falls through to the OpenAI SDK. Codex wears OpenAI's
+ * mark as in the Lens trace view; Claude clients use the bundled Claude brand mark.
  */
 const FAMILIES: readonly AgentFamily[] = [
   ...AI_TOOLS.map(
@@ -75,6 +76,7 @@ const FAMILIES: readonly AgentFamily[] = [
       ...tool,
       description: TOOL_DESCRIPTIONS[tool.id],
       kind: "agent",
+      logo: tool.id === "codex" ? openaiLogo.src : tool.logo,
     }),
   ),
   {
@@ -224,17 +226,8 @@ export const userAgentProduct = (tag: string): string => {
   return ua.split(/[/(;]/, 1)[0].trim();
 };
 
-const familyFor = (product: string): AgentFamily | null => {
-  const tool = aiToolForDisplay(product);
-  return FAMILIES.find((family) => (tool ? family.id === tool.id : family.match.test(product))) ?? null;
-};
-
-export const clientIdentityForProduct = (product: string) => {
-  const family = familyFor(product);
-  return family
-    ? { id: family.id, label: family.label, logo: family.logo }
-    : { id: product, label: product, logo: null };
-};
+const familyFor = (product: string): AgentFamily | null =>
+  FAMILIES.find((family) => family.match.test(product)) ?? null;
 
 export const usageClientFromUserAgent = (userAgent: string): UsageClient | null =>
   parseUsageClient(familyFor(userAgent.trim().replace(USER_AGENT_PREFIX, ""))?.id ?? null);

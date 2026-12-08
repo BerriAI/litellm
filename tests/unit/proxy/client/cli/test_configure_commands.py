@@ -647,7 +647,7 @@ def test_configure_antigravity_subscription_saves_route_without_gateway_credenti
 
     assert result.exit_code == 0, result.output
     assert "Setup saved.\nLaunching agy with your Google subscription." in result.output
-    assert "LiteLLM reports a Gemini list-price estimate, not a Google billing charge." in result.output
+    assert "LiteLLM tracks usage. Google manages your subscription quota." in result.output
     profile = tmp_path / ".litellm" / "antigravity.sh"
     assert profile.stat().st_mode & 0o777 == 0o600
     assert f"_LITELLM_AGY_SUBSCRIPTION_URL={subscription}\n" in profile.read_text()

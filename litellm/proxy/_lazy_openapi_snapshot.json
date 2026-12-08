@@ -7731,12 +7731,7 @@
         "get": {
           "operationId": "status_antigravity_code_assist_status_get",
           "responses": {
-            "200": {
-              "content": {
-                "application/json": {
-                  "schema": {}
-                }
-              },
+            "204": {
               "description": "Successful Response"
             }
           },
@@ -7788,7 +7783,7 @@
       },
       "/antigravity/code-assist/v1internal:{method}": {
         "post": {
-          "description": "Relay a supported Google Code Assist method using the user's Google subscription.",
+          "description": "Forward a Google Code Assist method using the caller's Google subscription.",
           "operationId": "code_assist_method_antigravity_code_assist_v1internal__method__post",
           "parameters": [
             {

@@ -5,7 +5,6 @@ import { useRequestLogTimeZone } from "../request/RequestLogTimeZone";
 import moment from "moment";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
-import { isUnknownSubscriptionPrice } from "@/components/shared/clientUsage";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -202,18 +201,16 @@ export function LogDetailContent({
       <CustomerSection metadata={metadata} endUser={logEntry.end_user} />
 
       {/* Cost Breakdown */}
-      {!isUnknownSubscriptionPrice(logEntry.call_type, metadata?.subscription_price_unknown) && (
-        <CostBreakdownViewer
-          costBreakdown={metadata?.cost_breakdown}
-          totalSpend={logEntry.spend ?? 0}
-          promptTokens={logEntry.prompt_tokens}
-          completionTokens={logEntry.completion_tokens}
-          cacheHit={logEntry.cache_hit}
-          rawInputTokens={metadata?.additional_usage_values?.prompt_tokens_details?.text_tokens}
-          cacheReadTokens={metadata?.additional_usage_values?.cache_read_input_tokens}
-          cacheCreationTokens={metadata?.additional_usage_values?.cache_creation_input_tokens}
-        />
-      )}
+      <CostBreakdownViewer
+        costBreakdown={metadata?.cost_breakdown}
+        totalSpend={logEntry.spend ?? 0}
+        promptTokens={logEntry.prompt_tokens}
+        completionTokens={logEntry.completion_tokens}
+        cacheHit={logEntry.cache_hit}
+        rawInputTokens={metadata?.additional_usage_values?.prompt_tokens_details?.text_tokens}
+        cacheReadTokens={metadata?.additional_usage_values?.cache_read_input_tokens}
+        cacheCreationTokens={metadata?.additional_usage_values?.cache_creation_input_tokens}
+      />
 
       {/* Tools */}
       <ToolsSection log={logEntry} />
@@ -543,9 +540,7 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
               </DescriptionItem>
             )}
             <DescriptionItem label={t("logs.detail.metrics.cost")}>
-              {isUnknownSubscriptionPrice(logEntry.call_type, metadata?.subscription_price_unknown)
-                ? t("logs.requestClient.unknownPrice")
-                : `$${formatNumberWithCommas(logEntry.spend || 0, 8)}`}
+              ${formatNumberWithCommas(logEntry.spend || 0, 8)}
             </DescriptionItem>
             <DescriptionItem label={t("logs.detail.metrics.duration")}>
               {logEntry.request_duration_ms != null ? (logEntry.request_duration_ms / 1000).toFixed(3) : "-"}
@@ -657,24 +652,6 @@ interface RequestResponseSectionProps {
   logEntry: LogEntry;
 }
 
-function prettyMessageMetrics(logEntry: LogEntry) {
-  const promptTokens = logEntry.prompt_tokens || 0;
-  const completionTokens = logEntry.completion_tokens || 0;
-  const tokens = { prompt_tokens: promptTokens, completion_tokens: completionTokens };
-  if (isUnknownSubscriptionPrice(logEntry.call_type, logEntry.metadata?.subscription_price_unknown)) {
-    return tokens;
-  }
-  const totalSpend = logEntry.spend ?? 0;
-  const totalTokens = promptTokens + completionTokens;
-  const costBreakdown = logEntry.metadata?.cost_breakdown;
-  const useCostBreakdown = costBreakdown?.input_cost !== undefined && costBreakdown?.output_cost !== undefined;
-  const estimatedInputCost = totalTokens > 0 ? (totalSpend * promptTokens) / totalTokens : 0;
-  const estimatedOutputCost = totalTokens > 0 ? (totalSpend * completionTokens) / totalTokens : 0;
-  const inputCost = useCostBreakdown ? costBreakdown!.input_cost ?? 0 : estimatedInputCost;
-  const outputCost = useCostBreakdown ? costBreakdown!.output_cost ?? 0 : estimatedOutputCost;
-  return { ...tokens, input_cost: inputCost, output_cost: outputCost };
-}
-
 function RequestResponseSection({
   hasResponse,
   hasError,
@@ -691,6 +668,17 @@ function RequestResponseSection({
     const data = activeTab === "request" ? getRawRequest() : getFormattedResponse();
     return JSON.stringify(data, null, 2);
   };
+
+  const totalSpend = logEntry.spend ?? 0;
+  const promptTokens = logEntry.prompt_tokens || 0;
+  const completionTokens = logEntry.completion_tokens || 0;
+  const totalTokens = promptTokens + completionTokens;
+  const costBreakdown = logEntry.metadata?.cost_breakdown;
+  const useCostBreakdown = costBreakdown?.input_cost !== undefined && costBreakdown?.output_cost !== undefined;
+  const estimatedInputCost = totalTokens > 0 ? (totalSpend * promptTokens) / totalTokens : 0;
+  const estimatedOutputCost = totalTokens > 0 ? (totalSpend * completionTokens) / totalTokens : 0;
+  const inputCost = useCostBreakdown ? costBreakdown!.input_cost ?? 0 : estimatedInputCost;
+  const outputCost = useCostBreakdown ? costBreakdown!.output_cost ?? 0 : estimatedOutputCost;
 
   return (
     <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">
@@ -716,7 +704,12 @@ function RequestResponseSection({
                 <PrettyMessagesView
                   request={getRawRequest()}
                   response={getFormattedResponse()}
-                  metrics={prettyMessageMetrics(logEntry)}
+                  metrics={{
+                    prompt_tokens: promptTokens,
+                    completion_tokens: completionTokens,
+                    input_cost: inputCost,
+                    output_cost: outputCost,
+                  }}
                 />
               </TabsContent>
               <TabsContent value="json">

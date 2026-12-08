@@ -21,8 +21,6 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "allowed_file_extensions",
     "allowed_ips",
     "allowed_routes",
-    "antigravity_subscription_google_client_ids",
-    "antigravity_subscription_use_daily_upstream",
     "apply_user_budget_to_team_keys",
     "background_health_check_model_groups",
     "background_health_checks",

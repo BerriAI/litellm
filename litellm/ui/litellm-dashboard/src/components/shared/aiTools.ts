@@ -37,9 +37,6 @@ export const aiToolById = (id: string) => AI_TOOLS.find((tool) => tool.id === id
 
 export const aiToolForUserAgent = (userAgent: string) => AI_TOOLS.find((tool) => tool.match.test(userAgent.trim()));
 
-export const aiToolForDisplay = (userAgent: string) =>
-  /^agy\b/i.test(userAgent.trim()) ? aiToolById("antigravity") : aiToolForUserAgent(userAgent);
-
 export type AIToolBudgetId = AIToolId | `user-agent:${string}`;
 
 export const isAIToolBudgetId = (id: string): id is AIToolBudgetId =>

@@ -1,7 +1,6 @@
 import Papa from "papaparse";
 
 import { downloadCsv } from "@/app/(dashboard)/usage/_components/components/EntityUsage/teamUserSpend";
-import { isUnknownSubscriptionPrice } from "@/components/shared/clientUsage";
 import { uiSpendLogsCall } from "../../networking";
 import type { LogEntry } from "../types";
 import type { PaginatedResponse } from "./useLogFilterLogic";
@@ -37,9 +36,7 @@ export async function exportLogsCsv(options: Parameters<typeof uiSpendLogsCall>[
       "Prompt Tokens": log.prompt_tokens,
       "Completion Tokens": log.completion_tokens,
       "Total Tokens": log.total_tokens,
-      "Spend (USD)": isUnknownSubscriptionPrice(log.call_type, log.metadata?.subscription_price_unknown)
-        ? ""
-        : log.spend,
+      "Spend (USD)": log.spend,
       "Duration (ms)": log.request_duration_ms ?? "",
       "Session ID": log.session_id ?? "",
     })),

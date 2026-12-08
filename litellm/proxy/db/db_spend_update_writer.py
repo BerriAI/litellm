@@ -101,7 +101,6 @@ from litellm.proxy.spend_tracking.savings import (
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
-from litellm.proxy.spend_tracking.subscription_estimates import ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
@@ -929,8 +928,8 @@ class DBSpendUpdateWriter:
     ) -> bool:
         """Record the request's spend, answering whether its cost still needs charging.
 
-        False for estimates and for a batch or video poll whose cost row another poll
-        already wrote, so the caller leaves the key, team, and user counters alone.
+        False only for a batch or video poll whose cost row another poll already wrote,
+        so the caller leaves the key, team, and user counters alone (LIT-7048).
         """
         from litellm.proxy.proxy_server import (
             accounting_window_keys,
@@ -993,12 +992,6 @@ class DBSpendUpdateWriter:
                 payload["organization_id"] = org_id
             if team_id:
                 payload["team_id"] = team_id
-
-            if "call_type" in payload and payload["call_type"] == ANTIGRAVITY_SUBSCRIPTION_CALL_TYPE:
-                await self._record_spend_log(payload, prisma_client, disable_spend_logs, llm_router)
-                await self.add_spend_log_transaction_to_daily_user_transaction(payload, prisma_client)
-                await self.add_spend_log_transaction_to_daily_team_transaction(payload, prisma_client)
-                return False
 
             if use_ledger:
                 from litellm.proxy.spend_tracking.rust_spend_log_rows import LedgerRowInput, ledger_columns
@@ -3683,9 +3676,9 @@ class DBSpendUpdateWriter:
 
     async def add_spend_log_transaction_to_daily_user_transaction(
         self,
-        payload: dict[str, object] | SpendLogsPayload,
+        payload: dict | SpendLogsPayload,
         prisma_client: PrismaClient | None = None,
-    ) -> None:
+    ):
         """
         Add a spend log transaction to the `daily_spend_update_queue`
 
@@ -3703,12 +3696,9 @@ class DBSpendUpdateWriter:
         if base_daily_transaction is None:
             return
 
-        user_id: Final = payload["user"]
-        if not isinstance(user_id, str):
-            return
         endpoint_str: Final = base_daily_transaction.get("endpoint") or ""
-        daily_transaction_key = f"{user_id}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
-        daily_transaction: Final = DailyUserSpendTransaction(user_id=user_id, **base_daily_transaction)
+        daily_transaction_key = f"{payload['user']}_{base_daily_transaction['date']}_{payload['api_key']}_{payload['model']}_{payload['custom_llm_provider']}_{endpoint_str}"
+        daily_transaction: Final = DailyUserSpendTransaction(user_id=payload["user"], **base_daily_transaction)
         await self.daily_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_team_transaction(

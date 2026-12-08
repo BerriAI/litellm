@@ -43,7 +43,6 @@ _CACHE_PARAMETER_HELPERS: Final = frozenset(
 # ``redis_cache``, a ``local_only=True`` call, the client / logger / tool-name caches), so no Redis span exists.
 _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
     {
-        "litellm/proxy/pass_through_endpoints/antigravity_subscription.py",
         "litellm/integrations/datadog/datadog_team_handler.py",
         "litellm/integrations/humanloop.py",
         "litellm/integrations/langfuse/langfuse_handler.py",

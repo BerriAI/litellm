@@ -102,7 +102,6 @@ import {
 } from "../usageUrlState";
 import { overviewTotals, providerSpendRows } from "./overview/overviewData";
 import TopAgents from "./overview/TopAgents";
-import ClientUsageSplit from "./overview/ClientUsageSplit";
 import { parseUsageClient, topAgents, type AgentRow } from "./overview/agentCatalog";
 import ClientUsagePanel from "./ClientUsagePanel";
 import { resolveClientUsageScope } from "../hooks/clientUsageScope";
@@ -290,7 +289,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   // Tag data is deployment-wide with no per-user dimension, so Top agents only appears where the
   // rest of the page is deployment-wide too: an admin's global view with no user selected.
   const showTopAgents = isAdmin && usageView === "global" && effectiveUserId === null;
-  const clientUsageDates = startTime && endTime ? { start: startTime, end: endTime } : null;
   const globalClientScope = clientUserId === null && clientTeamId === null && !clientScope.error;
   const globalClientSelected = isAdmin && selectedClient !== null && globalClientScope;
   const needsAgentSummary = showTopAgents || globalClientSelected;
@@ -699,16 +697,13 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       }
                       topAgents={
                         showTopAgents ? (
-                          <>
-                            {accessToken && clientUsageDates && <ClientUsageSplit {...clientUsageDates} />}
-                            <TopAgents
-                              rows={tagSummary}
-                              daily={tagDaily}
-                              loading={tagSummaryLoading || tagDailyLoading}
-                              totalTokens={totals.tokens}
-                              onOpenAgent={openAgentActivity}
-                            />
-                          </>
+                          <TopAgents
+                            rows={tagSummary}
+                            daily={tagDaily}
+                            loading={tagSummaryLoading || tagDailyLoading}
+                            totalTokens={totals.tokens}
+                            onOpenAgent={openAgentActivity}
+                          />
                         ) : null
                       }
                       providerBreakdown={

@@ -34,7 +34,6 @@ GET /organization/daily/activity/aggregated/model_top_keys
 GET /organization/daily/activity/aggregated/search
 GET /organization/daily/activity/export
 GET /organization/spend/report
-GET /tag/client-usage
 GET /tag/daily/activity
 GET /tag/daily/activity/aggregated
 GET /tag/daily/activity/aggregated/keys

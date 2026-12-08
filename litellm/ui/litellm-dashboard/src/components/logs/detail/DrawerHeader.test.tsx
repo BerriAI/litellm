@@ -65,14 +65,6 @@ describe("DrawerHeader sidebar toggle", () => {
     expect(within(row).getByText("gpt-4o")).toBeInTheDocument();
   });
 
-  it("shows the Antigravity client and subscription routing beside the provider", () => {
-    renderHeader(logEntry({ call_type: "antigravity_subscription_list_price_estimate" }), true);
-
-    expect(screen.getByRole("img", { name: "OpenAI" })).toBeInTheDocument();
-    expect(screen.getByText("Antigravity")).toBeInTheDocument();
-    expect(screen.getByText("Subscription")).toBeInTheDocument();
-  });
-
   it("shows the x-litellm-call-id with its own copy button when it differs from the request id", () => {
     renderHeader(logEntry({ request_id: "chatcmpl-h", litellm_call_id: "call-h" }), false);
 

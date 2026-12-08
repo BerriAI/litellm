@@ -625,7 +625,6 @@ def test_registered_inference_routes_have_an_explicit_managed_access_decision(ro
             "/containers",
             "/skills",
             "/claude-code/",
-            "/antigravity/code-assist/",
             "/interactions",
             "/agents",
             "/responses/{",
