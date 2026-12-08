@@ -4501,6 +4501,39 @@ async def test_legacy_sse_message_attribution_accepts_a_server_alias(monkeypatch
     assert billed.mcp_passthrough_attribution == attribution
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", ([], [(b"x-litellm-team-id", b"network-team")]))
+async def test_legacy_sse_post_without_auth_does_not_crash(
+    headers: list[tuple[bytes, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+
+    seen_scopes: list[Scope] = []
+
+    async def fake_post(scope: Scope, receive: Receive, send: Send) -> None:
+        seen_scopes.append(scope)
+
+    monkeypatch.setattr(
+        gateway.MCPRequestHandler, "process_mcp_request", AsyncMock(return_value=(None, None, None, {}, {}, {}))
+    )
+    monkeypatch.setattr(gateway, "_raise_preemptive_401_for_unauthenticated_servers", AsyncMock(return_value=None))
+    monkeypatch.setattr(gateway, "_check_passthrough_upstream_auth", AsyncMock(return_value=None))
+    monkeypatch.setattr(gateway.sse, "handle_post_message", fake_post)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/sse/messages/",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+    }
+    await gateway.handle_sse_mcp(scope, AsyncMock(), AsyncMock())
+
+    assert len(seen_scopes) == 1
+    expected = None if headers else gateway._USE_SSE_CONNECTION_TEAM
+    assert seen_scopes[0][gateway._MCP_SSE_MESSAGE_ATTRIBUTION] is expected
+
+
 def test_jsonrpc_text_has_top_level_method_ignores_nested_method():
     """The top-level-key scan must not be fooled by a ``method`` field nested
     inside a JSON-RPC response's ``result`` payload — a flat substring search

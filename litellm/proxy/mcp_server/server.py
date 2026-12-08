@@ -3103,8 +3103,9 @@ if MCP_AVAILABLE:
             }
             if scope["method"] == "POST":
                 transport_scope[_MCP_SSE_MESSAGE_ATTRIBUTION] = (
-                    user_api_key_auth.mcp_passthrough_attribution
-                    if TEAM_HEADER in StarletteRequest(scope).headers or user_api_key_auth.team_id
+                    (user_api_key_auth.mcp_passthrough_attribution if user_api_key_auth is not None else None)
+                    if TEAM_HEADER in StarletteRequest(scope).headers
+                    or (user_api_key_auth is not None and user_api_key_auth.team_id)
                     else _USE_SSE_CONNECTION_TEAM
                 )
                 await sse.handle_post_message(transport_scope, receive, send)
