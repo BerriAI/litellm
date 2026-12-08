@@ -5,6 +5,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Final
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import pytest
 from integration._support.client import eventually, gateway_from_environment
@@ -26,6 +27,8 @@ JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 IDLE_SECONDS: Final = 0.3
 TERMINAL_CLOSE_DELAY: Final = 1.0
 LOCAL_COST_MAP: Final = Path(__file__).resolve().parents[3] / "litellm" / "model_prices_and_context_window_backup.json"
+PROXY_CONFIG: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+CUSTOMER_ORGANIZATIONS: Final = "/management/v1/customer_organizations"
 pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 
@@ -105,9 +108,20 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "SERVER_ROOT_PATHS": root_path,
         }
+        proxy_config: Final = tmp_path / "proxy.yaml"
+        proxy_config.write_text(
+            PROXY_CONFIG.read_text().replace(
+                "general_settings:\n",
+                "general_settings:\n"
+                "  pass_through_endpoints:\n"
+                "    - path: /soniox\n"
+                "      target: http://127.0.0.1:1\n"
+                "      auth: false\n",
+            )
+        )
         with (
             gateway_from_environment() as base,
-            owned_proxy(base, tmp_path, provider_env) as proxy,
+            owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
             proxy.scenario() as scenario,
         ):
             scenario.model(name=MODEL, model=MODEL)
@@ -115,13 +129,33 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             restricted: Final = scenario.key(models=[other])
             aliased: Final = scenario.key(models=[other], aliases={MODEL: other})
             route_denied: Final = scenario.key(models=[MODEL], metadata={"denied_passthrough_routes": ["/soniox"]})
-            key: Final = scenario.key(
-                models=[MODEL], max_budget=IDLE_SECONDS * rate / 2, metadata={"tags": ["soniox-wire"]}
+            customer_id: Final = f"soniox-wire-{uuid4().hex}"
+            customer: Final = proxy.request(
+                "POST",
+                CUSTOMER_ORGANIZATIONS,
+                {"customer_org_id": customer_id, "budget": {"allowed_models": [other]}},
             )
+            assert customer.status_code == 201, customer.text
+            scenario.cleanups.callback(
+                proxy.request, "DELETE", f"{CUSTOMER_ORGANIZATIONS}/{customer_id}", params={"cascade": "true"}
+            )
+            customer_bound: Final = scenario.key(models=[MODEL], metadata={"customer_org_id": customer_id})
+            budget_limit: Final = IDLE_SECONDS * rate / 2
+            budgets: Final[dict[str, JsonValue]] = (
+                {"model_max_budget": {MODEL: {"max_budget": budget_limit, "budget_duration": "1d"}}}
+                if expected_status == "failure"
+                else {"max_budget": budget_limit}
+            )
+            key: Final = scenario.key(models=[MODEL], metadata={"tags": ["soniox-wire"]}, **budgets)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}{root_path}/soniox"
             headers: Final = {"Authorization": f"Bearer {key}"}
 
-            for denied_key in (restricted, aliased, route_denied):
+            with pytest.raises(InvalidStatus) as invalid:
+                async with connect(endpoint, additional_headers={"Authorization": "Bearer invalid-test-key"}):
+                    pytest.fail("An unauthenticated client upgraded the Soniox socket")
+            assert invalid.value.response.status_code in (401, 403)
+
+            for denied_key in (restricted, aliased, route_denied, customer_bound):
                 with pytest.raises(InvalidStatus) as denied:
                     async with connect(endpoint, additional_headers={"api-key": denied_key}):
                         pytest.fail("A key without Soniox access upgraded the socket")

@@ -429,6 +429,15 @@ async def _accounting_scope(
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
+async def get_bound_customer_organization_hierarchy(
+    customer_org_id: str, prisma_client: "PrismaClient"
+) -> CustomerHierarchyAuth | None:
+    row: Final = await _organization_table(prisma_client).find_unique(
+        where={"customer_org_id": customer_org_id}, include=_ORGANIZATION_INCLUDE
+    )
+    return customer_hierarchy_from_organization_row(row.model_dump(), utc_now()) if row is not None else None
+
+
 async def get_customer_organization_hierarchy(
     customer_org_alias: str,
     prisma_client: "PrismaClient",
