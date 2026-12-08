@@ -1371,7 +1371,7 @@ async def test_messages_api_pdf_reaches_file_sanitization_and_is_blocked() -> No
     ],
 )
 async def test_every_data_uri_spelling_a_provider_accepts_is_sanitized(
-    monkeypatch: pytest.MonkeyPatch, process: str, item: dict, detail_prefix: str
+    monkeypatch: pytest.MonkeyPatch, process: str, item: dict[str, object], detail_prefix: str
 ):
     monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
     monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")

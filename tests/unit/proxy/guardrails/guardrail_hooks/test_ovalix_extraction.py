@@ -154,8 +154,10 @@ def test_image_url_block_data_url_decoded_from_messages():
     assert len(parts) == 1 and parts[0].data == b"png" and parts[0].inline and parts[0].name is None
 
 
-@pytest.mark.parametrize("prefix", ["DATA:image/png;BASE64,", " data:image/png;charset=utf-8;base64,"])
-def test_image_url_block_data_url_in_any_spelling_is_decoded(prefix):
+@pytest.mark.parametrize(
+    "prefix", ["DATA:image/png;BASE64,", " data:image/png;charset=utf-8;base64,", "\x01data:image/png;base64,"]
+)
+def test_image_url_block_data_url_in_any_spelling_is_decoded(prefix: str):
     block = {"type": "image_url", "image_url": {"url": f"{prefix}{_b64(b'png')}"}}
     parts = extract_file_parts_from_messages(_msgs(block), size_limit=1000)
     assert len(parts) == 1 and parts[0].data == b"png" and parts[0].inline
