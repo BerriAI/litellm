@@ -3865,17 +3865,21 @@ async def websocket_passthrough_request(
         proxy_logging_obj.leave_responses_websocket_reservation_to_close()
 
     unfinished_turn: Final = asyncio.Event()
+    failed_session_usage: WebSocketSessionUsage | None = None  # rebind-ok: usage recovered from an upstream failure
     try:
         verbose_proxy_logger.debug(
             "WebSocket passthrough (%s): Establishing upstream connection to %s", endpoint, target
         )
-        async with connect(
-            target,
-            additional_headers=upstream_headers,
-            logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING)
-            if configured_session is not None
-            else None,
-        ) as upstream_ws:
+        upstream_connection: Final = (
+            connect(target, additional_headers=upstream_headers)
+            if configured_session is None
+            else connect(
+                target,
+                additional_headers=upstream_headers,
+                logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
+            )
+        )
+        async with upstream_connection as upstream_ws:
             if configured_session is not None:
                 await upstream_ws.send(configured_session.initial_message.get_secret_value())
             verbose_proxy_logger.info(
@@ -4056,12 +4060,16 @@ async def websocket_passthrough_request(
                     if not _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                         raise
 
+            upstream_connection_failed: Final = asyncio.Event()
+
             async def forward_upstream_to_client() -> Close | None:
                 try:
                     while True:
                         await relay_upstream_frame(await upstream_ws.recv())
                 except (ConnectionClosedOK, ConnectionClosedError) as e:
                     verbose_proxy_logger.debug("Upstream WebSocket connection closed: %s", e)
+                    if isinstance(e, ConnectionClosedError):
+                        upstream_connection_failed.set()
                     return e.rcvd
                 except WebSocketDisconnect:
                     verbose_proxy_logger.debug(
@@ -4099,10 +4107,6 @@ async def websocket_passthrough_request(
                 except asyncio.CancelledError:
                     pass
 
-            if configured_session is not None:
-                _log_session_usage(logging_obj, configured_session.usage())
-                log_turn(None, _every_frame)
-
             # Check for exceptions in completed tasks
             for task in done:
                 exception = task.exception()
@@ -4115,6 +4119,17 @@ async def websocket_passthrough_request(
                     code=upstream_close.code,
                     reason=truncated_close_reason(upstream_close.reason),
                 )
+
+            if configured_session is not None:
+                usage: Final = configured_session.usage()
+                provider_error: Final = configured_session.provider_error or (
+                    502 if upstream_connection_failed.is_set() else None
+                )
+                if provider_error is not None:
+                    failed_session_usage = usage  # rebind-ok: pass the charge to the failure hook
+                    raise HTTPException(status_code=provider_error, detail="Upstream WebSocket error")
+                _log_session_usage(logging_obj, usage)
+                log_turn(None, _every_frame)
 
             if meter is not None:
                 _log_session_usage(logging_obj, meter.price(metered_total))
@@ -4163,9 +4178,10 @@ async def websocket_passthrough_request(
                 reason="Upstream connection rejected",
             )
     except Exception as e:
-        verbose_proxy_logger.exception(
-            "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
-        )
+        if failed_session_usage is None:
+            verbose_proxy_logger.exception(
+                "WebSocket passthrough (%s): unexpected error while proxying WebSocket", endpoint
+            )
 
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,
@@ -4174,7 +4190,12 @@ async def websocket_passthrough_request(
                 parsed_body=None if model is None else {"model": model},
                 kwargs=kwargs,
                 logging_obj=logging_obj,
-                custom_llm_provider=None,
+                custom_llm_provider=None if failed_session_usage is None else failed_session_usage.custom_llm_provider,
+                upstream_usage=(
+                    None
+                    if failed_session_usage is None
+                    else UpstreamReportedUsage(response_cost=failed_session_usage.response_cost, total_tokens=None)
+                ),
                 url=httpx.URL(target),
                 builtin_provider_route=builtin_provider_route,
             ),

@@ -4605,14 +4605,14 @@ async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: floa
         if message["type"] == "websocket.disconnect":
             return None
         config: Final = message.get("text")
-        if not isinstance(config, str):
-            raise ValueError("Expected a Soniox configuration text frame")
-        return SonioxPassthroughSession(config, api_key, rate)
-    except (ValueError, asyncio.TimeoutError, RecursionError):
-        await websocket.close(code=1008, reason="Expected a Soniox stt-rt-v5 configuration frame")
-        return None
+        if isinstance(config, str):
+            return SonioxPassthroughSession(config, api_key, rate)
     except WebSocketDisconnect:
         return None
+    except (ValueError, asyncio.TimeoutError, RecursionError):
+        pass
+    await websocket.close(code=1008, reason="Expected a Soniox stt-rt-v5 configuration frame")
+    return None
 
 
 @router.websocket("/soniox")
