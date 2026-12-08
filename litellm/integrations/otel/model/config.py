@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
+from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import AliasChoices, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
@@ -33,17 +34,21 @@ _BOOLEAN_SETTING: Final = TypeAdapter(bool)
 _YAML_MAPPING: Final = TypeAdapter(Mapping[object, object])
 
 
-def otel_v2_yaml_settings(settings: object) -> dict[str, object]:
+def otel_v2_yaml_settings(settings: object) -> Mapping[str, object]:
     try:
         entries: Final = _YAML_MAPPING.validate_python(settings)
     except ValidationError:
-        return {}
-    return {
-        key: value
-        for key, value in entries.items()
-        if isinstance(key, str)
-        and not (key == "excluded_services_scope" and (value is None or (isinstance(value, str) and not value.strip())))
-    }
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in entries.items()
+            if isinstance(key, str)
+            and not (
+                key == "excluded_services_scope" and (value is None or (isinstance(value, str) and not value.strip()))
+            )
+        }
+    )
 
 
 def parse_background_service_spans_setting(value: object) -> bool | None:
