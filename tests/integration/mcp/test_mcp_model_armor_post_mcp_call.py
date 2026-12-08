@@ -30,6 +30,9 @@ from integration._support.mcp import (
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 
+from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+
 pytestmark: Final = pytest.mark.shares_worker_state
 
 TOKEN_PATH: Final = "/token"
@@ -454,12 +457,23 @@ def test_a_default_off_guardrail_is_not_called_on_the_responses_api_for_a_key_th
     assert rig.scans(marker) == []
 
 
-def test_responses_auto_mcp_runs_the_inherited_teams_post_guardrail(rig: Rig) -> None:
+def _dashboard_session(scenario: Scenario, team: str) -> str:
+    role: Final = "internal_user_viewer"
+    user: Final = scenario.user(user_role=role, teams=[team])
+    with pytest.MonkeyPatch.context() as environment:
+        environment.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+        return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
+            LiteLLM_UserTable(user_id=user, user_role=role)
+        )
+
+
+@pytest.mark.parametrize("dashboard", (False, True), ids=("personal-key", "dashboard-session"))
+def test_responses_auto_mcp_runs_the_inherited_teams_post_guardrail(rig: Rig, dashboard: bool) -> None:
     team: Final = rig.scenario.team(
         object_permission={"mcp_servers": [rig.server_id]},
         metadata={"guardrails": [STRICT]},
     )
-    key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
+    key: Final = _dashboard_session(rig.scenario, team) if dashboard else rig.scenario.key(user_id=rig.scenario.member(team))
     marker: Final = "mark-" + uuid.uuid4().hex
     _, tool_output, _ = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key)
 
