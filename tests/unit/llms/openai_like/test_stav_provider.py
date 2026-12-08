@@ -139,10 +139,15 @@ def test_stav_cost_map_marks_which_models_reason():
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_stav_chat_cost_uses_the_cost_map_row():
+def test_stav_chat_cost_uses_the_cost_map_row_not_the_reported_cost_in_another_currency():
     row: Final = _COST_MAP_ROWS[_CHAT_MODEL]
+    # Stav states usage.cost in the workspace's billing currency (here NOK), not USD.
+    reply: Final = {
+        **_CHAT_COMPLETION,
+        "usage": {**_CHAT_COMPLETION["usage"], "cost": 0.5, "cost_currency": "NOK"},
+    }
     with respx.mock() as upstream:
-        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=_CHAT_COMPLETION)
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=reply)
         response: Final = litellm.completion(
             model=_CHAT_MODEL, messages=[{"role": "user", "content": "Say hello"}], api_key="stav-test-key"
         )
@@ -191,3 +196,20 @@ def test_stav_wildcard_lists_every_stav_row():
 
     assert _STAV_ROWS
     assert set(get_known_models_from_wildcard("stav/*")) == _STAV_ROWS
+
+
+def test_stav_reported_cost_is_not_read_as_usd():
+    from litellm.litellm_core_utils.core_helpers import billed_usage_cost
+
+    reply: Final = {
+        **_CHAT_COMPLETION,
+        "usage": {**_CHAT_COMPLETION["usage"], "cost": 0.5, "cost_currency": "NOK"},
+    }
+    with respx.mock() as upstream:
+        upstream.post(_CHAT_COMPLETIONS_URL).respond(200, json=reply)
+        response: Final = litellm.completion(
+            model=_CHAT_MODEL, messages=[{"role": "user", "content": "Say hello"}], api_key="stav-test-key"
+        )
+
+    assert billed_usage_cost(response, "openai") == pytest.approx(0.5)
+    assert billed_usage_cost(response, "stav") is None

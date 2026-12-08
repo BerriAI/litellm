@@ -1342,7 +1342,9 @@ def chunk_usage(chunk: object) -> object:
     return getattr(chunk, "usage", None)
 
 
-PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go"})
+# Stav reports usage.cost in the workspace's billing currency (EUR, USD, NOK, SEK or DKK, named in
+# usage.cost_currency), so it is billed from the price map in USD instead.
+PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go", "stav"})
 
 
 UPSTREAM_USAGE_COST: Final = "upstream_usage_cost"
