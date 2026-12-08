@@ -920,6 +920,14 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _tool_result_turns(parts: list[PartType], *, splits_media: bool) -> tuple[ContentType, ...]:
+    if not splits_media:
+        return (ContentType(role="user", parts=parts),)
+    responses: Final = [part for part in parts if "function_response" in part]
+    media: Final = [part for part in parts if "function_response" not in part]
+    return tuple(ContentType(role="user", parts=turn) for turn in (responses, media) if turn)
+
+
 @dataclass(frozen=True, slots=True)
 class _AssistantImageSource:
     url: str
@@ -1178,6 +1186,13 @@ def gemini_convert_messages_with_history(
     if litellm_params:
         vertex_project = litellm_params.get("vertex_project") or litellm_params.get("vertex_ai_project")
         vertex_credentials = litellm_params.get("vertex_credentials") or litellm_params.get("vertex_ai_credentials")
+    supports_media_in_tool_response: Final = model is None or gemini_media_capability(
+        model, "supports_media_in_tool_response", custom_llm_provider=custom_llm_provider
+    )
+    nests_media_resolution: Final = model is None or gemini_media_capability(
+        model, "supports_media_resolution_in_tool_response", custom_llm_provider=custom_llm_provider
+    )
+    gives_tool_media_own_turn: Final = supports_media_in_tool_response and not nests_media_resolution
     video_url_part: Final = partial(
         _process_gemini_video_url,
         model=model,
@@ -1481,10 +1496,8 @@ def gemini_convert_messages_with_history(
                     last_message_with_tool_calls,
                     forward_function_call_id=forward_function_call_id,
                     allow_gemini_file_references=custom_llm_provider == "gemini",
-                    supports_media_in_tool_response=model is None
-                    or gemini_media_capability(
-                        model, "supports_media_in_tool_response", custom_llm_provider=custom_llm_provider
-                    ),
+                    supports_media_in_tool_response=supports_media_in_tool_response,
+                    nests_media_resolution=nests_media_resolution,
                     drop_params=drop_params,
                     model=model,
                     custom_llm_provider=custom_llm_provider,
@@ -1497,7 +1510,7 @@ def gemini_convert_messages_with_history(
                     tool_call_responses.append(_part)
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
+                    contents.extend(_tool_result_turns(tool_call_responses, splits_media=gives_tool_media_own_turn))
                     tool_call_responses = []
 
             if msg_i == init_msg_i:  # prevent infinite loops
@@ -1505,7 +1518,7 @@ def gemini_convert_messages_with_history(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.extend(_tool_result_turns(tool_call_responses, splits_media=gives_tool_media_own_turn))
 
         if len(contents) == 0:
             verbose_logger.warning("""

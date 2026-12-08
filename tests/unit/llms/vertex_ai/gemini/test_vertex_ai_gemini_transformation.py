@@ -530,6 +530,85 @@ def test_vertex_tool_result_file_image_keeps_its_detail(
     assert result[-1]["parts"] == [{"function_response": {**_VIEW_IMAGE_RESPONSE, "parts": [{**_PNG_PART, **resolution}]}}]
 
 
+_VIEW_IMAGE_CALL: Final = {"type": "function", "function": {"name": "view_image", "arguments": "{}"}}
+
+
+def _tool_image_content(kind: str, detail: str | None) -> list[object]:
+    detail_field: Final = {"detail": detail} if detail else {}
+    if kind == "file":
+        return [{"type": "file", "file": {"file_data": _PNG_URL, **detail_field}}]
+    return [{"type": "image_url", "image_url": {"url": _PNG_URL, **detail_field}}]
+
+
+@pytest.mark.parametrize(
+    ("nests_resolution", "detail", "nested"),
+    [(False, "original", False), (True, "original", True), (False, None, True)],
+)
+@pytest.mark.parametrize("kind", ["image_url", "file"])
+@pytest.mark.parametrize("follow_up", [False, True], ids=["tool-last", "user-follows"])
+def test_vertex_tool_result_images_get_their_own_user_turn_only_when_their_resolution_would_be_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+    nests_resolution: bool,
+    detail: str | None,
+    nested: bool,
+    kind: str,
+    follow_up: bool,
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-3.5-flash"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "supports_part_media_resolution": True,
+            "supports_media_in_tool_response": True,
+            "supports_media_resolution_in_tool_response": nests_resolution,
+        },
+    )
+    follow_up_messages: Final[list[AllMessageValues]] = (
+        [{"role": "assistant", "content": "Two screenshots."}, {"role": "user", "content": "Which is darker?"}]
+        if follow_up
+        else []
+    )
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Open both screenshots"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_a", **_VIEW_IMAGE_CALL}, {"id": "call_b", **_VIEW_IMAGE_CALL}],
+        },
+        {"role": "tool", "tool_call_id": "call_a", "content": _tool_image_content(kind, detail)},
+        {"role": "tool", "tool_call_id": "call_b", "content": _tool_image_content(kind, detail)},
+        *follow_up_messages,
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    image_part: Final = {**_PNG_PART, **(_ULTRA_HIGH if detail else {})}
+    responses: Final = [{**_VIEW_IMAGE_RESPONSE, "id": call_id} for call_id in ("call_a", "call_b")]
+    tool_turns: Final = (
+        [
+            {
+                "role": "user",
+                "parts": [{"function_response": {**response, "parts": [image_part]}} for response in responses],
+            }
+        ]
+        if nested
+        else [
+            {"role": "user", "parts": [{"function_response": response} for response in responses]},
+            {"role": "user", "parts": [image_part, image_part]},
+        ]
+    )
+    follow_up_turns: Final = (
+        [
+            {"role": "model", "parts": [{"text": "Two screenshots."}]},
+            {"role": "user", "parts": [{"text": "Which is darker?"}]},
+        ]
+        if follow_up
+        else []
+    )
+    assert result[2:] == [*tool_turns, *follow_up_turns]
+
 
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
 @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-2.5-flash"])
