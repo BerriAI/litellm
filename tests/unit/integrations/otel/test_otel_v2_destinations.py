@@ -3693,13 +3693,17 @@ def test_datastore_policy_filters_vendor_and_generic_specs_built_together(
 
 
 @pytest.mark.parametrize("vendor", ["arize", "langfuse_otel", "otel"])
-@pytest.mark.parametrize("source", ["env", "yaml"])
 @pytest.mark.parametrize(
-    ("scope", "operator_spans", "tenant_spans"),
+    ("source", "scope", "operator_spans", "tenant_spans"),
     [
-        (None, ("redis", "postgres"), ("postgres",)),
-        ("operator", ("postgres",), ("redis", "postgres")),
-        ("all", ("postgres",), ("postgres",)),
+        ("env", None, ("redis", "postgres"), ("postgres",)),
+        ("env", "operator", ("postgres",), ("redis", "postgres")),
+        ("env", "all", ("postgres",), ("postgres",)),
+        ("yaml", None, ("redis", "postgres"), ("postgres",)),
+        ("yaml", "operator", ("postgres",), ("redis", "postgres")),
+        ("yaml", "all", ("postgres",), ("postgres",)),
+        pytest.param("yaml-null", "all", ("redis", "postgres"), ("redis",), id="operator-clears-null"),
+        pytest.param("yaml-empty", "all", ("redis", "postgres"), ("redis", "postgres"), id="empty-list-clears"),
     ],
 )
 def test_shared_exclusion_scope_routes_the_same_list(
@@ -3714,11 +3718,11 @@ def test_shared_exclusion_scope_routes_the_same_list(
 
     monkeypatch.setenv("LITELLM_OTEL_V2", "true")
     monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
-    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "postgres" if source == "yaml" else "redis")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis" if source == "env" else "postgres")
     monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
-    settings: dict[str, str | list[str]] = {}
-    if source == "yaml":
-        settings["excluded_services"] = ["redis"]
+    settings: dict[str, str | list[str] | None] = {}
+    if source != "env":
+        settings["excluded_services"] = {"yaml": ["redis"], "yaml-null": None, "yaml-empty": []}[source]
         if scope is not None:
             settings["excluded_services_scope"] = scope
             monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant")
@@ -3754,7 +3758,8 @@ def test_shared_exclusion_scope_routes_the_same_list(
         assert tuple(spans for headers, spans in received.items() if headers != "x-probe=tenant") == (
             (*operator_spans, "request"),
         )
-        assert received["x-probe=tenant"] == (*tenant_spans, "request")
+        expected_tenant: Final = ("redis", "postgres") if source == "yaml-null" and vendor == "otel" else tenant_spans
+        assert received["x-probe=tenant"] == (*expected_tenant, "request")
     finally:
         reset_request_destinations(token)
         logger.tracer_provider.shutdown()
