@@ -36,6 +36,7 @@ from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.mcp_server.auth_profile_selection import (
+    ProfileUnavailable,
     resolve_effective_servers,
     resolve_usable_server,
     verify_profile_token,
@@ -47,6 +48,7 @@ from litellm.proxy.mcp_server.exceptions import (
     MCPUpstreamAuthError,
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import (
+    ServerListFault,
     ServerListOk,
     ServerOutcome,
     classify_list_exception,
@@ -799,7 +801,8 @@ if MCP_AVAILABLE:
 
         if apply_tool_filters and proxy_logging_obj is not None:
             await proxy_logging_obj.enforce_mcp_server_rate_limits(user_api_key_auth, server)
-        await verify_profile_token(server, user_api_key_auth)
+        with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+            await verify_profile_token(server, user_api_key_auth)
         listed_generation: Final = global_mcp_server_manager.listed_tools_generation(server.server_id)
         tools: Final = await _list_server_tools(
             server,
@@ -970,6 +973,8 @@ if MCP_AVAILABLE:
             # lets standards-compliant MCP clients run the upstream OAuth flow.
             raise
         except ProxyRateLimitError:
+            raise
+        except ProfileUnavailable:
             raise
         except MCPServerListError as e:
             fault: Final = classify_list_exception(e)
@@ -1178,6 +1183,11 @@ if MCP_AVAILABLE:
                             extra_headers=user_oauth_extra_headers,
                             apply_tool_filters=apply_tool_filters,
                             client_ip=_rest_client_ip,
+                        )
+                    except ProfileUnavailable as e:
+                        return (), ServerListFault(
+                            status="internal" if e.status_code == 500 else "unavailable",
+                            http_status=e.status_code,
                         )
                     except Exception as e:
                         verbose_logger.warning(

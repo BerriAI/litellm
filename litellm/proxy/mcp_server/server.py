@@ -2003,20 +2003,29 @@ if MCP_AVAILABLE:
         allowed_server_ids: Set[str] | None,
     ) -> Mapping[str, MCPServer]:
         manager: Final = operations.global_mcp_server_manager
-        authorized_ids: Final[Set[str]] = (
-            frozenset(await manager.get_allowed_mcp_servers(user_api_key_auth))
-            if user_api_key_auth is not None
-            else frozenset()
-        )
         found: Final = ((name, manager.get_mcp_server_by_name(name, client_ip=client_ip)) for name in mcp_servers or ())
         in_scope: Final = tuple(
             (name, server)
             for name, server in found
             if server is not None and (allowed_server_ids is None or server.server_id in allowed_server_ids)
         )
-        if user_api_key_auth is None:
+        is_authenticated: Final = user_api_key_auth is not None and bool(
+            user_api_key_auth.api_key
+            or user_api_key_auth.user_id
+            or user_api_key_auth.team_id
+            or user_api_key_auth.agent_id
+        )
+        if not is_authenticated:
             return types.MappingProxyType(dict(in_scope))
-        to_resolve: Final = tuple(server for _, server in in_scope if server.server_id in authorized_ids)
+        registered_ids: Final = frozenset(manager.get_registry())
+        authorized_ids: Final[Set[str]] = frozenset(await manager.get_allowed_mcp_servers(user_api_key_auth))
+        to_resolve: Final = tuple(
+            {
+                server.server_id: server
+                for _, server in in_scope
+                if server.server_id in authorized_ids or server.server_id not in registered_ids
+            }.values()
+        )
         usable: Final = (await resolve_effective_servers(to_resolve, user_api_key_auth, preflight_token=False)).usable
         by_id: Final = {server.server_id: server for server in usable}
         return types.MappingProxyType(
