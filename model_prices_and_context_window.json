@@ -19304,14 +19304,21 @@
         "supports_tool_choice": true
     },
     "dashscope/deepseek-v4-flash-0731": {
-        "cache_read_input_token_cost": 4e-08,
-        "input_cost_per_token": 2e-07,
+        "cache_read_input_token_cost": 4.4e-08,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 4.4e-07,
         "litellm_provider": "dashscope",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.2e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 2.2e-07,
+            "output_cost_per_token": 6.6e-07
+        },
+        "output_cost_per_token": 1.32e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -19332,6 +19339,51 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
+    },
+    "dashscope/deepseek-v4-pro-0813": {
+        "cache_read_input_token_cost": 1.32e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "dashscope",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 6.6e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 6.6e-07,
+            "output_cost_per_token": 1.98e-06
+        },
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "dashscope/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 6e-09,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "dashscope",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "dashscope/glm-5.1": {
         "cache_read_input_token_cost": 2.6e-07,
@@ -19363,6 +19415,22 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
+    "dashscope/glm-5.3": {
+        "cache_read_input_token_cost": 2.8e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "dashscope",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
     "dashscope/kimi-k2.7-code": {
         "cache_read_input_token_cost": 1.9e-07,
         "input_cost_per_token": 9.5e-07,
@@ -19372,6 +19440,44 @@
         "mode": "chat",
         "output_cost_per_token": 4e-06,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "dashscope/kimi-k3": {
+        "cache_creation_input_token_cost": 3e-06,
+        "cache_creation_input_token_cost_above_1hr": 6e-06,
+        "cache_read_input_token_cost": 3e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "dashscope",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-05,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "dashscope/kimi-k3.1-pro": {
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "dashscope",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -19402,6 +19508,7 @@
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_read_input_token_cost": 1e-08,
                 "input_cost_per_token": 5e-08,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -19410,6 +19517,7 @@
                 ]
             },
             {
+                "cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 2e-06,
                 "range": [
@@ -19448,6 +19556,7 @@
         ]
     },
     "dashscope/qwen-max": {
+        "cache_read_input_token_cost": 3.2e-07,
         "input_cost_per_token": 1.6e-06,
         "litellm_provider": "dashscope",
         "max_input_tokens": 30720,
@@ -19456,20 +19565,40 @@
         "output_cost_per_token": 6.4e-06,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
-        "supports_reasoning": true,
+        "supports_reasoning": false,
         "supports_tool_choice": true
     },
     "dashscope/qwen-plus": {
-        "input_cost_per_token": 4e-07,
         "litellm_provider": "dashscope",
-        "max_input_tokens": 129024,
-        "max_output_tokens": 16384,
+        "max_input_tokens": 997952,
+        "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "tiered_pricing": [
+            {
+                "cache_read_input_token_cost": 8e-08,
+                "input_cost_per_token": 4e-07,
+                "output_cost_per_reasoning_token": 4e-06,
+                "output_cost_per_token": 1.2e-06,
+                "range": [
+                    0,
+                    256000.0
+                ]
+            },
+            {
+                "cache_read_input_token_cost": 2.4e-07,
+                "input_cost_per_token": 1.2e-06,
+                "output_cost_per_reasoning_token": 1.2e-05,
+                "output_cost_per_token": 3.6e-06,
+                "range": [
+                    256000.0,
+                    1000000.0
+                ]
+            }
+        ]
     },
     "dashscope/qwen-plus-2025-01-25": {
         "input_cost_per_token": 4e-07,
@@ -19671,7 +19800,7 @@
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 8e-08,
+                "cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -19680,7 +19809,7 @@
                 ]
             },
             {
-                "cache_read_input_token_cost": 1.2e-07,
+                "cache_read_input_token_cost": 1e-07,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 2.5e-06,
                 "range": [
@@ -19689,7 +19818,7 @@
                 ]
             },
             {
-                "cache_read_input_token_cost": 2e-07,
+                "cache_read_input_token_cost": 1.6e-07,
                 "input_cost_per_token": 8e-07,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -19698,7 +19827,7 @@
                 ]
             },
             {
-                "cache_read_input_token_cost": 4e-07,
+                "cache_read_input_token_cost": 3.2e-07,
                 "input_cost_per_token": 1.6e-06,
                 "output_cost_per_token": 9.6e-06,
                 "range": [
@@ -20037,6 +20166,7 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -20045,6 +20175,7 @@
                 ]
             },
             {
+                "cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -20053,6 +20184,7 @@
                 ]
             },
             {
+                "cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 6e-07,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -20609,14 +20741,21 @@
         "supports_tool_choice": true
     },
     "qwencloud/deepseek-v4-flash-0731": {
-        "cache_read_input_token_cost": 4e-08,
-        "input_cost_per_token": 2e-07,
+        "cache_read_input_token_cost": 4.4e-08,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 4.4e-07,
         "litellm_provider": "qwencloud",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
-        "source": "https://www.qwencloud.com/models",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.2e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 2.2e-07,
+            "output_cost_per_token": 6.6e-07
+        },
+        "output_cost_per_token": 1.32e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -20637,6 +20776,51 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
+    },
+    "qwencloud/deepseek-v4-pro-0813": {
+        "cache_read_input_token_cost": 1.32e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "qwencloud",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 6.6e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 6.6e-07,
+            "output_cost_per_token": 1.98e-06
+        },
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "qwencloud/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 6e-09,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "qwencloud",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     },
     "qwencloud/glm-5.1": {
         "cache_read_input_token_cost": 2.6e-07,
@@ -20668,6 +20852,22 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
+    "qwencloud/glm-5.3": {
+        "cache_read_input_token_cost": 2.8e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "qwencloud",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
     "qwencloud/kimi-k2.7-code": {
         "cache_read_input_token_cost": 1.9e-07,
         "input_cost_per_token": 9.5e-07,
@@ -20677,6 +20877,44 @@
         "mode": "chat",
         "output_cost_per_token": 4e-06,
         "source": "https://www.qwencloud.com/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "qwencloud/kimi-k3": {
+        "cache_creation_input_token_cost": 3e-06,
+        "cache_creation_input_token_cost_above_1hr": 6e-06,
+        "cache_read_input_token_cost": 3e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "qwencloud",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-05,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "qwencloud/kimi-k3.1-pro": {
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 2e-06,
+        "litellm_provider": "qwencloud",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -20707,6 +20945,7 @@
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
+                "cache_read_input_token_cost": 1e-08,
                 "input_cost_per_token": 5e-08,
                 "output_cost_per_token": 4e-07,
                 "range": [
@@ -20715,6 +20954,7 @@
                 ]
             },
             {
+                "cache_read_input_token_cost": 5e-08,
                 "input_cost_per_token": 2.5e-07,
                 "output_cost_per_token": 2e-06,
                 "range": [
@@ -20753,6 +20993,7 @@
         ]
     },
     "qwencloud/qwen-max": {
+        "cache_read_input_token_cost": 3.2e-07,
         "input_cost_per_token": 1.6e-06,
         "litellm_provider": "qwencloud",
         "max_input_tokens": 30720,
@@ -20761,20 +21002,40 @@
         "output_cost_per_token": 6.4e-06,
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
-        "supports_reasoning": true,
+        "supports_reasoning": false,
         "supports_tool_choice": true
     },
     "qwencloud/qwen-plus": {
-        "input_cost_per_token": 4e-07,
         "litellm_provider": "qwencloud",
-        "max_input_tokens": 129024,
-        "max_output_tokens": 16384,
+        "max_input_tokens": 997952,
+        "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
         "source": "https://www.qwencloud.com/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "tiered_pricing": [
+            {
+                "cache_read_input_token_cost": 8e-08,
+                "input_cost_per_token": 4e-07,
+                "output_cost_per_reasoning_token": 4e-06,
+                "output_cost_per_token": 1.2e-06,
+                "range": [
+                    0,
+                    256000.0
+                ]
+            },
+            {
+                "cache_read_input_token_cost": 2.4e-07,
+                "input_cost_per_token": 1.2e-06,
+                "output_cost_per_reasoning_token": 1.2e-05,
+                "output_cost_per_token": 3.6e-06,
+                "range": [
+                    256000.0,
+                    1000000.0
+                ]
+            }
+        ]
     },
     "qwencloud/qwen-plus-2025-01-25": {
         "input_cost_per_token": 4e-07,
@@ -20976,7 +21237,7 @@
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 8e-08,
+                "cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 1.5e-06,
                 "range": [
@@ -20985,7 +21246,7 @@
                 ]
             },
             {
-                "cache_read_input_token_cost": 1.2e-07,
+                "cache_read_input_token_cost": 1e-07,
                 "input_cost_per_token": 5e-07,
                 "output_cost_per_token": 2.5e-06,
                 "range": [
@@ -20994,7 +21255,7 @@
                 ]
             },
             {
-                "cache_read_input_token_cost": 2e-07,
+                "cache_read_input_token_cost": 1.6e-07,
                 "input_cost_per_token": 8e-07,
                 "output_cost_per_token": 4e-06,
                 "range": [
@@ -21003,7 +21264,7 @@
                 ]
             },
             {
-                "cache_read_input_token_cost": 4e-07,
+                "cache_read_input_token_cost": 3.2e-07,
                 "input_cost_per_token": 1.6e-06,
                 "output_cost_per_token": 9.6e-06,
                 "range": [
@@ -21342,6 +21603,7 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
+                "cache_read_input_token_cost": 4e-08,
                 "input_cost_per_token": 2e-07,
                 "output_cost_per_token": 1.6e-06,
                 "range": [
@@ -21350,6 +21612,7 @@
                 ]
             },
             {
+                "cache_read_input_token_cost": 6e-08,
                 "input_cost_per_token": 3e-07,
                 "output_cost_per_token": 2.4e-06,
                 "range": [
@@ -21358,6 +21621,7 @@
                 ]
             },
             {
+                "cache_read_input_token_cost": 1.2e-07,
                 "input_cost_per_token": 6e-07,
                 "output_cost_per_token": 4.8e-06,
                 "range": [
@@ -21797,14 +22061,21 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/deepseek-v4-flash-0731": {
-        "cache_read_input_token_cost": 4e-08,
-        "input_cost_per_token": 2e-07,
+        "cache_read_input_token_cost": 4.495e-08,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 4.495e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 4e-07,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.248e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 2.248e-07,
+            "output_cost_per_token": 6.743e-07
+        },
+        "output_cost_per_token": 1.349e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -21812,44 +22083,125 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/deepseek-v4-pro": {
-        "cache_read_input_token_cost": 2e-07,
-        "input_cost_per_token": 2.4e-06,
+        "cache_read_input_token_cost": 1.498e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.798e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 4.8e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 3.596e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
+    "qwen_ai_platform/deepseek-v4-pro-0813": {
+        "cache_read_input_token_cost": 1.349e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.349e-06,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 6.743e-08,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 6.743e-07,
+            "output_cost_per_token": 2.023e-06
+        },
+        "output_cost_per_token": 4.046e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
+    "qwen_ai_platform/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 5.994e-09,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 2.997e-07,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.997e-09,
+            "hours_utc": "14:00-00:00",
+            "input_cost_per_token": 1.498e-07,
+            "output_cost_per_token": 5.994e-07
+        },
+        "output_cost_per_token": 1.199e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "qwen_ai_platform/glm-5.1": {
-        "cache_read_input_token_cost": 2.6e-07,
-        "input_cost_per_token": 1.4e-06,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 202745,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 4.4e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "tiered_pricing": [
+            {
+                "cache_read_input_token_cost": 1.798e-07,
+                "input_cost_per_token": 8.991e-07,
+                "output_cost_per_token": 3.596e-06,
+                "range": [
+                    0,
+                    32000.0
+                ]
+            },
+            {
+                "cache_read_input_token_cost": 2.398e-07,
+                "input_cost_per_token": 1.199e-06,
+                "output_cost_per_token": 4.196e-06,
+                "range": [
+                    32000.0,
+                    200000.0
+                ]
+            }
+        ]
+    },
+    "qwen_ai_platform/glm-5.2": {
+        "cache_read_input_token_cost": 2.997e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.199e-06,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.196e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
-    "qwen_ai_platform/glm-5.2": {
-        "cache_read_input_token_cost": 2.8e-07,
-        "input_cost_per_token": 1.4e-06,
+    "qwen_ai_platform/glm-5.3": {
+        "cache_read_input_token_cost": 2.997e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.199e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 4.4e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 4.196e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -21857,14 +22209,70 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/kimi-k2.7-code": {
-        "cache_read_input_token_cost": 1.9e-07,
-        "input_cost_per_token": 9.5e-07,
+        "cache_read_input_token_cost": 1.948e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 9.74e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 229376,
         "max_output_tokens": 16384,
         "mode": "chat",
-        "output_cost_per_token": 4e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 4.046e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "qwen_ai_platform/kimi-k2.6": {
+        "cache_read_input_token_cost": 1.948e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 9.74e-07,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 229376,
+        "max_output_tokens": 16384,
+        "mode": "chat",
+        "output_cost_per_token": 4.046e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "qwen_ai_platform/kimi-k3": {
+        "cache_creation_input_token_cost": 2.997e-06,
+        "cache_creation_input_token_cost_above_1hr": 5.994e-06,
+        "cache_read_input_token_cost": 2.997e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 2.997e-06,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.498e-05,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "qwen_ai_platform/kimi-k3.1-pro": {
+        "cache_creation_input_token_cost": 1.948e-06,
+        "cache_creation_input_token_cost_above_1hr": 3.896e-06,
+        "cache_read_input_token_cost": 1.948e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.948e-06,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.019e-05,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -21885,26 +22293,38 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-flash": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 5e-08,
-                "output_cost_per_token": 4e-07,
+                "cache_read_input_token_cost": 4.495e-09,
+                "input_cost_per_token": 2.248e-08,
+                "output_cost_per_token": 2.248e-07,
                 "range": [
                     0,
+                    128000.0
+                ]
+            },
+            {
+                "cache_read_input_token_cost": 1.798e-08,
+                "input_cost_per_token": 8.991e-08,
+                "output_cost_per_token": 8.991e-07,
+                "range": [
+                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 2.5e-07,
-                "output_cost_per_token": 2e-06,
+                "cache_read_input_token_cost": 3.596e-08,
+                "input_cost_per_token": 1.798e-07,
+                "output_cost_per_token": 1.798e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -21913,26 +22333,35 @@
         ]
     },
     "qwen_ai_platform/qwen-flash-2025-07-28": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 5e-08,
-                "output_cost_per_token": 4e-07,
+                "input_cost_per_token": 2.248e-08,
+                "output_cost_per_token": 2.248e-07,
                 "range": [
                     0,
+                    128000.0
+                ]
+            },
+            {
+                "input_cost_per_token": 8.991e-08,
+                "output_cost_per_token": 8.991e-07,
+                "range": [
+                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 2.5e-07,
-                "output_cost_per_token": 2e-06,
+                "input_cost_per_token": 1.798e-07,
+                "output_cost_per_token": 1.798e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -21941,63 +22370,99 @@
         ]
     },
     "qwen_ai_platform/qwen-max": {
-        "input_cost_per_token": 1.6e-06,
+        "cache_read_input_token_cost": 7.193e-08,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 3.596e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 30720,
         "max_output_tokens": 8192,
         "mode": "chat",
-        "output_cost_per_token": 6.4e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 1.439e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
-        "supports_reasoning": true,
+        "supports_reasoning": false,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus": {
-        "input_cost_per_token": 4e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 129024,
-        "max_output_tokens": 16384,
+        "max_input_tokens": 997952,
+        "max_output_tokens": 32768,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "tiered_pricing": [
+            {
+                "cache_read_input_token_cost": 2.398e-08,
+                "input_cost_per_token": 1.199e-07,
+                "output_cost_per_reasoning_token": 1.199e-06,
+                "output_cost_per_token": 2.997e-07,
+                "range": [
+                    0,
+                    128000.0
+                ]
+            },
+            {
+                "cache_read_input_token_cost": 7.193e-08,
+                "input_cost_per_token": 3.596e-07,
+                "output_cost_per_reasoning_token": 3.596e-06,
+                "output_cost_per_token": 2.997e-06,
+                "range": [
+                    128000.0,
+                    256000.0
+                ]
+            },
+            {
+                "cache_read_input_token_cost": 1.439e-07,
+                "input_cost_per_token": 7.193e-07,
+                "output_cost_per_reasoning_token": 9.59e-06,
+                "output_cost_per_token": 7.193e-06,
+                "range": [
+                    256000.0,
+                    1000000.0
+                ]
+            }
+        ]
     },
     "qwen_ai_platform/qwen-plus-2025-01-25": {
-        "input_cost_per_token": 4e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.199e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 129024,
         "max_output_tokens": 8192,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 2.997e-07,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus-2025-04-28": {
-        "input_cost_per_token": 4e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.199e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 129024,
         "max_output_tokens": 16384,
         "mode": "chat",
-        "output_cost_per_reasoning_token": 4e-06,
-        "output_cost_per_token": 1.2e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_reasoning_token": 1.199e-06,
+        "output_cost_per_token": 2.997e-07,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus-2025-07-14": {
-        "input_cost_per_token": 4e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.199e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 129024,
         "max_output_tokens": 16384,
         "mode": "chat",
-        "output_cost_per_reasoning_token": 4e-06,
-        "output_cost_per_token": 1.2e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_reasoning_token": 1.199e-06,
+        "output_cost_per_token": 2.997e-07,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
@@ -22063,28 +22528,38 @@
         ]
     },
     "qwen_ai_platform/qwen-plus-latest": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 4e-07,
-                "output_cost_per_reasoning_token": 4e-06,
-                "output_cost_per_token": 1.2e-06,
+                "input_cost_per_token": 1.199e-07,
+                "output_cost_per_reasoning_token": 1.199e-06,
+                "output_cost_per_token": 2.997e-07,
                 "range": [
                     0,
+                    128000.0
+                ]
+            },
+            {
+                "input_cost_per_token": 3.596e-07,
+                "output_cost_per_reasoning_token": 3.596e-06,
+                "output_cost_per_token": 2.997e-06,
+                "range": [
+                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 1.2e-06,
-                "output_cost_per_reasoning_token": 1.2e-05,
-                "output_cost_per_token": 3.6e-06,
+                "input_cost_per_token": 7.193e-07,
+                "output_cost_per_reasoning_token": 9.59e-06,
+                "output_cost_per_token": 7.193e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22154,46 +22629,47 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3-coder-flash": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 8e-08,
-                "input_cost_per_token": 3e-07,
-                "output_cost_per_token": 1.5e-06,
+                "cache_read_input_token_cost": 2.997e-08,
+                "input_cost_per_token": 1.498e-07,
+                "output_cost_per_token": 5.994e-07,
                 "range": [
                     0,
                     32000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 1.2e-07,
-                "input_cost_per_token": 5e-07,
-                "output_cost_per_token": 2.5e-06,
+                "cache_read_input_token_cost": 4.495e-08,
+                "input_cost_per_token": 2.248e-07,
+                "output_cost_per_token": 8.991e-07,
                 "range": [
                     32000.0,
                     128000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 2e-07,
-                "input_cost_per_token": 8e-07,
-                "output_cost_per_token": 4e-06,
+                "cache_read_input_token_cost": 7.492e-08,
+                "input_cost_per_token": 3.746e-07,
+                "output_cost_per_token": 1.498e-06,
                 "range": [
                     128000.0,
                     256000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 4e-07,
-                "input_cost_per_token": 1.6e-06,
-                "output_cost_per_token": 9.6e-06,
+                "cache_read_input_token_cost": 1.498e-07,
+                "input_cost_per_token": 7.492e-07,
+                "output_cost_per_token": 3.746e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22202,42 +22678,43 @@
         ]
     },
     "qwen_ai_platform/qwen3-coder-flash-2025-07-28": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 3e-07,
-                "output_cost_per_token": 1.5e-06,
+                "input_cost_per_token": 1.498e-07,
+                "output_cost_per_token": 5.994e-07,
                 "range": [
                     0,
                     32000.0
                 ]
             },
             {
-                "input_cost_per_token": 5e-07,
-                "output_cost_per_token": 2.5e-06,
+                "input_cost_per_token": 2.248e-07,
+                "output_cost_per_token": 8.991e-07,
                 "range": [
                     32000.0,
                     128000.0
                 ]
             },
             {
-                "input_cost_per_token": 8e-07,
-                "output_cost_per_token": 4e-06,
+                "input_cost_per_token": 3.746e-07,
+                "output_cost_per_token": 1.498e-06,
                 "range": [
                     128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 1.6e-06,
-                "output_cost_per_token": 9.6e-06,
+                "input_cost_per_token": 7.492e-07,
+                "output_cost_per_token": 3.746e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22519,35 +22996,39 @@
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-plus": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 260096,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 2e-07,
-                "output_cost_per_token": 1.6e-06,
+                "cache_read_input_token_cost": 2.997e-08,
+                "input_cost_per_token": 1.498e-07,
+                "output_cost_per_token": 1.498e-06,
                 "range": [
                     0,
                     32000.0
                 ]
             },
             {
-                "input_cost_per_token": 3e-07,
-                "output_cost_per_token": 2.4e-06,
+                "cache_read_input_token_cost": 4.495e-08,
+                "input_cost_per_token": 2.248e-07,
+                "output_cost_per_token": 2.248e-06,
                 "range": [
                     32000.0,
                     128000.0
                 ]
             },
             {
-                "input_cost_per_token": 6e-07,
-                "output_cost_per_token": 4.8e-06,
+                "cache_read_input_token_cost": 8.991e-08,
+                "input_cost_per_token": 4.495e-07,
+                "output_cost_per_token": 4.495e-06,
                 "range": [
                     128000.0,
                     256000.0
@@ -22556,27 +23037,36 @@
         ]
     },
     "qwen_ai_platform/qwen3.5-plus": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 4e-07,
-                "output_cost_per_token": 2.4e-06,
+                "input_cost_per_token": 1.199e-07,
+                "output_cost_per_token": 7.193e-07,
                 "range": [
                     0,
+                    128000.0
+                ]
+            },
+            {
+                "input_cost_per_token": 2.997e-07,
+                "output_cost_per_token": 1.798e-06,
+                "range": [
+                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 5e-07,
-                "output_cost_per_token": 3e-06,
+                "input_cost_per_token": 5.994e-07,
+                "output_cost_per_token": 3.596e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22585,16 +23075,16 @@
         ]
     },
     "qwen_ai_platform/qwen3.7-max": {
-        "cache_creation_input_token_cost": 3.125e-06,
-        "cache_read_input_token_cost": 5e-07,
+        "cache_read_input_token_cost": 3.596e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "explicit_cache_read_input_token_cost": 2.5e-07,
-        "input_cost_per_token": 2.5e-06,
+        "input_cost_per_token": 1.798e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 7.5e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 5.394e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -22602,11 +23092,12 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3.7-plus": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -22615,18 +23106,18 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 8e-08,
-                "input_cost_per_token": 4e-07,
-                "output_cost_per_token": 1.6e-06,
+                "cache_read_input_token_cost": 5.994e-08,
+                "input_cost_per_token": 2.997e-07,
+                "output_cost_per_token": 1.199e-06,
                 "range": [
                     0,
                     256000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 2.4e-07,
-                "input_cost_per_token": 1.2e-06,
-                "output_cost_per_token": 4.8e-06,
+                "cache_read_input_token_cost": 1.798e-07,
+                "input_cost_per_token": 8.991e-07,
+                "output_cost_per_token": 3.596e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22635,14 +23126,15 @@
         ]
     },
     "qwen_ai_platform/qwen3.8-max": {
-        "cache_read_input_token_cost": 2.5e-07,
-        "input_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 2.248e-07,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.798e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 6e-06,
-        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
+        "output_cost_per_token": 5.394e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -22650,16 +23142,34 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-    "qwen_ai_platform/qwen3.8-flash": {
-        "cache_creation_input_token_cost": 2e-07,
-        "cache_read_input_token_cost": 1.6e-08,
-        "input_cost_per_token": 1.5e-07,
+    "qwen_ai_platform/qwen4-max": {
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.498e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 4.7e-07,
-        "source": "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/model-pricing",
+        "output_cost_per_token": 4.495e-06,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": true
+    },
+    "qwen_ai_platform/qwen3.8-flash": {
+        "cache_read_input_token_cost": 1.498e-08,
+        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "input_cost_per_token": 1.199e-07,
+        "litellm_provider": "qwen_ai_platform",
+        "max_input_tokens": 991808,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.046e-07,
+        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -69702,6 +70212,57 @@
         "supports_reasoning": true,
         "supports_vision": false
     },
+    "tencent/deepseek-v3.2": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 1.14e-07,
+        "input_cost_per_token": 5.7e-07,
+        "input_cost_per_token_cache_hit": 1.14e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 96000,
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 1.71e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tencent/ap-guangzhou/deepseek-v3.2": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 5.6e-08,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 2.8e-07,
+        "input_cost_per_token_cache_hit": 5.6e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 96000,
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 4.2e-07,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
     "tencent/deepseek-v4-flash": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2.8e-09,
@@ -69781,6 +70342,60 @@
         "supports_reasoning": true,
         "supports_vision": false
     },
+    "tencent/deepseek-v4-pro-202606": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 4.4e-08,
+        "input_cost_per_token": 1.32e-06,
+        "input_cost_per_token_cache_hit": 4.4e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 2.2e-08,
+            "input_cost_per_token": 6.6e-07,
+            "output_cost_per_token": 1.98e-06,
+            "weekday_timezone": "Asia/Shanghai",
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
     "tencent/deepseek-v4.1-flash": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6e-09,
@@ -69835,6 +70450,114 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "tencent/deepseek-v4.1-flash-1017": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "input_cost_per_token_cache_hit": 6e-09,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07,
+            "weekday_timezone": "Asia/Shanghai",
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "tencent/deepseek-v4-flash-202605": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "input_cost_per_token_cache_hit": 6e-09,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 384000,
+        "mode": "chat",
+        "off_peak_pricing": {
+            "cache_read_input_token_cost": 3e-09,
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07,
+            "weekday_timezone": "Asia/Shanghai",
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        },
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
     "tencent/glm-5.3-flashx": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 7.5e-08,
@@ -69845,6 +70568,31 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.25e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "tencent/ap-guangzhou/glm-5.3-flashx": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 7.9e-08,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 2.8e-07,
+        "input_cost_per_token_cache_hit": 7.9e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 9.7e-07,
         "source": "https://www.tencentcloud.com/document/product/1300/78937",
         "supported_endpoints": [
             "/v1/chat/completions"
@@ -69883,6 +70631,80 @@
         "supports_video_input": true,
         "supports_vision": true
     },
+    "tencent/ap-guangzhou/glm-5.3-flash": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 3.196e-08,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 1.1116e-07,
+        "input_cost_per_token_cache_hit": 3.196e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3.8907e-07,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "tencent/glm-5.4": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "input_cost_per_token_cache_hit": 2.6e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "tencent/ap-guangzhou/glm-5.4": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 2.779e-07,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 1.1116e-06,
+        "input_cost_per_token_cache_hit": 2.779e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3.8907e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
     "tencent/glm-5.3": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2.6e-07,
@@ -69893,6 +70715,30 @@
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tencent/ap-guangzhou/glm-5.3": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 2.779e-07,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 1.1116e-06,
+        "input_cost_per_token_cache_hit": 2.779e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3.8907e-06,
         "source": "https://www.tencentcloud.com/document/product/1300/78937",
         "supported_endpoints": [
             "/v1/chat/completions"
@@ -69929,8 +70775,33 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
-    "tencent/kimi-k3": {
+    "tencent/ap-guangzhou/glm-5.2": {
         "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 2.8e-07,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 1.12e-06,
+        "input_cost_per_token_cache_hit": 2.8e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3.92e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tencent/kimi-k3": {
+        "cache_creation_input_token_cost": 3e-06,
+        "cache_creation_input_token_cost_above_1hr": 6e-06,
         "cache_read_input_token_cost": 3e-07,
         "input_cost_per_token": 3e-06,
         "input_cost_per_token_cache_hit": 3e-07,
@@ -69951,6 +70822,133 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": false
+    },
+    "tencent/ap-guangzhou/kimi-k3": {
+        "cache_creation_input_token_cost": 2.731e-06,
+        "cache_creation_input_token_cost_above_1hr": 5.461e-06,
+        "cache_read_input_token_cost": 2.731e-07,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 2.731e-06,
+        "input_cost_per_token_cache_hit": 2.731e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 1.3653e-05,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tencent/kimi-k3.1-pro": {
+        "cache_creation_input_token_cost": 2e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 2e-06,
+        "input_cost_per_token_cache_hit": 2e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 1e-05,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "tencent/ap-guangzhou/kimi-k3.1-pro": {
+        "cache_creation_input_token_cost": 1.775e-06,
+        "cache_creation_input_token_cost_above_1hr": 3.55e-06,
+        "cache_read_input_token_cost": 1.77e-07,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 1.775e-06,
+        "input_cost_per_token_cache_hit": 1.77e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 9.284e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "tencent/kimi-k3.1-pro-highspeed": {
+        "cache_creation_input_token_cost": 4e-06,
+        "cache_creation_input_token_cost_above_1hr": 8e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 4e-06,
+        "input_cost_per_token_cache_hit": 2e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 2e-05,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
+    "tencent/ap-guangzhou/kimi-k3.1-pro-highspeed": {
+        "cache_creation_input_token_cost": 3.55e-06,
+        "cache_creation_input_token_cost_above_1hr": 7.099e-06,
+        "cache_read_input_token_cost": 1.77e-07,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 3.55e-06,
+        "input_cost_per_token_cache_hit": 1.77e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 1000000,
+        "mode": "chat",
+        "output_cost_per_token": 1.8567e-05,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
     },
     "tencent/kimi-k2.8-preview": {
         "cache_creation_input_token_cost": 0.0,
@@ -70021,6 +71019,76 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
+    "tencent/kimi-k2.6": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 1.45e-07,
+        "input_cost_per_token": 8.58e-07,
+        "input_cost_per_token_cache_hit": 1.45e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 256000,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 3.566e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tencent/kimi-k2.5": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 6e-07,
+        "input_cost_per_token_cache_hit": 1e-07,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 224000,
+        "max_output_tokens": 16000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tencent/ap-guangzhou/kimi-k2.5": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 9.8e-08,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 5.6e-07,
+        "input_cost_per_token_cache_hit": 9.8e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 224000,
+        "max_output_tokens": 16000,
+        "mode": "chat",
+        "output_cost_per_token": 2.94e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
     "tencent/hy4": {
         "cache_read_input_token_cost": 2.1e-08,
         "comment": "These are the 50% promotional rates. Update on 2026-12-31 when the promotion ends at 23:59:59 Beijing time. List rates per 1M tokens are $0.834 input, $2.501 output and $0.042 cached input.",
@@ -70037,6 +71105,38 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_vision": true
+    },
+    "tencent/hy4-flash": {
+        "cache_read_input_token_cost": 3e-09,
+        "input_cost_per_token": 7e-08,
+        "input_cost_per_token_cache_hit": 3e-09,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 960000,
+        "max_output_tokens": 64000,
+        "mode": "chat",
+        "output_cost_per_token": 2.81e-07,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "tencent/hy3": {
+        "cache_read_input_token_cost": 3.3e-08,
+        "input_cost_per_token": 1.32e-07,
+        "input_cost_per_token_cache_hit": 3.3e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 192000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 5.28e-07,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": false
     },
     "tencent/hy4-preview": {
         "cache_read_input_token_cost": 2.1e-08,
@@ -70057,12 +71157,15 @@
     "tencent/minimax-m3": {
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6e-08,
+        "cache_read_input_token_cost_above_512k_tokens": 1.2e-07,
         "input_cost_per_token": 3e-07,
+        "input_cost_per_token_above_512k_tokens": 6e-07,
         "input_cost_per_token_cache_hit": 6e-08,
         "litellm_provider": "tencent",
         "max_input_tokens": 1000000,
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token_above_512k_tokens": 2.4e-06,
         "source": "https://www.tencentcloud.com/document/product/1300/78937",
         "supported_endpoints": [
             "/v1/chat/completions"
@@ -70073,6 +71176,92 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_vision": false
+    },
+    "tencent/minimax-m4": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 5e-08,
+        "input_cost_per_token": 8e-07,
+        "input_cost_per_token_cache_hit": 5e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 3.1e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "tencent/ap-guangzhou/minimax-m4": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 4.2e-08,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 6.95e-07,
+        "input_cost_per_token_cache_hit": 4.2e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 256000,
+        "mode": "chat",
+        "output_cost_per_token": 2.779e-06,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "tencent/minimax-m3.1-flash": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 1.5e-08,
+        "input_cost_per_token": 1.5e-07,
+        "input_cost_per_token_cache_hit": 1.5e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 512000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-07,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
+    },
+    "tencent/ap-guangzhou/minimax-m3.1-flash": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 1.4e-08,
+        "comment": "Guangzhou region prices (tokenhub.tencentcloudmaas.com / tokenhub.tencentmaas.com), USD from the Guangzhou tab of the intl pricing page.",
+        "input_cost_per_token": 1.39e-07,
+        "input_cost_per_token_cache_hit": 1.4e-08,
+        "litellm_provider": "tencent",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 512000,
+        "mode": "chat",
+        "output_cost_per_token": 5.56e-07,
+        "source": "https://www.tencentcloud.com/document/product/1300/78937",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_native_streaming": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_vision": true
     },
     "tencent/seedream-image-v5.0-flash": {
         "litellm_provider": "tencent",
