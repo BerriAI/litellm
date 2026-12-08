@@ -53,14 +53,14 @@ async def acreate_3d_generation(
     client: httpx.AsyncClient | None = None,
     **provider_kwargs: object,  # kwargs-ok: The SDK forwards provider-specific create parameters.
 ) -> Generation3D:
-    """Submit an image-to-3D task and return its ID without waiting for completion."""
+    """Submit an image-to-3D or text-to-3D task and return its ID without waiting for completion."""
     config, name = _resolve(model)
     try:
         file_format: Final = _FORMAT.validate_python(output_format)
         subdivision: Final = _DETAIL.validate_python(detail)
     except ValidationError as exc:
         raise config.bad_request(
-            name, "Use output_format glb, obj, usd, or usdz and detail low, medium, or high"
+            name, "Use output_format glb, obj, usd, usdz, stl, or fbx and detail low, medium, or high"
         ) from exc
     return await config.create(
         client or _transport(config.provider, timeout),
@@ -84,7 +84,7 @@ def create_3d_generation(
     detail: Detail3D = "medium",
     **provider_kwargs: object,  # kwargs-ok: The SDK forwards provider-specific create parameters.
 ) -> Generation3D:
-    """Submit an image-to-3D task and return its ID without waiting for completion."""
+    """Submit an image-to-3D or text-to-3D task and return its ID without waiting for completion."""
     return run_async_function(
         acreate_3d_generation,
         model,

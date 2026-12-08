@@ -36,6 +36,7 @@ from litellm.types.generation_3d import (
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 _MODEL: Final = "doubao-seed3d-2-0-260328"
+_HYPER3D: Final = "hyper3d-gen2-260112"
 _IMAGE: Final = "https://example.com/product.png"
 _TASKS_URL: Final = "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks"
 
@@ -93,6 +94,116 @@ async def test_create_forwards_unified_options(
         "error": None,
         "usage": None,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "host", "unified", "options", "body"),
+    [
+        (
+            "volcengine",
+            "ark.cn-beijing.volces.com",
+            {"prompt": "A small wooden chair"},
+            {},
+            {"content": [{"type": "text", "text": "A small wooden chair --fileformat glb --subdivisionlevel medium"}]},
+        ),
+        (
+            "byteplus",
+            "ark.ap-southeast.bytepluses.com",
+            {"image": _IMAGE, "output_format": "stl", "detail": "high"},
+            {},
+            {
+                "content": [
+                    {"type": "text", "text": "--fileformat stl --subdivisionlevel high"},
+                    {"type": "image_url", "image_url": {"url": _IMAGE}},
+                ]
+            },
+        ),
+        (
+            "volcengine",
+            "ark.cn-beijing.volces.com",
+            {"image": "data:image/png;base64,AA==", "prompt": "A robot", "output_format": "fbx", "detail": "low"},
+            {
+                "material": "None",
+                "mesh_mode": "Raw",
+                "quality_override": 5000,
+                "hd_texture": True,
+                "bbox_condition": [100, 80, 60],
+                "seed": 7,
+                "callback_url": "https://example.com/hook",
+            },
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "A robot --fileformat fbx --subdivisionlevel low --material None --mesh_mode Raw"
+                        " --quality_override 5000 --hd_texture true --bbox_condition [100,80,60]",
+                    },
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                ],
+                "seed": 7,
+                "callback_url": "https://example.com/hook",
+            },
+        ),
+    ],
+    ids=["text_only", "image_only", "image_prompt_and_provider_options"],
+)
+async def test_hyper3d_create_sends_unified_fields_as_text_commands(
+    provider: str, host: str, unified: dict[str, str], options: dict[str, object], body: dict[str, object]
+) -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == f"https://{host}/api/v3/contents/generations/tasks"
+        assert json.loads(request.content) == {"model": _HYPER3D, **body}
+        return httpx.Response(200, json={"id": "task-1"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        result: Final = await litellm.acreate_3d_generation(
+            f"{provider}/{_HYPER3D}", client=client, api_key="<API_KEY>", **unified, **options
+        )
+    decoded: Final = Generation3DId.decode(result.id)
+    assert (decoded.upstream_id, decoded.model, decoded.output_format) == (
+        "task-1",
+        _HYPER3D,
+        unified.get("output_format", "glb"),
+    )
+    assert (result.status, result.model) == ("queued", f"{provider}/{_HYPER3D}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({}, "image, a text prompt, or both"),
+        ({"prompt": ""}, "image, a text prompt, or both"),
+        ({"prompt": "A chair --fileformat obj"}, "provider options"),
+        ({"prompt": "A chair", "output_format": "usd"}, "output_format"),
+        ({"prompt": "A chair", "image": "http://example.com/chair.png"}, "https URL"),
+        ({"prompt": "A chair", "fileformat": "obj"}, "unified 3D fields"),
+        ({"prompt": "A chair", "sl": "high"}, "unified 3D fields"),
+        ({"prompt": "A chair", "content": []}, "unified 3D fields"),
+    ],
+)
+async def test_hyper3d_rejects_requests_ark_would_misread_before_credentials(
+    options: dict[str, object], message: str
+) -> None:
+    with pytest.raises(BadRequestError, match=message):
+        await litellm.acreate_3d_generation(f"volcengine/{_HYPER3D}", **options)
+
+
+@pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
+def test_hyper3d_completed_task_is_priced_from_the_bundled_cost_map(provider: str) -> None:
+    model: Final = f"{provider}/{_HYPER3D}"
+    rate: Final = litellm.model_cost[model]["output_cost_per_token"]
+    result: Final = Generation3D(
+        id="generation",
+        model=model,
+        status="completed",
+        output_format="glb",
+        created_at=100,
+        usage=Generation3DUsage(completion_tokens=30000, total_tokens=30000),
+    )
+    assert rate > 0
+    assert generation_3d_cost(result, "aget_3d_generation") == pytest.approx(30000 * rate)
 
 
 def _job() -> str:

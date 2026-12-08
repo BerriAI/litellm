@@ -2,6 +2,7 @@ from asyncio import to_thread
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
+from json import dumps
 from tempfile import TemporaryFile
 from time import time
 from typing import BinaryIO, Final, Literal
@@ -26,6 +27,20 @@ from litellm.types.generation_3d import (
 _TASK_PATH: Final = "/contents/generations/tasks"
 _MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
 _ASSET_CHUNK_BYTES: Final = 64 * 1024
+_SEED3D_FORMATS: Final = frozenset({"glb", "obj", "usd", "usdz"})
+_HYPER3D_FORMATS: Final = frozenset({"glb", "obj", "stl", "fbx", "usdz"})
+_HYPER3D_COMMANDS: Final = frozenset(
+    {
+        "material",
+        "mesh_mode",
+        "quality_override",
+        "addons",
+        "use_original_alpha",
+        "bbox_condition",
+        "TAPose",
+        "hd_texture",
+    }
+)
 
 
 class _Created(BaseModel):
@@ -67,6 +82,76 @@ def _status(task: _Task) -> Status3D:
             return "completed"
         case "expired":
             return "failed"
+
+
+def _image_content(image: str | None) -> tuple[Mapping[str, object], ...]:
+    if image is None:
+        return ()
+    if not image.startswith(("https://", "data:image/")):
+        raise ValueError("Pass the image as an https URL or an image data URL")
+    return ({"type": "image_url", "image_url": {"url": image}},)
+
+
+def _seed3d_payload(
+    model: str,
+    image: str | None,
+    prompt: str | None,
+    output_format: OutputFormat3D,
+    detail: Detail3D,
+    options: Mapping[str, object],
+) -> Mapping[str, object]:
+    if not image:
+        raise ValueError("Seed3D requires an image URL or an image data URL")
+    if prompt is not None:
+        raise ValueError("Seed3D does not accept a text prompt")
+    if output_format not in _SEED3D_FORMATS:
+        raise ValueError("Seed3D supports output_format glb, obj, usd, or usdz")
+    if options.keys() & {"model", "content", "file_format", "subdivision_level"}:
+        raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+    return {
+        **options,
+        "model": model,
+        "content": _image_content(image),
+        "file_format": output_format,
+        "subdivision_level": detail,
+    }
+
+
+def _hyper3d_payload(
+    model: str,
+    image: str | None,
+    prompt: str | None,
+    output_format: OutputFormat3D,
+    detail: Detail3D,
+    options: Mapping[str, object],
+) -> Mapping[str, object]:
+    if not image and not prompt:
+        raise ValueError("Hyper3D requires an image, a text prompt, or both")
+    if prompt and "--" in prompt:
+        raise ValueError("Pass Hyper3D parameters as provider options instead of -- commands in the prompt")
+    if output_format not in _HYPER3D_FORMATS:
+        raise ValueError("Hyper3D supports output_format glb, obj, stl, fbx, or usdz")
+    if options.keys() & {"model", "content", "fileformat", "ff", "subdivisionlevel", "sl"}:
+        raise ValueError("Use the unified 3D fields instead of overriding Ark's generation fields")
+    commands: Final = {
+        "fileformat": output_format,
+        "subdivisionlevel": detail,
+        **{name: value for name, value in options.items() if name in _HYPER3D_COMMANDS},
+    }
+    text: Final = " ".join(
+        (
+            *((prompt,) if prompt else ()),
+            *(
+                f"--{name} {value if isinstance(value, str) else dumps(value, separators=(',', ':'))}"
+                for name, value in commands.items()
+            ),
+        )
+    )
+    return {
+        **{name: value for name, value in options.items() if name not in _HYPER3D_COMMANDS},
+        "model": model,
+        "content": ({"type": "text", "text": text}, *_image_content(image or None)),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,20 +216,12 @@ class Ark3DConfig:
         api_key: str | None,
         provider_options: Mapping[str, object],
     ) -> Generation3D:
-        if not image or not image.startswith(("https://", "data:image/")):
-            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
-        if prompt is not None:
-            raise self.bad_request(model, "Seed3D does not accept a text prompt")
-        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
-            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        build: Final = _hyper3d_payload if model.startswith("hyper3d-") else _seed3d_payload
+        try:
+            payload: Final = build(model, image, prompt, output_format, detail, provider_options)
+        except ValueError as exc:
+            raise self.bad_request(model, str(exc)) from exc
         url, key = self.credentials(api_base, api_key, model)
-        payload: Final = {
-            **provider_options,
-            "model": model,
-            "content": [{"type": "image_url", "image_url": {"url": image}}],
-            "file_format": output_format,
-            "subdivision_level": detail,
-        }
         raw: Final = await self._request(client, "POST", url, key, model, payload)
         try:
             created: Final = _Created.model_validate_json(raw)

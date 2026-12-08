@@ -7,6 +7,7 @@ from integration._support.wire import Reply, Request, wire_server
 _ROUTE: Final = "/v1/3d/generations"
 _TASK_PATH: Final = "/api/v3/contents/generations/tasks"
 _MODEL: Final = "doubao-seed3d-2-0-260328"
+_HYPER3D: Final = "hyper3d-gen2-260112"
 _IMAGE: Final = "https://example.com/product.png"
 
 
@@ -62,3 +63,52 @@ def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) 
         cancelled: Final = gateway.request("DELETE", task, key=owner)
         assert cancelled.status_code == 200, cancelled.text
         assert JSON_OBJECT.validate_json(cancelled.content) == {**created, "created_at": 100, "status": "cancelled"}
+
+
+def _hyper3d_ark(request: Request) -> Reply:
+    match request.method:
+        case "POST":
+            assert request.target == _TASK_PATH
+            assert JSON_OBJECT.validate_json(request.body) == {
+                "model": _HYPER3D,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "A small wooden chair --fileformat stl --subdivisionlevel medium --mesh_mode Raw",
+                    }
+                ],
+                "seed": 7,
+            }
+            return Reply(body=b'{"id":"task-hyper3d"}')
+        case "GET":
+            assert request.target == f"{_TASK_PATH}/task-hyper3d"
+            return Reply(body=b'{"id":"task-hyper3d","status":"running","created_at":100}')
+        case _:
+            return Reply(status=405)
+
+
+@pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
+def test_hyper3d_text_to_3d_sends_unified_fields_as_text_commands(provider: str) -> None:
+    with gateway_from_environment() as gateway, gateway.scenario() as scenario, wire_server(_hyper3d_ark) as wire:
+        model: Final = scenario.model(
+            model=f"{provider}/{_HYPER3D}", api_base=f"{wire.url}/api/v3", output_cost_per_token=0.00001
+        )
+        owner: Final = scenario.key(models=[model])
+        created: Final = gateway.post(
+            _ROUTE,
+            {
+                "model": model,
+                "prompt": "A small wooden chair",
+                "output_format": "stl",
+                "extra_body": {"mesh_mode": "Raw", "seed": 7},
+            },
+            key=owner,
+        )
+        assert created["output_format"] == "stl"
+        status: Final = gateway.request("GET", f"{_ROUTE}/{string_value(created['id'])}", key=owner)
+        assert status.status_code == 200, status.text
+        assert JSON_OBJECT.validate_json(status.content) == {**created, "created_at": 100, "status": "in_progress"}
+        rejected: Final = gateway.request(
+            "POST", _ROUTE, {"model": model, "prompt": "A chair", "output_format": "usd"}, key=owner
+        )
+        assert rejected.status_code == 400, rejected.text
