@@ -3212,6 +3212,56 @@ async def test_stream_auto_execute_bills_both_rounds_with_one_fixed_margin_when_
     _assert_one_stream_row_bills_both_rounds_once(recorder.logged, _final_response(events, "response.incomplete"))
 
 
+_FAKED_STREAM_MODEL: Final = "faked-stream-responses-model"
+_TRUNCATED: Final = MappingProxyType({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "rounds"),
+    (
+        ("openai/gpt-5.6", (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY, **_TRUNCATED))),
+        (
+            f"openai/{_FAKED_STREAM_MODEL}",
+            (
+                httpx.Response(200, content=json.dumps(_ROUND_ONE_BODY, default=dict)),
+                httpx.Response(200, content=json.dumps({**_ROUND_TWO_BODY, **_TRUNCATED}, default=dict)),
+            ),
+        ),
+    ),
+    ids=("native-stream", "faked-stream"),
+)
+async def test_stream_auto_execute_keeps_the_earlier_rounds_mcp_call_when_the_final_round_is_incomplete(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    rounds: tuple[httpx.Response, httpx.Response],
+):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _FAKED_STREAM_MODEL,
+        {"litellm_provider": "openai", "mode": "responses", "supports_native_streaming": False},
+    )
+    _serve_responses(respx_mock, monkeypatch, rounds)
+
+    with _echo_tool_served("PING"):
+        events: Final = await _drain(
+            await litellm.aresponses(
+                model=model,
+                input="Call echo with PING",
+                tools=[dict(_ECHO_MCP_TOOL)],
+                api_key="sk-mcp-rounds",
+                api_base="https://mcp-rounds.example.com/v1",
+                stream=True,
+            )
+        )
+
+    client: Final = _final_response(events, "response.incomplete")
+    assert _output_types(client.output) == ("mcp_call", "message")
+    assert client.incomplete_details is not None
+    assert client.incomplete_details.reason == "max_output_tokens"
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_bills_a_failed_follow_up_on_its_own_failure_row_with_no_second_fixed_margin(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -3571,6 +3621,7 @@ async def test_bridged_stream_auto_execute_bills_both_rounds_with_one_fixed_marg
         )
     await _settle(lambda: len(recorder.logged) > 0)
 
+    assert _output_types(_final_response(events, "response.incomplete").output) == ("mcp_call", "message")
     _assert_one_bridged_row_bills_both_rounds_once(recorder, _final_response(events, "response.incomplete"))
 
 
