@@ -1,5 +1,6 @@
 import os
 import sys
+from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
@@ -388,6 +389,17 @@ MAX_TOKEN_TRIMMING_ATTEMPTS: Final = get_env_int(
 )  # Maximum number of attempts to trim the message
 
 RUNWAYML_DEFAULT_API_VERSION: Final = str(os.getenv("RUNWAYML_DEFAULT_API_VERSION", "2024-11-06"))
+RUNWAYML_DEFAULT_IMAGE_RATIO: Final = "1920:1080"
+RUNWAYML_IMAGE_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
+    {
+        "1024x1024": "1024:1024",
+        "1792x1024": "1792:1024",
+        "1024x1792": "1024:1792",
+        "1920x1080": "1920:1080",
+        "1080x1920": "1080:1920",
+    }
+)
+RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM: Final = "runwayml_rendered_ratio"
 RUNWAYML_POLLING_TIMEOUT = get_env_int("RUNWAYML_POLLING_TIMEOUT", 600)  # 10 minutes default for image generation
 
 ########## Networking constants ##############################################################
