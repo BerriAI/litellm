@@ -655,13 +655,35 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     return unverified
 
 
-_KEY_QUERY_VALUE: Final = re.compile(r"""key=[^&\s"'\\<>]*""")
-
-
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
+    # Find the start of the key parameter
     if isinstance(error_message, str):
-        return _KEY_QUERY_VALUE.sub("key=[REDACTED_API_KEY]", error_message)
+        key_index: Final = error_message.find("key=")
+    else:
+        return error_message
+
+    # If key is found
+    if key_index != -1:
+        # Find the end of the key parameter (next & or end of string)
+        next_param: Final = error_message.find("&", key_index)
+
+        if next_param == -1:
+            # If no more parameters, mask until the end of the string
+            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]"
+        else:
+            # Replace the key with redacted value, keeping other parameters
+            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]" + error_message[next_param:]
+
+        return masked_message
+
     return error_message
+
+
+_KEY_VALUE_IN_BODY: Final = re.compile(r"""key=["'\\\s<]*[^&\s"'\\<>]*""")
+
+
+def mask_key_in_error_body(body: bytes) -> str:
+    return _KEY_VALUE_IN_BODY.sub("key=[REDACTED_API_KEY]", body.decode("utf-8", errors="replace"))
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
@@ -706,11 +728,11 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
+            _body: Final = mask_key_in_error_body(
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                ).decode("utf-8", errors="replace")
+                )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -758,13 +780,11 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_sensitive_info(
-                (
-                    await _safe_aread_response(
-                        e.response,
-                        timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                    )
-                ).decode("utf-8", errors="replace")
+            _body: Final = mask_key_in_error_body(
+                await _safe_aread_response(
+                    e.response,
+                    timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
+                )
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
