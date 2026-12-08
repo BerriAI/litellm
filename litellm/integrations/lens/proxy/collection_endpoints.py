@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -12,9 +14,11 @@ from litellm.integrations.lens.collection import (
     GatewayReceipt,
     LensSubject,
     Scope,
+    Writer,
     activate_collection,
     collection_decisions,
     find_entities,
+    preserve_legacy_batch,
     update_collection,
     write_rule,
 )
@@ -75,6 +79,17 @@ def _db() -> PrismaClient:
     return prisma_client
 
 
+@asynccontextmanager
+async def _collection_edit(*, activating: bool) -> AsyncIterator[Writer]:
+    writer: Final = _db().writer_db
+    while True:
+        async with writer.tx() as tx:
+            if activating and await preserve_legacy_batch(tx):
+                continue
+            yield tx
+            return
+
+
 def _status(stored: CollectionSettings) -> GatewayCollection:
     settings: Final = gateway_logger_settings()
     locked: Final = gateway_content_locked(settings)
@@ -97,8 +112,7 @@ async def read_collection() -> GatewayCollection:
 
 @router.put("", dependencies=[Depends(_admin)])
 async def set_collection(change: ModeChange) -> GatewayCollection:
-    async with _db().writer_db.tx() as tx:
-        await activate_collection(tx, change.mode)
+    async with _collection_edit(activating=True) as tx:
         return _status(await update_collection(tx, CollectionSettings(mode=change.mode)))
 
 
@@ -163,7 +177,7 @@ async def collection_rules(
 @router.put("/rules/{kind}/{entity_id}", dependencies=[Depends(_admin)])
 async def set_collection_rule(kind: Scope, entity_id: str, change: RuleChange) -> CollectionEntity:
     writer: Final = _db().writer_db
-    async with writer.tx() as tx:
+    async with _collection_edit(activating=change.enabled is not None) as tx:
         if change.enabled is not None:
             await activate_collection(tx, "selected")
         if not await write_rule(tx, kind, entity_id, change.enabled):

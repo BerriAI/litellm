@@ -52,7 +52,7 @@ from litellm.integrations.lens.generated.types import (
     TraceScope,
 )
 from litellm.integrations.lens.otlp_http import encode_otlp_response
-from litellm.integrations.lens.policy import lens_export_allowed, lens_policy_for_auth
+from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed, lens_policy_for_auth
 from litellm.integrations.lens.proxy.buffering import FORWARD_BUFFER_BUDGET, BodyReservation, request_body
 from litellm.integrations.lens.proxy.tracing_runtime import provide_receiver, require_receiver
 from litellm.integrations.lens.storage import LensTraceStorage
@@ -134,18 +134,26 @@ def _otlp_error(content_type: str | None, status_code: int, message: str, retry:
     )
 
 
+async def _upload_policy_response(policy: LensLoggingPolicy, content_type: str | None) -> Response | None:
+    allowed: Final = await lens_export_allowed(policy)
+    if allowed is None:
+        return _otlp_error(content_type, 503, "Collection policy is unavailable. Please retry.", retry=True)
+    if not allowed:
+        empty_body, media_type = encode_otlp_response(content_type)
+        return Response(content=empty_body, media_type=media_type)
+    return None
+
+
 async def _forward_to_lens(
     path: Literal["/v1/traces", "/v1/logs"], request: Request, auth: UserAPIKeyAuth, tracing: TraceReceiver | None
 ) -> Response:
     content_type: Final = request.headers.get("content-type")
     if tracing is None:
         return _otlp_error(content_type, 501, "Agent tracing is not enabled on this gateway.")
-    allowed: Final = await lens_export_allowed(lens_policy_for_auth(auth))
-    if allowed is None:
-        return _otlp_error(content_type, 503, "Collection policy is unavailable. Please retry.", retry=True)
-    if not allowed:
-        empty_body, media_type = encode_otlp_response(content_type)
-        return Response(content=empty_body, media_type=media_type)
+    policy: Final = lens_policy_for_auth(auth)
+    early: Final = await _upload_policy_response(policy, content_type)
+    if early is not None:
+        return early
     owner: Final = {
         "x-litellm-api-key-hash": LiteLLMProxyRequestSetup.get_logged_api_key(auth),
         "x-litellm-team-id": auth.team_id,
@@ -158,9 +166,13 @@ async def _forward_to_lens(
     }
     reservation: Final = BodyReservation(FORWARD_BUFFER_BUDGET)
     try:
+        upload: Final = await request_body(request, reservation=reservation)
+        current: Final = await _upload_policy_response(policy, content_type)
+        if current is not None:
+            return current
         forwarded: Final = await tracing.storage.forward(
             path,
-            await request_body(request, reservation=reservation),
+            upload,
             {name: value for name, value in owner.items() if value},
         )
     finally:

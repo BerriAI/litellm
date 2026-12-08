@@ -220,7 +220,8 @@ async def test_delivery_releases_the_callback_and_rechecks_exclusions_before_sen
 
 
 @pytest.mark.asyncio
-async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and_reply() -> None:
+@pytest.mark.parametrize("decoded", (True, False))
+async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and_reply(decoded: bool) -> None:
     allowed: Final = CollectionDecision(enabled=True, source="gateway", message_content=True)
     native: Final = {
         "object": "response",
@@ -230,8 +231,17 @@ async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and
         "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
         "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The reply"}]}],
     }
+    upstream: Final = {
+        **native,
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "Original upstream reply"}]}],
+    }
     data: Final = {
         "call_type": "pass_through_endpoint",
+        "passthrough_logging_payload": {
+            "request_method": "POST",
+            "url": "https://upstream.example/v1/responses",
+            "response_body": native,
+        },
         "litellm_params": {
             LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", LensSubject(user_id="owner"), allowed)
         },
@@ -239,7 +249,7 @@ async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and
             "call_type": "pass_through_endpoint",
             "prompt_tokens": 0,
             "completion_tokens": 0,
-            "response": {"response": json.dumps(native)},
+            "response": {"response": upstream if decoded else json.dumps(upstream)},
         },
     }
     received: Final = Mock(return_value=httpx.Response(200))
@@ -253,3 +263,81 @@ async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and
     assert attrs["gen_ai.usage.output_tokens"].int_value == 8
     assert attrs["gen_ai.response.model"].string_value == "returned-model"
     assert "The reply" in attrs["gen_ai.output.messages"].string_value
+    assert "Original upstream reply" not in attrs["gen_ai.output.messages"].string_value
+
+
+@pytest.mark.parametrize("method,path", (("GET", "/v1/responses/stored"), ("POST", "/v1/responses/stored/cancel")))
+def test_response_retrieval_keeps_the_gateway_usage(method: str, path: str) -> None:
+    from litellm.integrations.lens.payload import lens_request_payload
+
+    result: Final = {"object": "response", "usage": {"input_tokens": 23, "output_tokens": 8, "total_tokens": 31}}
+    raw: Final = {
+        "call_type": "pass_through_endpoint",
+        "response": {"response": json.dumps(result)},
+        "prompt_tokens": 0,
+    }
+    data: Final = {
+        "standard_logging_object": raw,
+        "passthrough_logging_payload": {
+            "request_method": method,
+            "url": "https://upstream.example" + path,
+            "response_body": result,
+        },
+    }
+    assert lens_request_payload(data, include_response=True) == {**raw, "response": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcomes", "saved"), [((TimeoutError(), ()), True), ((TimeoutError(), TimeoutError()), False)]
+)
+async def test_receipt_write_failure_does_not_resend_or_drop_an_accepted_trace(
+    outcomes: tuple[object, ...], saved: bool
+) -> None:
+    decision: Final = CollectionDecision(enabled=True, source="gateway")
+    data: Final = {
+        "litellm_params": {
+            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", LensSubject(user_id="owner"), decision)
+        },
+        "standard_logging_object": {"model": "example-model", "call_type": "acompletion", "prompt_tokens": 3},
+    }
+    writer: Final = AsyncMock()
+    writer.query_raw.side_effect = outcomes
+    received: Final = Mock(return_value=httpx.Response(200))
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(received)) as client:
+        logger: Final = GatewayLensLogger(client, writer, {}, AsyncMock(return_value=decision))
+        await logger.async_log_success_event(data, None, None, None)
+        await logger.aclose()
+        assert (logger.dropped, logger.receipt_errors, received.call_count) == (0, 0 if saved else 1, 1)
+        first, retry = writer.query_raw.await_args_list
+        assert first == retry
+
+
+def test_large_decoded_responses_keep_usage_without_recording_oversized_content() -> None:
+    from litellm.integrations.lens.payload import MAX_EVENT_BYTES, lens_request_payload
+
+    final: Final = {
+        "object": "response",
+        "id": "response-id",
+        "model": "model",
+        "usage": {"input_tokens": 12, "output_tokens": 8},
+        "output": [{"text": "x" * (MAX_EVENT_BYTES + 1)}],
+    }
+    normalized: Final = lens_request_payload(
+        {
+            "standard_logging_object": {"call_type": "pass_through_endpoint", "response": {"response": final}},
+            "passthrough_logging_payload": {
+                "request_method": "POST",
+                "url": "https://upstream.example/v1/responses",
+                "response_body": final,
+            },
+        },
+        include_response=True,
+    )
+    assert normalized == {
+        "call_type": "pass_through_endpoint",
+        "response": {"id": "response-id", "model": "model"},
+        "prompt_tokens": 12,
+        "completion_tokens": 8,
+        "total_tokens": 20,
+    }

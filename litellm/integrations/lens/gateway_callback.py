@@ -15,7 +15,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import CollectionDecision, GatewayReceipt, LensSubject, Writer
-from litellm.integrations.lens.passthrough import MAX_EVENT_BYTES, lens_request_payload
+from litellm.integrations.lens.payload import MAX_EVENT_BYTES, lens_request_payload
 from litellm.integrations.lens.policy import lens_policy_for_call, managed_decisions
 from litellm.integrations.opentelemetry import (
     CAPTURE_MODE_SPAN_AND_EVENT,
@@ -129,6 +129,8 @@ class GatewayLensLogger(CustomLogger):
         self.pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: owns bounded delivery tasks through shutdown
         self.closed = False
         self.dropped = 0
+        self.unconfirmed = 0
+        self.receipt_errors = 0
 
     def _drop(self) -> None:
         if self.dropped == 0:
@@ -171,7 +173,7 @@ class GatewayLensLogger(CustomLogger):
             self._drop()
             return
         raw: Final = kwargs.get("standard_logging_object")
-        payload: Final = lens_request_payload(raw)
+        payload: Final = lens_request_payload(kwargs, include_response=True)
         event: Final = LLMCallEvent.from_dict(
             kwargs if payload is raw else {**kwargs, "standard_logging_object": payload}
         )
@@ -217,6 +219,7 @@ class GatewayLensLogger(CustomLogger):
                 await self._send(span, decision)
 
     async def _send(self, pending: _PendingSpan, decision: CollectionDecision) -> None:
+        from google.protobuf.message import DecodeError
         from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
         from opentelemetry.sdk.resources import Resource
@@ -247,11 +250,30 @@ class GatewayLensLogger(CustomLogger):
             timeout=5,
         )
         response.raise_for_status()
-        if ExportTraceServiceResponse.FromString(response.content).partial_success.rejected_spans == 0:
-            receipt: Final = GatewayReceipt(span_id=f"{span_id:016x}", start_ms=pending.start_ns // 1_000_000)
-            await asyncio.wait_for(receipt.save(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
-        else:
+        try:
+            acknowledgement: Final = ExportTraceServiceResponse.FromString(response.content)
+        except DecodeError:
+            if self.unconfirmed == 0:
+                verbose_proxy_logger.warning("Lens returned an unreadable gateway trace acknowledgement")
+            self.unconfirmed += 1
+            return
+        if acknowledgement.partial_success.rejected_spans:
             self._drop()
+            return
+        receipt: Final = GatewayReceipt(span_id=f"{span_id:016x}", start_ms=pending.start_ns // 1_000_000)
+        for attempt in range(2):
+            try:
+                await asyncio.wait_for(receipt.save(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
+            except asyncio.CancelledError:
+                break
+            except Exception:  # noqa: BLE001  # An accepted span must never be resent on a database failure.
+                if attempt == 1:
+                    break
+            else:
+                return
+        if self.receipt_errors == 0:
+            verbose_proxy_logger.warning("Lens accepted a gateway trace but its delivery receipt could not be saved")
+        self.receipt_errors += 1
 
     async def async_log_success_event(
         self,

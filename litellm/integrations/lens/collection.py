@@ -232,20 +232,38 @@ async def find_entities(
     )
 
 
-async def activate_collection(writer: Writer, mode: CollectionMode) -> None:
-    def preserve(table: Entity) -> str:
-        return f"""UPDATE {table.value[0]} SET metadata=jsonb_set(metadata,'{{lens_collection_enabled}}','false')
-                   WHERE EXISTS (SELECT 1 FROM activated) AND metadata->'lens_enabled'='false'::jsonb
-                   AND NOT (metadata ? 'lens_collection_enabled')"""
+def _legacy_batch(entity: Entity) -> str:
+    table, key, _ = entity.value
+    return f"""pending_{entity.name} AS MATERIALIZED (
+            SELECT {key} FROM {table} WHERE EXISTS (SELECT 1 FROM setup)
+              AND metadata->'lens_enabled'='false'::jsonb AND NOT (metadata ? 'lens_collection_enabled')
+            ORDER BY {key} LIMIT $2::int FOR UPDATE),
+        copied_{entity.name} AS (
+            UPDATE {table} t SET metadata=jsonb_set(t.metadata,'{{lens_collection_enabled}}','false')
+            FROM pending_{entity.name} p WHERE t.{key}=p.{key} RETURNING 1)"""
 
+
+_LEGACY_BATCH: Final = f"""WITH setup AS MATERIALIZED (
+        SELECT 1 FROM "LiteLLM_Config" WHERE param_name=$1 AND param_value->>'mode' IS NULL FOR UPDATE),
+        {_legacy_batch(Entity.key)}, {_legacy_batch(Entity.team)}
+        SELECT (SELECT count(*) FROM copied_key) >= $2::int OR
+               (SELECT count(*) FROM copied_team) >= $2::int AS has_more"""
+
+
+async def preserve_legacy_batch(writer: Writer, limit: int = 250) -> bool:
     await writer.query_raw(
-        f"""WITH activated AS (
-                INSERT INTO "LiteLLM_Config" AS c (param_name,param_value)
-                VALUES ($1,jsonb_build_object('mode',$2::text))
-                ON CONFLICT (param_name) DO UPDATE SET param_value=c.param_value || EXCLUDED.param_value
-                WHERE c.param_value->>'mode' IS NULL RETURNING 1
-            ), preserved_keys AS ({preserve(Entity.key)}), preserved_teams AS ({preserve(Entity.team)})
-            SELECT 1 FROM activated""",
+        """INSERT INTO "LiteLLM_Config" (param_name,param_value) VALUES ($1,'{}'::jsonb)
+           ON CONFLICT (param_name) DO NOTHING""",
+        CONFIG_NAME,
+    )
+    result: Final = await writer.query_raw(_LEGACY_BATCH, CONFIG_NAME, limit)
+    return TypeAdapter(tuple[dict[str, bool], ...]).validate_python(result)[0]["has_more"]
+
+
+async def activate_collection(writer: Writer, mode: CollectionMode) -> None:
+    await writer.query_raw(
+        """UPDATE "LiteLLM_Config" SET param_value=param_value || jsonb_build_object('mode',$2::text)
+           WHERE param_name=$1 AND param_value->>'mode' IS NULL""",
         CONFIG_NAME,
         mode,
     )

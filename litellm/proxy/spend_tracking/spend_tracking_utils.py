@@ -36,6 +36,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.model.metadata import caller_session_id
 from litellm.integrations.otel.model.trace_controls import TraceControls, caller_trace_controls
+from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.batch_utils import (
     BATCH_COST_REQUEST_ID_SUFFIX,
@@ -60,7 +61,6 @@ from litellm.litellm_core_utils.litellm_logging import (
     is_valid_sha256_hash,
     request_model_access_groups_from_litellm_params,
 )
-from litellm.litellm_core_utils.logging_utils import is_no_log_call
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
@@ -1471,6 +1471,9 @@ def _disables_prompt_storage(tenant_metadata: object) -> bool:
     settings: Final = as_str_mapping(tenant_metadata)
     value: Final = settings.get("store_prompts_in_spend_logs") if settings is not None else None
     return value is False or (isinstance(value, str) and str_to_bool(value) is False)
+
+
+is_no_log_call: Final = logging_utils.is_no_log_call
 
 
 def should_store_prompts_for_call(kwargs: Mapping[str, object]) -> bool:

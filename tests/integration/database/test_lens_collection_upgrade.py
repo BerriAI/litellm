@@ -3,7 +3,7 @@ from typing import Final
 import pytest
 from integration._support.prisma_clients import connected_prisma
 
-from litellm.integrations.lens.collection import activate_collection, find_entities, write_rule
+from litellm.integrations.lens.collection import activate_collection, find_entities, preserve_legacy_batch, write_rule
 
 
 @pytest.mark.asyncio
@@ -36,8 +36,11 @@ async def test_activation_preserves_existing_exclusions_once_and_admins_can_clea
             return {row.id for row in (*keys, *teams) if row.setting is False}
 
         assert await excluded(preview=True) == {"first", "team"}
+        assert await preserve_legacy_batch(db, limit=1)
+        assert not await preserve_legacy_batch(db, limit=1)
         await activate_collection(db, "everyone")
         assert await excluded() == {"first", "team"}
         assert await write_rule(db, "key", "first", None)
+        assert not await preserve_legacy_batch(db, limit=1)
         await activate_collection(db, "selected")
         assert await excluded() == {"team"}

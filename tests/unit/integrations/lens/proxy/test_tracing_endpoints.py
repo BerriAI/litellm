@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
 from queue import Queue
+from threading import Event
 from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
@@ -368,6 +369,45 @@ def test_agent_otlp_forwarding_respects_key_and_team_policy(
     )
     assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
     assert received.empty()
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+def test_pause_during_upload_prevents_forwarding(
+    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    paused: Final = Event()
+
+    async def read_policy(_query: str, _subjects: str) -> object:
+        return (
+            {
+                "idx": 0,
+                "mode": "paused" if paused.is_set() else "everyone",
+                "excluded": False,
+                "opted_out": False,
+                "key_setting": None,
+                "user_setting": None,
+                "team_setting": None,
+                "org_setting": None,
+            },
+        )
+
+    def body() -> Iterable[bytes]:
+        yield AGENT_SPANS
+        paused.set()
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read_policy))
+    )
+    lens: Final = httpx.MockTransport(lambda _: pytest.fail("A paused upload reached Lens"))
+    tracing: Final = TraceReceiver(
+        storage=LensTraceStorage(RemoteTraceStore(httpx.AsyncClient(base_url="https://lens.example", transport=lens)))
+    )
+    client.app.dependency_overrides[tracing_endpoints.provide_receiver] = lambda: tracing
+    response: Final = client.post(path, content=body(), headers={"content-type": "application/json"})
+    assert paused.is_set() and (response.status_code, response.content) == (200, b"{}")
 
 
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
