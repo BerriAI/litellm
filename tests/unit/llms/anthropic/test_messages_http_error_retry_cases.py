@@ -192,6 +192,39 @@ def test_the_http_error_retry_matches_the_shared_cases(config: BaseAnthropicMess
     assert transformed == (RETRY["stripped_request"] if case["stripped"] else body)
 
 
+def test_a_tool_turn_that_must_open_with_thinking_is_retried_with_thinking_off() -> None:
+    rejection: Final = _rejection(
+        next(case for case in RETRY["cases"] if case["name"] == "tool_turn_must_start_with_thinking")
+    )
+    pending_tool_turn: Final = {
+        "model": "claude-opus-4-1",
+        "max_tokens": 4096,
+        "messages": [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}],
+            },
+        ],
+    }
+    body: Final = {**copy.deepcopy(pending_tool_turn), "thinking": {"type": "enabled", "budget_tokens": 1024}}
+    config: Final = AnthropicMessagesConfig()
+
+    retried: Final = config.should_retry_anthropic_messages_on_http_error(
+        e=rejection, litellm_params={}, request_body=body
+    )
+    transformed: Final = config.transform_anthropic_messages_request_on_http_error(
+        e=rejection, request_data=copy.deepcopy(body)
+    )
+
+    assert retried is True
+    assert transformed == pending_tool_turn
+
+
 @pytest.mark.parametrize(
     "config",
     [AnthropicMessagesConfig(), DeepSeekAnthropicMessagesConfig()],

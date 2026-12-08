@@ -1817,6 +1817,35 @@ mod tests {
     }
 
     #[rstest]
+    fn a_tool_turn_that_must_open_with_thinking_is_retried_with_thinking_off() {
+        let messages = json!([
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}
+            ]}
+        ]);
+        let error_text = "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking";
+        assert_eq!(
+            retry_anthropic_messages_after_http_error(
+                400,
+                error_text,
+                &body(json!({
+                    "messages": messages,
+                    "thinking": {"type": "enabled", "budget_tokens": 1024}
+                })),
+                &MessagesTransformContext::default(),
+            ),
+            Some(RetriedRequest {
+                reasons: vec![RetryReason::ThinkingSignature],
+                body: body(json!({"messages": messages})),
+            })
+        );
+    }
+
+    #[rstest]
     #[case::anthropic("https://api.anthropic.com", true)]
     #[case::gateway("https://llm-gateway.example.com/anthropic", true)]
     #[case::foundry("https://example.services.ai.azure.com/anthropic", true)]

@@ -2265,13 +2265,16 @@ def without_stale_tool_search_results(
 def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     """
     Detect Anthropic 400 errors caused by invalid thinking blocks in replayed
-    history: a missing or invalid signature, or a block with empty thinking text.
+    history: a missing or invalid signature, a block with empty thinking text, or a
+    pending tool turn that no longer opens with a thinking block.
 
     Known error formats:
     {"message":"messages.2.content.0.thinking.signature.str: Input should be a valid string"}
     messages.N.content.M.thinking.signature.str: Input should be a valid string
     messages.N.content.M: Invalid `signature` in `thinking` block
     messages.N.content.M.thinking: each thinking block must contain thinking
+    messages.N.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`.
+        When `thinking` is enabled, a final `assistant` message must start with a thinking block
     """
     if not error_text:
         return False
@@ -2280,7 +2283,7 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
         return False
     if "signature" in lower and ("invalid" in lower or "valid string" in lower):
         return True
-    return "must contain thinking" in lower
+    return "must contain thinking" in lower or "must start with a thinking block" in lower
 
 
 _ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: Final = re.compile(

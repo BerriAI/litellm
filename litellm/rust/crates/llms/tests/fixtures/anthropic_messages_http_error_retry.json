@@ -26,6 +26,11 @@
       "expected": true
     },
     {
+      "name": "tool_turn_must_start_with_thinking",
+      "error_text": "{\"message\":\"messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking\"}",
+      "expected": true
+    },
+    {
       "name": "bound_to_a_different_conversation",
       "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
       "expected": true
@@ -171,6 +176,17 @@
         "name": "empty_thinking",
         "status": 400,
         "error_text": "messages.1.content.0.thinking: each thinking block must contain thinking",
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 2048
+        },
+        "retried": true,
+        "stripped": true
+      },
+      {
+        "name": "tool_turn_must_start_with_thinking",
+        "status": 400,
+        "error_text": "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking",
         "thinking": {
           "type": "enabled",
           "budget_tokens": 2048
