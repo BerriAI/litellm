@@ -207,7 +207,15 @@ def _grounding_metadata_from_frame(frame: Mapping[str, object]) -> tuple[Mapping
 # 175 text tokens/min of output (ai.google.dev/gemini-api/docs/pricing).
 GEMINI_LIVE_TRANSCRIBE_AUDIO_TOKENS_PER_SECOND: Final = 25
 GEMINI_LIVE_TRANSCRIBE_OUTPUT_TEXT_TOKENS_PER_MINUTE: Final = 175
-PCM16_INPUT_AUDIO_BYTES_PER_SECOND: Final = 48000
+
+# The MIME rate controls server resampling and must describe the input bytes.
+GEMINI_LIVE_INPUT_AUDIO_SAMPLE_RATE_HZ: Final = 16000
+PCM16_BYTES_PER_SAMPLE: Final = 2
+# Bound client-controlled rates because they affect the duration billed.
+MIN_ACCEPTED_INPUT_AUDIO_SAMPLE_RATE_HZ: Final = 8000
+MAX_ACCEPTED_INPUT_AUDIO_SAMPLE_RATE_HZ: Final = 48000
+# The beta pcm16 codec implies 24kHz, matching the beta-to-GA conversion.
+BETA_PCM16_INPUT_AUDIO_SAMPLE_RATE_HZ: Final = 24000
 
 
 def _base64_decoded_byte_count(data: str) -> int:
@@ -299,8 +307,11 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._closed_output_item_id: str | None = None
         self._output_index: int = 0
         self._response_output_count: int = 0
-        self._unbilled_input_audio_bytes: int = 0
+        # Store per-chunk duration so later rate changes cannot reprice earlier audio.
+        self._unbilled_input_audio_seconds: float = 0.0
         self._manual_activity_open: bool = False
+        self._input_audio_sample_rate_hz: int = GEMINI_LIVE_INPUT_AUDIO_SAMPLE_RATE_HZ
+        self._warned_invalid_input_audio_sample_rate: bool = False
 
     def is_setup_message(self, msg_obj: Mapping[str, object]) -> bool:
         return "setup" in msg_obj
@@ -414,7 +425,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def get_audio_mime_type(self, input_audio_format: str = "pcm16"):
         mime_types: Final = {
-            "pcm16": "audio/pcm;rate=24000",
+            "pcm16": f"audio/pcm;rate={self._input_audio_sample_rate_hz}",
             "g711_ulaw": "audio/pcmu",
             "g711_alaw": "audio/pcma",
         }
@@ -886,6 +897,41 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 )
         return setup
 
+    @staticmethod
+    def _declared_rate_from_ga_shape(session_payload: Mapping[str, object]) -> object:
+        match session_payload.get("audio"):
+            case dict({"input": dict({"format": dict({"rate": object() as rate})})}):
+                return rate
+            case _:
+                return None
+
+    @staticmethod
+    def _declared_rate_from_beta_shape(session_payload: Mapping[str, object]) -> object:
+        """Only pcm16 implies a rate here because append frames are sent as pcm16."""
+        if session_payload.get("input_audio_format") == "pcm16":
+            return BETA_PCM16_INPUT_AUDIO_SAMPLE_RATE_HZ
+        return None
+
+    def _record_input_audio_sample_rate(self, session_payload: Mapping[str, object]) -> None:
+        """Read both shapes so the OpenAI-Beta header cannot change the audio's declared rate."""
+        ga_rate: Final = self._declared_rate_from_ga_shape(session_payload)
+        rate: Final = ga_rate if ga_rate is not None else self._declared_rate_from_beta_shape(session_payload)
+        if isinstance(rate, bool) or not isinstance(rate, int):
+            return
+        if not (MIN_ACCEPTED_INPUT_AUDIO_SAMPLE_RATE_HZ <= rate <= MAX_ACCEPTED_INPUT_AUDIO_SAMPLE_RATE_HZ):
+            if not self._warned_invalid_input_audio_sample_rate:
+                self._warned_invalid_input_audio_sample_rate = True
+                verbose_logger.warning(
+                    "Gemini Realtime: ignoring declared input audio rate %s, outside the accepted "
+                    "%s-%s Hz range; keeping %s Hz",
+                    rate,
+                    MIN_ACCEPTED_INPUT_AUDIO_SAMPLE_RATE_HZ,
+                    MAX_ACCEPTED_INPUT_AUDIO_SAMPLE_RATE_HZ,
+                    self._input_audio_sample_rate_hz,
+                )
+            return
+        self._input_audio_sample_rate_hz = rate
+
     def _handle_session_update(
         self,
         json_message: _OpenAIRealtimeClientEvent,
@@ -911,6 +957,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         # explicit modality / transcription / turn-detection settings
         # would be silently dropped because ``map_openai_params`` only
         # recognises the flat OpenAI-beta key names.
+        self._record_input_audio_sample_rate(session_payload)
         session_payload = self._normalize_session_payload_for_mapping(session_payload)
         new_overrides: Final = self.map_openai_params(
             optional_params={}, non_default_params=session_payload, model=model
@@ -1043,7 +1090,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         if msg_type == "input_audio_buffer.append":
             audio_b64: Final = json_message["audio"]
             if isinstance(audio_b64, str):
-                self._unbilled_input_audio_bytes += _base64_decoded_byte_count(audio_b64)
+                self._unbilled_input_audio_seconds += _base64_decoded_byte_count(audio_b64) / (
+                    self._input_audio_sample_rate_hz * PCM16_BYTES_PER_SAMPLE
+                )
             realtime_input_dict["audio"] = HttpxBlobType(mimeType=self.get_audio_mime_type(), data=audio_b64)
 
             realtime_input_dict = cast(
@@ -1766,10 +1815,10 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def _consume_input_transcription_usage_estimate(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         """Gemini Live sends no usageMetadata for transcribe sessions; estimate billing from streamed audio duration."""
-        if self._unbilled_input_audio_bytes <= 0 or not self._is_transcription_live_model(model):
+        if self._unbilled_input_audio_seconds <= 0 or not self._is_transcription_live_model(model):
             return None
-        audio_seconds: Final = self._unbilled_input_audio_bytes / PCM16_INPUT_AUDIO_BYTES_PER_SECOND
-        self._unbilled_input_audio_bytes = 0
+        audio_seconds: Final = self._unbilled_input_audio_seconds
+        self._unbilled_input_audio_seconds = 0.0
         audio_tokens: Final = round(audio_seconds * GEMINI_LIVE_TRANSCRIBE_AUDIO_TOKENS_PER_SECOND)
         output_tokens: Final = round(audio_seconds * GEMINI_LIVE_TRANSCRIBE_OUTPUT_TEXT_TOKENS_PER_MINUTE / 60)
         usage: Final[RealtimeInputAudioTranscriptionUsage] = {
