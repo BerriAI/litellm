@@ -224,7 +224,7 @@ class TestOllamaChatConfigResponseFormat:
             ),
         ],
     )
-    def test_transform_request_names_each_loaded_tool(self, content, sent_content):
+    def test_transform_request_names_each_loaded_tool(self, content: list[dict[str, object]], sent_content: str):
         messages: Final = cast(
             list[AllMessageValues], [{"role": "tool", "tool_call_id": "call_1", "content": content}]
         )
