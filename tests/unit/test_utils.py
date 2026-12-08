@@ -1200,6 +1200,7 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "thinking_on_by_default": {"type": "boolean"},
                 "supports_mid_conversation_system": {"type": "boolean"},
                 "supports_sampling_params": {"type": "boolean"},
+                "supports_temperature_with_top_p": {"type": "boolean"},
                 "supports_search_tools_with_functions": {"type": "boolean"},
                 "supports_output_config": {"type": "boolean"},
                 "supports_speed": {"type": "boolean"},

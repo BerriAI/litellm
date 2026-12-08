@@ -849,6 +849,24 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return cls._apply_sampling_param(optional_params, model, param, value, drop_params, output_key)
 
     @staticmethod
+    def sampling_param_left_out(
+        model: str, requested: Mapping[str, object], drop_params: bool
+    ) -> Literal["temperature", "top_p"] | None:
+        if "temperature" not in requested or "top_p" not in requested:
+            return None
+        if AnthropicModelInfo._get_model_capability(model, "supports_temperature_with_top_p") is not False:
+            return None
+        if not (litellm.drop_params or drop_params):
+            raise litellm.utils.UnsupportedParamsError(
+                message=(
+                    f"{model} does not support temperature and top_p in the same request. "
+                    "Send only one of them. To drop unsupported params, set `litellm.drop_params = True`."
+                ),
+                status_code=400,
+            )
+        return "temperature" if requested["temperature"] == 1 and requested["top_p"] != 1 else "top_p"
+
+    @staticmethod
     def forced_tool_use_unsupported(model: str) -> bool:
         return AnthropicModelInfo._get_model_capability(model, "supports_forced_tool_use") is False
 

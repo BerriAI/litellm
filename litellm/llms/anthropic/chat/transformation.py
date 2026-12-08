@@ -2130,6 +2130,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         requested_params: Final = cast(  # cast-ok: request_params is the untyped dict of the shared signature
             Mapping[str, object], request_params
         )
+        sampling_param_left_out: Final = self.sampling_param_left_out(model, requested_params, drop_params)
 
         for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
@@ -2160,6 +2161,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if _value is not None:
                     optional_params["stop_sequences"] = _value
             elif param == "temperature" or param == "top_p":
+                if param == sampling_param_left_out:
+                    continue
                 AnthropicConfig._apply_sampling_param(
                     optional_params=optional_params,
                     model=model,

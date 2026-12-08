@@ -1433,6 +1433,11 @@ class AmazonConverseConfig(BaseConfig):
         drop_reasoning_effort_param: Final = self._model_rejects_reasoning_effort_param(
             model=model, base_model=base_model
         )
+        sampling_param_left_out: Final = AnthropicModelInfo.sampling_param_left_out(
+            model,
+            cast(Mapping[str, object], request_params),  # cast-ok: untyped dict of the shared signature
+            drop_params,
+        )
 
         for param, value in request_params.items():
             if param == "response_format" and isinstance(value, dict):
@@ -1458,7 +1463,7 @@ class AmazonConverseConfig(BaseConfig):
                         continue
                     value = [value]
                 optional_params["stopSequences"] = value
-            if param == "temperature" or param == "top_p":
+            if (param == "temperature" or param == "top_p") and param != sampling_param_left_out:
                 if base_model.startswith("anthropic"):
                     AnthropicConfig.apply_sampling_param(
                         optional_params=optional_params,
