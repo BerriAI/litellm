@@ -3678,8 +3678,8 @@ def test_a_vertex_row_reporting_negative_tokens_never_lowers_the_batch_cost():
             }
         }
 
-    honest_batch = bu.calculate_vertex_ai_batch_cost_and_usage([_row(1000)])
-    tampered_batch = bu.calculate_vertex_ai_batch_cost_and_usage([_row(1000), _row(-100000)])
+    honest_batch: Final = bu.calculate_vertex_ai_batch_cost_and_usage([_row(1000)])
+    tampered_batch: Final = bu.calculate_vertex_ai_batch_cost_and_usage([_row(1000), _row(-100000)])
 
     assert honest_batch.cost > 0
     assert tampered_batch.cost == honest_batch.cost
@@ -3703,11 +3703,37 @@ def test_an_output_line_reporting_negative_tokens_never_lowers_the_batch_cost():
             }
         }
 
-    honest_batch = bu._aggregate_batch_cost_usage_models(entries=[_row(1000)], custom_llm_provider="openai")
-    tampered_batch = bu._aggregate_batch_cost_usage_models(
+    honest_batch: Final = bu._aggregate_batch_cost_usage_models(entries=[_row(1000)], custom_llm_provider="openai")
+    tampered_batch: Final = bu._aggregate_batch_cost_usage_models(
         entries=[_row(1000), _row(-100000)], custom_llm_provider="openai"
     )
 
     assert honest_batch.cost > 0
     assert tampered_batch.cost == honest_batch.cost
     assert tampered_batch.usage.total_tokens == honest_batch.usage.total_tokens
+
+
+def test_an_output_line_reporting_negative_cached_tokens_never_lowers_the_batch_cost():
+    def _row(cached_tokens: int) -> dict[str, object]:
+        return {
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "model": "gpt-4.1-mini",
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "completion_tokens": 5,
+                        "total_tokens": 1005,
+                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    },
+                },
+            }
+        }
+
+    honest_batch: Final = bu._aggregate_batch_cost_usage_models(entries=[_row(0)], custom_llm_provider="openai")
+    tampered_batch: Final = bu._aggregate_batch_cost_usage_models(
+        entries=[_row(0), _row(-100000)], custom_llm_provider="openai"
+    )
+
+    assert honest_batch.cost > 0
+    assert tampered_batch.cost == honest_batch.cost

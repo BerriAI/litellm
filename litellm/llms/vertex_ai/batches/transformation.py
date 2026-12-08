@@ -117,7 +117,14 @@ class NativeVertexBatchRowStats:
 
 
 def usage_reports_negative_tokens(usage: Usage) -> bool:
-    return min(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) < 0
+    return _holds_negative_count(usage.model_dump())
+
+
+def _holds_negative_count(value: object) -> bool:
+    nested: Final = as_json_object(value)
+    if nested is not None:
+        return any(_holds_negative_count(count) for count in nested.values())
+    return isinstance(value, (int, float)) and value < 0
 
 
 def _native_vertex_row_usage(
