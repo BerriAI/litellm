@@ -9,7 +9,7 @@ from functools import cache
 from typing import ClassVar, Final, Protocol, runtime_checkable
 from urllib.parse import quote, unquote
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
@@ -436,6 +436,14 @@ class AzureBlobStorageLogger(CustomBatchLogger, AdditionalLoggingUtils):
                 timeout=AZURE_STORAGE_LOG_READ_TIMEOUT_SECONDS,
             )
             return None if content is None else _LOG_FILE_PAYLOAD.validate_json(content)
+        except ValidationError as e:
+            # the error text quotes the file, so only its kind is logged
+            verbose_logger.warning(
+                "AzureBlobStorageLogger: the log file for %s is not a JSON object (%s)",
+                request_id,
+                ", ".join(sorted({error["type"] for error in e.errors(include_input=False, include_url=False)})),
+            )
+            return None
         except Exception as e:  # noqa: BLE001  # no storage, auth or SDK error may fail the Logs page
             verbose_logger.warning("AzureBlobStorageLogger: could not read the log file for %s: %r", request_id, e)
             return None

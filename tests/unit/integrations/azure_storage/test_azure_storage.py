@@ -1094,6 +1094,25 @@ async def test_entra_reader_returns_nothing_when_the_file_cannot_be_read(mock_en
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [b'{"messages": "prompt-text-kept-out-of-logs"', b'"prompt-text-kept-out-of-logs"'])
+async def test_reader_warning_for_an_unreadable_file_never_quotes_the_file(mock_env_vars, monkeypatch, stored):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _FakeDataLake()
+    lake.files[f"{_STARTED_AT.astimezone().strftime('%Y-%m-%d')}/req-1.json"] = stored
+
+    with (
+        patch.dict(sys.modules, {"azure.storage.filedatalake.aio": lake.aio_module()}),
+        patch.object(azure_storage_module.verbose_logger, "warning") as warning,
+    ):
+        logger = AzureBlobStorageLogger()
+        assert await logger.get_request_response_payload("req-1", _STARTED_AT, None) is None
+
+    logged: Final = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    assert len(logged) == 1 and "req-1" in logged[0]
+    assert "prompt-text-kept-out-of-logs" not in logged[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stored", [True, False])
 async def test_account_key_reader_uses_and_closes_its_own_client_and_leaves_the_uploaders_open(
     mock_env_vars, monkeypatch, stored
