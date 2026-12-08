@@ -1,5 +1,6 @@
 import queue
 from collections.abc import Iterator, Mapping
+from hashlib import sha256
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -7,6 +8,7 @@ import httpx2
 import jwt
 import pytest
 import respx
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
 from pydantic import TypeAdapter
@@ -18,7 +20,57 @@ from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCrede
 from litellm.proxy.mcp_server.upstream import prepare_upstream_client
 from litellm.types.mcp import MCPAuth, MCPTransport, MCPUpstreamProtocol
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.auth.user_api_key_auth import MCPPassthroughAttribution
 from tests._support.mcp_count_tool_upstream import count_tool_upstream, methods_received
+
+_VERIFIED_BEARER: Final = " ".join(("Bearer", "fake-jwt"))
+_REPLACEMENT_BEARER: Final = " ".join(("Bearer", "replacement"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_id", "headers", "override"),
+    [
+        pytest.param("another-server", {"Authorization": _VERIFIED_BEARER}, None, id="new-target"),
+        pytest.param("verified-server", {"Authorization": _REPLACEMENT_BEARER}, None, id="changed-bearer"),
+        pytest.param(
+            "verified-server",
+            {"Authorization": _VERIFIED_BEARER, "authorization": _REPLACEMENT_BEARER},
+            None,
+            id="duplicate-bearer",
+        ),
+        pytest.param("verified-server", {"Authorization": _VERIFIED_BEARER}, _REPLACEMENT_BEARER, id="per-server"),
+    ],
+)
+async def test_attributed_upstream_rejects_changed_target_or_bearer(
+    server_id: str, headers: dict[str, str], override: str | None
+) -> None:
+    server: Final = MCPServer(
+        name="network",
+        server_id=server_id,
+        url=_HTTP_URL,
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+    )
+    auth: Final = UserAPIKeyAuth()
+    auth.mcp_passthrough_attribution = MCPPassthroughAttribution(
+        "network-team",
+        "verified-server",
+        sha256(_VERIFIED_BEARER.encode()).digest(),
+    )
+
+    with pytest.raises(HTTPException) as rejection:
+        await prepare_upstream_client(
+            server,
+            provider=UpstreamCredentialProvider(),
+            root_path="/mcp",
+            protocol_version="auto",
+            user_api_key_auth=auth,
+            mcp_auth_header=override,
+            extra_headers=headers,
+        )
+
+    assert rejection.value.status_code == 400
 
 
 @pytest.mark.asyncio

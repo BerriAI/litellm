@@ -5311,6 +5311,15 @@ class IdJagRequestingApp(LiteLLMBaseModel):
     )
 
 
+class MCPPassthroughTeamGrant(LiteLLMBaseModel, frozen=True):
+    issuer: str = Field(min_length=1)
+    audience: str = Field(min_length=1)
+    principal_object_id: str = Field(min_length=1, description="The signed Entra oid claim.")
+    team_ids: tuple[Annotated[str, Field(min_length=1)], ...] = Field(
+        min_length=1, description="LiteLLM team IDs this principal can select."
+    )
+
+
 class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     """
     A class to define the roles and permissions for a LiteLLM Proxy w/ JWT Auth.
@@ -5521,6 +5530,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     issuers: list[JWTIssuerConfig] | None = Field(
         default=None,
         description="Optional issuer-bound JWT validation rules. When a token's `iss` matches a configured issuer, validation uses that issuer's JWKS, audience, and claim mappings. Tokens with an unlisted `iss` fall back to the global validation path, which reads `audience` and `public_key_url` before JWT_AUDIENCE and JWT_PUBLIC_KEY_URL, plus JWT_ISSUER. This is additive routing, not an allow-list.",
+    )
+    mcp_passthrough_team_grants: tuple[MCPPassthroughTeamGrant, ...] = Field(
+        default=(),
+        description="Opt-in mappings from verified Entra principals to MCP true pass-through usage attribution.",
     )
     id_jag_requesting_apps: tuple[IdJagRequestingApp, ...] | None = Field(
         default=None,

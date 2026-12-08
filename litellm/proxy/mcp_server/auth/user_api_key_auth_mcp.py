@@ -45,6 +45,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.auth.core import TEAM_HEADER
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.oauth2_check import OAuth2TokenValidationError
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
@@ -64,6 +65,12 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
+from litellm.proxy.mcp_server.auth.passthrough_team_attribution import (
+    AttributionChallenge,
+    AttributionRejection,
+    attribution_http_exception,
+    resolve_passthrough_team,
+)
 from litellm.proxy.mcp_server.catalog import global_manager
 from litellm.proxy.mcp_server.oauth_utils import (
     get_passthrough_resource_metadata_url,
@@ -802,11 +809,19 @@ class MCPRequestHandler:
                     api_key=f"Bearer {_get_bearer_token_or_received_api_key(litellm_api_key)}",
                     request=request,
                 )
-            elif MCPRequestHandler._target_servers_are_true_passthrough(
+            elif passthrough_targets := MCPRequestHandler._true_passthrough_targets(
                 path=request_route,
                 mcp_servers=mcp_servers,
                 client_ip=IPAddressUtils.get_mcp_client_ip(request),
-            ) or (
+            ):
+                validated_user_api_key_auth = await MCPRequestHandler._admit_true_passthrough(
+                    request,
+                    targets=passthrough_targets,
+                    forwarded_authorization=oauth2_headers.get("Authorization"),
+                    deprecated_mcp_auth=mcp_auth_header,
+                    server_auth_headers=mcp_server_auth_headers,
+                )
+            elif (
                 MCPRequestHandler._single_dcr_bridge_delegate_target(
                     path=request_route,
                     mcp_servers=mcp_servers,
@@ -1052,9 +1067,36 @@ class MCPRequestHandler:
         return [servers_and_path]
 
     @staticmethod
-    def _target_servers_are_true_passthrough(path: str, mcp_servers: list[str] | None, client_ip: str | None) -> bool:
+    async def _admit_true_passthrough(
+        request: Request,
+        *,
+        targets: Sequence[tuple[str, MCPServer]],
+        forwarded_authorization: str | None,
+        deprecated_mcp_auth: str | None,
+        server_auth_headers: Mapping[str, dict[str, str]],
+    ) -> UserAPIKeyAuth:
+        if request.method == "DELETE":
+            return UserAPIKeyAuth()
+        attribution: Final = await resolve_passthrough_team(
+            request.headers.getlist(TEAM_HEADER),
+            targets=targets,
+            authorization_headers=request.headers.getlist("authorization"),
+            forwarded_authorization=forwarded_authorization,
+            deprecated_mcp_auth=deprecated_mcp_auth,
+            server_auth_headers=server_auth_headers,
+        )
+        if isinstance(attribution, (AttributionChallenge, AttributionRejection)):
+            raise attribution_http_exception(attribution, request.scope)
+        auth: Final = UserAPIKeyAuth()
+        auth.mcp_passthrough_attribution = attribution
+        return auth
+
+    @staticmethod
+    def _true_passthrough_targets(
+        path: str, mcp_servers: Sequence[str] | None, client_ip: str | None
+    ) -> tuple[tuple[str, MCPServer], ...]:
         """
-        True only when EVERY MCP server the request targets is ``auth_type == true_passthrough``.
+        Return the targets only when every resolved MCP server is true passthrough.
         Fails closed when any target does not opt in or cannot be resolved.
 
         Used by :meth:`process_mcp_request` to skip LiteLLM admission auth entirely: the gateway is a
@@ -1066,15 +1108,14 @@ class MCPRequestHandler:
         )
         from litellm.types.mcp import MCPAuth
 
-        target_names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
-        if not target_names:
-            return False
-
-        for name in target_names:
-            server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or server.auth_type != MCPAuth.true_passthrough:
-                return False
-        return True
+        names: Final = MCPRequestHandler._resolve_target_server_names(path=path, mcp_servers_header=mcp_servers)
+        passthrough: Final = tuple(
+            (name, server)
+            for name in names
+            if (server := global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)) is not None
+            and server.auth_type == MCPAuth.true_passthrough
+        )
+        return passthrough if len(passthrough) == len(names) else ()
 
     @staticmethod
     def _legacy_delegate_targets(
@@ -1133,7 +1174,7 @@ class MCPRequestHandler:
         ``is_oauth_delegate`` and ``is_dcr_bridge``. Fails closed (``None``) on a
         multi-target request, an unresolved target, or a non-matching server, so the
         envelope admission arm never fires for an aggregate scope or a server that did not
-        opt into the bridge. Mirrors :meth:`_target_servers_are_true_passthrough`.
+        opt into the bridge. Mirrors :meth:`_true_passthrough_targets`.
         """
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,

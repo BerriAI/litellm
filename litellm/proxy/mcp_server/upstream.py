@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from typing import Final
 
 import httpx2
@@ -59,7 +60,7 @@ def take_forwarded_authorization(
 
 
 def passthrough_token_from_mcp_auth_header(
-    mcp_auth_header: str | dict[str, str] | None,
+    mcp_auth_header: str | Mapping[str, str] | None,
 ) -> str | None:
     """The caller's per-server upstream credential for a passthrough-mode server, or None.
 
@@ -70,9 +71,32 @@ def passthrough_token_from_mcp_auth_header(
     header value (e.g. ``Bearer <upstream-token>``)."""
     if isinstance(mcp_auth_header, str):
         return mcp_auth_header or None
-    if isinstance(mcp_auth_header, dict):
-        return next((v for k, v in mcp_auth_header.items() if k.lower() == "authorization"), None)
-    return None
+    if mcp_auth_header is None:
+        return None
+    return next((v for k, v in mcp_auth_header.items() if k.lower() == "authorization"), None)
+
+
+def _check_attributed_passthrough(
+    server: MCPServer,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_auth_header: str | Mapping[str, str] | None,
+    extra_headers: Mapping[str, str] | None,
+) -> None:
+    attribution: Final = user_api_key_auth.mcp_passthrough_attribution if user_api_key_auth is not None else None
+    if attribution is None:
+        return
+    # The forwarding allowlist can copy the same inbound value under a different casing.
+    authorization: Final = frozenset(
+        value for key, value in (extra_headers or {}).items() if key.lower() == "authorization"
+    )
+    is_verified_target: Final = server.is_true_passthrough and server.server_id == attribution.server_id
+    if not is_verified_target or server.transport == MCPTransport.stdio:
+        raise HTTPException(status_code=400, detail="MCP upstream no longer matches the verified attribution.")
+    uses_verified_bearer: Final = len(authorization) == 1 and attribution.matches_authorization(
+        next(iter(authorization))
+    )
+    if not uses_verified_bearer or passthrough_token_from_mcp_auth_header(mcp_auth_header):
+        raise HTTPException(status_code=400, detail="MCP upstream no longer matches the verified attribution.")
 
 
 def to_server_spec_fail_closed(server: MCPServer) -> ServerSpec | None:
@@ -211,6 +235,7 @@ async def prepare_upstream_client(
     upstream_transport: httpx2.AsyncBaseTransport | None = None,
     for_tool_listing: bool = False,
 ) -> MCPClient:
+    _check_attributed_passthrough(server, user_api_key_auth, mcp_auth_header, extra_headers)
     if isinstance(server, BuiltinLensServer):
         auth: Final = await lens_upstream_auth(server, user_api_key_auth)
         record_auth_resolution(server.server_id, AuthResolution.per_request_header)

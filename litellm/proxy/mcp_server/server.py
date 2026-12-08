@@ -15,6 +15,7 @@ import time
 import types
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
+from copy import copy
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
@@ -42,7 +43,15 @@ from litellm.proxy._types import (
     SpecialMCPServerNames,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.core import TEAM_HEADER
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+from litellm.proxy.mcp_server.auth.passthrough_team_attribution import (
+    AttributionBearerRequired,
+    AttributionChallenge,
+    AttributionRejection,
+    has_alternate_authorization,
+    resolve_passthrough_team,
+)
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401  # legacy module exports
     MCPRequestHandler,
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -113,6 +122,7 @@ from litellm.types.mcp import (
     MCPSpecVersion,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.auth.user_api_key_auth import MCPPassthroughAttribution
 
 if TYPE_CHECKING:
     from mcp.server.session import ServerSession as _McpServerSession
@@ -136,6 +146,9 @@ _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
+_MCP_REQUEST_AUTH_SNAPSHOT: Final = "litellm_mcp_request_auth_snapshot"
+_MCP_SSE_MESSAGE_ATTRIBUTION: Final = "litellm_mcp_sse_message_attribution"
+_USE_SSE_CONNECTION_TEAM: Final = object()
 _MCP_PROTOCOL_VERSION_HEADER: Final = b"mcp-protocol-version"
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -710,7 +723,7 @@ if MCP_AVAILABLE:
                 if code is not None:
                     token: Final = active_mcp_request_ctx_var.set(ctx)
                     try:
-                        auth, *_ = await get_or_extract_auth_context()
+                        auth, *_ = await get_or_extract_auth_context(ctx.request, ctx.lifespan_context)
                     finally:
                         active_mcp_request_ctx_var.reset(token)
                     if auth is not None:
@@ -956,6 +969,7 @@ if MCP_AVAILABLE:
                     _otel_reset_mcp_transport_span, _otel_set_mcp_transport_span(_otel_transport_span_from_message(ctx))
                 )
                 cleanup.callback(_otel_reset_mcp_request_destinations, _otel_set_mcp_request_destinations(ctx))
+            request: Final[object] = getattr(ctx, "request", None)
             (
                 auth,
                 token,
@@ -964,8 +978,7 @@ if MCP_AVAILABLE:
                 oauth_headers,
                 headers,
                 client_ip,
-            ) = await get_or_extract_auth_context()
-            request: Final[object] = getattr(ctx, "request", None)
+            ) = await get_or_extract_auth_context(request, getattr(ctx, "lifespan_context", None))
             yield operations.prepare_context(
                 auth,
                 token,
@@ -983,6 +996,54 @@ if MCP_AVAILABLE:
                     else None
                 ),
             )
+
+    def _sse_attribution_target(attribution: MCPPassthroughAttribution, context: MCPAuthenticatedUser) -> MCPServer:
+        servers: Final = context.mcp_servers or ()
+        manager: Final = operations.global_mcp_server_manager
+        target: Final = (
+            manager.get_mcp_server_by_identifier(servers[0], client_ip=context.client_ip) if len(servers) == 1 else None
+        )
+        if target is None or target.server_id != attribution.server_id or not target.is_true_passthrough:
+            raise MCPError(code=INVALID_REQUEST, message="Team attribution must match the SSE connection server.")
+        if context.mcp_auth_header or has_alternate_authorization(target, context.mcp_server_auth_headers or {}):
+            raise MCPError(code=INVALID_REQUEST, message="Team attribution requires one SSE connection bearer.")
+        if not attribution.matches_authorization((context.oauth2_headers or {}).get("Authorization")):
+            raise MCPError(code=INVALID_REQUEST, message="Team attribution must match the SSE connection bearer.")
+        return target
+
+    async def _legacy_message_billing_auth(
+        auth: UserAPIKeyAuth | None, scope: Mapping[str, object], connection: MCPAuthenticatedUser | None
+    ) -> UserAPIKeyAuth | None:
+        if auth is None or auth.team_id:
+            return auth
+        marker: Final[object] = scope.get(_MCP_SSE_MESSAGE_ATTRIBUTION)
+        # The SDK restores the POST's contextvars for this message. The GET's
+        # auth lives in the server lifespan for this SSE connection.
+        message_context: Final = get_active_auth_context()
+        if isinstance(marker, MCPPassthroughAttribution) and connection is not None:
+            _sse_attribution_target(marker, connection)
+            return auth.model_copy(update={"mcp_passthrough_attribution": marker})
+        stream_auth: Final = connection.user_api_key_auth if connection is not None else None
+        selected: Final = stream_auth.mcp_passthrough_attribution if stream_auth is not None else None
+        if marker is _USE_SSE_CONNECTION_TEAM and selected is not None and message_context is not None:
+            target: Final = _sse_attribution_target(selected, message_context)
+            bearer: Final = (message_context.oauth2_headers or {}).get("Authorization")
+            resolved: Final = await resolve_passthrough_team(
+                (selected.selected_team_id,),
+                targets=((target.name, target),),
+                authorization_headers=(bearer,) if bearer else (),
+                forwarded_authorization=bearer,
+                deprecated_mcp_auth=message_context.mcp_auth_header,
+                server_auth_headers=message_context.mcp_server_auth_headers or {},
+            )
+            if isinstance(resolved, AttributionChallenge):
+                raise MCPError(code=INVALID_REQUEST, message="The SSE connection bearer is no longer valid.")
+            if isinstance(resolved, AttributionRejection):
+                raise MCPError(code=INVALID_REQUEST, message=resolved.detail)
+            return auth.model_copy(update={"mcp_passthrough_attribution": resolved})
+        if auth.mcp_passthrough_attribution is None:
+            return auth
+        return auth.model_copy(update={"mcp_passthrough_attribution": None})
 
     async def handle_list_tools(ctx: ServerRequestContext, params: PaginatedRequestParams) -> ListToolsResult:
         try:
@@ -1379,18 +1440,7 @@ if MCP_AVAILABLE:
         Extracts mcp_servers from the path and processes the MCP request for auth context.
         Returns: (user_api_key_auth, mcp_auth_header, mcp_servers, mcp_server_auth_headers)
         """
-        mcp_servers_from_path: Final = _get_mcp_servers_in_path(path)
-        if mcp_servers_from_path is not None:
-            (
-                user_api_key_auth,
-                mcp_auth_header,
-                _,
-                mcp_server_auth_headers,
-                oauth2_headers,
-                raw_headers,
-            ) = await MCPRequestHandler.process_mcp_request(scope)
-            mcp_servers = mcp_servers_from_path
-        else:
+        try:
             (
                 user_api_key_auth,
                 mcp_auth_header,
@@ -1399,10 +1449,26 @@ if MCP_AVAILABLE:
                 oauth2_headers,
                 raw_headers,
             ) = await MCPRequestHandler.process_mcp_request(scope)
+        except AttributionBearerRequired as exc:
+            request: Final = StarletteRequest(scope)
+            reject_disallowed_mcp_client(request.headers, None)
+            auth: Final = UserAPIKeyAuth()
+            active_toolset_id: Final = mcp_active_toolset_id.get()
+            scoped_auth: Final = await apply_toolset_scope(auth, active_toolset_id) if active_toolset_id else auth
+            target: Final = exc.target
+            if not any(
+                allowed.server_id == target.server_id
+                for allowed in await operations._get_allowed_mcp_servers(
+                    scoped_auth, None, IPAddressUtils.get_mcp_client_ip(request)
+                )
+            ):
+                raise HTTPException(status_code=403, detail="MCP server is outside the allowed scope.") from exc
+            raise
+        mcp_servers_from_path: Final = _get_mcp_servers_in_path(path)
         return (
             user_api_key_auth,
             mcp_auth_header,
-            mcp_servers,
+            mcp_servers_from_path if mcp_servers_from_path is not None else mcp_servers,
             mcp_server_auth_headers,
             oauth2_headers,
             raw_headers,
@@ -2833,6 +2899,12 @@ if MCP_AVAILABLE:
                     touch_last_seen=(scope.get("method") or "").upper() != "DELETE",
                     copy_existing_session_auth_context=is_initialize or is_cancellation,
                 )
+                request_auth: Final = auth_user.user_api_key_auth
+                if use_stateful or (request_auth is not None and request_auth.mcp_passthrough_attribution is not None):
+                    # The SDK carries the HTTP request scope with this message. The
+                    # shared auth user can be updated by other HTTP requests, even
+                    # when this request did not select a team.
+                    scope[_MCP_REQUEST_AUTH_SNAPSHOT] = copy(auth_user)
                 local_send = scope_response or send
                 if use_stateful and is_initialize:
                     local_send = _wrap_send_with_stateful_session_auth_context(
@@ -3014,7 +3086,7 @@ if MCP_AVAILABLE:
                 mcp_server_auth_headers=mcp_server_auth_headers,
                 raw_headers=raw_headers,
             )
-            set_auth_context(
+            connection_auth: Final = set_auth_context(
                 user_api_key_auth=user_api_key_auth,
                 mcp_auth_header=mcp_auth_header,
                 mcp_servers=mcp_servers,
@@ -3030,6 +3102,11 @@ if MCP_AVAILABLE:
                 "user": AuthenticatedUser(AccessToken(token=owner, client_id=owner, scopes=[])),
             }
             if scope["method"] == "POST":
+                transport_scope[_MCP_SSE_MESSAGE_ATTRIBUTION] = (
+                    user_api_key_auth.mcp_passthrough_attribution
+                    if TEAM_HEADER in StarletteRequest(scope).headers or user_api_key_auth.team_id
+                    else _USE_SSE_CONNECTION_TEAM
+                )
                 await sse.handle_post_message(transport_scope, receive, send)
                 return
 
@@ -3042,7 +3119,7 @@ if MCP_AVAILABLE:
             ):
                 async with (
                     sse.connect_sse(transport_scope, receive, send) as (read_stream, write_stream),
-                    server.lifespan(server) as lifespan_state,
+                    server.lifespan(server),
                 ):
                     request_token: Final = legacy_subscription_request.set(StarletteRequest(scope))
                     try:
@@ -3050,7 +3127,7 @@ if MCP_AVAILABLE:
                             server,
                             read_stream,
                             write_stream,
-                            lifespan_state=lifespan_state,
+                            lifespan_state=connection_auth,
                             init_options=server.create_initialization_options(),
                         )
                     finally:
@@ -3352,19 +3429,33 @@ if MCP_AVAILABLE:
 
         return stored
 
-    async def get_or_extract_auth_context() -> tuple[
+    async def get_or_extract_auth_context(
+        request: object = None,
+        connection: object = None,
+    ) -> tuple[
         UserAPIKeyAuth | None,
         str | None,
-        list[str] | None,
-        dict[str, dict[str, str]] | None,
-        dict[str, str] | None,
-        dict[str, str] | None,
+        Sequence[str] | None,
+        Mapping[str, Mapping[str, str]] | None,
+        Mapping[str, str] | None,
+        Mapping[str, str] | None,
         str | None,
     ]:
         """
-        Get auth context from ContextVar first, then fall back to session
-        storage (which survives cross-task boundaries in the MCP SDK).
+        Prefer the message's auth snapshot, then the ContextVar and session storage.
         """
+        scope: Final[Mapping[str, object]] = request.scope if isinstance(request, StarletteRequest) else {}
+        snapshot: Final = scope.get(_MCP_REQUEST_AUTH_SNAPSHOT)
+        if isinstance(snapshot, MCPAuthenticatedUser):
+            return (
+                snapshot.user_api_key_auth,
+                snapshot.mcp_auth_header,
+                snapshot.mcp_servers,
+                snapshot.mcp_server_auth_headers,
+                snapshot.oauth2_headers,
+                snapshot.raw_headers,
+                snapshot.client_ip,
+            )
         (
             user_api_key_auth,
             mcp_auth_header,
@@ -3389,7 +3480,11 @@ if MCP_AVAILABLE:
                 raw_headers = stored.raw_headers
                 _client_ip = stored.client_ip
         return (
-            user_api_key_auth,
+            await _legacy_message_billing_auth(
+                user_api_key_auth,
+                scope,
+                connection if isinstance(connection, MCPAuthenticatedUser) else None,
+            ),
             mcp_auth_header,
             mcp_servers,
             mcp_server_auth_headers,
