@@ -348,6 +348,7 @@ impl Sent {
 #[case::model_aliases("model_aliases")]
 #[case::router_setting_for_every_request("router_setting_for_every_request")]
 #[case::router_host_steps("router_host_steps")]
+#[case::encrypted_content_affinity("encrypted_content_affinity")]
 #[case::callers("callers")]
 #[case::virtual_key_models("virtual_key_models")]
 #[case::user_api_key_cache_settings("user_api_key_cache_settings")]
@@ -400,6 +401,7 @@ impl Sent {
 #[case::jwt_user_claim("jwt_user_claim")]
 #[case::jwt_user_id_upsert("jwt_user_id_upsert")]
 #[case::jwt_user_id_upsert_with_defaults("jwt_user_id_upsert_with_defaults")]
+#[case::model_info_mode("model_info_mode")]
 #[tokio::test(flavor = "multi_thread")]
 async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();

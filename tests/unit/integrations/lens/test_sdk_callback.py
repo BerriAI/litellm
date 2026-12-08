@@ -1,6 +1,8 @@
+import asyncio
 import logging
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Final
 
 import pytest
@@ -17,6 +19,7 @@ from litellm.integrations.arize.arize import ArizeLogger
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
 from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -154,6 +157,102 @@ async def test_lens_callback_respects_authenticated_export_policy(
 
     assert callback._tracer_provider.force_flush()
     assert bool(endpoint.call_count) is enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", (False, True))
+async def test_threaded_sdk_export_waits_for_the_proxy_owners_preference(
+    allowed: bool, requests_mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy import proxy_server
+
+    reading: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def read(_sql: str, _owners: str) -> tuple[dict[str, str], ...]:
+        reading.set()
+        await release.wait()
+        return () if allowed else ({"user_id": "owner"},)
+
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr(proxy_server.app.state, "lens_callback_loop", asyncio.get_running_loop(), raising=False)
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "<API_KEY>")
+    auth: Final = UserAPIKeyAuth(user_id="owner", metadata={"lens_enabled": True})
+    details: Final = {
+        "litellm_params": {"metadata": {"user_api_key_auth": auth}},
+        "standard_logging_object": {"metadata": {}},
+    }
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await asyncio.to_thread(callback.log_success_event, details, None, start, start)
+    await asyncio.wait_for(reading.wait(), timeout=5)
+    assert endpoint.call_count == 0
+    release.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert callback._tracer_provider.force_flush()
+    assert bool(endpoint.call_count) is allowed
+
+
+@pytest.mark.asyncio
+async def test_slow_owner_lookup_preserves_preprocessing_on_the_finished_proxy_span(
+    requests_mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.integrations.opentelemetry import LITELLM_PROXY_REQUEST_SPAN_NAME, PREPROCESSING_DURATION_MS_ATTRIBUTE
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy import proxy_server
+
+    first_read: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    scheduled: Final = asyncio.Event()
+
+    async def read(_sql: str, _owners: str) -> tuple[()]:
+        if not first_read.is_set():
+            first_read.set()
+            await release.wait()
+        return ()
+
+    async def mark_scheduled() -> None:
+        scheduled.set()
+
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    requests_mock.post("https://lens.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://lens.example", "<API_KEY>")
+    provider: Final = TracerProvider()
+    finished: Final = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(finished))
+    parent: Final = provider.get_tracer("proxy").start_span(LITELLM_PROXY_REQUEST_SPAN_NAME)
+    auth: Final = UserAPIKeyAuth(user_id="owner", parent_otel_span=parent)
+    start: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    logger: Final = Logging(
+        model="test",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=start.timestamp(),
+        litellm_call_id="call",
+        function_id="function",
+    )
+    logger.model_call_details = {
+        "litellm_params": {
+            "metadata": {"user_api_key_auth": auth, "litellm_parent_otel_span": parent, "litellm_received_at": 1.0}
+        },
+        "standard_logging_object": {"metadata": {}},
+        "first_api_call_start_time": 1.5,
+    }
+    response: Final = litellm.ModelResponse()
+    await callback.async_post_call_success_hook({"litellm_logging_obj": logger}, auth, response)
+    await asyncio.wait_for(first_read.wait(), timeout=5)
+    await callback.async_log_success_event(logger.model_call_details, response, start, start)
+    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(mark_scheduled())
+    await scheduled.wait()
+    release.set()
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert callback._tracer_provider.force_flush()
+    (completed,) = finished.get_finished_spans()
+    assert completed.attributes is not None and completed.attributes.get(PREPROCESSING_DURATION_MS_ATTRIBUTE) == 500.0
 
 
 @pytest.mark.asyncio
