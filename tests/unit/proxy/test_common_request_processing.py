@@ -6505,7 +6505,15 @@ class TestCancelOnDisconnect:
             response=UpstreamStillGenerating(),
             model="gpt-5.4-nano",
             responses_api_provider_config=OpenAIResponsesAPIConfig(),
-            logging_obj=MagicMock(),
+            logging_obj=LiteLLMLoggingObj(
+                model="gpt-5.4-nano",
+                messages=[{"role": "user", "content": "write a long story"}],
+                stream=True,
+                call_type="aresponses",
+                start_time=datetime.datetime.now(),
+                litellm_call_id="cut-mid-answer",
+                function_id="cut-mid-answer",
+            ),
             request_data={"model": "gpt-5.4-nano", "input": "write a long story"},
             custom_llm_provider="openai",
         )
