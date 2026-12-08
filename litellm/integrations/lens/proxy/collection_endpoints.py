@@ -10,6 +10,7 @@ from litellm.integrations.lens.collection import (
     CollectionEntity,
     CollectionMode,
     CollectionSettings,
+    GatewayReceipt,
     LensSubject,
     Scope,
     collection_decisions,
@@ -17,6 +18,7 @@ from litellm.integrations.lens.collection import (
     update_collection,
     write_rule,
 )
+from litellm.integrations.lens.gateway_callback import default_gateway_message_content
 from litellm.integrations.lens.proxy.tracing_endpoints import (
     TraceQueryAccess,
     provide_trace_query_access,
@@ -70,7 +72,7 @@ def _status(stored: CollectionSettings) -> GatewayCollection:
     settings: Final = gateway_logger_settings()
     locked: Final = litellm.turn_off_message_logging or settings.get("turn_off_message_logging") is True
     content: Final = (
-        stored.message_content if stored.message_content is not None else settings.get("message_logging") is True
+        stored.message_content if stored.message_content is not None else default_gateway_message_content(settings)
     )
     return GatewayCollection(
         mode=stored.mode,
@@ -132,7 +134,19 @@ async def collection_rules(
     decisions: Final = await collection_decisions(
         writer, tuple(entity.subject() for entity in entities), automatic=True
     )
-    return tuple(EntityRule(**entity.model_dump(), effective=decisions[entity.subject()]) for entity in entities)
+    return tuple(
+        EntityRule(
+            kind=e.kind,
+            id=e.id,
+            name=e.name,
+            setting=e.setting,
+            user_id=e.user_id,
+            team_id=e.team_id,
+            org_id=e.org_id,
+            effective=decisions[e.subject()],
+        )
+        for e in entities
+    )
 
 
 @router.put("/rules/{kind}/{entity_id}", dependencies=[Depends(_admin)])
@@ -171,15 +185,18 @@ class LatestGatewayTrace(BaseModel):
 async def latest_gateway_trace(
     access: Annotated[TraceQueryAccess, Depends(provide_trace_query_access)],
 ) -> LatestGatewayTrace:
-    # Look for actual gateway OTel roots in Lens, including when this worker
-    # did not serve the call. Spend rows and client instrumentation do not qualify.
+    entry: Final = await ConfigRepository(_db(), use_writer=True).get_param(GatewayReceipt.config_name)
+    if entry is None:
+        return LatestGatewayTrace()
+    receipt: Final = GatewayReceipt.model_validate(entry.param_value)
     sql: Final = (
         "SELECT TraceId AS trace_id, hex(SHA256(concat(TeamId, char(0), ApiKeyHash, char(0), TraceId))) AS trace_ref "
         ", SpanAttributes['gen_ai.request.model'] AS model, toUnixTimestamp64Milli(Timestamp) AS start_ms, "
         "toUInt64OrNull(SpanAttributes['gen_ai.usage.input_tokens']) AS input_tokens, "
         "toUInt64OrNull(SpanAttributes['gen_ai.usage.output_tokens']) AS output_tokens "
         "FROM otel_traces WHERE ServiceName = 'litellm-gateway-lens' AND SpanName = 'litellm_request' "
-        "ORDER BY Timestamp DESC LIMIT 1"
+        f"AND SpanId = '{receipt.span_id}' AND Timestamp >= fromUnixTimestamp64Milli({receipt.start_ms}) "
+        f"AND Timestamp < fromUnixTimestamp64Milli({receipt.start_ms + 1}) LIMIT 1"
     )
     try:
         result: Final = await access.storage.query_sql(sql, trace_query_scope(access.scope), access.secret)

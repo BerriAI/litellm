@@ -132,12 +132,14 @@ def test_key_lens_policy_rejects_non_boolean_values(value: object) -> None:
 async def test_lens_only_key_update_preserves_stored_integration_credentials_and_metadata(enabled: bool | None) -> None:
     stored_metadata: Final = {
         "cost_center": "engineering",
+        "lens_collection_enabled": True,
         "logging": [{"callback_name": "langfuse", "callback_vars": {"langfuse_secret_key": "litellm_enc::stored-value"}}],
         "lens_enabled": True,
     }
     prepared: Final = await prepare_key_update_data(
         UpdateKeyRequest(key="key-hash", lens_enabled=enabled),
         LiteLLM_VerificationToken(token="key-hash", metadata=stored_metadata),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER),
     )
     assert prepared == {"metadata": {**stored_metadata, "lens_enabled": enabled}}
 

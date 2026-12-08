@@ -1986,12 +1986,14 @@ class BatchLimitRequest(Protocol):
 
 _ADMIN_ONLY_METADATA_KEYS: Final = (
     *ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
+    "lens_collection_enabled",
     TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY,
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
     REQUIRED_CUSTOMER_HEADERS_SETTING,
 )
 _ADMIN_ONLY_METADATA_REASONS: Final[Mapping[str, str]] = MappingProxyType(
     {
+        "lens_collection_enabled": "It changes the gateway administrator’s Lens collection policy.",
         TEAM_S3_BUCKET_ALLOWLIST_METADATA_KEY: (
             "It lets the holder read and write those buckets with the proxy's AWS credentials."
         ),

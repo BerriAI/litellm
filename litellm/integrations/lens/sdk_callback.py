@@ -37,14 +37,7 @@ def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
 
 
 class LensLogger(OpenTelemetry):
-    def __init__(
-        self,
-        url: str,
-        key: str,
-        settings: Mapping[str, object] = MappingProxyType({}),
-        *,
-        service_name: str | None = None,
-    ) -> None:
+    def __init__(self, url: str, key: str, settings: Mapping[str, object] = MappingProxyType({})) -> None:
         self._span_locks: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], asyncio.Lock]] = (
             WeakValueDictionary()
         )
@@ -58,7 +51,6 @@ class LensLogger(OpenTelemetry):
             headers=f"Authorization=Bearer {key}",
             ignore_context_propagation=False,
             skip_set_global=True,
-            service_name=service_name,
             always_create_request_span=True,
             capture_message_content="false" if turn_off_message_logging or not message_logging else None,
         )
@@ -71,9 +63,6 @@ class LensLogger(OpenTelemetry):
             baggage_metadata_keys=settings.get("baggage_metadata_keys"),
             attributes=settings.get("attributes"),
         )
-
-    def close(self) -> None:
-        self._tracer_provider.shutdown()
 
     def _init_otel_logger_on_litellm_proxy(self) -> None:
         return None

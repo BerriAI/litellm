@@ -63,8 +63,9 @@ async def manage_tracing(
             if proxy_server.prisma_client is not None:
                 proxy_server.app.state.lens_collection_managed = True
                 resources.callback(delattr, proxy_server.app.state, "lens_collection_managed")
-                logger: Final = GatewayLensLogger(connection, gateway_logger_settings())
-                resources.callback(logger.close)
+                logger: Final = GatewayLensLogger(
+                    client, proxy_server.prisma_client.writer_db, gateway_logger_settings()
+                )
                 register_exporter(logger)
                 resources.callback(litellm.logging_callback_manager.remove_callback_from_all_lists, logger)
             async with _export_requests(LensExporter(client)):

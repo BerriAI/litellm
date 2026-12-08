@@ -287,8 +287,9 @@ describe("CreateKey", () => {
         const url = input instanceof Request ? input.url : String(input);
         if (url.includes("/lens/service")) {
           if (state.lensServiceError) return Response.json({ error: "Unavailable" }, { status: 503 });
-          return Response.json({ configured: true });
+          return Response.json({ configured: true, connected: true });
         }
+        if (url.includes("/lens/collection")) return Response.json({ mode: "selected" });
         if (url.includes("openapi.json")) {
           if (!state.includeAdvancedJsonFields && state.requiredAdvancedFields.length === 0) {
             return { ok: true, status: 200, json: async () => OPENAPI_SCHEMA } as unknown as Response;
@@ -315,45 +316,43 @@ describe("CreateKey", () => {
     it("keeps creation available without an override when Lens status cannot be loaded", async () => {
       state.lensServiceError = true;
       await openModal();
-      expect(await screen.findByText("Unknown")).toBeInTheDocument();
-      expect(screen.getByText("Lens connection status is unavailable")).toBeInTheDocument();
-      expect(screen.queryByText("Off", { exact: true })).not.toBeInTheDocument();
-      expect(screen.getByRole("switch", { name: "Lens" })).toHaveAttribute("aria-disabled", "true");
+      expect(
+        screen.queryByRole("switch", { name: "Override Lens collection for this resource" }),
+      ).not.toBeInTheDocument();
       await nameTheKey();
       expect(screen.getByRole("button", { name: /^create key$/i })).toBeEnabled();
       await submit();
       const payload = await createdPayload();
-      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_enabled");
+      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_collection_enabled");
     });
 
-    it("starts on for a configured gateway without sending a key override", async () => {
+    it("inherits the selected gateway policy without sending a key override", async () => {
       await openModal();
-      const toggle = screen.getByRole("switch", { name: "Lens" });
-      await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
-      expect(toggle).toBeChecked();
-      expect(screen.getByText("Tracing")).toBeInTheDocument();
+      const toggle = await screen.findByRole("switch", { name: "Override Lens collection for this resource" });
+      expect(toggle).not.toBeChecked();
       await nameTheKey();
       await submit();
       const payload = await createdPayload();
-      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_enabled");
+      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_collection_enabled");
     });
 
-    it("stores an explicit opt-out in a new key's metadata", async () => {
+    it("stores an administrator’s explicit off rule in a new key’s metadata", async () => {
       await openModal();
-      const toggle = screen.getByRole("switch", { name: "Lens" });
-      await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+      const toggle = await screen.findByRole("switch", { name: "Override Lens collection for this resource" });
       await userEvent.click(toggle);
+      await userEvent.click(screen.getByRole("combobox", { name: "Collection rule" }));
+      await userEvent.click(await screen.findByRole("option", { name: "Off" }));
       await nameTheKey();
       await submit();
       const payload = await createdPayload();
-      expect(JSON.parse(String(payload.metadata))).toHaveProperty("lens_enabled", false);
+      expect(JSON.parse(String(payload.metadata))).toHaveProperty("lens_collection_enabled", false);
     });
 
     it("follows a disabled team without creating an accidental true override", async () => {
       const team: Team = {
         team_id: "lens-disabled-team",
         team_alias: "Disabled team",
-        metadata: { lens_enabled: false },
+        metadata: { lens_collection_enabled: false },
         models: [],
         max_budget: null,
         budget_duration: null,
@@ -366,13 +365,12 @@ describe("CreateKey", () => {
         spend: 0,
       };
       await openModal({ team, teams: [team] });
-      const toggle = screen.getByRole("switch", { name: "Lens" });
-      await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled", "true"));
+      const toggle = await screen.findByRole("switch", { name: "Override Lens collection for this resource" });
       expect(toggle).not.toBeChecked();
       await nameTheKey();
       await submit();
       const payload = await createdPayload();
-      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_enabled");
+      expect(JSON.parse(String(payload.metadata))).not.toHaveProperty("lens_collection_enabled");
     });
   });
 

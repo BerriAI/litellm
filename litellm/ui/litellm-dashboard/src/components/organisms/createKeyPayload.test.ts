@@ -27,7 +27,7 @@ it.each([false, true])("stores an explicit Lens creation choice %s without dropp
   const result = build({ metadata: JSON.stringify({ note: "keep" }) }, { lensPolicy: enabled });
   expect(result.kind).toBe("ok");
   if (result.kind !== "ok") throw new Error(result.kind);
-  expect(JSON.parse(String(result.payload.metadata))).toEqual({ note: "keep", lens_enabled: enabled });
+  expect(JSON.parse(String(result.payload.metadata))).toEqual({ note: "keep", lens_collection_enabled: enabled });
 });
 
 it("leaves an untouched Lens choice inherited instead of stamping a key override", () => {

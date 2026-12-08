@@ -16,7 +16,7 @@ export function lensCreationMetadata(
   policy: LensPolicy | undefined,
 ): Record<string, unknown> {
   if (policy === null || policy === undefined) return { ...metadata };
-  return { ...metadata, lens_enabled: policy };
+  return { ...metadata, lens_collection_enabled: policy };
 }
 
 export function readLensPolicyJson(metadata: unknown): LensPolicy {

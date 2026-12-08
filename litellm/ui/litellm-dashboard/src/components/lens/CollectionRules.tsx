@@ -55,6 +55,67 @@ export function RuleValue({
   );
 }
 
+function RulesTable({
+  table,
+  saving,
+  failed,
+  retry,
+  change,
+  emptyMessage,
+}: {
+  table: readonly Rule[];
+  saving: boolean;
+  failed: boolean;
+  retry: () => void;
+  change: (rule: Rule, enabled: boolean | null) => void;
+  emptyMessage: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="overflow-hidden rounded-lg border">
+      <Table>
+        <TableHeader>
+          <TableRow className="bg-muted/40">
+            <TableHead>{t("lensCollection.name")}</TableHead>
+            <TableHead>{t("lensCollection.scope")}</TableHead>
+            <TableHead>{t("lensCollection.effective")}</TableHead>
+            <TableHead className="w-30">{t("lensCollection.rule")}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {table.map((rule) => (
+            <TableRow key={rule.kind + rule.id}>
+              <TableCell className="max-w-60 truncate font-medium" title={rule.name}>
+                {rule.name}
+              </TableCell>
+              <TableCell>{t(`lensCollection.scopes.${rule.kind}`)}</TableCell>
+              <TableCell title={t(`lensCollection.reasons.${rule.effective.source}`)}>
+                {rule.effective.enabled ? t("lensControls.on") : t("lensControls.off")}
+              </TableCell>
+              <TableCell>
+                <RuleValue rule={rule} disabled={saving} onChange={(v) => change(rule, v)} />
+              </TableCell>
+            </TableRow>
+          ))}
+          {!table.length && (
+            <TableRow>
+              <TableCell colSpan={4} className="h-16 text-center text-muted-foreground">
+                {failed ? (
+                  <Button variant="link" onClick={retry}>
+                    {t("lensWorkspace.retry")}
+                  </Button>
+                ) : (
+                  emptyMessage
+                )}
+              </TableCell>
+            </TableRow>
+          )}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
 export function CollectionRules() {
   const { t } = useTranslation();
   const cache = useQueryClient();
@@ -64,15 +125,17 @@ export function CollectionRules() {
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState(0);
   const rules = $api.useQuery("get", rulePath, { params: { query: { rules_only: true, offset: page, limit: 25 } } });
+  const scopeQuery = kind && id ? { kind, entity_id: id } : undefined;
+  const pickerOpen = picking || Boolean(scopeQuery);
   const picker = $api.useQuery(
     "get",
     rulePath,
     {
       params: {
-        query: { rules_only: false, query: search, offset, limit: 25, ...(kind && id ? { kind, entity_id: id } : {}) },
+        query: { rules_only: false, query: search, offset, limit: 25, ...scopeQuery },
       },
     },
-    { enabled: picking || Boolean(kind && id) },
+    { enabled: pickerOpen },
   );
   const save = $api.useMutation("put", "/lens/collection/rules/{kind}/{entity_id}", {
     onError: (e) => toast.fromError(e),
@@ -105,7 +168,7 @@ export function CollectionRules() {
   }
   const emptyMessage = rules.isPending ? t("lensControls.loading") : t("lensCollection.noRules");
   const table = rules.data ?? [];
-  const selected = kind && id ? picker.data?.[0] : undefined;
+  const selected = scopeQuery ? picker.data?.[0] : undefined;
   function pages(start: number, set: (n: number) => void, count: number) {
     if (!start && count < 25) return null;
     return (
@@ -131,50 +194,17 @@ export function CollectionRules() {
           {t("lensCollection.chooseScope")}
         </Button>
       </div>
-      <div className="overflow-hidden rounded-lg border">
-        <Table>
-          <TableHeader>
-            <TableRow className="bg-muted/40">
-              <TableHead>{t("lensCollection.name")}</TableHead>
-              <TableHead>{t("lensCollection.scope")}</TableHead>
-              <TableHead>{t("lensCollection.effective")}</TableHead>
-              <TableHead className="w-30">{t("lensCollection.rule")}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {table.map((rule) => (
-              <TableRow key={rule.kind + rule.id}>
-                <TableCell className="max-w-60 truncate font-medium" title={rule.name}>
-                  {rule.name}
-                </TableCell>
-                <TableCell>{t(`lensCollection.scopes.${rule.kind}`)}</TableCell>
-                <TableCell title={t(`lensCollection.reasons.${rule.effective.source}`)}>
-                  {rule.effective.enabled ? t("lensControls.on") : t("lensControls.off")}
-                </TableCell>
-                <TableCell>
-                  <RuleValue rule={rule} disabled={save.isPending} onChange={(v) => change(rule, v)} />
-                </TableCell>
-              </TableRow>
-            ))}
-            {!table.length && (
-              <TableRow>
-                <TableCell colSpan={4} className="h-16 text-center text-muted-foreground">
-                  {rules.isError ? (
-                    <Button variant="link" onClick={() => void rules.refetch()}>
-                      {t("lensWorkspace.retry")}
-                    </Button>
-                  ) : (
-                    emptyMessage
-                  )}
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </div>
+      <RulesTable
+        table={table}
+        saving={save.isPending}
+        failed={rules.isError}
+        retry={() => void rules.refetch()}
+        change={change}
+        emptyMessage={emptyMessage}
+      />
       {pages(page, setPage, table.length)}
       <Dialog
-        open={picking || Boolean(kind && id)}
+        open={pickerOpen}
         onOpenChange={(open) => {
           if (!open) close();
         }}
@@ -186,7 +216,7 @@ export function CollectionRules() {
               {selected ? t(`lensCollection.scopes.${selected.kind}`) : t("lensCollection.find")}
             </DialogDescription>
           </DialogHeader>
-          {kind && id ? (
+          {scopeQuery ? (
             <>
               {selected ? (
                 <div className="flex items-center justify-between gap-4">

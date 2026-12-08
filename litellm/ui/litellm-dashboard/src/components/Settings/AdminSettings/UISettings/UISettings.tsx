@@ -336,7 +336,6 @@ export default function UISettings() {
               </Alert>
             )}
 
-
             <div className="space-y-2">
               <Label htmlFor="usage-default-time-range">{t("adminPanel.uiSettings.usageRange.label")}</Label>
               <p id="usage-default-time-range-help" className="text-sm text-muted-foreground">

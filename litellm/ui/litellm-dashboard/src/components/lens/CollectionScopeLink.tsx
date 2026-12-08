@@ -35,6 +35,7 @@ export function CollectionScopeLink({ kind, id }: { kind: "key" | "team"; id?: s
   const change = (enabled: boolean | null) => {
     if (id) save.mutate({ params: { path: { kind, entity_id: id } }, body: { enabled } });
   };
+  const explicitRule = rule != null && rule.setting !== null;
   return (
     <div className="max-w-xl space-y-3">
       {rule && (
@@ -52,7 +53,7 @@ export function CollectionScopeLink({ kind, id }: { kind: "key" | "team"; id?: s
         </div>
       )}
       <div className="flex items-center gap-3">
-        {mode === "selected" && rule && rule.setting !== null && (
+        {mode === "selected" && explicitRule && (
           <Button size="sm" variant="outline" disabled={save.isPending} onClick={() => change(null)}>
             {t("lensCollection.inheritRule")}
           </Button>

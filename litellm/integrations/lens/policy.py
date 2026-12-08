@@ -1,5 +1,4 @@
 import asyncio
-import re
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -80,7 +79,7 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     metadata: Final = _AuthMetadata.model_validate(auth)
     key: Final = auth.api_key if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
     subject: Final = LensSubject(
-        key_id=hash_token(key) if key and not re.fullmatch(r"(?:hashed-jwt-)?[a-f0-9]{64}", key) else key,
+        key_id=(auth.token if auth.via_virtual_key is True else hash_token(key)) if isinstance(key, str) else None,
         user_id=owner,
         team_id=auth.team_id,
         org_id=auth.org_id,
@@ -105,9 +104,9 @@ def lens_policy_for_call(kwargs: Mapping[str, object]) -> LensLoggingPolicy:
 _T = TypeVar("_T")
 
 
-async def _read_privacy(read: Awaitable[_T]) -> _T | None:
+async def _read_privacy(read: Awaitable[_T], timeout: float = PROXY_DB_LOOKUP_DEADLINE_SECONDS) -> _T | None:
     try:
-        return await asyncio.wait_for(read, timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
+        return await asyncio.wait_for(read, timeout=timeout)
     except Exception:  # noqa: BLE001  # Unavailable privacy reads suppress only owners without a decision.
         return None
 
@@ -194,19 +193,22 @@ async def managed_decisions(
     subjects: tuple[LensSubject, ...],
     *,
     automatic: bool = False,
+    timeout: float = PROXY_DB_LOOKUP_DEADLINE_SECONDS,
 ) -> Mapping[LensSubject, CollectionDecision]:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         return {}
-    decisions: Final = await _read_privacy(collection_decisions(prisma_client.writer_db, subjects, automatic=automatic))
+    decisions: Final = await _read_privacy(
+        collection_decisions(prisma_client.writer_db, subjects, automatic=automatic), timeout
+    )
     return decisions or {}
 
 
 async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
     subject: Final = lens_policy_for_auth(auth).subject
     if subject is not None:
-        decision: Final = (await managed_decisions((subject,))).get(subject)
+        decision: Final = (await managed_decisions((subject,), timeout=0.05)).get(subject)
         auth.record_lens_admission(decision or CollectionDecision(enabled=False, source="unconfigured"))
 
 

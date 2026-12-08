@@ -223,7 +223,9 @@ class LensExporter(CustomLogger):
         policy: Final = lens_policy_for_call(kwargs)
         if policy.admission is not None and not policy.admission.enabled:
             return
-        if raw is None or self.closed or (not policy.enabled and not (policy.subject and managed_collection_active())):
+        if raw is None or self.closed:
+            return
+        if not policy.enabled and not (policy.subject and managed_collection_active()):
             return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)
@@ -268,6 +270,10 @@ class LensExporter(CustomLogger):
         if managed_collection_active():
             subjects: Final = tuple(record.subject or LensSubject(user_id=record.owner) for record in batch)
             decisions: Final = await managed_decisions(tuple(dict.fromkeys(subjects)))
+            unknown: Final = sum(subject not in decisions for subject in subjects)
+            if unknown:
+                self._drop(unknown)
+                self._log_failure("collection policy unavailable")
             return tuple(
                 record
                 for record, subject in zip(batch, subjects, strict=True)

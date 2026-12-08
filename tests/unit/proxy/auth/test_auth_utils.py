@@ -6906,7 +6906,7 @@ async def test_auth_rejects_query_credentials_on_a_pass_through_whose_body_was_n
     assert not await _auth_admits(request, request_data, _OAUTH_AUTHORIZE_PATH)
 
 
-@pytest.mark.parametrize("metadata_key", ["allowed_s3_buckets", "required_customer_headers"])
+@pytest.mark.parametrize("metadata_key", ["allowed_s3_buckets", "required_customer_headers", "lens_collection_enabled"])
 @pytest.mark.parametrize(
     "role,stored,sent,refused",
     [

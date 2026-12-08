@@ -36,7 +36,7 @@ function RecentRequest({ mode }: { mode: Settings["mode"] }) {
   const enabled = mode !== null && mode !== "paused";
   const latest = $api.useQuery("get", "/lens/collection/latest", undefined, {
     enabled,
-    refetchInterval: (q) => (q.state.data?.trace_id ? false : 15000),
+    refetchInterval: 15000,
   });
   const row = latest.data;
   const idleText = mode === "paused" ? t("lensCollection.pausedReceipt") : t("lensCollection.firstReceipt");
@@ -233,6 +233,7 @@ function Personal({ userId, showKeys = false }: { userId: string; showKeys?: boo
     { params: { query: { kind: "key", rules_only: false, limit: 25, offset } } },
     { enabled: showKeys },
   );
+  const hasKeyPages = offset > 0 || keys.data?.length === 25;
   return (
     <section id="personal" className="max-w-3xl space-y-4">
       <div>
@@ -261,7 +262,7 @@ function Personal({ userId, showKeys = false }: { userId: string; showKeys?: boo
           </div>
         </section>
       )}
-      {showKeys && (offset > 0 || keys.data?.length === 25) && (
+      {showKeys && hasKeyPages && (
         <div className="flex gap-2">
           <Button variant="outline" size="sm" disabled={!offset} onClick={() => void setPage(String(offset - 25))}>
             {t("lensCollection.previous")}
@@ -314,6 +315,36 @@ function Setup({ admin, checking, check }: { admin: boolean; checking: boolean; 
   );
 }
 
+function LensHeader({ admin, setup, connected }: { admin: boolean; setup: boolean; connected: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <header className="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <div className="flex items-center gap-3">
+          <h1 className="text-2xl font-semibold tracking-tight">{productNames.lens}</h1>
+          {connected && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <CircleCheck className="size-3.5 text-emerald-600" />
+              {t("lensCollection.connectedShort")}
+            </span>
+          )}
+        </div>
+        {!setup && (
+          <p className="mt-1.5 text-sm text-muted-foreground">
+            {admin ? t("lensCollection.manageHelp") : t("lensCollection.memberHelp")}
+          </p>
+        )}
+      </div>
+      {connected && (
+        <Link className={buttonVariants()} href={uiHref("lens")}>
+          {t("lensControls.open")}
+          <ArrowUpRight />
+        </Link>
+      )}
+    </header>
+  );
+}
+
 export function GatewayLensSettings() {
   const { t } = useTranslation();
   const { isAuthorized, accessToken, userId, userRole, isViewOnly } = useAuthorized();
@@ -322,32 +353,10 @@ export function GatewayLensSettings() {
   if (!isAuthorized || !accessToken) return null;
   const connected = service.data?.connected === true;
   const setup = service.data?.configured === false;
+  const configured = connected || service.data?.configured;
   return (
     <Page className="mx-auto max-w-[1440px] gap-6 px-5 py-6 sm:px-8 sm:py-8">
-      <header className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-semibold tracking-tight">{productNames.lens}</h1>
-            {connected && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <CircleCheck className="size-3.5 text-emerald-600" />
-                {t("lensCollection.connectedShort")}
-              </span>
-            )}
-          </div>
-          {!setup && (
-            <p className="mt-1.5 text-sm text-muted-foreground">
-              {admin ? t("lensCollection.manageHelp") : t("lensCollection.memberHelp")}
-            </p>
-          )}
-        </div>
-        {connected && (
-          <Link className={buttonVariants()} href={uiHref("lens")}>
-            {t("lensControls.open")}
-            <ArrowUpRight />
-          </Link>
-        )}
-      </header>
+      <LensHeader admin={admin} setup={setup} connected={connected} />
       {setup ? (
         <Setup admin={admin} check={() => void service.refetch()} checking={service.isFetching} />
       ) : (
@@ -362,7 +371,7 @@ export function GatewayLensSettings() {
               )}
             </div>
           )}
-          {(connected || service.data?.configured) &&
+          {configured &&
             userId &&
             (admin ? (
               <AdminSettings userId={userId} accessToken={accessToken} />

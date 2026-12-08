@@ -1,18 +1,16 @@
 from datetime import datetime, timezone
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
-from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.trace import NonRecordingSpan, SpanContext, use_span
 
-from litellm.integrations.lens import gateway_callback
 from litellm.integrations.lens.collection import CollectionDecision, LensSubject, resolve_collection
-from litellm.integrations.lens.gateway_callback import GatewayLensLogger
-from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy
-from litellm.integrations.lens.remote import LensConnection
+from litellm.integrations.lens.gateway_callback import GatewayLensLogger, default_gateway_message_content
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_policy_for_auth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 
 
 @pytest.mark.parametrize(
@@ -25,7 +23,9 @@ from litellm.integrations.lens.remote import LensConnection
         ((None, None, None, None), (False, "gateway")),
     ],
 )
-def test_selected_collection_uses_the_closest_rule(overrides, expected):
+def test_selected_collection_uses_the_closest_rule(
+    overrides: tuple[bool | None, bool | None, bool | None, bool | None], expected: tuple[bool, str]
+) -> None:
     result: Final = resolve_collection("selected", *overrides)
     assert (result.enabled, result.source) == expected
 
@@ -36,79 +36,87 @@ def test_individual_privacy_wins_over_explicit_enrollment(excluded: bool, opted_
     assert not resolve_collection("paused", True, True, True, True).enabled
 
 
+def test_nonvirtual_credentials_are_hashed_regardless_of_their_format() -> None:
+    opaque: Final = "a" * 64
+    auth: Final = UserAPIKeyAuth(api_key=opaque, user_id="owner")
+    subject: Final = lens_policy_for_auth(auth).subject
+    assert subject is not None and subject.key_id == hash_token(opaque)
+    virtual: Final = auth.model_copy(update={"via_virtual_key": True, "token": hash_token(opaque)})
+    verified: Final = lens_policy_for_auth(virtual).subject
+    assert verified is not None and verified.key_id == virtual.token
+
+
+@pytest.mark.parametrize(("mode", "included"), [("NO_CONTENT", False), ("true", False), ("SPAN_ONLY", True)])
+def test_gateway_content_default_respects_the_deployment_span_capture_mode(
+    mode: str, included: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", mode)
+    assert default_gateway_message_content({"message_logging": True}) is included
+    assert not default_gateway_message_content({"message_logging": False})
+
+
 @pytest.mark.asyncio
-async def test_gateway_keeps_each_turn_as_a_root_even_if_an_unrelated_tracer_is_active(monkeypatch):
+async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     subject: Final = LensSubject(key_id="example-key-hash", user_id="owner")
     allowed: Final = CollectionDecision(enabled=True, source="user", message_content=True)
-    monkeypatch.setattr(gateway_callback, "managed_decisions", AsyncMock(return_value={subject: allowed}))
-    provider: Final = TracerProvider()
-    recorded: Final = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(recorded))
-    logger: Final = GatewayLensLogger(LensConnection("https://lens.example", "example"), {})
-    otel: Final = MagicMock()
-    otel.tracer = provider.get_tracer("lens")
-    otel._to_ns.return_value = None
-    monkeypatch.setattr(logger, "_otel", otel)
-    now: Final = datetime.now(timezone.utc)
-    messages: Final = [
+    denied: Final = CollectionDecision(enabled=False, source="user")
+    writer: Final = AsyncMock()
+    recorder: Final = Mock(return_value=httpx.Response(200))
+    authorize: Final = AsyncMock(return_value=allowed)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "X-Other-Collector=example")
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    messages: Final = (
         {"role": "user", "content": "First turn"},
         {"role": "assistant", "content": "First reply"},
         {"role": "user", "content": "Second turn"},
-    ]
-    with trace.use_span(otel.tracer.start_span("unexported parent")):
-        for model in ("first-model", "second-model"):
-            await logger.async_log_success_event(
-                {
-                    "call_type": "acompletion",
-                    "litellm_params": {
-                        "litellm_session_id": "conversation",
-                        LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, allowed),
-                    },
-                    "standard_logging_object": {
-                        "model": model,
-                        "call_type": "acompletion",
-                        "session_id": "",
-                        "messages": messages,
-                        "response": {
-                            "id": model,
-                            "model": model,
-                            "choices": [{"message": {"role": "assistant", "content": "A reply"}}],
-                        },
-                        "prompt_tokens": 3,
-                        "completion_tokens": 2,
-                    },
-                },
-                None,
-                now,
-                now,
-            )
-    spans: Final = recorded.get_finished_spans()
-    assert len(spans) == 2
-    assert all(span.parent is None for span in spans)
-    assert len({span.context.trace_id for span in spans}) == 2
-    assert [span.attributes["session.id"] for span in spans] == ["conversation", "conversation"]
-    assert [span.attributes["gen_ai.response.model"] for span in spans] == ["first-model", "second-model"]
-    assert "Second turn" in spans[-1].attributes["gen_ai.input.messages"]
-    assert "First turn" not in spans[-1].attributes["gen_ai.input.messages"]
-
-
-@pytest.mark.asyncio
-async def test_reenabling_collection_does_not_export_requests_that_started_while_off(monkeypatch):
-    subject = LensSubject(user_id="owner")
-    allowed = CollectionDecision(enabled=True, source="user")
-    denied = CollectionDecision(enabled=False, source="key")
-    monkeypatch.setattr(gateway_callback, "managed_decisions", AsyncMock(return_value={subject: allowed}))
-    logger = GatewayLensLogger(LensConnection("https://lens.example", "example"), {})
-    otel = MagicMock()
-    monkeypatch.setattr(logger, "_otel", otel)
-    await logger.async_log_success_event(
-        {
-            "call_type": "acompletion",
-            "litellm_params": {LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, denied)},
-            "standard_logging_object": {"model": "model", "call_type": "acompletion"},
-        },
-        None,
-        None,
-        None,
     )
-    otel.tracer.start_span.assert_not_called()
+
+    def payload(model: str, decision: CollectionDecision) -> dict[str, object]:
+        return {
+            "call_type": "acompletion",
+            "litellm_params": {
+                "litellm_session_id": "conversation",
+                LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, decision),
+            },
+            "standard_logging_object": {
+                "model": model,
+                "call_type": "acompletion",
+                "session_id": "",
+                "messages": list(messages),
+                "response": {
+                    "id": model,
+                    "model": model,
+                    "choices": [{"message": {"role": "assistant", "content": "A reply"}}],
+                },
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+            },
+        }
+
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(recorder)) as client:
+        logger: Final = GatewayLensLogger(client, writer, {}, authorize)
+        with use_span(NonRecordingSpan(SpanContext(1, 2, False))):
+            for model in ("first-model", "second-model"):
+                await logger.async_log_success_event(payload(model, allowed), None, now, now)
+        await logger.async_log_success_event(payload("denied-model", denied), None, now, now)
+        assert recorder.call_count == 2 and writer.query_raw.await_count == 2
+        requests: Final = tuple(c.args[0] for c in recorder.call_args_list)
+        assert all("X-Other-Collector" not in req.headers for req in requests)
+        spans: Final = tuple(
+            ExportTraceServiceRequest.FromString(req.content).resource_spans[0].scope_spans[0].spans[0]
+            for req in requests
+        )
+        assert all(not span.parent_span_id for span in spans)
+        assert spans[0].trace_id != spans[1].trace_id
+        attrs: Final = tuple({a.key: a.value.string_value for a in span.attributes} for span in spans)
+        assert tuple(a["session.id"] for a in attrs) == ("conversation", "conversation")
+        assert tuple(a["gen_ai.response.model"] for a in attrs) == ("first-model", "second-model")
+        assert (
+            "Second turn" in attrs[1]["gen_ai.input.messages"] and "First turn" not in attrs[1]["gen_ai.input.messages"]
+        )
+        recorder.return_value = httpx.Response(503)
+        with pytest.raises(httpx.HTTPStatusError):
+            await logger.async_log_success_event(payload("unavailable", allowed), None, now, now)
+        assert writer.query_raw.await_count == 2

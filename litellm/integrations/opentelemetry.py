@@ -242,6 +242,21 @@ _VALID_CAPTURE_MODES: Final = {
     CAPTURE_MODE_SPAN_AND_EVENT,
 }
 
+
+def explicit_capture_mode(configured: str | None = None) -> str | None:
+    explicit: Final = configured or os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")
+    if not explicit:
+        return None
+    normalized: Final = explicit.upper()
+    if normalized in ("TRUE", "1"):
+        return CAPTURE_MODE_EVENT_ONLY
+    if normalized in ("FALSE", "0"):
+        return CAPTURE_MODE_NO_CONTENT
+    if normalized in _VALID_CAPTURE_MODES:
+        return normalized
+    return None
+
+
 METRIC_METADATA_KEYS: Final[tuple[str, ...]] = (
     "user_api_key_hash",
     "user_api_key_alias",
@@ -712,19 +727,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         ``"false"``/``"0"`` map to ``NO_CONTENT``.
         Unknown values are ignored.
         """
-        explicit: Final = self.config.capture_message_content or os.getenv(
-            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
-        )
-        if not explicit:
-            return None
-        normalized: Final = explicit.upper()
-        if normalized in ("TRUE", "1"):
-            return CAPTURE_MODE_EVENT_ONLY
-        if normalized in ("FALSE", "0"):
-            return CAPTURE_MODE_NO_CONTENT
-        if normalized in _VALID_CAPTURE_MODES:
-            return normalized
-        return None
+        return explicit_capture_mode(self.config.capture_message_content)
 
     def _resolve_capture_mode(self) -> str:
         """Return the active capture mode for this request.
