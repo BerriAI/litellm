@@ -85,3 +85,23 @@ async def test_async_non_object_task_body_raises_the_base_error_class():
             litellm_params={},
             encoding=None,
         )
+
+
+@pytest.mark.parametrize(
+    ("size", "expected_ratio"),
+    [
+        ("1792x1024", "1920:1080"),
+        ("1024x1792", "1080:1920"),
+    ],
+)
+def test_openai_wide_and_tall_sizes_map_to_ratios_gen4_image_accepts(size: str, expected_ratio: str):
+    config: Final = RunwayMLImageGenerationConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"size": size}, optional_params={}, model="gen4_image", drop_params=False
+    )
+
+    request_body: Final = config.transform_image_generation_request(
+        model="gen4_image", prompt="a lighthouse", optional_params=optional_params, litellm_params={}, headers={}
+    )
+
+    assert request_body == {"model": "gen4_image", "promptText": "a lighthouse", "ratio": expected_ratio}

@@ -7668,6 +7668,182 @@
       }
     }
   },
+  "antigravity_subscription": {
+    "components": {
+      "schemas": {
+        "HTTPValidationError": {
+          "properties": {
+            "detail": {
+              "items": {
+                "$ref": "#/components/schemas/ValidationError"
+              },
+              "title": "Detail",
+              "type": "array"
+            }
+          },
+          "title": "HTTPValidationError",
+          "type": "object"
+        },
+        "ValidationError": {
+          "properties": {
+            "ctx": {
+              "title": "Context",
+              "type": "object"
+            },
+            "input": {
+              "title": "Input"
+            },
+            "loc": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "title": "Location",
+              "type": "array"
+            },
+            "msg": {
+              "title": "Message",
+              "type": "string"
+            },
+            "type": {
+              "title": "Error Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "loc",
+            "msg",
+            "type"
+          ],
+          "title": "ValidationError",
+          "type": "object"
+        }
+      }
+    },
+    "paths": {
+      "/antigravity/code-assist/status": {
+        "get": {
+          "operationId": "status_antigravity_code_assist_status_get",
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            }
+          },
+          "summary": "Status",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      },
+      "/antigravity/code-assist/v1internal/operations/{operation}": {
+        "get": {
+          "operationId": "code_assist_operation_antigravity_code_assist_v1internal_operations__operation__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "operation",
+              "required": true,
+              "schema": {
+                "title": "Operation",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Code Assist Operation",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      },
+      "/antigravity/code-assist/v1internal:{method}": {
+        "post": {
+          "description": "Forward a Google Code Assist method using the caller's Google subscription.",
+          "operationId": "code_assist_method_antigravity_code_assist_v1internal__method__post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "method",
+              "required": true,
+              "schema": {
+                "title": "Method",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "additionalProperties": true,
+                    "title": "Response Code Assist Method Antigravity Code Assist V1Internal  Method  Post",
+                    "type": "object"
+                  }
+                },
+                "text/event-stream": {
+                  "schema": {
+                    "type": "string"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Code Assist Method",
+          "tags": [
+            "antigravity_subscription"
+          ]
+        }
+      }
+    }
+  },
   "claude_code_gateway": {
     "components": {
       "schemas": {}
@@ -41982,6 +42158,16 @@
               ],
               "title": "Oauth2 Flow"
             },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "oauth_passthrough": {
               "default": false,
               "title": "Oauth Passthrough",
@@ -42672,6 +42858,69 @@
           ],
           "title": "MCPEnvVarScope",
           "type": "string"
+        },
+        "MCPOAuthIdentityBinding": {
+          "description": "Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.\n\nWhen enabled for an interactive oauth2 server, the token relay validates the upstream OIDC\n``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its\nprincipal claim to the LiteLLM caller's trusted identity before the token is returned, stored,\nor cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with\n403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which\nwould otherwise bypass validation with an arbitrary opaque token.",
+          "properties": {
+            "audiences": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Audiences",
+              "type": "array"
+            },
+            "caller_field": {
+              "default": "user_email",
+              "enum": [
+                "user_email",
+                "user_id"
+              ],
+              "title": "Caller Field",
+              "type": "string"
+            },
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "jwks_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Jwks Url"
+            },
+            "mode": {
+              "default": "disabled",
+              "enum": [
+                "disabled",
+                "audit",
+                "enforce"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "principal_claim": {
+              "default": "email",
+              "title": "Principal Claim",
+              "type": "string"
+            },
+            "require_email_verified": {
+              "default": true,
+              "title": "Require Email Verified",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "issuer",
+            "audiences"
+          ],
+          "title": "MCPOAuthIdentityBinding",
+          "type": "object"
         },
         "MCPServerEventsConfig": {
           "additionalProperties": false,
@@ -44884,6 +45133,531 @@
   "mcp_management": {
     "components": {
       "schemas": {
+        "AdminNewMCPServerRequest": {
+          "properties": {
+            "alias": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Alias"
+            },
+            "allow_all_keys": {
+              "default": false,
+              "title": "Allow All Keys",
+              "type": "boolean"
+            },
+            "allowed_tools": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Allowed Tools"
+            },
+            "approval_status": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Approval Status"
+            },
+            "args": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Args",
+              "type": "array"
+            },
+            "audience": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Audience"
+            },
+            "auth_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "none",
+                    "api_key",
+                    "bearer_token",
+                    "basic",
+                    "authorization",
+                    "oauth2",
+                    "aws_sigv4",
+                    "token",
+                    "oauth2_token_exchange",
+                    "oauth2_id_jag",
+                    "true_passthrough",
+                    "oauth_delegate"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Auth Type"
+            },
+            "authorization_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization Url"
+            },
+            "available_on_public_internet": {
+              "default": true,
+              "title": "Available On Public Internet",
+              "type": "boolean"
+            },
+            "byok_api_key_help_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Byok Api Key Help Url"
+            },
+            "byok_description": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Byok Description",
+              "type": "array"
+            },
+            "command": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Command"
+            },
+            "credentials": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPCredentials"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dcr_bridge": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dcr Bridge"
+            },
+            "delegate_auth_to_upstream": {
+              "default": false,
+              "title": "Delegate Auth To Upstream",
+              "type": "boolean"
+            },
+            "description": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Description"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Env",
+              "type": "object"
+            },
+            "env_vars": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/MCPEnvVar"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Env Vars"
+            },
+            "events": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPServerEventsConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "extra_headers": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Extra Headers"
+            },
+            "forward_client_meta": {
+              "default": false,
+              "title": "Forward Client Meta",
+              "type": "boolean"
+            },
+            "instructions": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Instructions"
+            },
+            "is_byok": {
+              "default": false,
+              "title": "Is Byok",
+              "type": "boolean"
+            },
+            "issuer": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Issuer"
+            },
+            "max_concurrent_requests": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Max Concurrent Requests"
+            },
+            "mcp_access_groups": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Mcp Access Groups",
+              "type": "array"
+            },
+            "mcp_info": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Mcp Info"
+            },
+            "oauth2_flow": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "client_credentials",
+                    "authorization_code"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "oauth_passthrough": {
+              "default": false,
+              "title": "Oauth Passthrough",
+              "type": "boolean"
+            },
+            "per_server_oauth_discovery": {
+              "default": false,
+              "title": "Per Server Oauth Discovery",
+              "type": "boolean"
+            },
+            "registration_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Registration Url"
+            },
+            "rpm": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rpm"
+            },
+            "server_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Id"
+            },
+            "server_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Server Name"
+            },
+            "source_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source Url"
+            },
+            "spec_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Spec Path"
+            },
+            "static_headers": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Static Headers"
+            },
+            "subject_token_type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject Token Type"
+            },
+            "submitted_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Submitted At"
+            },
+            "submitted_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Server-managed: set by the endpoint; caller values are overridden.",
+              "title": "Submitted By"
+            },
+            "timeout": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Timeout"
+            },
+            "token_exchange_endpoint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Exchange Endpoint"
+            },
+            "token_exchange_profile": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Exchange Profile"
+            },
+            "token_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Token Url"
+            },
+            "tool_name_to_description": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool Name To Description"
+            },
+            "tool_name_to_display_name": {
+              "anyOf": [
+                {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tool Name To Display Name"
+            },
+            "transport": {
+              "default": "sse",
+              "enum": [
+                "sse",
+                "http",
+                "stdio"
+              ],
+              "title": "Transport",
+              "type": "string"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Url"
+            }
+          },
+          "title": "AdminNewMCPServerRequest",
+          "type": "object"
+        },
         "HTTPValidationError": {
           "properties": {
             "detail": {
@@ -45249,6 +46023,16 @@
                 }
               ],
               "title": "Oauth2 Flow"
+            },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "oauth_passthrough": {
               "default": false,
@@ -46357,6 +47141,69 @@
             "terminated_sessions"
           ],
           "title": "MCPGatewaySessionsTerminateResponse",
+          "type": "object"
+        },
+        "MCPOAuthIdentityBinding": {
+          "description": "Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.\n\nWhen enabled for an interactive oauth2 server, the token relay validates the upstream OIDC\n``id_token`` (signature via the pinned issuer's JWKS, issuer, audience, expiry, nonce) and compares its\nprincipal claim to the LiteLLM caller's trusted identity before the token is returned, stored,\nor cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with\n403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which\nwould otherwise bypass validation with an arbitrary opaque token.",
+          "properties": {
+            "audiences": {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "title": "Audiences",
+              "type": "array"
+            },
+            "caller_field": {
+              "default": "user_email",
+              "enum": [
+                "user_email",
+                "user_id"
+              ],
+              "title": "Caller Field",
+              "type": "string"
+            },
+            "issuer": {
+              "title": "Issuer",
+              "type": "string"
+            },
+            "jwks_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Jwks Url"
+            },
+            "mode": {
+              "default": "disabled",
+              "enum": [
+                "disabled",
+                "audit",
+                "enforce"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "principal_claim": {
+              "default": "email",
+              "title": "Principal Claim",
+              "type": "string"
+            },
+            "require_email_verified": {
+              "default": true,
+              "title": "Require Email Verified",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "issuer",
+            "audiences"
+          ],
+          "title": "MCPOAuthIdentityBinding",
           "type": "object"
         },
         "MCPOAuthUserCredentialRequest": {
@@ -47685,6 +48532,16 @@
               ],
               "title": "Oauth2 Flow"
             },
+            "oauth_identity_binding": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MCPOAuthIdentityBinding"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "oauth_passthrough": {
               "default": false,
               "title": "Oauth Passthrough",
@@ -48308,7 +49165,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NewMCPServerRequest"
+                  "$ref": "#/components/schemas/AdminNewMCPServerRequest"
                 }
               }
             },
