@@ -22,6 +22,7 @@ from httpx._types import RequestFiles
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, has_attributes, iter_items
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -52,8 +53,13 @@ class _Seekable(Protocol):
     def seek(self, offset: int, /) -> object: ...
 
 
+def _bad_request(message: str, model: str) -> BadRequestError:
+    return BadRequestError(message=message, model=model, llm_provider="bedrock")
+
+
 def _nova_canvas_task_body(
     *,
+    model: str,
     image_b64: str,
     mask_b64: str | None,
     text: str,
@@ -71,9 +77,10 @@ def _nova_canvas_task_body(
         }
     if task_type == "OUTPAINTING":
         if mask_prompt is None and mask_b64 is None:
-            raise ValueError(
+            raise _bad_request(
                 "OUTPAINTING requires either a mask image or a mask prompt. "
-                "Pass mask=<file> or maskPrompt=<str> in the request."
+                "Pass mask=<file> or maskPrompt=<str> in the request.",
+                model,
             )
         out_params: Final[dict[str, object]] = {
             "image": image_b64,
@@ -109,10 +116,11 @@ def _nova_canvas_task_body(
     # Explicit taskType must be INPAINTING or omitted from here on; anything else is invalid.
     if task_type is not None and str(task_type).strip() != "":
         if task_type != "INPAINTING":
-            raise ValueError(
+            raise _bad_request(
                 f"Unsupported Amazon Nova Canvas taskType: {task_type!r}. "
                 "Use BACKGROUND_REMOVAL, OUTPAINTING, IMAGE_VARIATION, INPAINTING, "
-                "or omit taskType for automatic routing (mask → INPAINTING, else IMAGE_VARIATION)."
+                "or omit taskType for automatic routing (mask → INPAINTING, else IMAGE_VARIATION).",
+                model,
             )
     if mask_b64 is not None or mask_prompt is not None or task_type == "INPAINTING":
         in_params: Final[dict[str, object]] = {"image": image_b64, "text": text}
@@ -123,10 +131,11 @@ def _nova_canvas_task_body(
         if negative_text is not None:
             in_params["negativeText"] = negative_text
         if "maskPrompt" not in in_params and "maskImage" not in in_params:
-            raise ValueError(
+            raise _bad_request(
                 "Amazon Nova Canvas INPAINTING requires either maskPrompt or maskImage "
                 "(use OpenAI mask= for maskImage, or pass maskPrompt in optional params). "
-                "See https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html"
+                "See https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html",
+                model,
             )
         return {"taskType": "INPAINTING", "inPaintingParams": in_params}
     var_params: Final[dict[str, object]] = {
@@ -143,10 +152,10 @@ def _nova_canvas_task_body(
     }
 
 
-def _file_types_to_b64(image: FileTypes | Sequence[FileTypes | None] | None) -> str:
+def _file_types_to_b64(image: FileTypes | Sequence[FileTypes | None] | None, model: str) -> str:
     """Encode OpenAI image input to base64 string for Nova Canvas."""
     if image is None:
-        raise ValueError("Nova Canvas image edit requires an image input")
+        raise _bad_request("Nova Canvas image edit requires an image input", model)
     if has_attributes(image, _BinaryReadable, "read") and callable(getattr(image, "read", None)):
         if has_attributes(image, _Seekable, "seek"):
             image.seek(0)
@@ -160,9 +169,10 @@ def _file_types_to_b64(image: FileTypes | Sequence[FileTypes | None] | None) -> 
         with open(image, "rb") as f:
             return base64.b64encode(f.read()).decode("utf-8")
     if isinstance(image, tuple):
-        raise ValueError(
+        raise _bad_request(
             "Nova Canvas image edit does not support tuple FileTypes. "
-            "Pass a file-like object, bytes, or a base64-encoded string."
+            "Pass a file-like object, bytes, or a base64-encoded string.",
+            model,
         )
     return base64.b64encode(bytes(image)).decode("utf-8")
 
@@ -335,12 +345,12 @@ class BedrockAmazonNovaCanvasImageEditConfig(BaseImageEditConfig):
         headers: Mapping[str, object],
     ) -> tuple[dict[str, object], RequestFiles]:
         op: Final = dict(image_edit_optional_request_params)
-        image_b64: Final = _file_types_to_b64(image)
+        image_b64: Final = _file_types_to_b64(image, model)
 
         mask_raw: Final = op.pop("mask", None)
         mask_b64: str | None = None
         if mask_raw is not None:
-            mask_b64 = _file_types_to_b64(mask_raw)
+            mask_b64 = _file_types_to_b64(mask_raw, model)
 
         _size: Final = op.pop("size", None)
         width = op.pop("width", None)
@@ -379,8 +389,9 @@ class BedrockAmazonNovaCanvasImageEditConfig(BaseImageEditConfig):
             "INPAINTING",
             "OUTPAINTING",
         ):
-            raise ValueError(
-                f"Amazon Nova Canvas {task_type} requires a text prompt. Pass a non-empty `prompt` in your request."
+            raise _bad_request(
+                f"Amazon Nova Canvas {task_type} requires a text prompt. Pass a non-empty `prompt` in your request.",
+                model,
             )
         text: Final = prompt if prompt is not None and prompt != "" else " "
         negative_text: Final = op.pop("negativeText", None)
@@ -389,6 +400,7 @@ class BedrockAmazonNovaCanvasImageEditConfig(BaseImageEditConfig):
         out_painting_mode: Final = op.pop("outPaintingMode", None)
 
         body: Final = _nova_canvas_task_body(
+            model=model,
             image_b64=image_b64,
             mask_b64=mask_b64,
             text=text,

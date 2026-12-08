@@ -345,52 +345,44 @@ def test_get_supported_openai_params_includes_outpainting_fields():
     assert "mask" in supported
 
 
-def test_transform_request_outpainting_without_mask_raises():
-    """OUTPAINTING without maskPrompt or maskImage must fail fast with a clear error."""
-    config = BedrockAmazonNovaCanvasImageEditConfig()
-    img = io.BytesIO(b"img")
-    with pytest.raises(
-        ValueError,
-        match="OUTPAINTING requires either a mask image or a mask prompt",
-    ):
-        config.transform_image_edit_request(
-            model="amazon.nova-canvas-v1:0",
-            prompt="extend",
-            image=img,
-            image_edit_optional_request_params={"taskType": "OUTPAINTING"},
-            litellm_params={},  # type: ignore[arg-type]
-            headers={},
-        )
+@pytest.mark.parametrize(
+    ("image", "prompt", "optional_params", "expected_message"),
+    [
+        (None, "edit", {}, "requires an image input"),
+        (("in.png", b"img"), "edit", {}, "does not support tuple FileTypes"),
+        (b"img", "extend", {"taskType": "OUTPAINTING"}, "OUTPAINTING requires either a mask image or a mask prompt"),
+        (b"img", "fix it", {"taskType": "INPAINTING"}, "INPAINTING requires either maskPrompt or maskImage"),
+        (b"img", "x", {"taskType": "TEXT_IMAGE"}, "Unsupported Amazon Nova Canvas taskType"),
+        (b"img", "", {"taskType": "INPAINTING", "maskPrompt": "the sky"}, "INPAINTING requires a text prompt"),
+        (b"img", None, {"taskType": "OUTPAINTING", "maskPrompt": "the sky"}, "OUTPAINTING requires a text prompt"),
+    ],
+    ids=[
+        "missing_image",
+        "tuple_image",
+        "outpainting_without_mask",
+        "inpainting_without_mask",
+        "unknown_task_type",
+        "inpainting_without_prompt",
+        "outpainting_without_prompt",
+    ],
+)
+def test_image_edit_rejects_invalid_request_with_bad_request_error(image, prompt, optional_params, expected_message):
+    with respx.mock(assert_all_called=False) as bedrock:
+        invoke = bedrock.post(url__regex=r"https://bedrock-runtime\..*").mock(return_value=httpx.Response(500))
+        with pytest.raises(litellm.BadRequestError, match=re.escape(expected_message)) as exc_info:
+            litellm.image_edit(
+                model="bedrock/amazon.nova-canvas-v1:0",
+                image=image,
+                prompt=prompt,
+                aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+                aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+                aws_region_name="us-east-1",
+                **optional_params,
+            )
 
-
-def test_transform_request_inpainting_explicit_task_without_mask_raises():
-    """INPAINTING taskType without mask or maskPrompt must fail fast."""
-    config = BedrockAmazonNovaCanvasImageEditConfig()
-    img = io.BytesIO(b"img")
-    with pytest.raises(ValueError, match="INPAINTING requires either maskPrompt or maskImage"):
-        config.transform_image_edit_request(
-            model="amazon.nova-canvas-v1:0",
-            prompt="fix it",
-            image=img,
-            image_edit_optional_request_params={"taskType": "INPAINTING"},
-            litellm_params={},  # type: ignore[arg-type]
-            headers={},
-        )
-
-
-def test_transform_request_unknown_task_type_raises():
-    """Unknown taskType must not silently map to IMAGE_VARIATION or INPAINTING."""
-    config = BedrockAmazonNovaCanvasImageEditConfig()
-    img = io.BytesIO(b"img")
-    with pytest.raises(ValueError, match="Unsupported Amazon Nova Canvas taskType"):
-        config.transform_image_edit_request(
-            model="amazon.nova-canvas-v1:0",
-            prompt="x",
-            image=img,
-            image_edit_optional_request_params={"taskType": "TEXT_IMAGE"},
-            litellm_params={},  # type: ignore[arg-type]
-            headers={},
-        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.llm_provider == "bedrock"
+    assert invoke.call_count == 0, "an invalid request must be rejected before Bedrock is called"
 
 
 def test_transform_request_background_removal():
