@@ -13631,9 +13631,9 @@ class TestTierDefinitions:
             ComplexityRouterConfig(**{**_custom_tier_config(), **patch})
 
     @pytest.mark.parametrize("count,accepted", [(19, True), (32, True), (33, False)])
-    def test_custom_tier_count_limit(self, count, accepted):
-        names = tuple(f"WORK_{index}" for index in range(count))
-        config = _custom_tier_config(
+    def test_custom_tier_count_limit(self, count: int, accepted: bool) -> None:
+        names: Final = tuple(f"WORK_{index}" for index in range(count))
+        config: Final = _custom_tier_config(
             tier_definitions=[{"name": name, "description": f"work type {name}"} for name in names],
             tiers={name: "gpt-4o-mini" for name in names},
             fallback_tier=names[0],
