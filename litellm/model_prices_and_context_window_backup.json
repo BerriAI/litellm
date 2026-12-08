@@ -130240,6 +130240,41 @@
         "output_vector_size": 4096,
         "source": "https://lyceum.technology/models/"
     },
+    "vora/qwen4-35b-a3b": {
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "vora",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 32768,
+        "metadata": {
+            "notes": "Vora Compute is billed via a flat-rate subscription with unlimited tokens (EUR 29/month or EUR 288/year, or EUR 9.90/month / EUR 99 first year through 2026-12-31 CET), so per-token API rates are 0.0."
+        },
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "source": "https://inference.voracompute.com/docs/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "us-gov.openai.gpt-5.6-cyber": {
         "cache_creation_input_token_cost": 2.109375e-05,
         "cache_read_input_token_cost": 1.6875e-06,
