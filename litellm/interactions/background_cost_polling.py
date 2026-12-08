@@ -193,7 +193,7 @@ async def fetch_background_interaction(context: BackgroundInteractionPollContext
     )
 
 
-def _poll_intervals(initial: float, maximum: float, timeout: float) -> Iterator[float]:
+def background_cost_poll_intervals(initial: float, maximum: float, timeout: float) -> Iterator[float]:
     elapsed = 0.0  # rebind-ok: the schedule accumulates the time it has already yielded
     interval = initial  # rebind-ok: the schedule doubles the interval up to the cap
     while interval > 0 and elapsed + interval <= timeout:
@@ -250,6 +250,15 @@ def _json_value(value: object) -> tuple[JsonValue, ...]:
 def _json_values(items: Iterable[tuple[str, object]]) -> Mapping[str, JsonValue]:
     parsed: Final = ((key, _json_value(value)) for key, value in items)
     return MappingProxyType({key: values[0] for key, values in parsed if values})
+
+
+def background_spend_metadata(logging_obj: "LiteLLMLoggingObj") -> Mapping[str, JsonValue]:
+    metadata: Final = _OBJECT_MAPPING.validate_python(
+        get_litellm_metadata_from_kwargs(kwargs=logging_obj.model_call_details)
+    )
+    return _json_values(
+        (key, value) for key, value in metadata.items() if _carries(key) and key != "user_api_key_budget_reservation"
+    )
 
 
 def _as_datetime(start_time: datetime | float) -> datetime:
@@ -339,7 +348,7 @@ async def poll_and_log_background_interaction_cost(
     fetch_interaction: FetchInteraction = fetch_background_interaction,
 ) -> SettlementOutcome | None:
     last_response: InteractionsAPIResponse | None = None  # rebind-ok: the give-up path settles from the last poll
-    for interval in _poll_intervals(
+    for interval in background_cost_poll_intervals(
         initial=context.initial_interval_seconds,
         maximum=context.max_interval_seconds,
         timeout=context.timeout_seconds,

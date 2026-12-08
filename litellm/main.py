@@ -50,6 +50,8 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 # Other utils are imported directly to avoid circular imports
 from litellm.utils import (
+    catalog_has_registration_row,
+    declares_foreign_provider,
     exception_type,
     filter_out_litellm_params,
     get_litellm_params,
@@ -134,6 +136,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
@@ -166,6 +169,7 @@ from litellm.types.utils import (
     BaseUrlRoutingHint,
     CustomPricingLiteLLMParams,
     DynamicPromptManagementParamLiteral,
+    ModelInfo,
     ModelResponseStream,
     ProviderRoutingHints,
     RawRequestTypedDict,
@@ -216,9 +220,11 @@ from litellm.utils import (
 )
 
 from ._logging import verbose_logger
+from .batch_completion.main import acompletion_from_deployments, deployments_for
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
+    as_str_mapping,
     drops_unsupported_params,
     normalize_drop_params,
     safe_deep_copy,
@@ -579,7 +585,8 @@ async def acompletion(
         - The `completion` function is called using `run_in_executor` to execute synchronously in the event loop.
         - If `stream` is True, the function returns an async generator that yields completion lines.
     """
-    fallbacks = kwargs.get("fallbacks", None)
+    fallbacks: Final = kwargs.get("fallbacks", None) or litellm.model_fallbacks
+    fails_over_model_list: Final = model_list is not None and fallbacks is None
     mock_timeout = kwargs.get("mock_timeout", None)
 
     if mock_timeout is True:
@@ -609,8 +616,10 @@ async def acompletion(
         api_base=kwargs.get("api_base") or base_url,
     )
 
-    if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and (
-        litellm_logging_obj.should_run_prompt_management_hooks(
+    if (
+        not fails_over_model_list
+        and isinstance(litellm_logging_obj, LiteLLMLoggingObj)
+        and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=kwargs.get("prompt_id", None),
             non_default_params=kwargs,
             tools=tools,
@@ -698,6 +707,14 @@ async def acompletion(
         "shared_session": shared_session,
         "enable_json_schema_validation": enable_json_schema_validation,
     }
+    if model_list is not None and fallbacks is None:
+        batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
+        batch_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: kwargs values are request-scoped objects
+        return await acompletion_from_deployments(
+            deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's acompletion() takes a bare list model_list
+            request={key: value for key, value in batch_request.items() if key not in ("model_list", "acompletion")},
+            nested_kwargs={key: value for key, value in batch_kwargs.items() if key != "acompletion"},
+        )
     if custom_llm_provider is None:
         _supplemental: Final = cast(  # cast-ok: kwargs values are request-scoped objects
             "dict[str, object]", {k: kwargs[k] for k in OPTIONAL_KWARGS_KEYS if k in kwargs}
@@ -712,7 +729,6 @@ async def acompletion(
             litellm_params=(GenericLiteLLMParams.model_validate(_supplemental) if _supplemental else None),
         )
 
-    fallbacks = fallbacks or litellm.model_fallbacks
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(**completion_kwargs, kwargs={"fallbacks": fallbacks, **kwargs})
         if response is None:
@@ -1265,22 +1281,22 @@ def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, 
     return config.items()
 
 
-def _locals_snapshot(values: Mapping[str, object]) -> Mapping[str, object]:
-    return values
+def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
 
 def _build_custom_pricing_entry(
     custom_llm_provider: str,
     kwargs: dict,
-    model_info: dict | None = None,
-) -> dict:
+    model_info: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Build a complete model cost entry from kwargs and model_info.
 
     Collects all CustomPricingLiteLLMParams fields present in kwargs and
     merges metadata from model_info (mode, supports_prompt_caching, max_tokens)
     so that register_model() receives the full pricing configuration.
     """
-    entry: Final[dict] = {"litellm_provider": custom_llm_provider}
+    entry: Final[dict[str, object]] = {"litellm_provider": custom_llm_provider}
 
     for field_name in CustomPricingLiteLLMParams.model_fields:
         value = kwargs.get(field_name)
@@ -1289,13 +1305,13 @@ def _build_custom_pricing_entry(
 
     if model_info and isinstance(model_info, dict):
         for key in ("mode", "supports_prompt_caching", "max_tokens"):
-            if key in model_info and model_info[key] is not None:
-                entry.setdefault(key, model_info[key])
+            if key not in entry and model_info.get(key) is not None:
+                entry[key] = model_info[key]
 
     return entry
 
 
-def _get_router_deployment_id(kwargs: dict) -> str | None:
+def _get_router_deployment_id(kwargs: Mapping[str, object]) -> str | None:
     for metadata_key in ("litellm_metadata", "metadata"):
         metadata = kwargs.get(metadata_key) or {}
         if not isinstance(metadata, dict):
@@ -1313,7 +1329,7 @@ def register_custom_pricing_for_request(
     model: str,
     custom_llm_provider: str,
     kwargs: dict,
-    model_info: dict | None,
+    model_info: Mapping[str, object] | None,
 ) -> None:
     """Register per-request custom pricing in litellm.model_cost.
 
@@ -1324,6 +1340,8 @@ def register_custom_pricing_for_request(
     pricing overrides (e.g. a zero-cost wildcard) from clobbering built-in
     pricing used by sibling deployments of the same backend model. Direct SDK
     calls keep the legacy behavior of registering the shared key with pricing.
+    A deployment naming another provider leaves the shared key alone when the
+    catalog has its model, and its id entry keeps the provider it names.
     """
     entry: Final = _build_custom_pricing_entry(
         custom_llm_provider=custom_llm_provider,
@@ -1335,6 +1353,18 @@ def register_custom_pricing_for_request(
     if deployment_id is None:
         litellm.register_model({shared_key: entry}, persist_across_reloads=False)
         return
+    if (
+        model_info is not None
+        and declares_foreign_provider(model_info, model, custom_llm_provider)
+        and catalog_has_registration_row(shared_key, custom_llm_provider)
+    ):
+        litellm.register_model(
+            {deployment_id: {**entry, "litellm_provider": model_info["litellm_provider"]}},
+            persist_across_reloads=False,
+            warning_display_name=shared_key,
+            custom_llm_provider=custom_llm_provider,
+        )
+        return
     litellm.register_model(
         {
             deployment_id: entry,
@@ -1344,6 +1374,44 @@ def register_custom_pricing_for_request(
         warning_display_name=shared_key,
         custom_llm_provider=custom_llm_provider,
     )
+
+
+def _scheduled_sdk_model_info(model: str, provider: str, kwargs: Mapping[str, object]) -> ModelInfo | None:
+    # The pricing override uses the shared token calculator. Dedicated provider
+    # calculators can bill citation tokens, request fees or provider-reported spend.
+    if provider not in ("openai", "vertex_ai", "vertex_ai_beta"):
+        return None
+    if _get_router_deployment_id(kwargs) is not None:
+        return None
+    if kwargs.get("output_cost_per_token") is None:
+        return None
+    model_info: Final = get_model_info(model=model, custom_llm_provider=provider)
+    if provider == "vertex_ai" and any(
+        price is not None and (key.endswith("_above_128k_tokens") or "_cost_per_character" in key)
+        for key, price in model_info.items()
+    ):
+        return None
+    tiers: Final = model_info.get("tiered_pricing") or []
+    if not any(tier.get("_registered_output_by_tier") for tier in tiers):
+        return None
+    # Keep normal tier billing, including cache and reasoning rates, while the
+    # request's own output rate overrides inherited exact service-tier text.
+    return {
+        **model_info,
+        "tiered_pricing": [
+            {
+                **tier,
+                "_registered_output_by_tier": {
+                    key: rate
+                    for key, rate in _MODEL_INFO_ADAPTER.validate_python(
+                        tier.get("_registered_output_by_tier") or {}
+                    ).items()
+                    if not key.startswith("output_cost_per_token_") or kwargs.get(key) is not None
+                },
+            }
+            for tier in tiers
+        ],
+    }
 
 
 def _dispatch_metadata(ctx: CompletionDispatchContext) -> Mapping[str, object] | None:
@@ -3154,8 +3222,15 @@ def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatch
     messages: Final = ctx.messages
     model = ctx.model
     model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
     provider_config: Final = ctx.provider_config
+    dispatched_params: Final = cast(  # cast-ok: CompletionDispatchContext declares optional_params as a bare dict
+        "dict[str, object]", ctx.optional_params
+    )
+    optional_params: Final = (
+        provider_config.with_extra_body_strict_tools(dispatched_params)
+        if isinstance(provider_config, litellm.CohereV2ChatConfig)
+        else dispatched_params
+    )
     shared_session: Final = ctx.shared_session
     stream: Final = ctx.stream
     timeout: Final = ctx.timeout
@@ -4389,6 +4464,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     elif bedrock_route == "converse":
         model = without_bedrock_route_prefix(model)
         converse_model: Final = model
+        extra_body_drops: Final = frozenset(additional_drop_params or ())
+        converse_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
 
         def converse_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
             return bedrock_converse_chat_completion.completion(
@@ -4396,7 +4473,9 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 messages=messages,
                 custom_prompt_dict=custom_prompt_dict,
                 model_response=model_response,
-                optional_params=optional_params if fallback is None else dict(fallback.optional_params),
+                optional_params=AmazonConverseConfig.without_extra_body_fields(
+                    converse_params if fallback is None else fallback.optional_params, extra_body_drops
+                ),
                 litellm_params=litellm_params if fallback is None else dict(fallback.litellm_params),
                 logger_fn=logger_fn,
                 encoding=_get_encoding(),
@@ -4409,8 +4488,8 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
                 api_key=api_key,
             )
 
-        converse_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(optional_params)
-        response = call_with_native_output_fallback(
+        converse_call: Final = partial(
+            call_with_native_output_fallback,
             converse_attempt,
             (
                 partial(_converse_native_output_fallback, ctx, converse_params, dict(litellm_params))
@@ -4419,24 +4498,33 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
             ),
             converse_model,
         )
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_model, litellm_params.get("base_model"), converse_call
+        )
     elif bedrock_route == "converse_like":
-        model = model.replace("converse_like/", "")
-        response = base_llm_http_handler.completion(
-            model=model,
-            stream=stream,
-            messages=messages,
-            acompletion=acompletion,
-            api_base=api_base,
-            model_response=model_response,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            custom_llm_provider="bedrock",
-            timeout=timeout,
-            headers=headers,
-            encoding=_get_encoding(),
-            api_key=api_key,
-            logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-            client=client,
+        converse_like_model: Final = model.replace("converse_like/", "")
+
+        def converse_like_attempt() -> NativeOutputAttemptResult:
+            return base_llm_http_handler.completion(
+                model=converse_like_model,
+                stream=stream,
+                messages=messages,
+                acompletion=acompletion,
+                api_base=api_base,
+                model_response=model_response,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                custom_llm_provider="bedrock",
+                timeout=timeout,
+                headers=headers,
+                encoding=_get_encoding(),
+                api_key=api_key,
+                logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
+                client=client,
+            )
+
+        response = call_with_unresolved_arn_thinking_hint(
+            converse_like_model, litellm_params.get("base_model"), converse_like_attempt
         )
     else:
         headers_before_first_attempt: Final = dict(headers)
@@ -5419,6 +5507,41 @@ def _complete_databricks_agent(ctx: CompletionDispatchContext) -> _CompletionDis
     )
 
 
+def _bridge_params_without_unretrievable_background_run(
+    optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    *,
+    streams_upstream: bool | None,
+    routing_kwargs: Mapping[str, object],
+    model: str,
+    custom_llm_provider: str,
+    api_base: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        requests_background_run,
+        unretrievable_background_run,
+        without_background,
+    )
+    from litellm.litellm_core_utils.tool_fields import drop_policy
+    from litellm.responses.main import native_responses_dispatch
+
+    if not requests_background_run(optional_params):
+        return optional_params
+    dispatch: Final = native_responses_dispatch(
+        f"{custom_llm_provider}/{model}", custom_llm_provider, deployment_model_info, api_base
+    )
+    if dispatch is None:
+        return optional_params
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+    if extra_body.get("stream", streams_upstream) is True and not dispatch.fakes_stream():
+        return optional_params
+    if drop_policy(routing_kwargs).drops("background"):
+        return without_background(optional_params)
+    if dispatch.starts_background_runs():
+        raise unretrievable_background_run(model, custom_llm_provider)
+    return optional_params
+
+
 @tracer.wrap()
 @client
 def completion(
@@ -5543,7 +5666,7 @@ def completion(
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
     ######### unpacking kwargs #####################
-    args: Final = _locals_snapshot(locals())
+    args: Final = _completion_arguments(locals())
 
     # Set by the responses->completion fallback so completion() does not bridge
     # back to the Responses API: that round-trip mutually recurses forever for a
@@ -5760,9 +5883,9 @@ def completion(
                 **args
             )
         if model_list is not None:
-            deployments: Final = [m["litellm_params"] for m in model_list if m["model_name"] == model]
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments, **args
+                deployments=deployments_for(model_list, model),  # pyright: ignore[reportUnknownArgumentType]  # 1.108's completion() takes a bare list model_list
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
@@ -5856,6 +5979,8 @@ def completion(
                 kwargs=kwargs,
                 model_info=model_info,
             )
+            request_fields: Final = cast(Mapping[str, object], kwargs)  # cast-ok: keyword names are strings
+            logging.scheduled_sdk_price_entry = _scheduled_sdk_model_info(model, custom_llm_provider, request_fields)
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict = {}
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
@@ -5988,9 +6113,10 @@ def completion(
         def optional_params_for_model_info(deployment_info: Mapping[str, object] | None) -> dict[str, object]:
             return get_optional_params(**mapping_args, model_info=deployment_info, **mapping_special_params)
 
-        optional_params = optional_params_for_model_info(
+        typed_deployment_model_info: Final = (
             _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, dict) else None
         )
+        optional_params = optional_params_for_model_info(typed_deployment_model_info)
         processed_non_default_params: Final = pre_process_non_default_params(
             model=model,
             passed_params=optional_param_args,
@@ -6082,6 +6208,8 @@ def completion(
                     *OPENAI_WIF_KWARGS_KEYS,
                     *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                     "github_copilot_auth_type",
+                    "litellm_credential_name",
+                    "github_copilot_host",
                     "github_copilot_user_session",
                     PROVIDER_AFFINITY_HEADER_KWARG_KEY,
                     "fireworks_forward_user_id",
@@ -6213,7 +6341,15 @@ def completion(
                 api_base=api_base,
                 acompletion=acompletion,
                 logging_obj=logging,
-                optional_params=optional_params,
+                optional_params=_bridge_params_without_unretrievable_background_run(
+                    cast("dict[str, object]", optional_params),  # cast-ok: completion's untyped optional_params
+                    streams_upstream=dispatch_stream,
+                    routing_kwargs=cast("Mapping[str, object]", kwargs),  # cast-ok: kwargs is the untyped request dict
+                    model=model,
+                    custom_llm_provider=custom_llm_provider,
+                    api_base=api_base,
+                    deployment_model_info=typed_deployment_model_info,
+                ),
                 litellm_params=litellm_params,
                 timeout=timeout,
                 client=client,  # pass AsyncOpenAI, OpenAI client
@@ -6495,6 +6631,11 @@ def completion(
             completion_kwargs=args,
             extra_kwargs=kwargs,
         )
+
+
+_COMPLETION_PARAMETERS: Final = frozenset(
+    inspect.signature(completion).parameters  # pyright: ignore[reportUnknownArgumentType]  # bare list and dict params
+)
 
 
 def _is_not_resent_failure(error: BaseException) -> bool:
@@ -9024,26 +9165,31 @@ def speech(
             client=client,
             _is_async=aspeech or False,
         )
-    elif custom_llm_provider == "gradium" and text_to_speech_provider_config is not None:
+    elif custom_llm_provider in ("gnani", "gradium") and text_to_speech_provider_config is not None:
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:
             litellm_params_dict["api_key"] = api_key
 
-        response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
-            model=model,
-            input=input,
-            voice=voice if isinstance(voice, str) else None,
-            text_to_speech_provider_config=text_to_speech_provider_config,
-            text_to_speech_optional_params=optional_params,
-            custom_llm_provider=custom_llm_provider,
-            litellm_params=litellm_params_dict,
-            logging_obj=logging_obj,
-            timeout=http_timeout,
-            extra_headers=extra_headers,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
-            client=client,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
-            _is_async=aspeech or False,
-        )
+        try:
+            response = base_llm_http_handler.text_to_speech_handler(  # rebind-ok: set per provider branch  # pyright: ignore[reportUnknownMemberType]  # untyped shared TTS handler, as for every provider branch
+                model=model,
+                input=input,
+                voice=voice if isinstance(voice, str) else None,
+                text_to_speech_provider_config=text_to_speech_provider_config,
+                text_to_speech_optional_params=optional_params,
+                custom_llm_provider=custom_llm_provider,
+                litellm_params=litellm_params_dict,
+                logging_obj=logging_obj,
+                timeout=http_timeout,
+                extra_headers=extra_headers,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
+                client=client,  # pyright: ignore[reportUnknownArgumentType]  # speech() takes these untyped
+                _is_async=aspeech or False,
+            )
+        except BaseLLMException as exc:
+            if custom_llm_provider != "gnani":
+                raise
+            raise exception_type(model=model, custom_llm_provider=custom_llm_provider, original_exception=exc)
     elif custom_llm_provider == "vertex_ai" or custom_llm_provider == "vertex_ai_beta":
         from litellm.llms.vertex_ai.text_to_speech.transformation import (
             VertexAILyriaTextToSpeechConfig,

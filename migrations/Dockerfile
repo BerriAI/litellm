@@ -1,8 +1,15 @@
-ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:ae9575b121f5776e2f04e192064bc2c5665af9d1c425d620dc773aca31698712
-ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:ae9575b121f5776e2f04e192064bc2c5665af9d1c425d620dc773aca31698712
+ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
+ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
 
 FROM $UV_IMAGE AS uvbin
+
+FROM $LITELLM_BUILD_IMAGE AS prisma-openssl-builder
+USER root
+RUN apk add --no-cache build-base perl curl
+WORKDIR /build
+COPY docker/build_prisma_openssl.sh /build_prisma_openssl.sh
+RUN sh /build_prisma_openssl.sh
 
 # ---------- Builder ----------
 #
@@ -89,14 +96,15 @@ FROM $LITELLM_RUNTIME_IMAGE AS runtime
 USER root
 
 RUN for i in 1 2 3; do \
-      apk add --no-cache bash openssl libssl3 tzdata python-3.13 nodejs libsndfile libatomic && break; \
+      apk add --no-cache bash openssl-4.0 '!libssl3' '!libcrypto3' tzdata python-3.13 nodejs libsndfile libatomic && break; \
       [ $i = 3 ] && { echo "apk add failed after 3 retries" >&2; exit 1; }; \
       sleep 5; \
     done
 
-# wolfi-base ships an unprivileged `nonroot` account (UID/GID 65532). The
-# Prisma engine binaries are dynamically linked against libssl/libcrypto, so
-# openssl stays in the runtime layer.
+COPY --from=prisma-openssl-builder /runtime/ /
+RUN ldconfig
+
+# wolfi-base ships an unprivileged `nonroot` account (UID/GID 65532).
 WORKDIR /app
 ENV HOME=/home/nonroot \
     PATH="/app/.venv/bin:${PATH}" \

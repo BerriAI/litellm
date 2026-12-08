@@ -216,6 +216,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_adaptive_thinking: bool | None
     supports_legacy_thinking: ReadOnly[bool | None]
     thinking_always_on: ReadOnly[bool | None]
+    thinking_on_by_default: ReadOnly[bool | None]
+    supports_between_tools_thinking: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
@@ -423,6 +425,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     output_cost_per_token_above_512k_tokens: float | None  # MiniMax-M3: prompts >512K priced at 2x output
     output_cost_per_character_above_128k_tokens: float | None  # only for vertex ai models
     output_cost_per_image: float | None
+    output_cost_per_billable_unit: ReadOnly[float | None]
     output_cost_per_pixel: ReadOnly[float | None]
     output_cost_per_image_token: float | None
     output_cost_per_image_token_batches: ReadOnly[float | None]
@@ -446,6 +449,8 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     output_cost_per_image_512: ReadOnly[float | None]
     output_cost_per_image_1024: ReadOnly[float | None]
     output_cost_per_image_1536: ReadOnly[float | None]
+    output_cost_per_image_1K: ReadOnly[float | None]
+    output_cost_per_image_2K: ReadOnly[float | None]
     ocr_cost_per_page: float | None  # for OCR models
     ocr_cost_per_page_batches: ReadOnly[float | None]
     ocr_cost_per_credit: float | None  # for OCR models priced by credit
@@ -2284,7 +2289,25 @@ class _UnsetSystemFingerprint:
 _UNSET_SYSTEM_FINGERPRINT: Final = _UnsetSystemFingerprint()
 
 
+@dataclass(frozen=True, slots=True)
+class ScheduledSdkPricing:
+    model: str
+    prices: ModelInfo
+    data_residency: str | None
+    vertex_location: str | None
+
+
 class ModelResponse(ModelResponseBase):
+    _scheduled_sdk_pricing: ScheduledSdkPricing | None = PrivateAttr(default=None)
+
+    @property
+    def scheduled_sdk_pricing(self) -> ScheduledSdkPricing | None:
+        return self._scheduled_sdk_pricing
+
+    @scheduled_sdk_pricing.setter
+    def scheduled_sdk_pricing(self, pricing: ScheduledSdkPricing) -> None:
+        self._scheduled_sdk_pricing = pricing
+
     choices: list[Choices]
     """The list of completion choices the model generated for the input prompt."""
 
@@ -3981,6 +4004,9 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     output_cost_per_image_512: float | None = None
     output_cost_per_image_1024: float | None = None
     output_cost_per_image_1536: float | None = None
+    output_cost_per_image_1K: float | None = None
+    output_cost_per_image_2K: float | None = None
+    output_cost_per_billable_unit: float | None = None
     input_cost_per_pixel: float | None = None
     output_cost_per_pixel: float | None = None
 
@@ -4246,7 +4272,7 @@ oauth_token_exchange_litellm_params: Final = (
     "token_exchange_profile",
     "token_exchange_scope",
 )
-github_copilot_oauth_litellm_params: Final = ("github_copilot_auth_type",)
+github_copilot_oauth_litellm_params: Final = ("github_copilot_auth_type", "github_copilot_host")
 server_owned_wif_litellm_params: Final = (
     anthropic_wif_litellm_params
     + openai_wif_litellm_params
@@ -4365,6 +4391,7 @@ class LlmProviders(str, Enum):
     NVIDIA_RIVA = "nvidia_riva"
     GNANI = "gnani"
     SONIOX = "soniox"
+    ZOOM_AI = "zoom_ai"
     CEREBRAS = "cerebras"
     NADIR = "nadir"
     AI21_CHAT = "ai21_chat"
