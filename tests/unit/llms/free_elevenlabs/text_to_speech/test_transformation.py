@@ -63,6 +63,29 @@ def test_speech_posts_an_openai_request_to_the_local_default_endpoint_without_a_
     }
 
 
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        ("openai/tts-1", "free-elevenlabs"),
+        ("free-elevenlabs/tts-1", "openai"),
+    ],
+)
+def test_speech_rejects_a_provider_prefix_that_conflicts_with_the_requested_provider(
+    model: str, custom_llm_provider: str
+):
+    with pytest.raises(litellm.BadRequestError, match="conflicts with custom_llm_provider"):
+        _speak(model=model, custom_llm_provider=custom_llm_provider)
+
+
+@respx.mock
+def test_speech_accepts_a_bare_model_with_an_explicit_free_elevenlabs_provider():
+    route: Final = _audio_route()
+
+    _speak(model="tts-1", custom_llm_provider="free-elevenlabs")
+
+    assert _sent_body(route)["model"] == "tts-1"
+
+
 @respx.mock
 def test_speech_treats_a_voice_name_in_the_model_route_as_the_voice():
     route: Final = _audio_route()

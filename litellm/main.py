@@ -9612,6 +9612,19 @@ async def aspeech(*args, **kwargs) -> HttpxBinaryResponseContent:
         )
 
 
+def _free_elevenlabs_provider_conflict(model: str, custom_llm_provider: str | None) -> str | None:
+    if custom_llm_provider is None or "/" not in model:
+        return None
+    model_prefix: Final = model.split("/", 1)[0]
+    if model_prefix == custom_llm_provider or "free-elevenlabs" not in (model_prefix, custom_llm_provider):
+        return None
+    try:
+        litellm.LlmProviders(model_prefix)
+    except ValueError:
+        return None
+    return model_prefix
+
+
 @client
 def speech(
     model: str,
@@ -9644,6 +9657,15 @@ def speech(
     model_info: Final = kwargs.get("model_info", None)
     shared_session: Final = kwargs.get("shared_session", None)
     caller_api_base: Final = api_base or base_url
+    conflict_prefix: Final = _free_elevenlabs_provider_conflict(model, custom_llm_provider)
+    if conflict_prefix is not None:
+        raise litellm.BadRequestError(
+            message=(
+                f"model provider prefix {conflict_prefix!r} conflicts with custom_llm_provider {custom_llm_provider!r}"
+            ),
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
     model, custom_llm_provider, dynamic_api_key, api_base = get_llm_provider(
         model=model, custom_llm_provider=custom_llm_provider, api_base=caller_api_base
     )
