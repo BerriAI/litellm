@@ -1143,14 +1143,24 @@ def _first_positions(call_ids: Sequence[str | None], wanted: Container[str]) -> 
     )
 
 
+def _signed_call_id_of(item: object) -> str | None:
+    signed: Final = _signed_tool_call_id_of(item)
+    return signed[0] if signed is not None else None
+
+
 def _with_signed_call_ids(input: str | ResponseInputParam) -> str | ResponseInputParam:
-    """Gives each signed call, and its first output, back the thought-signed id the call was made with."""
+    """Gives each signed call, and the first output after it, back the thought-signed id the call was made with."""
     if not isinstance(input, list):
         return input
     signed_ids: Final = MappingProxyType(dict(pair for pair in map(_signed_tool_call_id_of, input) if pair is not None))
     if not signed_ids:
         return input
-    signed_output_positions: Final = _first_positions(tuple(map(_output_item_call_id, input)), signed_ids)
+    signed_call_positions: Final = _first_positions(tuple(map(_signed_call_id_of, input)), signed_ids)
+    outputs_after_their_call: Final = tuple(
+        call_id if call_id is not None and position > signed_call_positions.get(call_id, len(input)) else None
+        for position, call_id in enumerate(map(_output_item_call_id, input))
+    )
+    signed_output_positions: Final = _first_positions(outputs_after_their_call, signed_ids)
     return cast(  # cast-ok: the same input items, signed calls and their first outputs carrying their signed call ids
         ResponseInputParam,
         [

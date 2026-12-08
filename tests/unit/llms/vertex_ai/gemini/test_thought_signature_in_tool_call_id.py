@@ -905,6 +905,27 @@ def test_client_tool_search_call_gets_a_bounded_call_id_and_replays_its_signatur
     assert [response["name"] for response in function_responses] == ["tool_search"]
 
 
+def test_responses_output_sent_before_its_signed_call_keeps_its_short_call_id():
+    signed_call: Final = _responses_function_call_items(False, {})[0]
+    output: Final = {"type": "function_call_output", "call_id": signed_call.call_id, "output": '{"temp_c": 21}'}
+    signed_item: Final = {
+        "type": "function_call",
+        "id": signed_call.id,
+        "call_id": signed_call.call_id,
+        "name": signed_call.name,
+        "arguments": signed_call.arguments,
+    }
+
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input=[{"role": "user", "content": USER_TURN["content"]}, output, signed_item],
+        responses_api_request={},
+        replay_reasoning=True,
+    )
+
+    output_ids: Final = [str(message.get("tool_call_id")) for message in messages if message.get("role") == "tool"]
+    assert output_ids == [signed_call.call_id]
+
+
 def _gemini_calls_sharing_a_native_id(stream: bool) -> httpx.Response:
     function_call: Final = {"name": "get_weather", "args": {"city": "Paris"}, "id": "kq1z0x7p"}
     call_parts: Final = [
