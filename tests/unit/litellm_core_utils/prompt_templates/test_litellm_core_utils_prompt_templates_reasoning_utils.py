@@ -214,7 +214,6 @@ def test_converse_redacted_content_wraps_claude_native_data_exactly_once(data: s
 def test_reasoning_item_becomes_redacted_thinking_only_when_it_has_no_readable_text(
     item: dict[str, object], expected: dict[str, object]
 ) -> None:
-    """Regression for https://github.com/BerriAI/litellm/issues/56800."""
     assert thinking_block_from_reasoning_item(item) == expected
 
 

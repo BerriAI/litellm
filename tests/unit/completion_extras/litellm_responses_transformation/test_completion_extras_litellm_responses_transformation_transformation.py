@@ -4950,7 +4950,6 @@ def test_transform_response_hands_encrypted_reasoning_to_messages_clients_only()
 def test_transform_response_hands_raw_reasoning_text_to_messages_clients_as_thinking(
     call_type: str, raw_content: list[dict[str, str]]
 ):
-    """Regression for https://github.com/BerriAI/litellm/issues/56800."""
     from types import SimpleNamespace
     from unittest.mock import Mock
 
