@@ -816,6 +816,32 @@ async def test_a_failed_order_chain_reports_both_errors_only_with_debug(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("request_scoped", [True, False], ids=["request-credentials", "before-provider"])
+async def test_order_diagnostics_do_not_depend_on_deployment_accounting(
+    make_core: MakeCore, host: ScriptedHost, request_scoped: bool
+) -> None:
+    show_router_debug(host)
+    core: Final = build(make_core, model_list=TIERED_A)
+    terminal: Final = (
+        rate_limit(message="terminal failure")
+        if request_scoped
+        else litellm.UnsupportedParamsError(message="terminal failure", llm_provider="openai", model="a")
+    )
+    request: Final = {"api_key": "<API_KEY>"} if request_scoped else {}
+    host.answer("openai/a1", rate_limit(message="first failure"))
+    host.answer("openai/a2", terminal)
+
+    with pytest.raises(type(terminal)) as raised:
+        await complete(core, **request)
+
+    assert raised.value.status_code == terminal.status_code
+    assert [call.model for call in host.calls_to("acompletion")] == ["openai/a1", "openai/a2"]
+    assert str(raised.value).startswith("litellm.RateLimitError: first failure\n\n")
+    assert "Deployment at order 2 in model group 'a' also failed:" in str(raised.value)
+    assert str(raised.value).endswith("terminal failure")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fallbacks", "terminal_label", "terminal_id"),
     [

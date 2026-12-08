@@ -5504,7 +5504,7 @@ class _Driver:
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
         outside_deployment: Final = request_scoped or _raised_before_provider(error)
-        if isinstance(level, int) and level in self._order_hops and not outside_deployment:
+        if isinstance(level, int) and level in self._order_hops:
             self._order_attempt_failed = True
         return {
             **attempt_failure(error),
