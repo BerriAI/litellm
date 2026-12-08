@@ -131201,7 +131201,7 @@
         ],
         "rpm": 100.0,
         "search_context_cost_per_query": {"search_context_size_low":0.014,"search_context_size_medium":0.014,"search_context_size_high":0.014},
-        "source": "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3",
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-nano-banana-3",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/images/generations",
