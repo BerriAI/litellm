@@ -3677,6 +3677,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "litellm-budget-scopes"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "percent-encoding",
+ "regex",
+ "rstest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "litellm-cache"
 version = "0.1.0"
 dependencies = [
@@ -4155,10 +4168,12 @@ name = "litellm-db"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "litellm-call-scope",
  "litellm-circuit-breaker",
  "litellm-error",
  "litellm-secret-value",
  "rstest",
+ "rustls",
  "serde",
  "sqlx",
  "sqlx-core",
@@ -4196,10 +4211,12 @@ version = "0.1.0"
 dependencies = [
  "rstest",
  "sqlx",
+ "strum",
  "tempfile",
  "testcontainers-modules",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4919,6 +4936,7 @@ dependencies = [
  "litellm-auth-aws",
  "litellm-auth-azure",
  "litellm-auth-store",
+ "litellm-budget-scopes",
  "litellm-cache",
  "litellm-cache-response",
  "litellm-call-scope",
@@ -5031,6 +5049,7 @@ dependencies = [
 name = "litellm-redis-client"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-util",
  "litellm-circuit-breaker",
  "litellm-python-compat",
@@ -5043,6 +5062,7 @@ dependencies = [
  "rstest",
  "rustls",
  "rustls-native-certs",
+ "semver",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -5161,9 +5181,12 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "jiff",
+ "litellm-budget-scopes",
  "litellm-call-scope",
  "litellm-core-utils",
  "litellm-db",
+ "litellm-db-resolve",
+ "litellm-db-testing",
  "litellm-error",
  "litellm-python-compat",
  "macro_rules_attribute",

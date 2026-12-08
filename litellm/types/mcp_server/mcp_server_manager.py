@@ -95,6 +95,25 @@ class MCPOAuthMetadata(LiteLLMBaseModel):
     usable in memory but must never be persisted as configuration."""
 
 
+def resolve_configured_oauth2_flow(
+    *,
+    auth_type: MCPAuthType | None,
+    oauth2_flow: str | None,
+    token_url: str | None,
+    authorization_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """Resolve a configured or legacy OAuth grant for write validation and request handling."""
+    if oauth2_flow in ("client_credentials", "authorization_code"):
+        return oauth2_flow
+    if oauth2_flow or auth_type != MCPAuth.oauth2 or authorization_url:
+        return None
+    if token_url and client_id and client_secret:
+        return "client_credentials"
+    return None
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -113,6 +132,11 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     principal_claim: str = "email"
     caller_field: Literal["user_email", "user_id"] = "user_email"
     require_email_verified: bool = True
+
+    def flow_error(self, *, per_user: bool, delegated: bool) -> str | None:
+        if self.mode != "disabled" and (not per_user or delegated):
+            return "oauth_identity_binding requires gateway-managed per-user OAuth2 credentials"
+        return None
 
 
 class MCPServerEventsConfig(LiteLLMBaseModel):
@@ -171,6 +195,7 @@ class MCPServer(LiteLLMBaseModel):
     tool_name_to_display_name: dict[str, str] | None = None
     tool_name_to_description: dict[str, str] | None = None
     pinned_tools: dict[str, PinnedMCPTool] | None = None
+    guardrails: tuple[str, ...] | None = None
     allowed_params: dict[str, list[str]] | None = None  # map of tool names to allowed parameter lists
     static_headers: dict[str, str] | None = None  # static headers to forward to the MCP server
     # Admin-configured env vars. Each entry is {name, value, scope, description}.
@@ -286,6 +311,10 @@ class MCPServer(LiteLLMBaseModel):
     # ``Authorization`` for non-OAuth reasons (e.g. static bearer tokens). Must
     # be set explicitly to avoid regressing servers that did not opt in.
     oauth_passthrough: bool = False
+    # Opt-in: copy the client's custom ``params._meta`` keys onto the upstream
+    # ``tools/call`` (#51171). Keys the protocol or the gateway own are never
+    # forwarded; see ``client_meta_for_upstream``.
+    forward_client_meta: bool = False
     dcr_bridge: bool | None = None
     per_server_oauth_discovery: bool = False
     is_byok: bool = False
@@ -334,6 +363,10 @@ class MCPServer(LiteLLMBaseModel):
 
     def __str__(self) -> str:
         return self.__repr__()
+
+    @property
+    def uses_auth_profile(self) -> bool:
+        return self.auth_profile_id is not None
 
     @property
     def effective_authorization_url(self) -> str | None:
@@ -392,9 +425,10 @@ class MCPServer(LiteLLMBaseModel):
     @model_validator(mode="after")
     def validate_identity_binding_mode(self) -> Self:
         binding: Final = self.oauth_identity_binding
-        if binding is not None and binding.mode != "disabled":
-            if not self.needs_user_oauth_token or self.delegate_auth_to_upstream:
-                raise ValueError("oauth_identity_binding requires gateway-managed per-user OAuth2 credentials")
+        if binding is not None and (
+            error := binding.flow_error(per_user=self.needs_user_oauth_token, delegated=self.delegate_auth_to_upstream)
+        ):
+            raise ValueError(error)
         return self
 
     @property

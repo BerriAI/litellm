@@ -240,6 +240,10 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
         isDirty: (name: string) => form.getFieldState(name).isDirty,
       };
       const payload = mapAgentEdit(submitted, agent, editOptions);
+      if (typeof payload === "string") {
+        toast.error(t(payload));
+        return;
+      }
       await patchAgentCall(accessToken, agentId, payload);
       toast.success(t("agents.info.toasts.updated"));
       setIsEditing(false);
