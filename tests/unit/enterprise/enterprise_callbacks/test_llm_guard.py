@@ -321,3 +321,20 @@ async def test_banned_word_split_across_streamed_chunks_ends_the_stream(monkeypa
     assert events[0]["choices"][0]["delta"]["content"] == "ban"
     assert events[-1]["error"]["message"] == "Violated content safety policy"
     assert frames[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_llm_guard_blocks_a_banned_word_in_streamed_commentary(monkeypatch: pytest.MonkeyPatch) -> None:
+    chunk: Final = ModelResponseStream(
+        id="chatcmpl-stream",
+        model="gpt-5.5",
+        choices=[{"delta": {"provider_specific_fields": {"commentary": "banana note"}}}],
+    )
+    async with TestServer(_llm_guard_api_banning("banana")) as server:
+        monkeypatch.setenv("LLM_GUARD_API_BASE", str(server.make_url("/")))
+        with patch("litellm.callbacks", [_ENTERPRISE_LLMGuard()]), pytest.raises(HTTPException) as exc_info:
+            await ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_hook(
+                data={}, response=chunk, user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-98765"))
+            )
+
+    assert exc_info.value.status_code == 400

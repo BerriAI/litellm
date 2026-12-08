@@ -811,7 +811,10 @@ async def test_a_flagged_responses_reasoning_text_before_the_last_one_blocks_the
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flagged_text", ["answer secret", "note secret"])
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_separated_commentary_does_not_replace_the_answer_scan(flagged_text: str, streaming: bool) -> None:
+@pytest.mark.parametrize("client_request", [{}, {"response": None}])
+async def test_separated_commentary_does_not_replace_the_answer_scan(
+    flagged_text: str, streaming: bool, client_request: dict[str, object]
+) -> None:
     import json
 
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -846,37 +849,16 @@ async def test_separated_commentary_does_not_replace_the_answer_scan(flagged_tex
                     )
                 ],
                 guard,
-                request_data={},
+                request_data=dict(client_request),
             )
         else:
-            await OpenAIChatCompletionsHandler().process_output_response(response, guard, request_data={})
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response, guard, request_data=dict(client_request)
+            )
 
     try:
         with pytest.raises(HTTPException):
             await invoke()
-    finally:
-        await handler.close()
-
-
-@pytest.mark.asyncio
-async def test_no_commentary_retains_the_existing_last_text_output() -> None:
-    import json
-
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-    from litellm.proxy.guardrails.guardrail_hooks.qualifire.qualifire import QualifireGuardrail
-
-    def evaluate(request: httpx.Request) -> httpx.Response:
-        output: Final = json.loads(request.content).get("output", "")
-        return httpx.Response(200, json={"evaluationResults": [{"results": [{"flagged": "earlier text" in output}]}]})
-
-    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(evaluate))
-    guard: Final = QualifireGuardrail(api_key="test", guardrail_name="qualifire")
-    guard.async_handler = handler
-    try:
-        result: Final = await guard.apply_guardrail(
-            inputs={"texts": ["earlier text", "last text"]}, request_data={}, input_type="response"
-        )
-        assert result["texts"] == ["earlier text", "last text"]
     finally:
         await handler.close()
 

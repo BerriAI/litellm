@@ -31,7 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
+from functools import cache, partial, reduce
 from operator import attrgetter
 from types import MappingProxyType
 from typing import (
@@ -818,14 +818,31 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
         logging_obj.drops_stream_token_ids = True
 
 
-def _scans_stream_text(callback: CustomLogger) -> bool:
-    if isinstance(callback, CustomGuardrail):
-        return True
+def _banned_keywords_type() -> tuple[type[CustomLogger], ...]:
     try:
         from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
     except ImportError:
-        return False
-    return isinstance(callback, ENTERPRISE_BannedKeywords)
+        return ()
+    return (ENTERPRISE_BannedKeywords,)
+
+
+def _llm_guard_type() -> tuple[type[CustomLogger], ...]:
+    try:
+        from litellm_enterprise.enterprise_callbacks.llm_guard import (
+            _ENTERPRISE_LLMGuard,  # pyright: ignore[reportPrivateUsage]  # the enterprise package exports only this name
+        )
+    except ImportError:
+        return ()
+    return (_ENTERPRISE_LLMGuard,)
+
+
+@cache
+def _stream_text_scanner_types() -> tuple[type[CustomLogger], ...]:
+    return (CustomGuardrail, *_banned_keywords_type(), *_llm_guard_type())
+
+
+def _scans_stream_text(callback: CustomLogger) -> bool:
+    return isinstance(callback, _stream_text_scanner_types())
 
 
 def _guardrail_stream_text(callback: CustomLogger, response: object, response_str: str) -> str:

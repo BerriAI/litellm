@@ -105,6 +105,14 @@ def _texts_changed_by(texts: Sequence[str], redacted: str) -> frozenset[str]:
     return frozenset(owners[index] for index in changed)
 
 
+def _tool_call_text(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
+
+    messages: Final = (choice.message for choice in response.choices if isinstance(choice, Choices))
+    calls: Final = chain.from_iterable(map(tool_calls_with_server_tool_calls, messages))
+    return "".join(call.model_dump_json() for call in calls)
+
+
 @runtime_checkable
 class _AwaitableJSON(Protocol):
     def __await__(self) -> Generator[object, None, object]: ...
@@ -983,6 +991,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 
             add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+            await self._check_tool_call_text(response, data)
             return await OpenAIChatCompletionsHandler().process_output_response(
                 response, self, user_api_key_dict=user_api_key_dict, request_data=data
             )
@@ -1390,6 +1399,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 add_guardrail_to_applied_guardrails_header(
                     request_data=request_data, guardrail_name=self.guardrail_name
                 )
+                await self._check_tool_call_text(assembled_response, request_data)
                 checked_chunks: Final = await OpenAIChatCompletionsHandler().process_output_streaming_response(
                     chat_chunks,
                     self,
@@ -1475,6 +1485,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         # Return original chunks if no sanitization needed
         for chunk in self._unsanitized_stream(all_chunks, assembled_response, surface):
             yield chunk
+
+    async def _check_tool_call_text(self, response: ModelResponse, request_data: dict[str, object]) -> None:
+        tool_call_text: Final = _tool_call_text(response)
+        if not tool_call_text:
+            return
+        checked: Final = await self.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(texts=[tool_call_text]), request_data=request_data, input_type="response"
+        )
+        if checked.get("texts") != [tool_call_text]:
+            raise HTTPException(
+                status_code=400, detail=self._build_block_error_detail("Response blocked by Model Armor", {})
+            )
 
     @log_guardrail_information
     async def apply_guardrail(

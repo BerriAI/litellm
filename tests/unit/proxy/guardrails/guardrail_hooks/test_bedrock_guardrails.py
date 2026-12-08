@@ -8366,6 +8366,38 @@ async def test_latest_message_only_still_blocks_a_flagged_responses_reasoning_te
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flagged_text", ["answer secret", "note secret"])
+async def test_latest_message_only_output_scan_covers_the_answer_beside_commentary(flagged_text: str) -> None:
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        if flagged_text.encode() not in request.content:
+            return httpx.Response(200, json={"action": "NONE", "assessments": []})
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "outputs": [{"text": "Blocked"}],
+                "assessments": [{"topicPolicy": {"topics": [{"name": "Leak", "type": "DENY", "action": "BLOCKED"}]}}],
+            },
+        )
+
+    guardrail: Final = BedrockGuardrail(
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        experimental_use_latest_role_message_only=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+    )
+    response: Final = ModelResponse(
+        choices=[{"message": {"content": "answer secret", "provider_specific_fields": {"commentary": "note secret"}}}]
+    )
+
+    with pytest.raises(HTTPException):
+        await OpenAIChatCompletionsHandler().process_output_response(response, guardrail, request_data={})
+
+
+@pytest.mark.asyncio
 async def test_latest_message_only_masks_a_chat_message_that_carries_a_speech_style() -> None:
     def bedrock(request: httpx.Request) -> httpx.Response:
         content: Final = json.loads(request.content)["content"]

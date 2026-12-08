@@ -1259,7 +1259,6 @@ class _CommentaryRoute(BaseModel):
     model_info: Mapping[str, object] | None = None
     tools: tuple[Mapping[str, object], ...] | None = None
     reasoning_effort: str | Mapping[str, object] | None = None
-    reasoning_summary: object = None
     api_base: str | None = None
     base_model: str | None = None
 
@@ -1275,10 +1274,12 @@ def commentary_count_mode(
     model: str, request_context: Mapping[str, object] | None
 ) -> Literal["none", "replay", "output"]:
     from litellm.completion_extras.litellm_responses_transformation.transformation import replays_responses_history
-    from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
+    from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+    from litellm.responses.bridge_check import bridge_reasoning_effort, chat_completion_ends_in_responses_api
 
     context: Final = request_context or {}
-    route: Final = _CommentaryRoute.model_validate({**(as_str_mapping(context.get("litellm_params")) or {}), **context})
+    fields: Final = {**(as_str_mapping(context.get("litellm_params")) or {}), **context}
+    route: Final = _CommentaryRoute.model_validate(fields)
     deployment_provider: Final = _commentary_provider(route.model, route.custom_llm_provider) if route.model else None
     served_model: Final = route.model if route.model and deployment_provider else model
     provider: Final = deployment_provider or _commentary_provider(served_model, route.custom_llm_provider)
@@ -1295,8 +1296,10 @@ def commentary_count_mode(
             custom_llm_provider=provider,
             deployment_model_info=route.model_info,
             tools=route.tools,
-            reasoning_effort=route.reasoning_effort,
-            reasoning_summary=route.reasoning_summary,
+            reasoning_effort=bridge_reasoning_effort(
+                route.reasoning_effort, fields.get("extra_body"), custom_llm_provider=provider, api_base=route.api_base
+            ),
+            reasoning_summary=peek_reasoning_summary_aliases(fields),
             api_base=route.api_base,
             base_model=route.base_model,
         )

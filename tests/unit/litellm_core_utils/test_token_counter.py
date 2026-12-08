@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.token_counter import (
     _get_tiktoken_count_function,
     _resolve_exact_count,
     calculate_img_tokens,
+    commentary_count_mode,
     estimate_image_tokens,
     estimate_media_block_tokens,
     has_only_text_content,
@@ -4617,6 +4618,19 @@ def test_rerouted_history_counts_only_text_the_target_sends(model: str) -> None:
     assert token_counter_new(model=model, messages=replayed, count_response_tokens=True) > token_counter_new(
         model=model, messages=sent, count_response_tokens=True
     )
+
+
+@pytest.mark.parametrize(
+    "summary_params",
+    [{"reasoningSummary": "auto"}, {"extra_body": {"reasoningSummary": "auto"}}, {"reasoning_summary": "auto"}],
+)
+def test_commentary_count_mode_follows_summary_aliases_that_bridge_to_responses(
+    summary_params: Mapping[str, object],
+) -> None:
+    plain: Final = {"reasoning_effort": "medium"}
+    assert commentary_count_mode("openai/gpt-5", plain) == "none"
+    assert commentary_count_mode("openai/gpt-5", {**plain, **summary_params}) == "replay"
+    assert commentary_count_mode("openai/gpt-5", {"litellm_params": {**plain, **summary_params}}) == "replay"
 
 
 def test_token_counter_with_input_audio_content_block():

@@ -531,3 +531,50 @@ async def test_pangea_protects_separated_commentary(hook: str, action: str) -> N
             assert rewritten["provider_specific_fields"] == {"commentary": "[MASKED]", "other": "keep"}
     finally:
         await handler.close()
+
+
+@pytest.mark.asyncio
+async def test_pangea_keeps_masked_server_tool_calls_beside_masked_commentary() -> None:
+    import json
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        choices: Final[list[_GuardedChoice]] = json.loads(request.content)["input"]["choices"]
+        is_note: Final = choices[0]["message"].get("content") == "note secret"
+        masked: Final = (
+            [{"index": 0, "message": {"role": "assistant", "content": "[MASKED]"}}]
+            if is_note
+            else [_with_masked_tool_calls(choice) for choice in choices]
+        )
+        return httpx.Response(200, json={"result": {"transformed": True, "output": {"choices": masked}}})
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(verdict))
+    guard: Final = PangeaHandler(
+        guardrail_name="pangea", api_key="test", api_base="https://pangea.test", event_hook="post_call", default_on=True
+    )
+    guard.async_handler = handler
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(
+                    role="assistant",
+                    content="Safe answer",
+                    provider_specific_fields={
+                        "commentary": "note secret",
+                        "server_tool_calls": [_claude_fetch_call("https://example.com/")],
+                    },
+                )
+            )
+        ]
+    )
+
+    try:
+        await guard.async_post_call_success_hook({"messages": []}, UserAPIKeyAuth(), response)
+    finally:
+        await handler.close()
+
+    fields: Final = response.choices[0]["message"]["provider_specific_fields"]
+    assert fields["commentary"] == "[MASKED]"
+    assert fields["server_tool_calls"] == [_claude_fetch_call("<URL>")]

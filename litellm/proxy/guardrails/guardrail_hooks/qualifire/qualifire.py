@@ -7,8 +7,7 @@
 
 import json
 import os
-from collections.abc import Mapping, Sequence
-from itertools import chain
+from collections.abc import Mapping
 from typing import Final, Literal
 
 from fastapi import HTTPException
@@ -23,7 +22,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
-from litellm.llms.base_llm.guardrail_translation.utils import choice_payload, message_commentary, stream_item_items
+from litellm.llms.base_llm.guardrail_translation.utils import message_commentary
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -443,13 +442,6 @@ class QualifireGuardrail(CustomGuardrail):
     def scans_each_text_separately(self) -> bool:
         return False
 
-    @staticmethod
-    def _response_text(texts: Sequence[str], request_data: Mapping[str, object]) -> str:
-        responses: Final = (request_data.get("response"), *stream_item_items(request_data, "responses"))
-        choices: Final = chain.from_iterable(stream_item_items(response, "choices") for response in responses)
-        has_commentary: Final = any(message_commentary(choice_payload(choice)) for choice in choices)
-        return "\n\n".join(texts) if has_commentary else texts[-1]
-
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -495,7 +487,7 @@ class QualifireGuardrail(CustomGuardrail):
         if input_type == "response":
             # For post_call, extract output from texts
             if texts:
-                output = self._response_text(texts, request_data) if isinstance(texts, list) else str(texts)
+                output = "\n\n".join(texts) if isinstance(texts, list) else str(texts)
 
             # If no structured messages available, construct from texts
             if not messages and texts:

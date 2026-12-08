@@ -20,7 +20,11 @@ from litellm.llms.anthropic.common_utils import (
     message_dict_with_server_tool_calls_split_out,
     validated_object_mapping,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, write_message_commentary
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    message_commentary,
+    stream_item_field,
+    write_message_commentary,
+)
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -48,6 +52,14 @@ def _json_len(value: object) -> int:
     if isinstance(value, Sized):
         return len(value)
     raise TypeError(f"object of type '{type(value).__name__}' has no len()")
+
+
+_COMMENTARY_KEYS: Final = ("commentary", "commentary_annotations")
+
+
+def _with_commentary_fields(message: object, commentary_fields: Mapping[str, object]) -> Mapping[object, object]:
+    kept: Final = validated_object_mapping(stream_item_field(message, "provider_specific_fields")) or {}
+    return {**{key: value for key, value in kept.items() if key not in _COMMENTARY_KEYS}, **commentary_fields}
 
 
 def _choice_with_message(choice: object, rewrite: Callable[[object], object]) -> object:
@@ -339,12 +351,12 @@ class PangeaHandler(CustomGuardrail):
                 and isinstance(message := choice.get("message"), dict)
             ):
                 raise HTTPException(status_code=400, detail="Pangea returned an invalid masked choice")
-            message["provider_specific_fields"] = fields
+            message["provider_specific_fields"] = _with_commentary_fields(choice.get("message"), fields)
         return response
 
     async def _inspect_output_commentary(
-        self, response: ModelResponse, payload: dict[str, object]
-    ) -> tuple[tuple[int, object], ...]:
+        self, response: ModelResponse, payload: Mapping[str, object]
+    ) -> tuple[tuple[int, Mapping[str, object]], ...]:
         return tuple(
             await asyncio.gather(
                 *(
@@ -356,8 +368,8 @@ class PangeaHandler(CustomGuardrail):
         )
 
     async def _inspect_choice_commentary(
-        self, index: int, choice: Choices, note: str, payload: dict[str, object]
-    ) -> tuple[int, object]:
+        self, index: int, choice: Choices, note: str, payload: Mapping[str, object]
+    ) -> tuple[int, Mapping[str, object]]:
         note_payload: Final = {
             **payload,
             "input": {
@@ -378,7 +390,8 @@ class PangeaHandler(CustomGuardrail):
             if not isinstance(replacement, str):
                 raise HTTPException(status_code=400, detail="Pangea returned an invalid masked commentary")
             write_message_commentary(choice.message, replacement)
-        return index, choice.message.provider_specific_fields
+        fields: Final = choice.message.provider_specific_fields or {}
+        return index, {key: fields[key] for key in _COMMENTARY_KEYS if key in fields}
 
     @log_guardrail_information
     async def async_post_call_success_hook(

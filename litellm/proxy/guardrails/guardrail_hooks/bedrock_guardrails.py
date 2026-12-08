@@ -872,7 +872,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         """
         mock_messages: list[AllMessageValues] = [ChatCompletionUserMessage(role="user", content=text) for text in texts]
 
-        if self.experimental_use_latest_role_message_only is not True:
+        if self.experimental_use_latest_role_message_only is not True or input_type == "response":
             return ApplyGuardrailMessageSelection(
                 filtered_messages=mock_messages,
                 scanned_slice=None,
@@ -893,7 +893,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             list[AllMessageValues] | None,
             inputs.get("structured_messages") or request_data.get("messages"),
         )
-        if input_type != "request" or not structured_messages:
+        if not structured_messages:
             # No role information available (e.g. raw-text callers like
             # /guardrails/apply_guardrail) — keep the legacy behavior of
             # scanning the latest text only.
