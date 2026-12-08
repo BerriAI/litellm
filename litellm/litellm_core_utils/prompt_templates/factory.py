@@ -1906,6 +1906,7 @@ def convert_to_gemini_tool_call_result(
     forward_function_call_id: bool = False,
     supports_multimodal_function_responses: bool = True,
     *,
+    nests_media_resolution: bool = True,
     custom_llm_provider: str | None = None,
     model: str | None = None,
     vertex_project: str | None = None,
@@ -2029,7 +2030,9 @@ def convert_to_gemini_tool_call_result(
     _part: Final[VertexPartType] = {"function_response": _function_response}
 
     if media_parts:
-        if not supports_multimodal_function_responses:
+        if not supports_multimodal_function_responses or (
+            not nests_media_resolution and any("media_resolution" in part for part in media_parts)
+        ):
             return [_part, *media_parts]
         _function_response["parts"] = [
             _function_response_part(part, include_file_inspection=custom_llm_provider == "gemini")

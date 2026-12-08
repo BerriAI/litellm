@@ -210,6 +210,48 @@ def test_vertex_media_uses_its_own_cost_map_flags(monkeypatch: pytest.MonkeyPatc
     ]
 
 
+@pytest.mark.parametrize(
+    ("nests_resolution", "detail", "nested"),
+    [(False, "original", False), (True, "original", True), (False, None, True)],
+)
+def test_vertex_tool_result_image_moves_out_only_when_its_resolution_would_be_ignored(
+    monkeypatch: pytest.MonkeyPatch, nests_resolution: bool, detail: str | None, nested: bool
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-3.5-flash"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "supports_part_media_resolution": True,
+            "supports_media_in_tool_response": True,
+            "supports_media_resolution_in_tool_response": nests_resolution,
+        },
+    )
+    image_url: Final = {"url": "data:image/png;base64,iVBORw0KGgo="} | ({"detail": detail} if detail else {})
+    messages: Final[list[AllMessageValues]] = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_shot", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_shot", "content": [{"type": "image_url", "image_url": image_url}]},
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    image_part: Final = {"inline_data": {"data": "iVBORw0KGgo=", "mime_type": "image/png"}} | (
+        {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}} if detail else {}
+    )
+    response: Final = {"id": "call_shot", "name": "view_image", "response": {"content": ""}}
+    assert result[-1]["parts"] == (
+        [{"function_response": response | {"parts": [image_part]}}]
+        if nested
+        else [{"function_response": response}, image_part]
+    )
+
 
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
 @pytest.mark.parametrize(

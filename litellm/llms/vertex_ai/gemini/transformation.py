@@ -1326,6 +1326,9 @@ def gemini_convert_messages_with_history(
     supports_multimodal_function_responses: Final = model is None or (
         VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
     )
+    nests_media_resolution: Final = model is None or gemini_media_capability(
+        model, "supports_media_resolution_in_tool_response", custom_llm_provider=custom_llm_provider
+    )
 
     try:
         while msg_i < len(messages):
@@ -1511,6 +1514,7 @@ def gemini_convert_messages_with_history(
                     last_message_with_tool_calls,
                     forward_function_call_id=forward_function_call_id,
                     supports_multimodal_function_responses=supports_multimodal_function_responses,
+                    nests_media_resolution=nests_media_resolution,
                     custom_llm_provider=custom_llm_provider,
                     model=model,
                     vertex_project=vertex_project,
@@ -1922,6 +1926,12 @@ def sync_transform_request_body(
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
     request_settings: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
@@ -2065,6 +2075,12 @@ async def async_transform_request_body(
 
     context_caching_endpoints: Final = ContextCachingEndpoints()
     request_settings: Final = cast(Mapping[str, object], litellm_params)  # cast-ok: untyped shared signature
+    reject_unsupported_part_media_resolution(
+        messages,
+        model,
+        custom_llm_provider,
+        drop_params=drops_unsupported_params(request_settings.get("drop_params")),
+    )
 
     caller_cache_name: Final = cast(str | None, optional_params.pop("cached_content", None))  # cast-ok: a cache name
     tool_settings: Final = cast(Mapping[str, object], optional_params)  # cast-ok: untyped shared signature
