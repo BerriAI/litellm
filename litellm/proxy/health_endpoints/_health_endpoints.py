@@ -2025,15 +2025,18 @@ async def _db_health_readiness_check(database: Database) -> DBHealthCache:
 async def _refresh_db_health_cache(database: Database) -> DBHealthCache:
     global db_health_cache
 
-    try:
-        db_status = await asyncio.wait_for(
-            _database_status(database),
-            timeout=DB_READINESS_PROBE_DEADLINE_SECONDS,
-        )
-    except asyncio.TimeoutError:
-        db_status = "disconnected"
-    db_health_cache = {"status": db_status, "last_updated": datetime.now()}
+    db_health_cache = {  # rebind-ok: each worker keeps its latest readiness result
+        "status": await _database_status_within_probe_deadline(database),
+        "last_updated": datetime.now(),
+    }
     return db_health_cache
+
+
+async def _database_status_within_probe_deadline(database: Database) -> Literal["connected", "disconnected"]:
+    try:
+        return await asyncio.wait_for(_database_status(database), timeout=DB_READINESS_PROBE_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        return "disconnected"
 
 
 async def _database_status(database: Database) -> Literal["connected", "disconnected"]:
