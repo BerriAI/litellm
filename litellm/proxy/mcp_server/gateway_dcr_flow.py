@@ -862,7 +862,7 @@ async def native_client_authorize(
     admin_approved: Final = (
         connected is not None
         and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
-        and urlparse(redirect_uri).path.endswith(MOYAI_SIGN_IN_CALLBACK_PATH)
+        and urlparse(redirect_uri).path == urlparse(connected).path + MOYAI_SIGN_IN_CALLBACK_PATH
     )
     teams: Final = await (lookup_teams_from_database if admin_approved else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
