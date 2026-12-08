@@ -15,6 +15,7 @@ import itertools
 import os
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 from urllib.parse import urlparse
@@ -30,7 +31,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     tool_call_ids_answered_by_client,
     tool_call_ids_answered_in,
 )
-from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import string_field
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    anthropic_cache_message_order,
+    split_leading_system_run,
+    string_field,
+)
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     PROMPT_CACHE_BREAKPOINT_DROP_PARAMS_HINT,
     cache_control_as_prompt_cache_breakpoint,
@@ -782,6 +787,23 @@ def _message_dropping_created_cache_controls_between(
 # Tells this hook to hand role-targeted points to the pass holding the final messages
 # rather than spending them on a list that is still missing some of their targets.
 CARRY_UNMATCHED_MESSAGE_POINTS: Final = "_litellm_carry_unmatched_cache_control_points"
+PROVISIONAL_CACHE_ORDER: Final = "_litellm_provisional_cache_order"
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionalCacheOrder:
+    visible_count: int
+    omitted_messages: tuple[tuple[int, AllMessageValues], ...]
+
+    def with_omitted_messages(self, messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+        if len(messages) != self.visible_count:
+            return messages
+        omitted: Final = dict(self.omitted_messages)
+        provisional: Final = iter(messages)
+        return tuple(
+            omitted[index] if index in omitted else next(provisional) for index in range(len(messages) + len(omitted))
+        )
+
 
 EXTERNAL_BREAKPOINTS_STAMP: Final = "_litellm_external_breakpoints"
 CUSTOM_LLM_PROVIDER_STAMP: Final = "_litellm_custom_llm_provider"
@@ -830,6 +852,27 @@ def _last_one_hour_cache_control_index(
             if _message_has_one_hour_cache_control(messages[index], answered_tool_ids)
         ),
         -1,
+    )
+
+
+def _messages_in_cache_order(
+    messages: Sequence[AllMessageValues],
+    model: str | None,
+    provider: str | None,
+    provisional_order: ProvisionalCacheOrder | None,
+) -> Sequence[AllMessageValues]:
+    complete: Final = messages if provisional_order is None else provisional_order.with_omitted_messages(messages)
+    _, conversation = split_leading_system_run(complete)
+    if model is None or not any(string_field(turn, "role") == "system" for turn in conversation):
+        return complete
+    if any(string_field(turn, "role") is None for turn in conversation):
+        return complete
+    if not _builds_anthropic_messages(model, provider):
+        return complete
+    from litellm.utils import supports_mid_conversation_system
+
+    return anthropic_cache_message_order(
+        complete, supports_mid_conversation_system=supports_mid_conversation_system(model, provider)
     )
 
 
@@ -897,6 +940,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         """
         # Extract cache control injection points
         carry_unmatched: Final = bool(non_default_params.pop(CARRY_UNMATCHED_MESSAGE_POINTS, False))
+        provisional: Final = non_default_params.pop(PROVISIONAL_CACHE_ORDER, None)
         injection_points: Final = configured_injection_points(
             non_default_params.pop("cache_control_injection_points", None)
         )
@@ -966,6 +1010,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             openai_dialect=openai_dialect,
             answered_tool_ids=answered_tool_ids,
             trailing_one_hour=trailing_one_hour,
+            model=model,
+            provider=custom_llm_provider,
+            provisional_order=provisional if isinstance(provisional, ProvisionalCacheOrder) else None,
         )
         if (
             openai_dialect
@@ -1158,6 +1205,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         openai_dialect: bool = False,
         answered_tool_ids: frozenset[str] | None = None,
         trailing_one_hour: bool = False,
+        model: str | None = None,
+        provider: str | None = None,
+        provisional_order: ProvisionalCacheOrder | None = None,
     ) -> list[AllMessageValues]:
         """Apply message-level cache control injection points in order.
 
@@ -1215,11 +1265,13 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             )
 
         if short_injections:
+            ordered: Final = _messages_in_cache_order(messages, model, provider, provisional_order)
             last_one_hour: Final = (
-                len(messages) if trailing_one_hour else _last_one_hour_cache_control_index(messages, client_answers)
+                len(ordered) if trailing_one_hour else _last_one_hour_cache_control_index(ordered, client_answers)
             )
+            earlier_message_ids: Final = frozenset(map(id, ordered[: max(0, last_one_hour)]))
             for target_index, injected_control in short_injections:
-                if target_index < last_one_hour:
+                if id(messages[target_index]) in earlier_message_ids:
                     AnthropicCacheControlHook._safe_insert_cache_control_in_message(
                         messages[target_index], _control_with_minimum_ttl(injected_control, True)
                     )

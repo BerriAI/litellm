@@ -3286,6 +3286,38 @@ class TestConfiguredInjectionPointsSurviveClientMarks:
             {"role": "user", "content": [{"type": "text", "text": "last", "cache_control": explicit_short}]},
         ]
 
+    @pytest.mark.parametrize("ttl", ["1h", "5m"])
+    def test_tool_result_inherits_ttl_from_system_reminder_moved_behind_it(self, ttl) -> None:
+        reminder_control = {"type": "ephemeral", "ttl": ttl}
+        messages = self._chat(
+            {"cache_control_injection_points": [{"location": "message", "index": 3}]},
+            [
+                {"role": "user", "content": "Check the weather."},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_weather",
+                            "type": "function",
+                            "function": {"name": "weather", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "Answer briefly.", "cache_control": reminder_control}],
+                },
+                {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny."},
+            ],
+        )
+        body = AnthropicConfig().transform_request(
+            model="claude-sonnet-4-5", messages=messages, optional_params={}, litellm_params={}, headers={}
+        )
+        result, _, reminder = body["messages"][2]["content"]
+        assert result["type"] == "tool_result"
+        assert result["cache_control"] == ({"type": "ephemeral", "ttl": "1h"} if ttl == "1h" else {"type": "ephemeral"})
+        assert reminder == {"type": "text", "text": "Answer briefly.", "cache_control": reminder_control}
+
     @pytest.mark.parametrize("route", ["messages", "chat"])
     def test_tool_and_system_points_inherit_a_later_configured_one_hour_mark(self, route: str) -> None:
         one_hour: Final[ChatCompletionCachedContent] = {"type": "ephemeral", "ttl": "1h"}

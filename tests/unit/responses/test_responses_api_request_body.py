@@ -1176,6 +1176,39 @@ async def test_positional_points_address_the_input_item_the_caller_indexed(instr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+async def test_positional_point_inherits_a_later_tool_output_ttl_but_not_an_earlier_one(index):
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body = await _bridged_body(
+        mock_post,
+        points=[{"location": "message", "index": index}],
+        input=[
+            {"role": "user", "content": "Check the weather."},
+            {
+                "type": "function_call",
+                "call_id": "call_weather",
+                "name": "weather",
+                "arguments": "{}",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_weather",
+                "output": "Sunny.",
+                "cache_control": one_hour,
+            },
+            {"role": "user", "content": "What should I wear?"},
+        ],
+    )
+    first = body["messages"][0]["content"][0]
+    result, last = body["messages"][2]["content"]
+    assert result["type"] == "tool_result"
+    assert result["cache_control"] == one_hour
+    assert first.get("cache_control") == (one_hour if index == 0 else None)
+    assert last.get("cache_control") == ({"type": "ephemeral"} if index == 1 else None)
+
+
+@pytest.mark.asyncio
 async def test_out_of_bounds_positional_points_are_not_revived_by_a_longer_list():
     """An ordinal addresses the list in front of the pass that reads it.
 

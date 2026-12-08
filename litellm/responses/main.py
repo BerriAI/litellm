@@ -30,7 +30,9 @@ from litellm.constants import (
 from litellm.exceptions import UnsupportedParamsError
 from litellm.integrations.anthropic_cache_control_hook import (
     CARRY_UNMATCHED_MESSAGE_POINTS,
+    PROVISIONAL_CACHE_ORDER,
     AnthropicCacheControlHook,
+    ProvisionalCacheOrder,
     configured_injection_points,
     routed_model_info,
 )
@@ -1102,6 +1104,34 @@ def _function_tool_carries_a_mark(tool: Mapping[str, object]) -> bool:
     return isinstance(tool, dict) and tool.get("type") == "function" and bool(tool.get("cache_control"))
 
 
+def _tool_item_in_cache_order(item: Mapping[str, object]) -> AllMessageValues:
+    control: Final = item.get("cache_control")
+    if item.get("type") == "function_call_output":
+        return cast(  # cast-ok: only the tool role and client's cache control are read for ordering
+            AllMessageValues,
+            {"role": "tool", "cache_control": control},
+        )
+    return cast(  # cast-ok: only the tool call's cache control is read for ordering
+        AllMessageValues,
+        {"role": "assistant", "tool_calls": [{"cache_control": control}]},
+    )
+
+
+def _provisional_cache_order(input: str | ResponseInputParam | None) -> ProvisionalCacheOrder | None:
+    if input is None or isinstance(input, str):
+        return None
+    visible_or_tool: Final = tuple(
+        item
+        for item in input
+        if _is_a_client_input_item(item)
+        and ("role" in item or item.get("type") in _ITEM_TYPES_THE_BRIDGE_FORWARDS_MARKS_FROM)
+    )
+    omitted: Final = tuple(
+        (index, _tool_item_in_cache_order(item)) for index, item in enumerate(visible_or_tool) if "role" not in item
+    )
+    return ProvisionalCacheOrder(len(visible_or_tool) - len(omitted), omitted) if omitted else None
+
+
 def _cache_control_marks_outside_the_provisional_messages(
     input: str | ResponseInputParam | None, tools: Iterable[Mapping[str, object]] | None
 ) -> int:
@@ -1137,6 +1167,10 @@ def _stamp_injection_points_for_the_hook(
     points: Final = configured_injection_points(kwargs.get("cache_control_injection_points"))
     if not points:
         return
+    if kwargs.get(CARRY_UNMATCHED_MESSAGE_POINTS) is True:
+        order: Final = _provisional_cache_order(input)
+        if order is not None:
+            kwargs[PROVISIONAL_CACHE_ORDER] = order  # rebind-ok: the hook consumes the request-local order
     kwargs["cache_control_injection_points"] = AnthropicCacheControlHook._stamped_for_prompt_hook(
         points,
         _cache_control_marks_outside_the_provisional_messages(input, tools),
@@ -1171,6 +1205,7 @@ def _prompt_management_sees_a_provisional_message_list(
         yield
     finally:
         kwargs.pop(CARRY_UNMATCHED_MESSAGE_POINTS, None)
+        kwargs.pop(PROVISIONAL_CACHE_ORDER, None)
 
 
 @client
