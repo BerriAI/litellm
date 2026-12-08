@@ -241,6 +241,11 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         return created_with.url.host == httpx.URL(self.DEFAULT_BASE_URL).host
 
     @staticmethod
+    def _ssl_verify_the_task_was_created_with(logging_obj: "LiteLLMLoggingObj") -> object:
+        litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
+        return None if litellm_params is None else require_get(litellm_params).get("ssl_verify")
+
+    @staticmethod
     def _check_timeout(start_time: float, timeout_secs: float) -> None:
         """
         Check if operation has timed out.
@@ -294,6 +299,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         task_id: object,
         api_base: str,
         headers: dict[str, str],
+        ssl_verify: object,
         timeout_secs: float = 600,
     ) -> httpx.Response:
         """
@@ -306,6 +312,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             task_id: The task ID to poll
             api_base: Base URL for RunwayML API
             headers: Request headers (including auth)
+            ssl_verify: The deployment's ssl_verify, as used to create the task
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
 
         Returns:
@@ -313,7 +320,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         """
         from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
-        client: Final = get_httpx_client()
+        client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
         start_time: Final = time.time()
 
         # Build task status URL
@@ -344,6 +351,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         task_id: object,
         api_base: str,
         headers: dict[str, str],
+        ssl_verify: object,
         timeout_secs: float = 600,
     ) -> httpx.Response:
         """
@@ -353,6 +361,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             task_id: The task ID to poll
             api_base: Base URL for RunwayML API
             headers: Request headers (including auth)
+            ssl_verify: The deployment's ssl_verify, as used to create the task
             timeout_secs: Total timeout in seconds (default: 600s = 10 minutes)
 
         Returns:
@@ -360,7 +369,9 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
         """
         from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
-        client: Final = get_async_httpx_client(llm_provider=litellm.LlmProviders.RUNWAYML)
+        client: Final = get_async_httpx_client(
+            llm_provider=litellm.LlmProviders.RUNWAYML, params={"ssl_verify": ssl_verify}
+        )
         start_time: Final = time.time()
 
         # Build task status URL
@@ -492,6 +503,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             task_id=task_id,
             api_base=self._api_base_the_task_was_created_on(created_with),
             headers=poll_headers,
+            ssl_verify=self._ssl_verify_the_task_was_created_with(logging_obj),
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
 
@@ -564,6 +576,7 @@ class RunwayMLTextToSpeechConfig(BaseTextToSpeechConfig):
             task_id=task_id,
             api_base=self._api_base_the_task_was_created_on(created_with),
             headers=poll_headers,
+            ssl_verify=self._ssl_verify_the_task_was_created_with(logging_obj),
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
 
