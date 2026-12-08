@@ -506,7 +506,8 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
     pending: Final = _PendingToolCalls()
 
     def next_unique_id(base_id: str) -> str:
-        candidates: Final = chain((base_id,), (_numbered_tool_call_id(base_id, n) for n in suffix_counters[base_id]))
+        suffixes: Final = suffix_counters[_upstream_tool_call_id_key(cap_tool_call_id_length(base_id))]
+        candidates: Final = chain((base_id,), (_numbered_tool_call_id(base_id, n) for n in suffixes))
         unique_id: Final = next(
             capped
             for candidate in candidates
