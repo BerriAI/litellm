@@ -9988,6 +9988,23 @@ _STALE_OUTPUT: Final = {"role": "tool", "tool_call_id": "stale", "content": "out
             False,
             id="repeats_a_call_answered_before_a_text_reply",
         ),
+        *(
+            pytest.param(
+                (
+                    {"role": "tool", "tool_call_id": "a", "content": "a is still running"},
+                    {"role": "assistant", "content": "I'll check again."},
+                    client_input,
+                ),
+                _call_turn("a"),
+                True,
+                id=f"calls_again_after_a_text_reply_and_{name}",
+            )
+            for name, client_input in (
+                ("a_developer_message", {"role": "developer", "content": "check a again"}),
+                ("a_heartbeat", {"role": "tool", "content": "heartbeat"}),
+                ("a_stale_output", _STALE_OUTPUT),
+            )
+        ),
         pytest.param(
             ({"role": "tool", "tool_call_id": "a", "content": "a is still running"},),
             _call_turn("a"),

@@ -1199,6 +1199,7 @@ class _ToolCallTurns:
     output_turns: Mapping[str, tuple[int, ...]]
     user_turns: tuple[int, ...]
     text_answers: tuple[int, ...]
+    client_inputs: tuple[int, ...]
 
     def _repeats_an_earlier_call(self, call: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
         call_id: Final = _str_field(call, "id") or ""
@@ -1213,9 +1214,16 @@ class _ToolCallTurns:
         next_output: Final = bisect_right(output_turns, earlier)
         first_output: Final = output_turns[next_output] if next_output < len(output_turns) else turn
         answered_in_text: Final = _has_turn_between(self.text_answers, first_output, turn)
-        answered_before: Final = answered_in_text and not _has_turn_between(self.user_turns, earlier, turn)
+        answered_before: Final = (
+            answered_in_text
+            and not _has_turn_between(self.user_turns, earlier, turn)
+            and not _has_turn_between(self.client_inputs, self._latest_text_answer_before(turn), turn)
+        )
         still_open: Final = turn <= first_output and latest_turn_outside_tool_runs <= earlier
         return answered_before or still_open
+
+    def _latest_text_answer_before(self, turn: int) -> int:
+        return self.text_answers[bisect_left(self.text_answers, turn) - 1]
 
     def only_repeats_earlier_calls(self, message: object, turn: int, latest_turn_outside_tool_runs: int) -> bool:
         calls: Final = _assistant_tool_calls(message)
@@ -1309,6 +1317,7 @@ def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_Me
         output_turns=_turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
         user_turns=tuple(index for index, message in indexed if _is_a_user_turn(message)),
         text_answers=tuple(index for index, message in indexed if _is_a_text_answer(message)),
+        client_inputs=tuple(index for index, message in indexed if message_field(message, "role") != "assistant"),
     )
     scans: Final = tuple(accumulate(indexed, turns.scan, initial=_KeptTurnScan(-1, None, kept=True)))[1:]
     return tuple(message for message, scan in zip(messages, scans, strict=True) if scan.kept)
