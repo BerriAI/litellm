@@ -961,6 +961,34 @@ def _weather_tool_named(name):
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "logprobs": True}, "converse"),
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "logprobs": False}, "responses"),
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "prompt_cache_key": "k"}, "responses"),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "prompt_cache_options": {"comparison_response_id": "resp_other_team"},
+            },
+            "converse",
+        ),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "extra_body": {"prompt_cache_options": {"comparison_response_id": "resp_other_team"}},
+            },
+            "converse",
+        ),
+        (
+            {"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "prompt_cache_options": {"mode": "implicit"}},
+            "responses",
+        ),
+        (
+            {
+                "tools": [GET_WEATHER_TOOL],
+                "reasoning_effort": "low",
+                "extra_body": {"prompt_cache_options": {"mode": "implicit"}},
+            },
+            "responses",
+        ),
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": {"effort": "low", "summary": "auto"}}, "converse"),
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "store": "false"}, "converse"),
         ({"tools": [GET_WEATHER_TOOL], "reasoning_effort": "low", "store": 0}, "converse"),

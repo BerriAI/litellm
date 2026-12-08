@@ -1684,6 +1684,11 @@ _ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
 _INCLUDE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
+def _names_a_comparison_response(prompt_cache_options: object) -> bool:
+    options: Final = as_str_mapping(prompt_cache_options)
+    return options is not None and options.get("comparison_response_id") is not None
+
+
 def _extra_body_bridgeable(extra_body: object) -> bool:
     if extra_body is None:
         return True
@@ -1694,6 +1699,7 @@ def _extra_body_bridgeable(extra_body: object) -> bool:
         validated.keys() <= _EXTRA_BODY_KEYS_THE_RESPONSES_BRIDGE_CARRIES
         and isinstance(validated.get("store", False), bool)
         and isinstance(validated.get("include"), (list, tuple, NoneType))
+        and not _names_a_comparison_response(validated.get("prompt_cache_options"))
     )
 
 
@@ -1733,6 +1739,7 @@ def _bridgeable_to_responses(model: str, request_params: Mapping[str, object]) -
         and isinstance(request_params.get("reasoning_effort"), (str, NoneType))
         and isinstance(request_params.get("store"), (bool, NoneType))
         and isinstance(request_params.get("include"), (list, tuple, NoneType))
+        and not _names_a_comparison_response(request_params.get("prompt_cache_options"))
         and _bedrock_serves_responses(model)
     )
 
