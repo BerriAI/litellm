@@ -36,7 +36,7 @@ TOKEN_PATH: Final = "/token"
 DENIED_TOKEN_PATH: Final = "/denied-token"
 STRICT: Final = "model-armor-mcp-strict"
 MODEL_POLICY: Final = "model-armor-mcp-model-policy"
-POLICY_MODEL_PREFIX: Final = "model-armor-policy-"
+POLICY_MODEL: Final = "gpt-4o-mini"
 FAIL_OPEN: Final = "model-armor-mcp-fail-open"
 FAIL_OPEN_SLOW: Final = "model-armor-mcp-fail-open-slow"
 FAIL_OPEN_NO_TOKEN: Final = "model-armor-mcp-fail-open-no-token"
@@ -141,7 +141,7 @@ def _config(armor_url: str, root: Path) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config.setdefault("litellm_settings", {})["personal_key_model_access_from_teams"] = True
     config["policies"] = {
-        MODEL_POLICY: {"condition": {"model": f"{POLICY_MODEL_PREFIX}.*"}, "guardrails": {"add": [STRICT]}},
+        MODEL_POLICY: {"condition": {"model": POLICY_MODEL}, "guardrails": {"add": [STRICT]}},
     }
     config["guardrails"] = [
         _guardrail(STRICT, armor_url, private_key, fail_on_error=True),
@@ -270,12 +270,13 @@ class Rig:
         requested: tuple[str, ...] = (),
         *,
         key: str | None = None,
-        model_name: str | None = None,
+        parent_model: str = POLICY_MODEL,
+        metadata_model_group: str | None = None,
     ) -> tuple[str, str, str]:
         seen: Final[list[str]] = []
         with wire_server(_model_calling_lookup(self.alias, record, marker, seen)) as model_wire:
             model: Final = self.scenario.model(
-                name=model_name, model="openai/responses/gpt-4o-mini", api_base=model_wire.url + "/v1"
+                model=f"openai/responses/{parent_model}", api_base=model_wire.url + "/v1"
             )
             caller_key: Final = (
                 key
@@ -292,6 +293,7 @@ class Rig:
                     "model": model,
                     "input": "look up the record",
                     **({"guardrails": list(requested)} if requested else {}),
+                    **({"metadata": {"model_group": metadata_model_group}} if metadata_model_group is not None else {}),
                     "tools": [
                         {
                             "type": "mcp",
@@ -473,8 +475,11 @@ def test_responses_auto_mcp_resolves_inherited_team_policy_for_the_parent_model(
     )
     key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
     marker: Final = "mark-" + uuid.uuid4().hex
-    model_name: Final = POLICY_MODEL_PREFIX + uuid.uuid4().hex if matches_model else None
-    _, tool_output, _ = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key, model_name=model_name)
+    parent_model: Final = POLICY_MODEL if matches_model else "gpt-4o"
+    metadata_model_group: Final = "gpt-4o" if matches_model else POLICY_MODEL
+    _, tool_output, _ = rig.respond_with_lookup(
+        f"account {SENSITIVE}", marker, key=key, parent_model=parent_model, metadata_model_group=metadata_model_group
+    )
 
     assert rig.scans(marker) == ([(_sanitize_target(STRICT), f"account {SENSITIVE} {marker}")] if matches_model else [])
     assert tool_output == f"account {REDACTED if matches_model else SENSITIVE} {marker}"

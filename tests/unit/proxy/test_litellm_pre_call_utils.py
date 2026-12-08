@@ -9882,7 +9882,6 @@ def _reserved_stamp_key(key_metadata: dict | None = None) -> UserAPIKeyAuth:
 
 
 _PLANTED_STAMPS = {
-    "model_group": "spoofed-group",
     "attempted_fallbacks": 99,
     "original_model_group": "spoofed-group",
     "rate_limit_fallback": {"original_model_group": "spoofed-group", "descriptor_key": "model_per_key"},
@@ -10136,7 +10135,6 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_on_resp
     for bucket in ("metadata", "litellm_metadata"):
         assert "attempted_fallbacks" not in updated[bucket]
         assert "original_model_group" not in updated[bucket]
-        assert "model_group" not in updated[bucket]
         assert updated[bucket]["client_key"] == "client_value"
 
 
