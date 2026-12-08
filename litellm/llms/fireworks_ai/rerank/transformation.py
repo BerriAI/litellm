@@ -4,7 +4,6 @@ Fireworks AI Rerank API transformation
 Reference: https://docs.fireworks.ai/inference-api-reference/rerank
 """
 
-import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final
 
@@ -167,7 +166,7 @@ class FireworksAIRerankConfig(FireworksAIMixin, BaseRerankConfig):
         if "documents" not in optional_rerank_params:
             raise ValueError("documents is required for Fireworks AI rerank")
 
-        model_name: Final = re.sub(r"^(fireworks_ai/)+", "", model)
+        model_name: Final = model.replace("fireworks_ai/", "") if model.startswith("fireworks_ai/") else model
         is_resource_path: Final = model_name.startswith(("fireworks/", "accounts/"))
 
         request_data: Final[dict[str, object]] = {

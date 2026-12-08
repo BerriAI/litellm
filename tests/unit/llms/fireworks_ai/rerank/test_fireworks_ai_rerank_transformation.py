@@ -422,6 +422,7 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
         ("qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
         ("fireworks_ai/fireworks_ai/fireworks_ai/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
         ("fireworks_ai/fireworks_ai/accounts/acme/deployments/abc123", "accounts/acme/deployments/abc123"),
+        ("fireworks_ai/fireworks/fireworks_ai/qwen3-reranker-8b", "fireworks/qwen3-reranker-8b"),
     ],
 )
 def test_transform_rerank_request_sends_full_resource_paths_unchanged(model: str, sent_model: str):
