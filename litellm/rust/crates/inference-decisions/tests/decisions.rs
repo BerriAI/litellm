@@ -72,6 +72,7 @@ fn call() -> DecisionsRequest {
         api_base: Some(UNREACHABLE_BASE.to_owned()),
         api_key: Some(SecretValue::new("test-key")),
         extra_headers: Vec::new(),
+        provider_specific_header: None,
         timeout: None,
         caller_drop_params: false,
         drop_params: false,
@@ -317,7 +318,7 @@ async fn an_invalid_header_is_refused_without_drop_params(mut call: DecisionsReq
 }
 
 #[rstest]
-#[case::unknown_provider("gemini/gemini-decide")]
+#[case::unknown_provider("ollama_chat/judge-1")]
 #[case::no_provider("judge")]
 #[tokio::test]
 async fn a_provider_not_ported_is_declined(mut call: DecisionsRequest, #[case] model: &str) {
@@ -483,7 +484,7 @@ impl TokenPricing for CatalogPricing {
         let context = litellm_model_catalog::PricingContext {
             rules: self.0.capability_rules().clone(),
             names: litellm_model_catalog::KnownNames {
-                providers: ["hosted_vllm".to_owned()].into(),
+                providers: ["hosted_vllm".to_owned(), "parallel_ai".to_owned()].into(),
                 renamed_models: Default::default(),
             },
             config: Default::default(),
@@ -606,4 +607,294 @@ async fn a_finished_call_is_priced_from_its_usage_on_the_decisions_channel(
         }
         None => assert_eq!(cost, Cost::Deferred),
     }
+}
+
+#[rstest]
+#[case::the_query_price_of_a_row_without_token_rates(
+    json!({"input_cost_per_query": 0.001, "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
+    Some(0.001)
+)]
+#[case::left_to_python_when_the_row_also_bills_tokens(
+    json!({"input_cost_per_query": 0.002, "input_cost_per_token": 1e-6}),
+    None
+)]
+#[case::the_decisions_query_price_over_token_rates(
+    json!({"input_cost_per_query": 0.002, "input_cost_per_token": 1e-6, "input_cost_per_query_decisions": 0.003}),
+    Some(0.003)
+)]
+#[case::the_query_price_when_the_decisions_token_rate_is_zero(
+    json!({"input_cost_per_query": 0.002, "input_cost_per_token": 1e-6, "input_cost_per_token_decisions": 0.0}),
+    Some(0.002)
+)]
+#[tokio::test]
+async fn a_parallel_call_is_priced_per_query_whatever_its_usage(
+    mut call: DecisionsRequest,
+    #[case] rates: Value,
+    #[case] expected: Option<f64>,
+) {
+    let server = upstream(ResponseTemplate::new(200).set_body_json(json!({
+        "mode": "fast",
+        "answers": {"urgent": {"type": "noul", "noul": 0.9}},
+    })))
+    .await;
+    let mut row = json!({"litellm_provider": "parallel_ai", "mode": "evaluation"});
+    row.as_object_mut()
+        .unwrap()
+        .extend(rates.as_object().unwrap().clone());
+    let pricing = Arc::new(CatalogPricing(
+        litellm_model_catalog::Catalog::parse(
+            json!({"parallel_ai/decision": row}).to_string().as_bytes(),
+        )
+        .unwrap()
+        .value,
+    ));
+    call.model = "parallel_ai/decision".to_owned();
+    call.api_base = Some(server.uri());
+    call.pricing = Some(PricingIdentity::default());
+    let settled = Settled::default();
+
+    route(RecordingSecrets::empty())
+        .with_pricing(pricing)
+        .execute(call, &settled, None)
+        .await
+        .unwrap();
+
+    let [cost] = <[Cost; 1]>::try_from(settled.0.into_inner().unwrap()).unwrap();
+    match expected {
+        Some(expected) => {
+            let total = priced_total(&cost).expect("the call is priced");
+            assert!((total - expected).abs() < 1e-12, "{total} vs {expected}");
+        }
+        None => assert_eq!(cost, Cost::Deferred),
+    }
+}
+
+#[rstest]
+#[case::azure_without_a_key("azure/judge", "https://example.openai.azure.com", &[])]
+#[case::azure_ai_without_a_key("azure_ai/judge", "https://example.services.ai.azure.com/models", &[])]
+#[case::databricks_with_oauth_client_credentials(
+    "databricks/ai_decide",
+    "https://example.cloud.databricks.com/serving-endpoints",
+    &[("DATABRICKS_CLIENT_ID", "fake-client-id"), ("DATABRICKS_CLIENT_SECRET", "fake-client-secret")]
+)]
+#[case::strands_decider_on_an_agentcore_runtime(
+    "strands_decider/decider",
+    "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/fake_decider-Ab12",
+    &[]
+)]
+#[tokio::test]
+async fn a_call_only_python_can_sign_is_declined(
+    mut call: DecisionsRequest,
+    #[case] model: &str,
+    #[case] api_base: &str,
+    #[case] secrets: &[(&str, &str)],
+) {
+    call.model = model.to_owned();
+    call.api_base = Some(api_base.to_owned());
+    call.api_key = None;
+
+    let error = route(RecordingSecrets::new(secrets.iter().copied()))
+        .execute(call, &(), None)
+        .await
+        .unwrap_err();
+
+    assert!(error.as_declined().is_some(), "got {error:?}");
+}
+
+#[rstest]
+#[case::most_of_the_budget_left(3, true)]
+#[case::less_than_the_image_left(20 * 1024 * 1024 - 2, false)]
+#[tokio::test]
+async fn gemini_fetches_an_image_only_within_what_inline_images_leave_of_its_budget(
+    mut call: DecisionsRequest,
+    #[case] inline_bytes: usize,
+    #[case] fetched: bool,
+) {
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::path("/cat.png"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(vec![0x89, b'P', b'N', b'G'], "image/png"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "answers": {"urgent": {"type": "noul", "noul": 0.1}},
+        })))
+        .mount(&server)
+        .await;
+    let inline = format!("data:image/png;base64,{}", "A".repeat(inline_bytes / 3 * 4));
+    call.model = "gemini/gemini-decision-1".to_owned();
+    call.api_base = Some(server.uri());
+    call.body = systemone(json!({
+        "model": "gemini-decision-1",
+        "state": "s",
+        "images": [inline, format!("{}/cat.png", server.uri())],
+        "questions": {"urgent": {"type": "noul", "instructions": "Is it urgent?"}},
+    }));
+
+    let result = decide(call).await;
+
+    match fetched {
+        true => assert!(result.is_ok(), "got {result:?}"),
+        false => assert!(matches!(
+            refusal(result.unwrap_err()),
+            DecisionsRefusal::ImageFetch { .. }
+        )),
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn headers_forwarded_for_another_provider_are_not_sent() {
+    let python = python_call("typesafe_danger_zone_forwarded");
+    let mut call = request_from_kwargs("adecisions", &python["kwargs"], UNREACHABLE_BASE);
+    call.provider_specific_header = Some(
+        serde_json::from_value(json!({
+            "custom_llm_provider": "nace",
+            "extra_headers": {"typesafe-danger-zone-images": "true"},
+        }))
+        .unwrap(),
+    );
+
+    let error = decide(call).await.unwrap_err();
+
+    assert_eq!(
+        refusal(error),
+        DecisionsRefusal::UnsupportedParams {
+            provider: "typesafe".to_owned(),
+            model: "typesafe/jev-latest".to_owned(),
+            names: vec!["input_image"],
+        }
+    );
+}
+
+/// A call Python made to a provider, with what it sent and answered, from
+/// `fixtures/python_calls.json`
+fn python_call(name: &str) -> Value {
+    let calls: Value = serde_json::from_str(include_str!("fixtures/python_calls.json")).unwrap();
+    calls[name].clone()
+}
+
+/// The request Python's `kwargs` make, sent to `base`
+fn request_from_kwargs(route: &str, kwargs: &Value, base: &str) -> DecisionsRequest {
+    let mut body: serde_json::Map<String, Value> =
+        serde_json::from_str(&kwargs.to_string().replace("{base}", base)).unwrap();
+    let text = |value: Option<Value>| value.and_then(|value| value.as_str().map(str::to_owned));
+    let api_key = text(body.remove("api_key"));
+    let api_base = text(body.remove("api_base"));
+    let extra_headers = body
+        .remove("extra_headers")
+        .and_then(|headers| headers.as_object().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, value)| (name, value.as_str().unwrap().to_owned()))
+        .collect();
+    let drop_params = body.remove("drop_params").is_some();
+    let provider_specific_header = body
+        .remove("provider_specific_header")
+        .map(|headers| serde_json::from_value(headers).unwrap());
+    let model = body["model"].as_str().unwrap().to_owned();
+    DecisionsRequest {
+        body: match route {
+            "adecisions" => openai(Value::Object(body)),
+            _ => systemone(Value::Object(body)),
+        },
+        model,
+        api_base,
+        api_key: api_key.map(SecretValue::new),
+        extra_headers,
+        provider_specific_header,
+        caller_drop_params: drop_params,
+        drop_params,
+        catalog: CatalogFacts {
+            supports_box_questions: true,
+            ..CatalogFacts::default()
+        },
+        ..call()
+    }
+}
+
+/// The headers a provider chose, without the ones the HTTP client adds. The client version Nace
+/// is told is the package's, whichever it is
+fn provider_headers(request: &Request) -> Value {
+    request
+        .headers
+        .iter()
+        .filter(|(name, _)| {
+            !["host", "accept", "accept-encoding", "content-length"].contains(&name.as_str())
+        })
+        .map(|(name, value)| {
+            let value = value.to_str().unwrap();
+            let value = match name.as_str() {
+                "x-nace-client" if value.starts_with("litellm/") => "litellm/<version>",
+                _ => value,
+            };
+            (name.as_str().to_owned(), Value::from(value))
+        })
+        .collect()
+}
+
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => fields
+            .into_iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(name, value)| (name, without_nulls(value)))
+            .collect(),
+        Value::Array(items) => items.into_iter().map(without_nulls).collect(),
+        other => other,
+    }
+}
+
+#[rstest]
+#[case::typesafe_openai("typesafe_openai")]
+#[case::typesafe_systemone("typesafe_systemone")]
+#[case::typesafe_images_by_extra_header("typesafe_danger_zone_extra_headers")]
+#[case::typesafe_images_by_forwarded_header("typesafe_danger_zone_forwarded")]
+#[case::typesafe_gif_dropped("typesafe_gif_dropped")]
+#[case::nace_openai_image("nace_openai_image")]
+#[case::nace_text_only_model_drops_images("nace_systemone_text_only_drop")]
+#[case::nace_client_header_is_its_own("nace_extra_header_client")]
+#[case::parallel_openai("parallel_openai")]
+#[case::parallel_search_base("parallel_systemone")]
+#[case::gemini_openai("gemini_openai")]
+#[case::gemini_systemone("gemini_systemone")]
+#[case::databricks_ai_decide("databricks_ai_decide")]
+#[case::databricks_serving_endpoint("databricks_endpoint")]
+#[case::databricks_openai("databricks_openai")]
+#[case::azure_openai("azure_openai")]
+#[case::azure_full_route_base("azure_v1_base")]
+#[case::azure_ai_foundry_project_base("azure_ai_foundry")]
+#[case::azure_ai_models_base("azure_ai_models_base")]
+#[case::strands_decider_with_a_key("strands_plain")]
+#[case::strands_decider_without_a_key("strands_keyless")]
+#[tokio::test]
+async fn a_provider_call_is_sent_and_answered_as_python_does(#[case] name: &str) {
+    let python = python_call(name);
+    let server = upstream(ResponseTemplate::new(200).set_body_json(python["reply"].clone())).await;
+    let request = request_from_kwargs(
+        python["route"].as_str().unwrap(),
+        &python["kwargs"],
+        &server.uri(),
+    );
+
+    let reply = decide(request).await.unwrap();
+
+    let [sent] = <[Request; 1]>::try_from(sent(&server).await).unwrap();
+    let path = match sent.url.query() {
+        Some(query) => format!("{}?{query}", sent.url.path()),
+        None => sent.url.path().to_owned(),
+    };
+    assert_eq!(path, python["sent"]["path"]);
+    assert_eq!(provider_headers(&sent), python["sent"]["headers"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&sent.body).unwrap(),
+        python["sent"]["body"]
+    );
+    let answered = match reply.body {
+        DecisionsResponseBody::SystemOne(body) => serde_json::to_value(body),
+        DecisionsResponseBody::OpenAi(body) => serde_json::to_value(body),
+    };
+    assert_eq!(without_nulls(answered.unwrap()), python["response"]);
 }

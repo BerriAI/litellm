@@ -26,6 +26,7 @@ pub(crate) fn request(model: &str, body: DecisionsBody) -> DecisionsRequest {
         api_base: Some("http://127.0.0.1:1".to_owned()),
         api_key: Some(SecretValue::new("test-key")),
         extra_headers: Vec::new(),
+        provider_specific_header: None,
         timeout: None,
         caller_drop_params: false,
         drop_params: false,

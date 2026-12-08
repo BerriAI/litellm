@@ -110,10 +110,19 @@ pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
 }
 
 /// Whether Python may sign a call to `model` with no `api_key` of its own by a credential it
-/// mints and the route does not, as it does OpenAI's through workload identity federation
+/// mints and the route does not: OpenAI's through workload identity federation, Azure's through
+/// Entra ID, Databricks' through OAuth and a Strands Decider runtime's through SigV4
 pub fn mints_credential(model: &str, custom_llm_provider: Option<&str>) -> bool {
-    prepare::ported(model, custom_llm_provider)
-        .is_ok_and(|(provider, _)| provider == DecisionsProvider::OpenAi)
+    prepare::ported(model, custom_llm_provider).is_ok_and(|(provider, _)| {
+        matches!(
+            provider,
+            DecisionsProvider::OpenAi
+                | DecisionsProvider::Azure
+                | DecisionsProvider::AzureAi
+                | DecisionsProvider::Databricks
+                | DecisionsProvider::StrandsDecider
+        )
+    })
 }
 
 /// A request refused before anything is sent
