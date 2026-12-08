@@ -236,6 +236,7 @@ impl RustDatabase {
                     litellm_db::within(socket_timeout, litellm_db::health_check(&pools)),
                 )
                 .await
+                .map(drop)
             }),
             map_error,
         )

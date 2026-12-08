@@ -233,6 +233,11 @@ impl Pools {
         self.writer.acquire().await
     }
 
+    pub fn writer_is_saturated(&self) -> bool {
+        let pool = self.writer();
+        pool.num_idle() == 0 && pool.size() >= pool.options().get_max_connections()
+    }
+
     pub fn recycle_after(&self, error: &Error) -> bool {
         if !error.needs_fresh_connections() {
             return false;
