@@ -41,6 +41,7 @@ from litellm.constants import (
 )
 from litellm.cost_calculator import ocr_batch_cost
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.litellm_logging import (
@@ -12044,6 +12045,30 @@ def test_litellm_logging_no_log_param(monkeypatch, disable_no_log_param):
         event_hook="success_handler",
     )
     assert should_run_managed_files_callback is True
+
+
+def test_billed_stream_failure_callback_keys_distinguish_custom_instances_and_ordinary_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CustomMeter(OpenMeterLogger):
+        pass
+
+    monkeypatch.setenv("OPENMETER_API_KEY", "test-key")
+    builtin_meter: Final = OpenMeterLogger()
+    other_builtin_meter: Final = OpenMeterLogger()
+    custom_meter: Final = CustomMeter()
+    other_custom_meter: Final = CustomMeter()
+    ordinary_logger: Final = CustomLogger()
+
+    assert (
+        Logging._billed_stream_failure_callback_key(builtin_meter, 0),
+        Logging._billed_stream_failure_callback_key(other_builtin_meter, 1),
+        Logging._billed_stream_failure_callback_key(custom_meter, 2),
+        Logging._billed_stream_failure_callback_key(custom_meter, 3),
+        Logging._billed_stream_failure_callback_key(other_custom_meter, 4),
+        Logging._billed_stream_failure_callback_key(ordinary_logger, 5),
+        Logging._billed_stream_failure_callback_key(ordinary_logger, 6),
+    ) == (OpenMeterLogger, OpenMeterLogger, id(custom_meter), id(custom_meter), id(other_custom_meter), (5,), (6,))
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
