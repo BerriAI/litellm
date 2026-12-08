@@ -33,6 +33,30 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
 @pytest.mark.asyncio
+async def test_no_log_keeps_only_an_enrolled_requests_usage() -> None:
+    auth: Final = UserAPIKeyAuth(user_id="owner")
+    kwargs: Final = {
+        "litellm_params": {"no-log": True, "metadata": {"user_api_key_auth": auth, "note": "private note"}},
+        "standard_logging_object": {
+            "id": "call",
+            "prompt_tokens": 5,
+            "messages": [{"role": "user", "content": "private prompt"}],
+            "metadata": {"note": "private note"},
+            "request_tags": ["private tag"],
+            "error_str": "private error",
+        },
+    }
+    async with httpx.AsyncClient() as client:
+        exporter: Final = LensExporter(client)
+        await exporter.async_log_success_event(kwargs, None, None, None)
+        assert exporter.buffered_events == 0
+        auth.record_lens_admission(CollectionDecision(enabled=True, source="user"))
+        await exporter.async_log_success_event(kwargs, None, None, None)
+        data: Final = exporter.queue[0].data
+        assert json.loads(data)["prompt_tokens"] == 5 and b"private" not in data
+
+
+@pytest.mark.asyncio
 async def test_missing_admission_counts_a_dropped_record_and_an_opt_out_does_not(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

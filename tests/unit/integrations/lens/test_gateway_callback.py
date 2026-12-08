@@ -11,6 +11,7 @@ import litellm
 from litellm.integrations.lens.collection import CollectionDecision, LensSubject, resolve_collection
 from litellm.integrations.lens.gateway_callback import GatewayLensLogger, default_gateway_message_content
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_policy_for_auth
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 
 
@@ -51,6 +52,9 @@ def test_dashboard_admission_uses_the_verified_billing_team() -> None:
     from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 
     session: Final = UserAPIKeyAuth(user_id="owner", team_id=UI_SESSION_TOKEN_TEAM_ID)
+    session.bind_dashboard_session(session.model_copy())
+    original: Final = lens_policy_for_auth(session).subject
+    assert original is not None and original.billing_team_id is None
     billed: Final = session.model_copy(update={"team_id": "selected-team"})
     billed.bind_dashboard_session(session)
     subject: Final = lens_policy_for_auth(billed).subject
@@ -71,7 +75,9 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     subject: Final = LensSubject(key_id="example-key-hash", user_id="owner", team_id="team", org_id="organization")
-    allowed: Final = CollectionDecision(enabled=True, source="user", message_content=True)
+    allowed: Final = CollectionDecision(
+        enabled=True, source="user", message_content=True, organization_id="collection-org"
+    )
     denied: Final = CollectionDecision(enabled=False, source="user")
     writer: Final = AsyncMock()
     recorder: Final = Mock(return_value=httpx.Response(200))
@@ -134,6 +140,32 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
             "litellm.metadata.user_api_key_org_id",
         }
         assert identity_keys.issubset(attrs[1])
+        assert attrs[1]["litellm.metadata.user_api_key_org_id"] == "collection-org"
+        private: Final = {
+            **payload("private", allowed),
+            "litellm_params": {
+                "no-log": True,
+                LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, allowed),
+            },
+        }
+        dispatch: Final = Logging(
+            model="private",
+            messages=[],
+            stream=False,
+            call_type="acompletion",
+            start_time=now,
+            litellm_call_id="private",
+            function_id="private",
+        )
+        assert dispatch.should_run_callback(logger, private["litellm_params"], "async_success_handler")
+        await logger.async_log_success_event(private, None, now, now)
+        private_span: Final = ExportTraceServiceRequest.FromString(recorder.call_args.args[0].content)
+        private_attrs: Final = {
+            a.key: a.value for a in private_span.resource_spans[0].scope_spans[0].spans[0].attributes
+        }
+        assert private_attrs["gen_ai.response.model"].string_value == "private"
+        assert private_attrs["gen_ai.usage.input_tokens"].int_value == 3
+        assert not {"gen_ai.input.messages", "gen_ai.output.messages"}.intersection(private_attrs)
         monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
         monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT")
         await logger.async_log_success_event(payload("redacted", allowed), None, now, now)
@@ -144,4 +176,4 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
         recorder.return_value = httpx.Response(503)
         with pytest.raises(httpx.HTTPStatusError):
             await logger.async_log_success_event(payload("unavailable", allowed), None, now, now)
-        assert writer.query_raw.await_count == 3
+        assert writer.query_raw.await_count == 4

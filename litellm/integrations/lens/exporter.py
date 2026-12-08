@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import cache
 from io import BytesIO
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -24,6 +24,7 @@ from litellm.integrations.lens.policy import (
     managed_collection_active,
     managed_decisions,
 )
+from litellm.litellm_core_utils.logging_utils import is_no_log_call
 
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
@@ -110,7 +111,10 @@ def _encoded(raw: object, kwargs: Mapping[str, object]) -> bytes | ExportFailure
     payload: Final = _PAYLOAD.validate_python(raw)
     if str(payload.get("call_type", "")).startswith(("/v1/traces", "/v1/logs")):
         return None
-    return encode_record(spend_log_row_from_payload(payload, kwargs))
+    row: Final = spend_log_row_from_payload(payload, kwargs)
+    if is_no_log_call(kwargs):
+        return encode_record({**row, "metadata": "{}", "error_str": "", "request_tags": ()})
+    return encode_record(row)
 
 
 def _exported_fields(raw: object) -> object:
@@ -161,6 +165,8 @@ class _QueuedRecord:
 
 
 class LensExporter(CustomLogger):
+    runs_on_no_log_requests: ClassVar[bool] = True
+
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -222,6 +228,8 @@ class LensExporter(CustomLogger):
         raw: Final = kwargs.get("standard_logging_object")
         policy: Final = lens_policy_for_call(kwargs)
         if raw is None or self.closed:
+            return
+        if is_no_log_call(kwargs) and (policy.admission is None or not policy.admission.configured):
             return
         if policy.admission is not None and not policy.admission.enabled:
             if policy.admission.lookup_failed:

@@ -11,6 +11,7 @@ from litellm.integrations.lens.policy import (
     LENS_LOGGING_POLICY_PARAM,
     LensLoggingPolicy,
     blocked_lens_owners,
+    lens_export_allowed,
     lens_logging_enabled,
     lens_logging_metadata_error,
     lens_policy_for_auth,
@@ -235,3 +236,50 @@ async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(
     next_owner: Final = UserAPIKeyAuth(user_id="next")
     await record_lens_admission(next_owner)
     assert next_owner.lens_admission and next_owner.lens_admission.enabled
+
+
+@pytest.mark.asyncio
+async def test_busy_upload_policy_reads_leave_capacity_for_inference(monkeypatch: pytest.MonkeyPatch) -> None:
+    release: Final = asyncio.Event()
+    entered: Final = asyncio.Event()
+    reads: Final = Mock()
+    finished: Final = asyncio.Event()
+
+    async def read(_sql: str, data: str) -> tuple[dict[str, object], ...]:
+        reads()
+        if "inference" not in data:
+            entered.set()
+            await release.wait()
+            asyncio.get_running_loop().call_soon(finished.set)
+        return (
+            {
+                "idx": 0,
+                "mode": "everyone",
+                "excluded": False,
+                "opted_out": False,
+                "key_setting": None,
+                "user_setting": None,
+                "team_setting": None,
+                "org_setting": None,
+            },
+        )
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
+    monkeypatch.setattr("litellm.integrations.lens.policy.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.0)
+    uploads: Final = tuple(lens_policy_for_auth(UserAPIKeyAuth(user_id=str(i))) for i in range(12))
+    assert not any(await asyncio.gather(*(lens_export_allowed(policy) for policy in uploads)))
+    try:
+        await entered.wait()
+        busy: Final = reads.call_count
+        assert 0 < busy <= 4
+        assert not await lens_export_allowed(uploads[0])
+        assert reads.call_count == busy
+        inference: Final = UserAPIKeyAuth(user_id="inference")
+        await record_lens_admission(inference)
+        assert inference.lens_admission and inference.lens_admission.enabled
+    finally:
+        release.set()
+    monkeypatch.setattr("litellm.integrations.lens.policy.PROXY_DB_LOOKUP_DEADLINE_SECONDS", float("inf"))
+    await finished.wait()
+    assert await lens_export_allowed(uploads[0])

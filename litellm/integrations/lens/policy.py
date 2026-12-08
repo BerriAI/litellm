@@ -11,6 +11,7 @@ from litellm.constants import (
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     PROXY_DB_LOOKUP_DEADLINE_SECONDS,
     PROXY_DB_LOOKUP_MAX_CONCURRENCY,
+    UI_SESSION_TOKEN_TEAM_ID,
 )
 from litellm.integrations.lens.collection import CollectionDecision, LensSubject, collection_decisions
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -24,9 +25,6 @@ if TYPE_CHECKING:
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
 LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
 _AdmissionRead: TypeAlias = asyncio.Task[Mapping[LensSubject, CollectionDecision]]
-_ADMISSION_LIMIT: Final = min(4, PROXY_DB_LOOKUP_MAX_CONCURRENCY)
-_ADMISSION_LOCK: Final = Lock()
-_ADMISSION_READS: Final[dict[_AdmissionRead, str | None]] = {}  # mutable-ok: retains each pending read and its tenant
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,11 +86,12 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
     owner: Final = auth.user_id if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
     metadata: Final = _AuthMetadata.model_validate(auth)
     key: Final = auth.api_key if auth.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS else None
+    billing_team: Final = auth.dashboard_session_billing_team_id
     subject: Final = LensSubject(
         key_id=(auth.token if auth.via_virtual_key is True else hash_token(key)) if isinstance(key, str) else None,
         user_id=owner,
-        team_id=auth.dashboard_session_billing_team_id or auth.team_id,
-        billing_team_id=auth.dashboard_session_billing_team_id,
+        team_id=billing_team or auth.team_id,
+        billing_team_id=billing_team if billing_team != UI_SESSION_TOKEN_TEAM_ID else None,
         org_id=auth.org_id,
         key_setting=_enabled_override(metadata.metadata),
         team_setting=_enabled_override(metadata.team_metadata),
@@ -213,35 +212,44 @@ async def managed_decisions(
     return decisions or {}
 
 
-def _admission_finished(read: _AdmissionRead) -> None:
-    with _ADMISSION_LOCK:
-        _ADMISSION_READS.pop(read)
-    if not read.cancelled():
-        read.exception()
+class _PolicyReads:
+    def __init__(self) -> None:
+        self.limit: Final = min(4, PROXY_DB_LOOKUP_MAX_CONCURRENCY)
+        self.lock: Final = Lock()
+        self.pending: Final[dict[_AdmissionRead, str | None]] = {}  # mutable-ok: retain each active read and its tenant
 
+    def _finished(self, read: _AdmissionRead) -> None:
+        with self.lock:
+            self.pending.pop(read)
+        if not read.cancelled():
+            read.exception()
 
-async def _admit(subject: LensSubject) -> CollectionDecision | None:
-    from litellm.proxy.proxy_server import prisma_client
+    async def lookup(self, subject: LensSubject, timeout: float) -> CollectionDecision | None:
+        from litellm.proxy.proxy_server import prisma_client
 
-    if prisma_client is None:
-        return None
-    tenant: Final = subject.org_id or subject.team_id or subject.user_id or subject.key_id
-    with _ADMISSION_LOCK:
-        if len(_ADMISSION_READS) >= _ADMISSION_LIMIT:
+        if prisma_client is None:
             return None
-        if sum(owner == tenant for owner in _ADMISSION_READS.values()) >= max(1, _ADMISSION_LIMIT - 1):
-            return None
-        read: Final = asyncio.create_task(collection_decisions(prisma_client.writer_db, (subject,)))
-        _ADMISSION_READS[read] = tenant
-        read.add_done_callback(_admission_finished)
-    decisions: Final = await _read_privacy(asyncio.shield(read), LENS_ADMISSION_TIMEOUT_SECONDS)
-    return (decisions or {}).get(subject)
+        tenant: Final = subject.billing_team_id or subject.org_id or subject.team_id or subject.user_id or subject.key_id
+        with self.lock:
+            if len(self.pending) >= self.limit:
+                return None
+            if sum(owner == tenant for owner in self.pending.values()) >= max(1, self.limit - 1):
+                return None
+            read: Final = asyncio.create_task(collection_decisions(prisma_client.writer_db, (subject,)))
+            self.pending[read] = tenant
+            read.add_done_callback(self._finished)
+        decisions: Final = await _read_privacy(asyncio.shield(read), timeout)
+        return (decisions or {}).get(subject)
+
+
+_INFERENCE_READS: Final = _PolicyReads()
+_UPLOAD_READS: Final = _PolicyReads()
 
 
 async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
     subject: Final = lens_policy_for_auth(auth).subject
     if subject is not None:
-        decision: Final = await _admit(subject)
+        decision: Final = await _INFERENCE_READS.lookup(subject, LENS_ADMISSION_TIMEOUT_SECONDS)
         auth.record_lens_admission(
             decision or CollectionDecision(enabled=False, source="unconfigured", lookup_failed=True)
         )
@@ -261,7 +269,11 @@ async def lens_export_allowed(policy: LensLoggingPolicy, *, legacy_callback: boo
         if policy.subject is None and not policy.enabled:
             return False
         subject: Final = policy.subject or LensSubject(user_id=policy.owner_id)
-        decision: Final = (await managed_decisions((subject,))).get(subject)
+        decision: Final = (
+            (await managed_decisions((subject,))).get(subject)
+            if legacy_callback
+            else await _UPLOAD_READS.lookup(subject, PROXY_DB_LOOKUP_DEADLINE_SECONDS)
+        )
         return decision is not None and decision.allows_export(legacy_callback=legacy_callback)
     if not policy.enabled or not policy.owner_id:
         return policy.enabled

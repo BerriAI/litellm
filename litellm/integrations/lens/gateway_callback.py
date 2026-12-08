@@ -3,7 +3,7 @@
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
-from typing import Final
+from typing import ClassVar, Final
 from uuid import uuid4
 
 import httpx
@@ -20,6 +20,7 @@ from litellm.integrations.opentelemetry import (
 from litellm.integrations.otel.mappers.utils import output_messages, serialize_messages
 from litellm.integrations.otel.model.metadata import LLMCallEvent
 from litellm.integrations.otel.model.payloads import LLMCallSpanData
+from litellm.litellm_core_utils.logging_utils import is_no_log_call
 
 SERVICE_NAME: Final = "litellm-gateway-lens"
 
@@ -48,7 +49,9 @@ async def _authorize(subject: LensSubject) -> CollectionDecision | None:
     return (await managed_decisions((subject,), automatic=True)).get(subject)
 
 
-def _attributes(event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject) -> Mapping[str, str | int]:
+def _attributes(
+    event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject, organization_id: str | None
+) -> Mapping[str, str | int]:
     # Lens reconstructs preceding turns for requests with a session ID.
     start: Final = (
         next((i for i in reversed(range(len(call.messages_in))) if call.messages_in[i].get("role") == "user"), 0)
@@ -62,7 +65,7 @@ def _attributes(event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject
             "litellm.api_key.hash": subject.key_id,
             "litellm.team.id": subject.team_id,
             "litellm.metadata.user_api_key_user_id": subject.user_id,
-            "litellm.metadata.user_api_key_org_id": subject.org_id,
+            "litellm.metadata.user_api_key_org_id": organization_id,
         }
     )
     attributes: Final = {
@@ -83,6 +86,8 @@ def _attributes(event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject
 
 
 class GatewayLensLogger(CustomLogger):
+    runs_on_no_log_requests: ClassVar[bool] = True
+
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -120,7 +125,7 @@ class GatewayLensLogger(CustomLogger):
         default_content: Final = default_gateway_message_content(self.settings)
         content_at_start: Final = default_content if admission.message_content is None else admission.message_content
         content_now: Final = default_content if decision.message_content is None else decision.message_content
-        locked: Final = gateway_content_locked(self.settings)
+        locked: Final = gateway_content_locked(self.settings) or is_no_log_call(kwargs)
         call: Final = LLMCallSpanData.from_standard_logging_payload(
             event.payload,
             capture_content=content_at_start and content_now and not locked,
@@ -143,7 +148,7 @@ class GatewayLensLogger(CustomLogger):
             kind=SpanKind.CLIENT,
             start_time=start_ns,
             end_time=_timestamp_ns(end_time),
-            attributes=_attributes(event, call, subject),
+            attributes=_attributes(event, call, subject, decision.organization_id),
             status=Status(StatusCode.ERROR if failed else StatusCode.OK),
         )
         response: Final = await self.client.post(

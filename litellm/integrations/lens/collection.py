@@ -39,6 +39,7 @@ class CollectionDecision(BaseModel):
     enabled: bool
     configured: bool = Field(default=True, exclude=True)
     lookup_failed: bool = Field(default=False, exclude=True)
+    organization_id: str | None = Field(default=None, exclude=True)
     source: DecisionSource
     message_content: bool | None = None
 
@@ -80,6 +81,7 @@ class Writer(Protocol):
 class _Row(BaseModel):
     model_config = ConfigDict(frozen=True)
     idx: int
+    organization_id: str | None = None
     message_content: bool | None = None
     mode: CollectionMode | None
     key_setting: bool | None
@@ -98,7 +100,13 @@ class _Row(BaseModel):
             self.org_setting,
             self.excluded,
             self.opted_out,
-        ).model_copy(update={"message_content": self.message_content, "configured": self.mode is not None})
+        ).model_copy(
+            update={
+                "message_content": self.message_content,
+                "configured": self.mode is not None,
+                "organization_id": self.organization_id,
+            }
+        )
 
 
 _ROWS: Final = TypeAdapter(tuple[_Row, ...])
@@ -110,7 +118,7 @@ def _boolean(table: str, key: str = "lens_collection_enabled") -> str:
 
 
 _DECISIONS: Final = f"""
-SELECT s.idx, c.param_value->>'mode' AS mode, (c.param_value->>'message_content')::boolean AS message_content,
+SELECT s.idx, o.organization_id, c.param_value->>'mode' AS mode, (c.param_value->>'message_content')::boolean AS message_content,
  CASE WHEN c.param_value->>'mode' IS NOT NULL THEN {_boolean("k")}
       WHEN k.token IS NULL THEN s.key_setting ELSE {_boolean("k", "lens_enabled")} END AS key_setting,
  u.lens_collection_rule AS user_setting,
@@ -125,7 +133,7 @@ LEFT JOIN "LiteLLM_VerificationToken" k ON k.token=s.key_id
 LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(k.user_id,s.user_id)
 LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id=COALESCE(s.billing_team_id,k.team_id,s.team_id)
 LEFT JOIN "LiteLLM_OrganizationTable" o ON o.organization_id=CASE WHEN s.billing_team_id IS NOT NULL
- THEN COALESCE(t.organization_id,s.org_id) ELSE COALESCE(k.organization_id,t.organization_id,s.org_id,u.organization_id) END
+ THEN t.organization_id ELSE COALESCE(k.organization_id,t.organization_id,s.org_id,u.organization_id) END
 """
 
 

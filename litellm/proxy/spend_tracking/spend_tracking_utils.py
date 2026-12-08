@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     is_valid_sha256_hash,
     request_model_access_groups_from_litellm_params,
 )
+from litellm.litellm_core_utils.logging_utils import is_no_log_call as is_no_log_call
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
@@ -1470,13 +1471,6 @@ def _disables_prompt_storage(tenant_metadata: object) -> bool:
     settings: Final = as_str_mapping(tenant_metadata)
     value: Final = settings.get("store_prompts_in_spend_logs") if settings is not None else None
     return value is False or (isinstance(value, str) and str_to_bool(value) is False)
-
-
-def is_no_log_call(kwargs: Mapping[str, object]) -> bool:
-    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
-    return (
-        litellm_params is not None and litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
-    )
 
 
 def should_store_prompts_for_call(kwargs: Mapping[str, object]) -> bool:
