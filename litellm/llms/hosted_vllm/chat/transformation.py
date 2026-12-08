@@ -11,6 +11,7 @@ from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_STREAM_PROMPT_FIE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     assistant_message_without_anthropic_reasoning,
+    content_parts,
     fill_empty_content_on_reasoning_only_assistant_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
@@ -80,13 +81,13 @@ def _tool_calls_update(
 
 def _vllm_assistant_message(message: ChatCompletionAssistantMessage) -> AllMessageValues:
     stripped: Final = assistant_message_without_anthropic_reasoning(message)
-    content: Final = message.get("content")
-    if not isinstance(content, list):
-        return stripped
     fields: Final = as_str_mapping(stripped)
     if fields is None:
         return stripped
-    parts: Final[tuple[object, ...]] = tuple(content)
+    content: Final = fields.get("content")
+    if not isinstance(content, list):
+        return stripped
+    parts: Final[tuple[object, ...]] = tuple(content_parts(fields))
     mappings: Final = tuple(mapping for mapping in map(as_str_mapping, parts) if mapping is not None)
     texts: Final = tuple(
         cast(str, mapping.get("text", ""))  # cast-ok: a text part carries str text, and join rejects anything else

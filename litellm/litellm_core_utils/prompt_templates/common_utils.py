@@ -1964,23 +1964,16 @@ def _is_anthropic_thinking_part(part: object) -> bool:
 def _content_without_anthropic_thinking(content: object) -> object:
     if not isinstance(content, list):
         return content
-    listed: Final = cast(object, content)  # cast-ok: list narrowing would type the elements Unknown
+    listed: Final = cast(object, content)  # cast-ok: list narrowing types the elements Unknown
     parts: Final[Sequence[object]] = content_parts({"content": listed})
     kept: Final[tuple[object, ...]] = tuple(part for part in parts if not _is_anthropic_thinking_part(part))
     if len(kept) == len(parts):
         return listed
-    sent: Final[Sequence[object] | str] = list(kept) if kept else ""
-    return sent
+    return list(kept) if kept else ""
 
 
 def assistant_message_without_anthropic_reasoning(message: AllMessageValues) -> AllMessageValues:
-    """Drop Anthropic thinking blocks and reasoning that is not a plain string.
-
-    Strict OpenAI-compatible chat servers reject ``thinking_blocks`` and a thinking
-    part that carries a signature. A string ``reasoning_content`` is what DeepSeek,
-    vLLM and similar servers replay, so it stays. A think chunk whose ``thinking``
-    value is a list and that has no signature stays too.
-    """
+    """Drop Anthropic thinking blocks. Keep a string reasoning_content and a list-shaped think chunk."""
     fields: Final = as_str_mapping(message)
     if fields is None or fields.get("role") != "assistant":
         return message
