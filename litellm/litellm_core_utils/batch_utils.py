@@ -11,6 +11,7 @@ from openai.types import Batch
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
+from litellm.constants import UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY
 from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.types.llms.openai import FileTypes, OpenAIFilesPurpose
@@ -499,6 +500,19 @@ def defers_batch_cost(kwargs: Mapping[str, object], response_obj: object) -> boo
     that settles the batch charges its whole cost once."""
     polled: Final = _polled_batch(kwargs, response_obj)
     return polled is not None and not polled.cost_is_final
+
+
+def replays_recorded_batch_cost(kwargs: Mapping[str, object]) -> bool:
+    """A batch retrieve reporting a cost the spend log already holds, which a budget counter charged when it was recorded."""
+    litellm_params: Final = kwargs.get("litellm_params")
+    if not is_batch_retrieve_call_type(kwargs.get("call_type")) or not isinstance(litellm_params, Mapping):
+        return False
+    metadata: Final = _PAYLOAD_FIELDS.validate_python(litellm_params).get("litellm_metadata")
+    return (
+        isinstance(metadata, Mapping)
+        and _PAYLOAD_FIELDS.validate_python(metadata).get(UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY)
+        is not None
+    )
 
 
 def pays_only_its_guardrail(call_type: object, kwargs: Mapping[str, object], response_cost: object) -> bool:
