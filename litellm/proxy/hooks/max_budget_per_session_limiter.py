@@ -184,14 +184,8 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         After a successful LLM call, increment the session spend by the response cost.
         """
         try:
-            litellm_params: Final = kwargs.get("litellm_params") or {}
-            metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = metadata.get("session_id")
-            if session_id is None:
-                return
-
-            agent_id: Final = metadata.get("agent_id")
-            if agent_id is None:
+            session_id, agent_id = self._extract_session_and_agent_id(kwargs.get("litellm_params"))
+            if session_id is None or agent_id is None:
                 return
 
             from litellm.proxy.agent_endpoints.agent_registry import (
@@ -242,6 +236,31 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
+
+    def _extract_session_and_agent_id(self, litellm_params: object) -> tuple[str | None, str | None]:
+        """Extract session_id and agent_id from litellm_metadata first, falling back to metadata."""
+        if not isinstance(litellm_params, Mapping):
+            return None, None
+
+        raw_litellm_metadata = litellm_params.get("litellm_metadata")
+        raw_metadata = litellm_params.get("metadata")
+        litellm_metadata = raw_litellm_metadata if isinstance(raw_litellm_metadata, Mapping) else {}
+        metadata = raw_metadata if isinstance(raw_metadata, Mapping) else {}
+
+        session_id = litellm_metadata.get("session_id")
+        if session_id is None:
+            session_id = metadata.get("session_id")
+
+        agent_id = (
+            litellm_metadata.get("actor_agent_id")
+            or litellm_metadata.get("agent_id")
+            or metadata.get("actor_agent_id")
+            or metadata.get("agent_id")
+        )
+        return (
+            str(session_id) if session_id is not None else None,
+            str(agent_id) if agent_id is not None else None,
+        )
 
     def _get_session_id(self, data: dict) -> str | None:
         """Extract session_id from request metadata."""
