@@ -1778,7 +1778,7 @@ async def _run_refresh(monkeypatch, server, response_body=None):
 
 
 @pytest.mark.asyncio
-async def test_refresh_user_oauth_token_does_not_contact_a_different_issuer(monkeypatch):
+async def test_refresh_user_oauth_token_does_not_contact_a_different_issuer(monkeypatch: pytest.MonkeyPatch) -> None:
     result, captured = await _run_refresh(
         monkeypatch,
         _refresh_server(issuer="https://new-idp.example", dcr_issuer="https://old-idp.example"),

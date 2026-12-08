@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from functools import partial, wraps
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Generic, ParamSpec, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Generic, Literal, ParamSpec, Protocol, TypeAlias, TypeVar, cast
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import CacheableResult
@@ -26,6 +26,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
+from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
 
 if TYPE_CHECKING:
@@ -64,8 +65,7 @@ class CatalogSnapshot:
     routing: MutableMapping[str, str]
 
 
-class _ConfigOAuthHydrationUnavailable(RuntimeError):
-    pass
+_CatalogRefreshResult: TypeAlias = Result[bool, Literal["oauth_hydration_unavailable"]]
 
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
@@ -305,10 +305,7 @@ class CatalogSnapshots:
             if skip_unchanged and self._can_skip_scheduled_reload(revision):
                 self.manager.clear_initialize_instructions()
                 return
-            try:
-                await self._publish_refresh(revision)
-            except _ConfigOAuthHydrationUnavailable:
-                return
+            await self._publish_refresh(revision)
 
     def _can_skip_scheduled_reload(self, revision: int | None) -> bool:
         from litellm.proxy.mcp_server.mcp_server_manager import oauth_endpoints_unresolved
@@ -329,20 +326,24 @@ class CatalogSnapshots:
         token: Final = self._operation.set(None)
         self._refresh_complete = False
         try:
-            complete: Final = await self._reload_and_publish(reuse_unchanged=reuse_unchanged)
+            result: Final = await self._reload_and_publish(reuse_unchanged=reuse_unchanged)
         except Exception:
             self._shared_snapshot = None
             self._completed_ticket = covered
             raise
         else:
+            if isinstance(result, Error):
+                self._shared_snapshot = None
+                self._completed_ticket = covered
+                return
             self._shared_snapshot = _snapshot(self.manager, self._database_identity)
             self._applied_revision = revision
-            self._refresh_complete = complete
+            self._refresh_complete = result.ok
             self._completed_ticket = covered
         finally:
             self._operation.reset(token)
 
-    async def _reload_and_publish(self, *, reuse_unchanged: bool) -> bool:
+    async def _reload_and_publish(self, *, reuse_unchanged: bool) -> _CatalogRefreshResult:
         from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
         from litellm.proxy.mcp_server.utils import normalize_server_name
 
@@ -360,7 +361,7 @@ class CatalogSnapshots:
             {key: self.manager.stage_config_server_for_dcr_hydration(value) for key, value in previous_config.items()}
         )
         if await self.manager.hydrate_config_servers_dcr_clients(tuple(staged_config.values())) is False:
-            raise _ConfigOAuthHydrationUnavailable("Could not hydrate configured MCP OAuth clients")
+            return Error("oauth_hydration_unavailable")
         initial_routing: Final = MappingProxyType(dict(self.manager.published_tool_routes))
         staged_routing: Final = dict(initial_routing)
         closed: Final = asyncio.Event()
@@ -438,7 +439,7 @@ class CatalogSnapshots:
                     | concurrent_tools
                 )
                 self.manager.published_tool_routes = live_routes | retained_staged_routes | concurrent_routes
-                return registered_all
+                return Ok(registered_all)
         finally:
             closed.set()
             self._staged_routing.reset(routing_token)
@@ -654,7 +655,6 @@ async def paginate_catalog(
     from pydantic import ValidationError
 
     from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
-    from litellm.proxy.mcp_server.outbound_credentials.result import Error
     from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
 
     ordered: Final = tuple(sorted(server_ids))

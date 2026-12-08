@@ -80,7 +80,7 @@ async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
     monkeypatch.setattr(proxy_server, "general_settings", {"store_model_in_db": True})
     manager: Final = MCPServerManager()
-    config: Final = MCPServerConfig(
+    base_config: Final = MCPServerConfig(
         server_id="yaml",
         url="https://upstream.example/mcp",
         transport=MCPTransport.http,
@@ -89,9 +89,11 @@ async def test_catalog_refresh_rebuilds_yaml_server_oauth_client(
         authorization_url="https://issuer.example/authorize",
         token_url="https://issuer.example/token",
     )
-    if change == "yaml":
-        config["client_id"] = "explicit-client"
-        config["client_secret"] = "explicit-value"
+    config: Final[MCPServerConfig] = (
+        {**base_config, "client_id": "explicit-client", "client_secret": "explicit-value"}
+        if change == "yaml"
+        else base_config
+    )
     await manager.load_servers_from_config({"yaml": config})
     before: Final = await manager.catalog.resolve("yaml")
     assert before is not None
