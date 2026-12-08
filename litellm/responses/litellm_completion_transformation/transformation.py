@@ -926,8 +926,19 @@ def _answered_tool_call_ids(messages: Sequence[object]) -> frozenset[str]:
     )
 
 
+def _call_id_forms(call_id: str | None) -> tuple[str | None, ...]:
+    """A stored call's id, plus the short call_id a Responses client saw when the id carries a thought signature."""
+    if call_id is None or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return (call_id,)
+    return (call_id, responses_call_id(call_id))
+
+
+def _answers_call(call: object, call_ids: frozenset[str]) -> bool:
+    return any(form in call_ids for form in _call_id_forms(_str_field(call, "id")))
+
+
 def _stored_turn_with_calls(message: SessionMessage, call_ids: frozenset[str]) -> SessionMessage | None:
-    calls: Final = [call for call in _assistant_tool_calls(message) if _str_field(call, "id") in call_ids]
+    calls: Final = [call for call in _assistant_tool_calls(message) if _answers_call(call, call_ids)]
     if not calls:
         return None
     if isinstance(message, Message):
@@ -941,7 +952,8 @@ def _stored_turn_with_calls(message: SessionMessage, call_ids: frozenset[str]) -
 
 def _call_ids_at_turn(indexed_message: tuple[int, object]) -> tuple[tuple[str | None, int], ...]:
     index, message = indexed_message
-    return tuple((_str_field(call, "id"), index) for call in _assistant_tool_calls(message))
+    call_ids: Final = (_str_field(call, "id") for call in _assistant_tool_calls(message))
+    return tuple((call_id, index) for call_id in chain.from_iterable(map(_call_id_forms, call_ids)))
 
 
 def _newest_stored_calls_the_input_answers(
@@ -1091,9 +1103,6 @@ def _without_item_keys(input: str | ResponseInputParam, keys: frozenset[str]) ->
     )
 
 
-_OUTPUT_ITEM_TYPES: Final = frozenset({"function_call_output", "custom_tool_call_output"})
-
-
 def _signed_tool_call_id_of(item: object) -> tuple[str, str] | None:
     fields: Final = as_str_mapping(item)
     if fields is None or fields.get("type") not in _TOOL_CALL_ITEM_TYPES:
@@ -1104,7 +1113,7 @@ def _signed_tool_call_id_of(item: object) -> tuple[str, str] | None:
 def _output_item_call_id(item: object) -> str | None:
     fields: Final = as_str_mapping(item)
     call_id: Final = fields.get("call_id") if fields is not None else None
-    if fields is None or fields.get("type") not in _OUTPUT_ITEM_TYPES or not isinstance(call_id, str):
+    if fields is None or fields.get("type") not in TOOL_CALL_OUTPUT_ITEM_TYPES or not isinstance(call_id, str):
         return None
     return call_id
 
@@ -1962,7 +1971,8 @@ class LiteLLMCompletionResponsesConfig:
         sent to a model: prior-turn ``reasoning`` items are then rebuilt as
         assistant ``reasoning_content`` and signed ``thinking_blocks`` so the
         provider gets its own chain-of-thought back instead of reading it as
-        visible text. ``item_cache_control`` belongs to the same callers, when
+        visible text, and a Gemini call and its first output get back the
+        thought-signed id the call's item id kept. ``item_cache_control`` belongs to the same callers, when
         the target keeps an input item's ``cache_control`` on the message, and
         ``tool_call_provider_fields`` when the target reads a function call's
         thought signature from ``provider_specific_fields`` instead of its id.
@@ -2011,9 +2021,10 @@ class LiteLLMCompletionResponsesConfig:
         )
         dumped_input: Final = with_compaction_items_as_params(input_items)
         read_input: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
-        sent_input: Final = _with_signed_call_ids(
-            _without_item_keys(read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields))
+        kept_input: Final = _without_item_keys(
+            read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
         )
+        sent_input: Final = _with_signed_call_ids(kept_input) if replay_reasoning else kept_input
         names: Final = (
             tool_names
             if tool_names is not None

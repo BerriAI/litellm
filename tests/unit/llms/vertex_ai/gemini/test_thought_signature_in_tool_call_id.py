@@ -758,7 +758,8 @@ def test_mcp_follow_up_turn_replays_the_gemini_thought_signature():
     assert _replayed_signatures(sent_body) == [LONG_SIGNATURE]
 
 
-def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_output():
+@pytest.mark.parametrize("sent_to_a_model", [True, False])
+def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_output(sent_to_a_model: bool):
     signed_call: Final = _responses_function_call_items(False, {})[0]
     unsigned_call: Final = {
         "type": "function_call",
@@ -776,13 +777,14 @@ def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_ou
             *[unsigned_call, output] * 3,
         ],
         responses_api_request={},
+        replay_reasoning=sent_to_a_model,
     )
 
     tool_calls: Final = chain.from_iterable(message.get("tool_calls") or () for message in messages)
     call_ids: Final = [str(call["id"]) for call in tool_calls]
     output_ids: Final = [str(message.get("tool_call_id")) for message in messages if message.get("role") == "tool"]
-    assert [LONG_SIGNATURE in call_id for call_id in call_ids] == [True, False, False, False]
-    assert [LONG_SIGNATURE in output_id for output_id in output_ids] == [True, False, False, False]
+    assert [LONG_SIGNATURE in call_id for call_id in call_ids] == [sent_to_a_model, False, False, False]
+    assert [LONG_SIGNATURE in output_id for output_id in output_ids] == [sent_to_a_model, False, False, False]
 
 
 def _stored_spend_log(function_call: object) -> dict[str, object]:
