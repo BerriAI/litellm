@@ -475,7 +475,9 @@ class _RegistryHost(Protocol):
         self, model_group: str, team_id: str | None = None
     ) -> Sequence[Mapping[str, object]]: ...
 
-    def _core_wildcard_route_deployments(self, model: str, team_id: str | None) -> Sequence[Mapping[str, object]]: ...
+    def _core_wildcard_route_deployments(
+        self, model: str, team_id: str | None, allowed_models: Sequence[str] | None = None
+    ) -> Sequence[Mapping[str, object]]: ...
 
     def _core_get_routable_deployments(
         self, model: str, request_kwargs: Mapping[str, object], call_type: str | None = None
@@ -503,9 +505,13 @@ class _RegistryHost(Protocol):
         self, model_name: str, team_id: str | None = None, *, use_base_model: bool = False
     ) -> tuple[str, ...]: ...
 
-    def _core_wildcard_routed_models(self, model: str, team_id: str | None) -> frozenset[str]: ...
+    def _core_wildcard_routed_models(
+        self, model: str, team_id: str | None, allowed_models: Sequence[str] | None = None
+    ) -> frozenset[str]: ...
 
-    def _core_get_candidate_model_ids_for_route(self, model: str, team_id: str | None = None) -> frozenset[str]: ...
+    def _core_get_candidate_model_ids_for_route(
+        self, model: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
+    ) -> frozenset[str]: ...
 
     def _core_resolve_model_name_from_model_id(
         self, model_id: str | None, custom_llm_provider: str | None = None
@@ -578,10 +584,12 @@ class _RegistryHost(Protocol):
     def _core_get_deployment_credentials(self, model_id: str) -> Mapping[str, object] | None: ...
 
     def _core_get_deployment_credentials_with_provider(
-        self, model_id: str, team_id: str | None = None
+        self, model_id: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
     ) -> Mapping[str, object] | None: ...
 
-    def _core_get_credential_deployment(self, model_id: str, team_id: str | None = None) -> "Deployment | None": ...
+    def _core_get_credential_deployment(
+        self, model_id: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
+    ) -> "Deployment | None": ...
 
     def _core_get_router_deployment_budget_limiter(self) -> "RouterBudgetLimiting | None": ...
 
@@ -769,6 +777,7 @@ class RouterRegistry:
         model_alias: str | None = None,
         request: Mapping[str, object] | None = None,
         call_type: str | None = None,
+        allowed_models: Sequence[str] | None = None,
     ) -> Sequence[Mapping[str, object]]: ...
 
     @overload
@@ -792,6 +801,7 @@ class RouterRegistry:
         model_alias: str | None = None,
         request: Mapping[str, object] | None = None,
         call_type: str | None = None,
+        allowed_models: Sequence[str] | None = None,
     ) -> "Sequence[DeploymentTypedDict] | Sequence[Mapping[str, object]] | Iterator[Mapping[str, object]] | Deployment | None":
         """
         Deployments by name. ``source`` picks which index answers:
@@ -803,7 +813,10 @@ class RouterRegistry:
         - ``named``: the group index entry, or None (was ``deployments_named``)
         - ``alias`` / ``routing_groups`` / ``routed_group``: (was ``get_model_list_from_model_alias``,
           ``get_model_list_from_routing_groups``, ``get_model_list_of_routed_group``)
-        - ``wildcard``: deployments a wildcard route serves (was ``wildcard_route_deployments``)
+        - ``wildcard``: deployments a wildcard route serves (was ``wildcard_route_deployments``). A proxy-wide
+          route's lower ``wildcard_order`` serves a team only when ``allowed_models`` (the caller's ``models`` plus
+          ``team_models``, empty for every model) grants it apart from the team's own wildcard public names, so
+          a lookup that leaves it out reads the team's own route
         - ``routable``: deployments that pass the routing checks for ``request`` and, when given,
           the endpoint ``call_type`` (was ``get_routable_deployments``)
         - ``first_in_group``: the first deployment of the group (was ``get_deployment_by_model_group_name``)
@@ -827,7 +840,7 @@ class RouterRegistry:
         if source == "routed_group":
             return r._core_get_model_list_of_routed_group(model_name, team_id)
         if source == "wildcard":
-            return r._core_wildcard_route_deployments(model_name, team_id)
+            return r._core_wildcard_route_deployments(model_name, team_id, allowed_models)
         if source == "routable":
             return r._core_get_routable_deployments(
                 model_name, MappingProxyType({}) if request is None else request, call_type
@@ -926,6 +939,7 @@ class RouterRegistry:
         kind: Literal["wildcard", "route_candidates"],
         team_id: str | None = None,
         exclude_team_models: bool = False,
+        allowed_models: Sequence[str] | None = None,
     ) -> frozenset[str]: ...
 
     @overload
@@ -945,6 +959,7 @@ class RouterRegistry:
         kind: NameKind = "groups",
         team_id: str | None = None,
         exclude_team_models: bool = False,
+        allowed_models: Sequence[str] | None = None,
     ) -> Sequence[str] | AbstractSet[str]:
         """
         Names known to the router. ``kind``:
@@ -981,9 +996,9 @@ class RouterRegistry:
         if kind == "litellm_base_models":
             return r._core_resolved_litellm_models(model_name, team_id=team_id, use_base_model=True)
         if kind == "wildcard":
-            return r._core_wildcard_routed_models(model_name, team_id)
+            return r._core_wildcard_routed_models(model_name, team_id, allowed_models)
         if kind == "route_candidates":
-            return r._core_get_candidate_model_ids_for_route(model_name, team_id=team_id)
+            return r._core_get_candidate_model_ids_for_route(model_name, team_id=team_id, allowed_models=allowed_models)
         raise ValueError(f"unknown name kind {kind!r}")
 
     # -- resolving a name -----------------------------------------------------------------------
@@ -1320,29 +1335,47 @@ class RouterRegistry:
 
     @overload
     def credentials(
-        self, id: str, *, form: Literal["with_provider"], team_id: str | None = None
+        self,
+        id: str,
+        *,
+        form: Literal["with_provider"],
+        team_id: str | None = None,
+        allowed_models: Sequence[str] | None = None,
     ) -> "dict[str, Any] | None": ...  # pyright: ignore[reportExplicitAny]  # the core's type, unchanged  # mutable-ok: same
 
     @overload
     def credentials(
-        self, id: str, *, form: Literal["deployment"], team_id: str | None = None
+        self,
+        id: str,
+        *,
+        form: Literal["deployment"],
+        team_id: str | None = None,
+        allowed_models: Sequence[str] | None = None,
     ) -> "Deployment | None": ...
 
     def credentials(
-        self, id: str, *, form: CredentialForm = "params", team_id: str | None = None
+        self,
+        id: str,
+        *,
+        form: CredentialForm = "params",
+        team_id: str | None = None,
+        allowed_models: Sequence[str] | None = None,
     ) -> "Mapping[str, object] | Deployment | None":
         """
         A deployment's credentials. ``form``: ``params`` (was ``get_deployment_credentials``),
         ``with_provider`` (was ``get_deployment_credentials_with_provider``), ``deployment``, the
-        deployment that owns the credential (was ``get_credential_deployment``).
+        deployment that owns the credential (was ``get_credential_deployment``). ``allowed_models`` is the
+        caller's, as ``deployments(source="wildcard")`` reads it.
         """
         r: Final = self._router
         if form == "params":
             return r._core_get_deployment_credentials(model_id=id)
         if form == "with_provider":
-            return r._core_get_deployment_credentials_with_provider(model_id=id, team_id=team_id)
+            return r._core_get_deployment_credentials_with_provider(
+                model_id=id, team_id=team_id, allowed_models=allowed_models
+            )
         if form == "deployment":
-            return r._core_get_credential_deployment(model_id=id, team_id=team_id)
+            return r._core_get_credential_deployment(model_id=id, team_id=team_id, allowed_models=allowed_models)
         raise ValueError(f"unknown credential form {form!r}")
 
     @overload

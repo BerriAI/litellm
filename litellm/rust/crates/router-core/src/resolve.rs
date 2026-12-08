@@ -426,12 +426,18 @@ pub fn resolve_request(
         };
         let overriding = team_owned.as_ref().zip(proxy_wide.as_ref()).and_then(
             |((_, team), (pattern, shared))| {
-                shared
-                    .iter()
-                    .any(|d| d.model_info.wildcard_order.is_some())
-                    .then(|| {
+                team_id
+                    .filter(|_| shared.iter().any(|d| d.model_info.wildcard_order.is_some()))
+                    .map(|caller_team| {
                         let usable = shared.iter().filter(|d| d.usable_by_team(team_id));
-                        eligible(usable.cloned().collect())
+                        eligible(
+                            crate::lookup::Lookup::new(registry).granted_ahead_of_team_wildcard(
+                                caller_team,
+                                Some(caller.allowed_models),
+                                model,
+                                usable.cloned().collect(),
+                            ),
+                        )
                     })
                     .filter(|open| {
                         !crate::registry::team_wildcard_wins(&eligible(team.clone()), open)
@@ -963,6 +969,51 @@ mod tests {
             "2026-01-01T09:00:00Z".parse().unwrap(),
         );
         assert_eq!(ids(resolution.unwrap()), [served_by]);
+    }
+
+    #[rstest]
+    #[case::every_model(json!([]), "shared")]
+    #[case::only_the_teams_own_wildcard(json!(["gpt-4", "or/*"]), "team")]
+    #[case::only_the_team_wildcards_access_group(json!(["team-group"]), "team")]
+    #[case::an_every_model_entry(json!(["or/*", "all-proxy-models"]), "shared")]
+    #[case::the_requested_name(json!(["or/*", "or/google/gemini"]), "shared")]
+    #[case::the_proxy_wide_pattern(json!(["or/*", "or/google/*"]), "shared")]
+    #[case::another_wildcard_matching_the_name(json!(["or/*", "or/goo*"]), "shared")]
+    #[case::the_proxy_wide_access_group(json!(["or/*", "restricted"]), "shared")]
+    #[case::an_access_group_whose_member_ranks_after_the_team(json!(["or/*", "late"]), "team")]
+    fn a_proxy_wide_wildcard_order_serves_a_team_only_when_the_caller_is_granted_it_apart_from_the_teams_wildcard(
+        #[case] allowed_models: Value,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*",
+                            "wildcard_order": 3, "access_groups": ["team-group"]}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "wildcard_order": 1, "access_groups": ["restricted"]}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "late", "wildcard_order": 5, "access_groups": ["late"]}},
+        ]));
+        let model = "or/google/gemini";
+        let allowed: Option<Vec<String>> = serde_json::from_value(allowed_models).unwrap();
+        let caller = Caller {
+            team_id: Some("T"),
+            allowed_models: allowed.as_deref().unwrap_or_default(),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            model,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(
+            ids(resolution.unwrap()).first().map(String::as_str),
+            Some(served_by)
+        );
     }
 
     #[rstest]

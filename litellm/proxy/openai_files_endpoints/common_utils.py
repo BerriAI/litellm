@@ -46,6 +46,7 @@ from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
 from litellm.router_api import RoutingContext
+from litellm.router_rust.steps.access import caller_allowed_models
 from litellm.types.llms.openai import OpenAIFilesPurpose
 from litellm.types.utils import SpecialEnums
 
@@ -1008,9 +1009,15 @@ def _by_team_deployment_rank(order: _TeamDeploymentOrder) -> tuple[_KeyReach, da
 
 
 def _provider_credentials(
-    registry: "RouterRegistry", model_id: str, team_id: str | None, custom_llm_provider: str
+    registry: "RouterRegistry",
+    model_id: str,
+    team_id: str | None,
+    custom_llm_provider: str,
+    allowed_models: Sequence[str] | None = None,
 ) -> Mapping[str, object] | None:
-    credentials: Final = as_str_mapping(registry.credentials(model_id, form="with_provider", team_id=team_id))
+    credentials: Final = as_str_mapping(
+        registry.credentials(model_id, form="with_provider", team_id=team_id, allowed_models=allowed_models)
+    )
     if credentials is None or credentials.get("custom_llm_provider") != custom_llm_provider:
         return None
     return MappingProxyType({key: value for key, value in credentials.items() if key != "model"})
@@ -1073,7 +1080,11 @@ def _team_provider_deployments(
     return tuple(
         TeamProviderDeployment(order.deployment_id, order.public_model_name, credentials)
         for order in team_deployment_orders
-        if (credentials := _provider_credentials(registry, order.deployment_id, team_id, custom_llm_provider))
+        if (
+            credentials := _provider_credentials(
+                registry, order.deployment_id, team_id, custom_llm_provider, caller_allowed_models(user_api_key_dict)
+            )
+        )
         is not None
     )
 
@@ -1126,7 +1137,12 @@ def _accessible_provider_credentials(
         (
             credentials
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
-            if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
+            if (
+                credentials := _provider_credentials(
+                    registry, model_id, team_id, custom_llm_provider, caller_allowed_models(user_api_key_dict)
+                )
+            )
+            is not None
         ),
         None,
     )

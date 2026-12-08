@@ -5903,15 +5903,79 @@ def test_the_lower_wildcard_order_serves_a_team_and_its_own_wins_a_tie(
     )
     requested: Final = "or/google/gemini"
 
-    served: Final = router.wildcard_route_deployments(requested, team_id)
-    credential: Final = router.get_credential_deployment(model_id=requested, team_id=team_id)
+    registry: Final = router.registry()
+    served: Final = registry.deployments(requested, source="wildcard", team_id=team_id, allowed_models=())
+    routed: Final = registry.names(requested, kind="wildcard", team_id=team_id, allowed_models=())
+    credential: Final = registry.credentials(requested, form="deployment", team_id=team_id, allowed_models=())
 
     assert credential is not None
     assert (
         tuple(Deployment.model_validate(d).model_info.id for d in served),
-        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, team_id)),
+        frozenset(model.partition("-")[0] for model in routed),
         credential.model_info.id,
     ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
+
+
+@pytest.mark.parametrize(
+    ("allowed_models", "expected_id"),
+    [
+        pytest.param(None, "team", id="no-list-given"),
+        pytest.param(["gpt-4", "or/*"], "team", id="only-the-teams-own-wildcard"),
+        pytest.param(["team-group"], "team", id="only-the-team-wildcards-access-group"),
+        pytest.param([], "shared", id="every-model"),
+        pytest.param(["or/*", "or/google/gemini"], "shared", id="the-requested-name"),
+        pytest.param(["or/*", "or/google/*"], "shared", id="the-proxy-wide-pattern"),
+        pytest.param(["or/*", "restricted"], "shared", id="the-proxy-wide-access-group"),
+    ],
+)
+def test_a_lower_proxy_wide_wildcard_order_serves_a_team_only_a_caller_granted_it_apart_from_the_teams_wildcard(
+    allowed_models: list[str] | None, expected_id: str
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openai/team-*"},
+                "model_info": {
+                    "id": "team",
+                    "team_id": "team-a",
+                    "team_public_model_name": "or/*",
+                    "access_groups": ["team-group"],
+                },
+            },
+            {
+                "model_name": "or/google/*",
+                "litellm_params": {"model": "openai/shared-*"},
+                "model_info": {"id": "shared", "wildcard_order": 1, "access_groups": ["restricted"]},
+            },
+        ]
+    )
+    requested: Final = "or/google/gemini"
+    registry: Final = router.registry()
+    auth: Final = SimpleNamespace(models=[], team_models=allowed_models or [], team_id="team-a")
+
+    served: Final = registry.deployments(requested, source="wildcard", team_id="team-a", allowed_models=allowed_models)
+    candidates: Final = registry.names(
+        requested, kind="route_candidates", team_id="team-a", allowed_models=allowed_models
+    )
+    credential: Final = registry.credentials(
+        requested, form="deployment", team_id="team-a", allowed_models=allowed_models
+    )
+    routable: Final = registry.deployments(
+        requested,
+        source="routable",
+        request={"metadata": {"user_api_key_team_id": "team-a", "user_api_key_auth": auth}},
+        call_type="acompletion",
+    )
+
+    assert credential is not None
+    assert (
+        tuple(Deployment.model_validate(d).model_info.id for d in served),
+        candidates,
+        credential.model_info.id,
+    ) == ((expected_id,), frozenset({expected_id}), expected_id)
+    if allowed_models is not None:
+        assert tuple(Deployment.model_validate(d).model_info.id for d in routable) == (expected_id,)
 
 
 @pytest.mark.parametrize(
@@ -6022,13 +6086,16 @@ def test_the_winning_wildcard_route_serves_its_deployments_in_their_own_order(
     )
     requested: Final = "or/google/gemini"
 
-    served: Final = router.wildcard_route_deployments(requested, "team-a")
-    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+    served: Final = router.registry().deployments(requested, source="wildcard", team_id="team-a", allowed_models=())
+    credential: Final = router.registry().credentials(requested, form="deployment", team_id="team-a", allowed_models=())
 
     assert credential is not None
     assert (
         tuple(Deployment.model_validate(d).model_info.id for d in served),
-        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        frozenset(
+            model.partition("-")[0]
+            for model in router.registry().names(requested, kind="wildcard", team_id="team-a", allowed_models=())
+        ),
         credential.model_info.id,
     ) == (expected_ids, frozenset(f"openai/{expected_id}" for expected_id in expected_ids), expected_ids[0])
 
@@ -6063,13 +6130,16 @@ def test_a_proxy_wide_wildcard_order_serves_a_team_only_when_its_access_window_a
     )
     requested: Final = "or/google/gemini"
 
-    served: Final = router.wildcard_route_deployments(requested, "team-a")
-    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+    served: Final = router.registry().deployments(requested, source="wildcard", team_id="team-a", allowed_models=())
+    credential: Final = router.registry().credentials(requested, form="deployment", team_id="team-a", allowed_models=())
 
     assert credential is not None
     assert (
         tuple(Deployment.model_validate(d).model_info.id for d in served),
-        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        frozenset(
+            model.partition("-")[0]
+            for model in router.registry().names(requested, kind="wildcard", team_id="team-a", allowed_models=())
+        ),
         credential.model_info.id,
     ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
 
@@ -6114,13 +6184,16 @@ def test_a_proxy_wide_wildcard_order_counts_only_on_a_deployment_that_admits_the
 
     requested: Final = "or/google/gemini"
 
-    served: Final = router.wildcard_route_deployments(requested, "team-a")
-    credential: Final = router.get_credential_deployment(model_id=requested, team_id="team-a")
+    served: Final = router.registry().deployments(requested, source="wildcard", team_id="team-a", allowed_models=())
+    credential: Final = router.registry().credentials(requested, form="deployment", team_id="team-a", allowed_models=())
 
     assert credential is not None
     assert (
         tuple(Deployment.model_validate(d).model_info.id for d in served),
-        frozenset(model.partition("-")[0] for model in router.wildcard_routed_models(requested, "team-a")),
+        frozenset(
+            model.partition("-")[0]
+            for model in router.registry().names(requested, kind="wildcard", team_id="team-a", allowed_models=())
+        ),
         credential.model_info.id,
     ) == ((expected_id,), frozenset({f"openai/{expected_id}"}), expected_id)
 
@@ -6152,14 +6225,17 @@ def _wildcard_router(rows: Iterable[_WildcardRow]) -> Router:
 def _wildcard_route_seen(router: Router, requested: str, team_id: str | None) -> tuple[object, ...]:
     registry: Final = router.registry()
     request: Final = {"metadata": {"user_api_key_team_id": team_id}}
-    served: Final = registry.deployments(requested, source="wildcard", team_id=team_id)
+    served: Final = registry.deployments(requested, source="wildcard", team_id=team_id, allowed_models=())
     routable: Final = registry.deployments(requested, source="routable", request=request)
-    credential: Final = router.get_credential_deployment(model_id=requested, team_id=team_id)
+    credential: Final = registry.credentials(requested, form="deployment", team_id=team_id, allowed_models=())
     return (
         tuple(Deployment.model_validate(d).model_info.id for d in served),
         tuple(Deployment.model_validate(d).model_info.id for d in routable),
-        registry.names(requested, kind="route_candidates", team_id=team_id),
-        frozenset(model.partition("-")[0] for model in registry.names(requested, kind="wildcard", team_id=team_id)),
+        registry.names(requested, kind="route_candidates", team_id=team_id, allowed_models=()),
+        frozenset(
+            model.partition("-")[0]
+            for model in registry.names(requested, kind="wildcard", team_id=team_id, allowed_models=())
+        ),
         None if credential is None else credential.model_info.id,
     )
 

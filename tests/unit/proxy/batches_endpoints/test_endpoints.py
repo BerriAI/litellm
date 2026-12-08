@@ -36,7 +36,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Dict, Final, Optional
 from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
@@ -196,7 +196,9 @@ def _creds_lookup(*, model_id: str, team_id: str | None = None) -> dict[str, str
     return dict(CREDS[model_id]) if model_id in CREDS else None
 
 
-def _registry_creds_lookup(id: str, *, form: str, team_id: str | None = None) -> dict[str, str] | None:
+def _registry_creds_lookup(
+    id: str, *, form: str, team_id: str | None = None, allowed_models: Sequence[str] | None = None
+) -> dict[str, str] | None:
     return _creds_lookup(model_id=id, team_id=team_id)
 
 
@@ -966,7 +968,7 @@ async def test_create__unified_executed_provider_runs_inside_litellm(harness, ex
 
     harness.router_acreate.assert_not_called()
     harness.litellm_acreate.assert_not_called()
-    harness.creds_resolver.assert_called_once_with("my-vllm", form="with_provider", team_id="team-vllm")
+    harness.creds_resolver.assert_called_once_with("my-vllm", form="with_provider", team_id="team-vllm", allowed_models=())
     factory.assert_called_once_with(harness.router, harness.logging)
     runner.create.assert_awaited_once()
     create_kwargs = runner.create.call_args.kwargs
@@ -1032,7 +1034,7 @@ async def test_create__unified_provider_model_never_touches_executed_runner(harn
 
     factory.assert_not_called()
     runner.create.assert_not_called()
-    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider", team_id=None)
+    harness.creds_resolver.assert_called_once_with("azure/gpt-4o", form="with_provider", team_id=None, allowed_models=())
     assert harness.router_kwargs()["model"] == "azure/gpt-4o"
 
 

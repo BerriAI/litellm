@@ -731,23 +731,51 @@ impl RouterCoreHandle {
     }
 
     /// `_core_wildcard_route_deployments`: the team router's routes, else the global router's.
+    #[pyo3(signature = (model, team_id, requests, allowed_models=None))]
     fn lookup_wildcard_route<'py>(
         &self,
         py: Python<'py>,
         model: &str,
         team_id: Option<&str>,
         requests: Vec<String>,
+        allowed_models: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let registry = self.router.registry();
         rows_to_py(
             py,
-            &Lookup::new(&registry).wildcard_route(model, team_id, &requests, Timestamp::now()),
+            &Lookup::new(&registry).wildcard_route(
+                model,
+                team_id,
+                allowed_models.as_deref(),
+                &requests,
+                Timestamp::now(),
+            ),
+        )
+    }
+
+    /// The ids among `proxy_wide` the team's caller is granted ahead of the team's own wildcard
+    /// (`Lookup::granted_ahead_of_team_wildcard`).
+    #[pyo3(signature = (model, team_id, proxy_wide, allowed_models=None))]
+    fn lookup_granted_ahead_of_team_wildcard(
+        &self,
+        model: &str,
+        team_id: &str,
+        proxy_wide: Vec<String>,
+        allowed_models: Option<Vec<String>>,
+    ) -> Vec<String> {
+        let registry = self.router.registry();
+        Lookup::new(&registry).granted_ids_ahead_of_team_wildcard(
+            team_id,
+            allowed_models.as_deref(),
+            model,
+            &proxy_wide,
         )
     }
 
     /// `_core_get_candidate_model_ids_for_route` for the resolved name: the members' ids when it
     /// names a callable routing group (`members`), else for a name that is no model group the
     /// team's or the wildcard route's, else the group's; or the row the read raises at.
+    #[pyo3(signature = (resolved, team_id, members, requests, allowed_models=None))]
     fn lookup_candidate_ids<'py>(
         &self,
         py: Python<'py>,
@@ -755,12 +783,14 @@ impl RouterCoreHandle {
         team_id: Option<&str>,
         members: Option<Vec<String>>,
         requests: Vec<String>,
+        allowed_models: Option<Vec<String>>,
     ) -> PyResult<(Vec<String>, Option<Bound<'py, PyAny>>)> {
         let registry = self.router.registry();
         let lookup = Lookup::new(&registry);
         match lookup.candidate_ids(
             resolved,
             team_id,
+            allowed_models.as_deref(),
             members.as_deref(),
             &requests,
             Timestamp::now(),

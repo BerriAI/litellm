@@ -159,7 +159,12 @@ from litellm.router_rust.routing_stores import (
     RoutingStores,
     service_target_of,
 )
-from litellm.router_rust.steps.access import caller_fields, pinned_deployment_wildcard_grant, selection_refusal
+from litellm.router_rust.steps.access import (
+    caller_fields,
+    pinned_deployment_wildcard_grant,
+    request_allowed_models,
+    selection_refusal,
+)
 from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
@@ -1858,7 +1863,10 @@ class RustCore(
             deployments: Final = self._hosted._core_get_model_list(model_name=model)  # pyright: ignore[reportPrivateUsage]  # see __init__
             if deployments:
                 candidates: Final = self.registry().names(
-                    model, kind="route_candidates", team_id=get_request_team_id(request_kwargs)
+                    model,
+                    kind="route_candidates",
+                    team_id=get_request_team_id(request_kwargs),
+                    allowed_models=request_allowed_models(request_kwargs),
                 )
                 RoutingPrefetch.arm(RoutingContext(self), usage_selector, deployments, candidates)  # pyright: ignore[reportArgumentType, reportUnknownMemberType]  # the prefetch reads registry() and health(); its deployments list is untyped
         except Exception as e:  # noqa: BLE001  # a prefetch is an optimisation, never a reason to fail the request

@@ -127,6 +127,7 @@ from litellm.proxy.openai_files_endpoints.general_upload_validation import (
 from litellm.proxy.utils import PrismaClient, ProxyLogging, is_known_model
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.router import Router
+from litellm.router_rust.steps.access import caller_allowed_models
 from litellm.types.llms.openai import (
     CREATE_FILE_REQUESTS_PURPOSE,
     FileExpiresAfter,
@@ -143,8 +144,10 @@ from litellm.types.utils import LlmProviders
 router: Final = APIRouter()
 
 
-def _names_a_litellm_executed_provider(llm_router: Router, candidate: str, team_id: str | None) -> bool:
-    credentials: Final = llm_router.registry().credentials(candidate, form="with_provider", team_id=team_id)
+def _names_a_litellm_executed_provider(llm_router: Router, candidate: str, caller: UserAPIKeyAuth) -> bool:
+    credentials: Final = llm_router.registry().credentials(
+        candidate, form="with_provider", team_id=caller.team_id, allowed_models=caller_allowed_models(caller)
+    )
     return credentials is not None and litellm_executed_provider_of(credentials) is not None
 
 
@@ -164,13 +167,18 @@ async def _litellm_executed_batch_input_model(
         *(
             authorize_model_for_key(model_id=candidate, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
             for candidate in candidates
-            if _names_a_litellm_executed_provider(llm_router, candidate, team_id)
+            if _names_a_litellm_executed_provider(llm_router, candidate, user_api_key_dict)
         )
     )
     if explicit_storage is not None:
         return None
     providers: Final = await asyncio.gather(
-        *(resolve_litellm_executed_provider(llm_router, candidate, team_id) for candidate in candidates)
+        *(
+            resolve_litellm_executed_provider(
+                llm_router, candidate, team_id, allowed_models=caller_allowed_models(user_api_key_dict)
+            )
+            for candidate in candidates
+        )
     )
     executed: Final = tuple(
         candidate for candidate, provider in zip(candidates, providers, strict=True) if provider is not None

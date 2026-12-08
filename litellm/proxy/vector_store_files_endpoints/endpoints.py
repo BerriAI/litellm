@@ -43,6 +43,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_files_endpoint,
 )
 from litellm.router_rust.invoke.endpoints import PINNED_DEPLOYMENT_KEY
+from litellm.router_rust.steps.access import caller_allowed_models
 from litellm.types.router import Deployment
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_store_files import (
@@ -234,7 +235,9 @@ async def _caller_may_use_credentials_of(
     llm_router: "Router",
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
-    deployment: Final = llm_router.registry().credentials(model_name, form="deployment", team_id=team_id)
+    deployment: Final = llm_router.registry().credentials(
+        model_name, form="deployment", team_id=team_id, allowed_models=caller_allowed_models(user_api_key_dict)
+    )
     return deployment is not None and await _caller_may_use_deployment_by(
         model_name, deployment, llm_router, user_api_key_dict
     )
@@ -537,7 +540,12 @@ async def _update_request_data_with_model_routing_hint(
                     llm_router=llm_router,
                     user_api_key_dict=user_api_key_dict,
                 )
-            credentials = llm_router.registry().credentials(model_hint, form="with_provider", team_id=caller_team_id)
+            credentials = llm_router.registry().credentials(
+                model_hint,
+                form="with_provider",
+                team_id=caller_team_id,
+                allowed_models=None if user_api_key_dict is None else caller_allowed_models(user_api_key_dict),
+            )
             should_route = credentials is not None
     elif isinstance(model_hint, str):
         if should_authorize_model_hint:
@@ -568,7 +576,15 @@ async def _update_request_data_with_model_routing_hint(
     )
 
     team_model_credentials: Final = tuple(
-        (model_name, llm_router.registry().credentials(model_name, form="with_provider", team_id=caller_team_id))
+        (
+            model_name,
+            llm_router.registry().credentials(
+                model_name,
+                form="with_provider",
+                team_id=caller_team_id,
+                allowed_models=caller_allowed_models(user_api_key_dict),
+            ),
+        )
         for model_name in model_names_to_check
     )
     openai_team_models: Final = tuple(

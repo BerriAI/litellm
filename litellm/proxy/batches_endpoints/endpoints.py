@@ -78,6 +78,7 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging, handle_exception_on_
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.router import Router
+from litellm.router_rust.steps.access import caller_allowed_models
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest
 from litellm.types.utils import LiteLLMBatch, LLMResponseTypes
 
@@ -465,7 +466,10 @@ async def create_batch(
                 )
 
             executed_provider: Final = await resolve_litellm_executed_provider(
-                llm_router, model, user_api_key_dict.team_id
+                llm_router,
+                model,
+                user_api_key_dict.team_id,
+                allowed_models=caller_allowed_models(user_api_key_dict),
             )
             response = (
                 await _litellm_executed_batch_runner(llm_router, proxy_logging_obj).create(

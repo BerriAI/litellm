@@ -13,8 +13,10 @@ use jiff::Timestamp;
 use litellm_python_compat::truthy::json_truthy as truthy;
 use serde_json::{Map, Value, json};
 
+use litellm_router_types::{ModelEntry, SpecialModel};
+
 use crate::{
-    host_index::{HostIndexes, id_text},
+    host_index::{HostIndexes, id_text, pattern_to_regex, regex_match},
     registry::{Deployment, Registry},
 };
 
@@ -673,6 +675,7 @@ impl<'a> Lookup<'a> {
         &self,
         resolved: &str,
         team_id: Option<&str>,
+        allowed_models: Option<&[String]>,
         members: Option<&[String]>,
         requests: &[String],
         now: Timestamp,
@@ -696,7 +699,7 @@ impl<'a> Lookup<'a> {
                     return self.ids_of(&team_rows);
                 }
             }
-            let wildcard = self.wildcard_route(resolved, team_id, requests, now);
+            let wildcard = self.wildcard_route(resolved, team_id, allowed_models, requests, now);
             if !wildcard.is_empty() {
                 return self.ids_of(&wildcard);
             }
@@ -704,13 +707,75 @@ impl<'a> Lookup<'a> {
         self.ids_of(&self.all(resolved, team_id, None))
     }
 
+    /// The proxy-wide wildcard deployments a team's caller may be served ahead of the team's own
+    /// wildcard: the ones its allowed models (`models` plus `team_models`) still admit `model` to
+    /// with the team's own wildcard public names left out. An empty list allows every model and a
+    /// list not given grants nothing. A list that reaches them only through access groups is kept
+    /// to the members in those groups.
+    pub(crate) fn granted_ahead_of_team_wildcard(
+        &self,
+        team_id: &str,
+        allowed_models: Option<&[String]>,
+        model: &str,
+        proxy_wide: Vec<Arc<Deployment>>,
+    ) -> Vec<Arc<Deployment>> {
+        let Some(allowed) = allowed_models else {
+            return Vec::new();
+        };
+        if allowed.is_empty() {
+            return proxy_wide;
+        }
+        let own = self.host.team_public_names_of(team_id);
+        let granted: Vec<&str> = allowed
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| !(entry.contains('*') && own.iter().any(|name| name == entry)))
+            .collect();
+        let admits = |entry: &&str| match ModelEntry::of(entry) {
+            ModelEntry::Special(special) => special == SpecialModel::Every,
+            ModelEntry::Name(name) => name == model,
+            ModelEntry::Pattern(pattern) => {
+                proxy_wide.iter().any(|d| d.model_name == pattern)
+                    || regex_match(&pattern_to_regex(pattern), model).is_some()
+            }
+        };
+        if granted.iter().any(admits) {
+            return proxy_wide;
+        }
+        let in_granted_group = |d: &Arc<Deployment>| {
+            let groups = &d.model_info.access_groups;
+            groups.iter().any(|group| granted.contains(&group.as_str()))
+        };
+        proxy_wide.into_iter().filter(in_granted_group).collect()
+    }
+
+    /// [`Self::granted_ahead_of_team_wildcard`] over deployment ids.
+    pub fn granted_ids_ahead_of_team_wildcard(
+        &self,
+        team_id: &str,
+        allowed_models: Option<&[String]>,
+        model: &str,
+        proxy_wide: &[String],
+    ) -> Vec<String> {
+        let held = self
+            .deployments
+            .iter()
+            .filter(|d| proxy_wide.contains(&d.id));
+        self.granted_ahead_of_team_wildcard(team_id, allowed_models, model, held.cloned().collect())
+            .iter()
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
     /// `_core_wildcard_route_deployments`: the team router's routes for `model` unless the global
-    /// router's hold a lower `wildcard_order`. `requests` is `model` as spelled, then under its
+    /// router's hold a lower `wildcard_order` and the caller is granted them
+    /// ([`Self::granted_ahead_of_team_wildcard`]). `requests` is `model` as spelled, then under its
     /// provider, which is tried only where resolution tries it ([`crate::resolve::wildcard_name`]).
     pub fn wildcard_route(
         &self,
         model: &str,
         team_id: Option<&str>,
+        allowed_models: Option<&[String]>,
         requests: &[String],
         now: Timestamp,
     ) -> Vec<Row> {
@@ -753,8 +818,12 @@ impl<'a> Lookup<'a> {
             let usable = self.deployments.iter().filter(|d| ids.contains(&d.id));
             crate::access::filter_reserved(usable.cloned().collect(), team_id, now).0
         };
-        let overriding = (!team_owned.is_empty() && proxy_wide.iter().any(ordered))
-            .then(|| eligible(&proxy_wide))
+        let overriding = team_id
+            .filter(|_| !team_owned.is_empty() && proxy_wide.iter().any(ordered))
+            .map(|team| {
+                let open = eligible(&proxy_wide);
+                self.granted_ahead_of_team_wildcard(team, allowed_models, model, open)
+            })
             .filter(|open| !crate::registry::team_wildcard_wins(&eligible(&team_owned), open));
         let routed = match overriding {
             Some(open) => proxy_wide
@@ -923,6 +992,7 @@ mod tests {
         let routed = Lookup::new(&registry).wildcard_route(
             model,
             team_id,
+            Some(&[]),
             &[model.to_owned()],
             Timestamp::now(),
         );
@@ -931,6 +1001,46 @@ mod tests {
             .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
             .collect();
         assert_eq!(ids, [json!(served_by)]);
+    }
+
+    #[rstest::rstest]
+    #[case::no_list_given(json!(null), "team")]
+    #[case::every_model(json!([]), "shared")]
+    #[case::only_the_teams_own_wildcard(json!(["gpt-4", "or/*"]), "team")]
+    #[case::only_the_team_wildcards_access_group(json!(["team-group"]), "team")]
+    #[case::an_every_model_entry(json!(["or/*", "all-proxy-models"]), "shared")]
+    #[case::the_requested_name(json!(["or/*", "or/google/gemini"]), "shared")]
+    #[case::the_proxy_wide_pattern(json!(["or/*", "or/google/*"]), "shared")]
+    #[case::another_wildcard_matching_the_name(json!(["or/*", "or/goo*"]), "shared")]
+    #[case::the_proxy_wide_access_group(json!(["or/*", "restricted"]), "shared")]
+    #[case::an_access_group_whose_member_ranks_after_the_team(json!(["or/*", "late"]), "team")]
+    fn a_proxy_wide_wildcard_order_routes_a_team_only_when_the_caller_is_granted_it_apart_from_the_teams_wildcard(
+        #[case] allowed_models: Value,
+        #[case] served_by: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team", "team_id": "T", "team_public_model_name": "or/*",
+                            "wildcard_order": 3, "access_groups": ["team-group"]}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "shared", "wildcard_order": 1, "access_groups": ["restricted"]}},
+            {"model_name": "or/google/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "late", "wildcard_order": 5, "access_groups": ["late"]}},
+        ]));
+        let model = "or/google/gemini";
+        let allowed: Option<Vec<String>> = serde_json::from_value(allowed_models).unwrap();
+        let routed = Lookup::new(&registry).wildcard_route(
+            model,
+            Some("T"),
+            allowed.as_deref(),
+            &[model.to_owned()],
+            Timestamp::now(),
+        );
+        let ids: Vec<Value> = routed
+            .iter()
+            .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
+            .collect();
+        assert_eq!(ids.first(), Some(&json!(served_by)));
     }
 
     #[rstest::rstest]
@@ -975,6 +1085,7 @@ mod tests {
         let routed = Lookup::new(&registry).wildcard_route(
             model,
             Some("T"),
+            Some(&[]),
             &[model.to_owned()],
             Timestamp::now(),
         );
@@ -1003,11 +1114,12 @@ mod tests {
         let lookup = Lookup::new(&registry);
         let requests = [model.to_owned(), format!("openai/{model}")];
         let routed: Vec<Value> = lookup
-            .wildcard_route(model, team_id, &requests, Timestamp::now())
+            .wildcard_route(model, team_id, Some(&[]), &requests, Timestamp::now())
             .iter()
             .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
             .collect();
-        let candidates = lookup.candidate_ids(model, team_id, None, &requests, Timestamp::now());
+        let candidates =
+            lookup.candidate_ids(model, team_id, Some(&[]), None, &requests, Timestamp::now());
         assert_eq!(
             (routed, candidates.unwrap_or_default()),
             (vec![json!(served_by)], vec![served_by.to_owned()])
@@ -1032,8 +1144,13 @@ mod tests {
         ]));
         let model = "or/google/gemini";
         let now = "2026-01-01T09:00:00Z".parse().unwrap();
-        let routed =
-            Lookup::new(&registry).wildcard_route(model, Some("T"), &[model.to_owned()], now);
+        let routed = Lookup::new(&registry).wildcard_route(
+            model,
+            Some("T"),
+            Some(&[]),
+            &[model.to_owned()],
+            now,
+        );
         let ids: Vec<Value> = routed
             .iter()
             .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
@@ -1058,8 +1175,13 @@ mod tests {
         ]));
         let model = "or/google/gemini";
         let now = "2026-01-01T09:00:00Z".parse().unwrap();
-        let routed =
-            Lookup::new(&registry).wildcard_route(model, Some("T"), &[model.to_owned()], now);
+        let routed = Lookup::new(&registry).wildcard_route(
+            model,
+            Some("T"),
+            Some(&[]),
+            &[model.to_owned()],
+            now,
+        );
         let ids: Vec<Value> = routed
             .iter()
             .filter_map(|row| row.wire().pointer("/pattern/model_info/id").cloned())
