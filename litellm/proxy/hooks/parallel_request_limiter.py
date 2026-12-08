@@ -39,6 +39,7 @@ from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.middleware.redis_request_batch_middleware import legacy_parallel_slots
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, GaugeOverLimit, RateLimitScope, RateLimitStore
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import CallTypes, LLMResponseTypes, Usage
 
@@ -569,8 +570,9 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _model: Final = model_value if isinstance(model_value, str) else None
             model_limits: Final = _key_model_limits(user_api_key_dict, _model)
             scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
-            if shared_slot is not None:
-                await self._acquire_shared_key(shared_slot, scopes, _model)
+            shared_acquired: Final = shared_slot is not None and await self._acquire_shared_key(
+                shared_slot, scopes, _model
+            )
             for scope in scopes:
                 await self._admit_scope(
                     user_api_key_dict,
@@ -581,13 +583,12 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     model_limits,
                     values_to_update_in_cache,
                     native_websocket=websocket_slot is not None,
-                    shared_parallel=shared_slot is not None,
+                    shared_parallel=shared_acquired,
                 )
             if websocket_slot is not None:
-                if shared_key is None:
-                    key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
-                    if key is not None:
-                        self._key_websocket_slots.setdefault(key, set()).add(websocket_slot)
+                key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+                if key is not None:
+                    self._key_websocket_slots.setdefault(key, set()).add(websocket_slot)
                 await self._publish_local_admission(values_to_update_in_cache, user_api_key_dict)
             _admission_write.set(
                 _LegacyParallelAdmission(
@@ -619,7 +620,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
 
     async def _acquire_shared_key(
         self, shared_slot: tuple[RateLimitScope, str], scopes: tuple[_RateLimitScope, ...], model: str | None
-    ) -> None:
+    ) -> bool:
         scope: Final = next(scope for scope in scopes if scope.rate_limit_type == "key")
         key, slot = shared_slot
 
@@ -639,6 +640,14 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 await task
             finally:
                 raise
+        except RedisStoreError as error:
+            if error.args[:1] not in (("timeout",), ("breaker_open",), ("transport",)):
+                raise
+            # Preserve legacy admission during Redis outages. Still release the
+            # candidate slot at teardown because the script may have reached Redis.
+            verbose_proxy_logger.warning("Redis unavailable for legacy parallel admission, using legacy counters")
+            return False
+        return True
 
     async def _release_shared_key(self, shared_slot: tuple[RateLimitScope, str] | None) -> None:
         if shared_slot is None:

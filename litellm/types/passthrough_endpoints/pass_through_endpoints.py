@@ -109,6 +109,12 @@ class WebSocketSessionMeter(Protocol):
 
 class ConfiguredWebSocketSession(Protocol):
     @property
+    def max_client_message_bytes(self) -> int | None: ...
+
+    @property
+    def deadline(self) -> float | None: ...
+
+    @property
     def initial_message(self) -> SecretStr: ...
 
     @property

@@ -180,6 +180,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
+from litellm.proxy.middleware.request_size_limit_middleware import websocket_message_exceeds_limit
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
     VectorStorePassthroughPlan,
@@ -3952,6 +3953,14 @@ async def websocket_passthrough_request(
 
                         text_data: str | None = message.get("text")
                         bytes_data: bytes | None = message.get("bytes")
+                        frame: Final = text_data if text_data is not None else bytes_data
+                        if (
+                            configured_session is not None
+                            and frame is not None
+                            and websocket_message_exceeds_limit(frame, configured_session.max_client_message_bytes)
+                        ):
+                            await websocket.close(code=1009, reason="Message exceeds the configured request size limit")
+                            break
 
                         if text_data is not None:
                             # Try to extract model from client setup message for Vertex AI Live
@@ -4145,7 +4154,10 @@ async def websocket_passthrough_request(
             upstream_task: Final = asyncio.create_task(forward_upstream_to_client())
             tasks: Final = (client_task, upstream_task)
 
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            deadline: Final = None if configured_session is None else configured_session.deadline
+            remaining: Final = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
+            completed, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            session_expired: Final = not completed
             if client_task.done() and _turn_owed(upstream_frame_kind, websocket_messages, ledger):
                 await asyncio.wait((upstream_task,), timeout=walkout_turn_drain_seconds)
             if _turn_owed(upstream_frame_kind, websocket_messages, ledger):
@@ -4173,7 +4185,9 @@ async def websocket_passthrough_request(
             if configured_session is not None:
                 await upstream_ws.close()
             session_usage: Final = configured_session.usage() if configured_session is not None else None
-            if upstream_close is not None and _client_socket_is_open(websocket):
+            if session_expired and _client_socket_is_open(websocket):
+                await websocket.close(code=1000, reason="Maximum session duration reached")
+            elif upstream_close is not None and _client_socket_is_open(websocket):
                 await websocket.close(
                     code=upstream_close.code,
                     reason=truncated_close_reason(upstream_close.reason),

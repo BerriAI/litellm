@@ -8039,6 +8039,33 @@ async def _pending_receive():
 
 
 @pytest.mark.asyncio
+async def test_configured_websocket_closes_at_its_deadline_and_releases_its_slot() -> None:
+    from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+
+    upstream = RecordingUpstreamWebSocket()
+    socket = _client_websocket(_pending_receive)
+
+    async def configure() -> SonioxPassthroughSession:
+        return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001, deadline=0.0)
+
+    with _patched_websocket_passthrough_environment(upstream) as proxy_logging:
+        async with asyncio.timeout(5):
+            await websocket_passthrough_request(
+                websocket=socket,
+                target="wss://example.invalid/transcribe-websocket",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(),
+                endpoint="/soniox",
+                accept_websocket=False,
+                prepare_session=configure,
+            )
+
+    upstream.close.assert_awaited_once()
+    socket.close.assert_awaited_once_with(code=1000, reason="Maximum session duration reached")
+    proxy_logging.arelease_responses_websocket_slot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_websocket_passthrough_relays_upstream_policy_close_to_client():
     from websockets.exceptions import ConnectionClosedError
     from websockets.frames import Close

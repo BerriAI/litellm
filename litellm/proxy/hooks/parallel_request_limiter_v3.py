@@ -1484,6 +1484,10 @@ class ParallelRequestLimiterHook(CustomLogger):
         if native_state is not None:
             self.native_companion.leave_reservation_to_socket_close(native_state)
 
+    def holds_request_parallel_slot(self) -> bool:
+        state: Final = _native_state(self, get_request_stash())
+        return state is not None and self.native_companion.holds_parallel_slot(state)
+
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_responses_websocket_admission(
         self,

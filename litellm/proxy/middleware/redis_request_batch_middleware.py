@@ -42,18 +42,30 @@ class RedisRequestBatchMiddleware:
         slots: Final = LegacyParallelSlots()
         token: Final = legacy_parallel_slots.set(slots)
 
-        async def send_and_release(message: Message) -> None:
-            if message["type"] == "http.response.body" and not message.get("more_body", False):
-                with CancelScope(shield=True):
-                    await slots.aclose()
-            await send(message)
-
-        try:
-            await self.app(scope, receive, send_and_release)
-        finally:
-            try:
+        async def release_slots() -> None:
+            if slots.accepting_slots:
                 slots.accepting_slots = False
                 with CancelScope(shield=True):
                     await slots.aclose()
+
+        async def receive_and_release() -> Message:
+            message: Final = await receive()
+            if message["type"] == "websocket.disconnect":
+                await release_slots()
+            return message
+
+        async def send_and_release(message: Message) -> None:
+            kind: Final = message["type"]
+            if kind == "websocket.close" or (
+                kind in {"http.response.body", "websocket.http.response.body"} and not message.get("more_body", False)
+            ):
+                await release_slots()
+            await send(message)
+
+        try:
+            await self.app(scope, receive_and_release, send_and_release)
+        finally:
+            try:
+                await release_slots()
             finally:
                 legacy_parallel_slots.reset(token)

@@ -13,14 +13,15 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from integration._support.client import eventually, gateway_from_environment
+from integration._support.client import Gateway, eventually, gateway_from_environment
 from integration._support.openai_wire import chat_reply
 from integration._support.process import graceful_stop_seconds, owned_proxy, private_state
+from integration._support.redis_process import owned_redis
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import ServerConnection, serve
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 
 MODEL: Final = "soniox/stt-rt-v5"
 AUDIO: Final = b"\x00\xfb\x00\xfc"
@@ -307,7 +308,13 @@ async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp
 
 async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_path: Path) -> None:
     async def soniox(upstream: ServerConnection) -> None:
-        await upstream.recv()
+        setup: Final = await upstream.recv()
+        assert isinstance(setup, str)
+        if JSON_OBJECT.validate_json(setup).get("client_reference_id") == "frame-limit":
+            await upstream.send(TRANSCRIPT)
+            async for _ in upstream:
+                await upstream.send("Unexpected oversized frame")
+            return
         await upstream.send(FINISHED)
 
     proxy_config: Final = tmp_path / "proxy.yaml"
@@ -317,7 +324,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             "general_settings:\n  global_max_parallel_requests: 1\n  max_request_size_mb: 1\n",
         )
     )
-    async with serve(soniox, "127.0.0.1", 0) as peer:
+    async with serve(soniox, "127.0.0.1", 0, max_size=2 * 1024 * 1024) as peer:
         _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
         provider_env: Final = {
             "SONIOX_API_KEY": PROVIDER_KEY,
@@ -501,6 +508,14 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                             assert await waiting.recv() == FINISHED
                         await waiting.wait_closed()
                         assert waiting.close_code == close_code
+                for frame in ("é" * 600_000, b"\x00" * (1024 * 1024 + 1)):
+                    async with connect(endpoint, additional_headers=first_headers) as active:
+                        await active.send('{"model":"stt-rt-v5","client_reference_id":"frame-limit"}')
+                        assert await active.recv() == TRANSCRIPT
+                        await active.send(frame)
+                        with pytest.raises(ConnectionClosedError):
+                            await active.recv()
+                        assert active.close_code == 1009
                 expiring_key: Final = scenario.key(models=[MODEL], duration="3s")
                 async with connect(
                     endpoint, additional_headers={"Authorization": f"Bearer {expiring_key}"}
@@ -626,6 +641,39 @@ async def test_legacy_deepgram_socket_shares_the_key_parallel_limit_with_http(tm
                                 break
                             await asyncio.sleep(0.05)
                     assert recovered.status_code == 200, recovered.text
+
+
+def test_legacy_capped_http_still_serves_when_redis_times_out(gateway: Gateway, tmp_path: Path) -> None:
+    def chat(request: Request) -> Reply:
+        assert request.target == "/v1/chat/completions"
+        return chat_reply("chatcmpl-redis-timeout", "gpt-4o-mini", "hello", stream=False)
+
+    with (
+        private_state(tmp_path, os.environ) as isolated,
+        owned_redis(tmp_path) as redis,
+        wire_server(chat) as peer,
+    ):
+        overrides: Final = {
+            **isolated.environment,
+            "REDIS_HOST": redis.host,
+            "REDIS_PORT": str(redis.port),
+            "REDIS_SOCKET_TIMEOUT": "0.1",
+            "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
+        }
+        with owned_proxy(gateway, tmp_path, overrides) as proxy, proxy.scenario() as scenario:
+            model: Final = scenario.model(api_base=f"{peer.url}/v1")
+            key: Final = scenario.key(models=[model], max_parallel_requests=1)
+            request: Final = {"model": model, "messages": [{"role": "user", "content": "hello"}]}
+            warm: Final = proxy.request("POST", "/v1/chat/completions", request, key=key)
+            assert warm.status_code == 200, warm.text
+            with redis.paused():
+                during_timeout: Final = proxy.client.post(
+                    "/v1/chat/completions",
+                    json=request,
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=45,
+                )
+            assert during_timeout.status_code == 200, during_timeout.text
 
 
 async def test_soniox_legacy_key_slot_counts_on_another_worker_after_minute_rollover(tmp_path: Path) -> None:

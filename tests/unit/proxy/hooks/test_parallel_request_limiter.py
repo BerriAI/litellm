@@ -183,6 +183,72 @@ async def test_http_request_releases_each_admitted_slot_on_response_or_disconnec
     assert legacy_parallel_slots.get() is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_disconnects", [False, True])
+async def test_websocket_releases_the_slot_before_post_disconnect_work(client_disconnects: bool) -> None:
+    released: Final[list[str]] = []
+
+    async def release() -> None:
+        released.append("slot")
+
+    async def receive() -> Message:
+        return {"type": "websocket.disconnect"}
+
+    async def send(message: Message) -> None:
+        assert message["type"] == "websocket.close"
+        assert released == ["slot"]
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        slots: Final = legacy_parallel_slots.get()
+        assert slots is not None
+        slots.push_async_callback(release)
+        if client_disconnects:
+            assert (await receive())["type"] == "websocket.disconnect"
+        else:
+            await send({"type": "websocket.close", "code": 1000})
+        assert released == ["slot"]
+        assert not slots.accepting_slots
+
+    await RedisRequestBatchMiddleware(app)({"type": "websocket"}, receive, send)
+
+    assert released == ["slot"]
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_keeps_the_parallel_slot_until_the_detached_stream_finishes() -> None:
+    from litellm.proxy.common_request_processing import _spawn_detached_stream_drain
+
+    finish_drain: Final = asyncio.Event()
+    released: Final = asyncio.Event()
+
+    async def drain() -> None:
+        await finish_drain.wait()
+
+    async def release() -> None:
+        released.set()
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        pytest.fail(f"Unexpected message after disconnect: {message}")
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        slots: Final = legacy_parallel_slots.get()
+        assert slots is not None
+        slots.push_async_callback(release)
+        assert (await receive())["type"] == "http.disconnect"
+        assert _spawn_detached_stream_drain(drain())
+
+    try:
+        await RedisRequestBatchMiddleware(app)({"type": "http"}, receive, send)
+        assert not released.is_set()
+    finally:
+        finish_drain.set()
+    async with asyncio.timeout(5):
+        await released.wait()
+
+
 class _PausedSocketCallbackCache(DualCache):
     def __init__(self) -> None:
         super().__init__()

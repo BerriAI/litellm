@@ -40,6 +40,8 @@ class SonioxPassthroughSession:
         rate: float,
         *,
         clock: Callable[[], float] = monotonic,
+        max_client_message_bytes: int | None = None,
+        deadline: float | None = None,
     ) -> None:
         fields: Final = _JSON_OBJECT.validate_json(config)
         if fields.get("model") != SONIOX_REALTIME_MODEL:
@@ -47,6 +49,8 @@ class SonioxPassthroughSession:
         if fields.get("context") not in (None, {}) or fields.get("translation") is not None:
             raise ValueError("Soniox bills custom context and translation separately from stream time")
         self.initial_message: Final = SecretStr(json.dumps({**fields, "api_key": api_key}))
+        self.max_client_message_bytes: Final = max_client_message_bytes
+        self.deadline: Final = deadline
         self._clock: Final = clock
         self._rate: Final = rate
         self._started: float | None = None

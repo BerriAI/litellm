@@ -182,7 +182,14 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
-from litellm.proxy.middleware.request_size_limit_middleware import max_request_size_bytes
+from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+    PARALLEL_REQUEST_SLOT_TTL_SECONDS,
+    ParallelRequestLimiterHook,
+)
+from litellm.proxy.middleware.request_size_limit_middleware import (
+    max_request_size_bytes,
+    websocket_message_exceeds_limit,
+)
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -4732,7 +4739,7 @@ def _soniox_has_unsupported_content_controls() -> bool:
 
 
 async def _prepare_soniox_session(
-    websocket: WebSocket, api_key: str, rate: float, expires: str | datetime | None
+    websocket: WebSocket, api_key: str, rate: float, expires: str | datetime | None, deadline: float | None
 ) -> SonioxPassthroughSession | None:
     from litellm.proxy.proxy_server import configured_max_request_size_mb, premium_user
 
@@ -4745,16 +4752,18 @@ async def _prepare_soniox_session(
             return None
         if expires is not None:
             expiry: Final = datetime.fromisoformat(expires) if isinstance(expires, str) else expires
-            deadline: Final = expiry if expiry.tzinfo is not None else expiry.replace(tzinfo=timezone.utc)
-            if deadline <= datetime.now(timezone.utc):
+            key_expiry: Final = expiry if expiry.tzinfo is not None else expiry.replace(tzinfo=timezone.utc)
+            if key_expiry <= datetime.now(timezone.utc):
                 await websocket.close(code=1008, reason="Virtual key expired before Soniox setup")
                 return None
         config: Final = message.get("text")
         if isinstance(config, str):
-            if max_bytes is not None and (len(config) > max_bytes or len(config.encode("utf-8")) > max_bytes):
+            if websocket_message_exceeds_limit(config, max_bytes):
                 await websocket.close(code=1009, reason="Soniox setup exceeds the configured request size limit")
                 return None
-            return SonioxPassthroughSession(config, api_key, rate)
+            return SonioxPassthroughSession(
+                config, api_key, rate, max_client_message_bytes=max_bytes, deadline=deadline
+            )
     except WebSocketDisconnect:
         return None
     except (ValueError, asyncio.TimeoutError, RecursionError):
@@ -4808,11 +4817,20 @@ async def soniox_websocket_route(
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured deployment")
             return
 
+        # The v3 limiter prunes slots after one hour. Allow a minute for upstream close and cleanup.
+        limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+        lease_deadline: Final = asyncio.get_running_loop().time() + PARALLEL_REQUEST_SLOT_TTL_SECONDS - 60
+
         async def prepare_session() -> SonioxPassthroughSession | None:
             nonlocal session
+            deadline: Final = (
+                lease_deadline
+                if isinstance(limiter, ParallelRequestLimiterHook) and limiter.holds_request_parallel_slot()
+                else None
+            )
             await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
             session = await _prepare_soniox_session(  # rebind-ok: setup completed
-                websocket, api_key, rate, user_api_key_dict.expires
+                websocket, api_key, rate, user_api_key_dict.expires, deadline
             )
             return session
 
