@@ -37,13 +37,14 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
 from litellm import CreateFileRequest, get_secret_str
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
+from litellm.integrations.custom_guardrail import guardrail_entry_names, merged_guardrail_entries
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, should_replace_model_in_jsonl
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
@@ -378,6 +379,7 @@ async def _scan_batch_upload(
 
 
 MAX_FILE_UPLOAD_TARGET_MODELS: Final = 32
+_OBJECT_SEQUENCE_ADAPTER: Final = TypeAdapter(Sequence[object])
 
 
 def _enforce_target_model_limit(targets: Sequence[str]) -> None:
@@ -393,26 +395,118 @@ def _enforce_target_model_limit(targets: Sequence[str]) -> None:
         )
 
 
+def _resolve_upload_selector_model_name(
+    selector: str,
+    llm_router: Router | None,
+    team_id: str | None,
+) -> str:
+    if llm_router is None:
+        return selector
+    registry: Final = llm_router.registry()
+    team_mapped: Final = registry.resolve(selector, kind="team_model", team_id=team_id) if team_id else None
+    candidate: Final = team_mapped or selector
+    if candidate in registry.index("model_name"):
+        return registry.resolve(candidate, kind="group")
+    from_id: Final = registry.resolve(candidate, kind="from_id")
+    if from_id is not None:
+        return registry.resolve(from_id, kind="group")
+    return registry.resolve(candidate, kind="group")
+
+
+def _normalized_guardrail_entry(entry: object) -> object | None:
+    if isinstance(entry, str):
+        stripped: Final = entry.strip()
+        return stripped or None
+    mapping_entry: Final = as_str_mapping(entry)
+    if mapping_entry is None:
+        return None
+    entry_dict: Final = dict(mapping_entry)
+    try:
+        return entry_dict if guardrail_entry_names(entry_dict) else None
+    except ValidationError:
+        return None
+
+
+def _validated_guardrail_entries(raw_entries: object) -> tuple[object, ...]:
+    if raw_entries is None or isinstance(raw_entries, (bytes, bytearray)):
+        return ()
+    single_entry: Final = _normalized_guardrail_entry(raw_entries)
+    if single_entry is not None:
+        return (single_entry,)
+    if isinstance(raw_entries, str) or as_str_mapping(raw_entries) is not None:
+        return ()
+    try:
+        candidates: Final = _OBJECT_SEQUENCE_ADAPTER.validate_python(raw_entries, strict=True)
+    except ValidationError:
+        return ()
+    normalized: Final = tuple(_normalized_guardrail_entry(item) for item in candidates)
+    return tuple(item for item in normalized if item is not None)
+
+
+def _merge_upload_request_metadata(
+    litellm_meta: Mapping[str, object] | None,
+    hook_meta: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    if not litellm_meta and not hook_meta:
+        return EMPTY_MAPPING
+    primary: Final = litellm_meta or EMPTY_MAPPING
+    secondary: Final = hook_meta or EMPTY_MAPPING
+    merged: Final = {**secondary, **primary}
+    combined_guardrails: Final = merged_guardrail_entries(
+        _validated_guardrail_entries(primary.get("guardrails")),
+        _validated_guardrail_entries(secondary.get("guardrails")),
+    )
+    if combined_guardrails:
+        return {**merged, "guardrails": combined_guardrails}
+    if "guardrails" in merged:
+        return {key: value for key, value in merged.items() if key != "guardrails"}
+    return merged
+
+
+def _selector_field_changed(
+    request_view: Mapping[str, object],
+    *,
+    field_name: str,
+    expected_value: str | None,
+) -> bool:
+    has_field: Final = field_name in request_view
+    actual_value: Final = request_view.get(field_name)
+    if expected_value is None:
+        return has_field and actual_value is not None
+    return (not has_field) or actual_value != expected_value
+
+
+def _target_list_field_changed(
+    request_view: Mapping[str, object],
+    *,
+    field_name: str,
+    expected_values: tuple[str, ...],
+) -> bool:
+    has_field: Final = field_name in request_view
+    actual_values: Final = request_view.get(field_name)
+    expected_list: Final = list(expected_values)
+    if not expected_values:
+        return has_field and actual_values is not None and actual_values != expected_list
+    return (not has_field) or actual_values != expected_list
+
+
 def _verify_hook_selectors_unchanged(
     raw_data: object,
     *,
     expected_model: str | None,
+    expected_resolved_model: str | None,
     expected_targets: tuple[str, ...],
+    expected_resolved_targets: tuple[str, ...],
 ) -> Mapping[str, object]:
     request_view: Final = as_str_mapping(raw_data)
     if request_view is None:
         return EMPTY_MAPPING
-    actual_has_model: Final = "model" in request_view
-    actual_model: Final = request_view.get("model")
-    model_changed: Final = (
-        (actual_has_model and actual_model is not None)
-        if expected_model is None
-        else ((not actual_has_model) or actual_model != expected_model)
-    )
-    if model_changed:
+    if _selector_field_changed(request_view, field_name="model", expected_value=expected_model) or (
+        _selector_field_changed(request_view, field_name="resolved_model", expected_value=expected_resolved_model)
+    ):
         raise ProxyException(
             message=(
-                "Pre-call hooks on /v1/files cannot rewrite `model`; "
+                "Pre-call hooks on /v1/files cannot rewrite `model` or `resolved_model`; "
                 "return an error or raise an exception to reject the upload instead."
             ),
             type="invalid_request_error",
@@ -420,18 +514,14 @@ def _verify_hook_selectors_unchanged(
             code=400,
         )
 
-    actual_has_targets: Final = "target_model_names" in request_view
-    actual_targets: Final = request_view.get("target_model_names")
-    expected_target_list: Final = list(expected_targets)
-    targets_changed: Final = (
-        (actual_has_targets and actual_targets is not None and actual_targets != expected_target_list)
-        if not expected_targets
-        else ((not actual_has_targets) or actual_targets != expected_target_list)
-    )
-    if targets_changed:
+    if _target_list_field_changed(
+        request_view, field_name="target_model_names", expected_values=expected_targets
+    ) or _target_list_field_changed(
+        request_view, field_name="resolved_target_model_names", expected_values=expected_resolved_targets
+    ):
         raise ProxyException(
             message=(
-                "Pre-call hooks on /v1/files cannot rewrite `target_model_names`; "
+                "Pre-call hooks on /v1/files cannot rewrite `target_model_names` or `resolved_target_model_names`; "
                 "return an error or raise an exception to reject the upload instead."
             ),
             type="invalid_request_error",
@@ -439,11 +529,10 @@ def _verify_hook_selectors_unchanged(
             code=400,
         )
 
-    litellm_meta: Final = as_str_mapping(request_view.get("litellm_metadata"))
-    hook_meta: Final = as_str_mapping(request_view.get("metadata"))
-    if litellm_meta and hook_meta:
-        return {**hook_meta, **litellm_meta}
-    return litellm_meta or hook_meta or EMPTY_MAPPING
+    return _merge_upload_request_metadata(
+        as_str_mapping(request_view.get("litellm_metadata")),
+        as_str_mapping(request_view.get("metadata")),
+    )
 
 
 def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
@@ -772,10 +861,11 @@ async def create_file(
 
     Supports Identical Params as: https://platform.openai.com/docs/api-reference/files/create
 
-    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, and any normalized
-    `model` or `target_model_names` selector in `data`. Selectors are read-only in upload hooks:
+    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, any normalized
+    `model` or `target_model_names` selector, and their router-resolved model group names in
+    `resolved_model` or `resolved_target_model_names`. Selectors are read-only in upload hooks:
     hooks may inspect them and return an error or raise an exception to reject the upload, while
-    mutating `model` or `target_model_names` is rejected with HTTP 400.
+    mutating selector fields is rejected with HTTP 400.
 
     Example Curl
     ```
@@ -992,12 +1082,29 @@ async def create_file(
             "size": file.size,
         }
         expected_hook_targets: Final = tuple(target_model_names_list)
+        expected_resolved_targets: Final = (
+            tuple(
+                dict.fromkeys(
+                    _resolve_upload_selector_model_name(target, llm_router, user_api_key_dict.team_id)
+                    for target in expected_hook_targets
+                )
+            )
+            if expected_hook_targets
+            else ()
+        )
+        expected_resolved_model: Final = (
+            _resolve_upload_selector_model_name(model_param, llm_router, user_api_key_dict.team_id)
+            if model_param is not None
+            else None
+        )
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
         if expected_hook_targets:
             data["target_model_names"] = list(expected_hook_targets)
-        if model_param:
+            data["resolved_target_model_names"] = list(expected_resolved_targets)
+        if model_param is not None:
             data["model"] = model_param
+            data["resolved_model"] = expected_resolved_model
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
@@ -1007,12 +1114,22 @@ async def create_file(
         request_metadata: Final = _verify_hook_selectors_unchanged(
             data,
             expected_model=model_param,
+            expected_resolved_model=expected_resolved_model,
             expected_targets=expected_hook_targets,
+            expected_resolved_targets=expected_resolved_targets,
         )
         for hook_key in (
-            ("purpose", "file", "target_model_names", "model")
+            ("purpose", "file", "target_model_names", "resolved_target_model_names", "model", "resolved_model")
             if passthrough
-            else ("purpose", "file", "target_model_names", "model", "passthrough")
+            else (
+                "purpose",
+                "file",
+                "target_model_names",
+                "resolved_target_model_names",
+                "model",
+                "resolved_model",
+                "passthrough",
+            )
         ):
             data.pop(hook_key, None)
         if passthrough:
