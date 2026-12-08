@@ -1828,6 +1828,89 @@
       }
     }
   },
+  "artifacts": {
+    "view": {
+      "title": "制品",
+      "intro": "你的智能体通过网关发布的页面。你可以看到自己的制品以及与你共享的制品（管理员可查看全部）。",
+      "toasts": {
+        "shared": "已更新 {{name}} 的共享设置",
+        "shareFailed": "无法更新共享设置：{{error}}",
+        "deleted": "已删除 {{name}}",
+        "deleteFailed": "删除失败：{{error}}"
+      },
+      "deleteModal": {
+        "title": "删除制品",
+        "message": "页面及其链接将失效。此操作无法撤销。",
+        "infoTitle": "制品",
+        "fields": {
+          "title": "标题",
+          "artifactId": "制品 ID",
+          "owner": "所有者"
+        }
+      }
+    },
+    "visibility": {
+      "private": "私有",
+      "team": "团队",
+      "org": "组织",
+      "public": "公开链接"
+    },
+    "visibilityHelp": {
+      "private": "只有你和你邀请的人可以打开。",
+      "team": "制品所属团队的成员可以打开。",
+      "org": "此网关的任何已登录用户都可以打开。",
+      "public": "任何拥有链接的人无需登录即可打开。"
+    },
+    "table": {
+      "empty": {
+        "titleFiltered": "没有匹配的制品",
+        "title": "暂无制品",
+        "descriptionFiltered": "没有制品符合这些筛选条件。",
+        "description": "使用 publish_artifact MCP 工具发布的页面将显示在这里。"
+      },
+      "loading": "正在加载制品…",
+      "searchPlaceholder": "搜索标题或描述…",
+      "filters": {
+        "tag": "按标签筛选",
+        "visibility": "可见性",
+        "anyVisibility": "任何可见性"
+      },
+      "filterByTag": "按标签 {{tag}} 筛选",
+      "you": "你",
+      "actions": {
+        "open": "打开 {{name}} 的操作",
+        "view": "查看",
+        "openInNewTab": "在新标签页中打开",
+        "share": "共享",
+        "delete": "删除"
+      },
+      "columns": {
+        "title": "标题",
+        "tags": "标签",
+        "visibility": "可见性",
+        "owner": "所有者",
+        "updated": "更新时间",
+        "actions": "操作"
+      }
+    },
+    "viewer": {
+      "title": "制品",
+      "copyLink": "复制链接",
+      "linkCopied": "链接已复制",
+      "openInNewTab": "在新标签页中打开",
+      "share": "共享"
+    },
+    "shareDialog": {
+      "title": "共享 {{name}}",
+      "description": "选择谁可以打开此制品。更改将在下一次请求时生效。",
+      "visibility": "可见性",
+      "invite": "邀请成员",
+      "invitePlaceholder": "alice@example.com, bob@example.com",
+      "inviteHelp": "已登录过的网关用户的邮箱地址，用逗号或换行分隔。留空则移除所有邀请。",
+      "cancel": "取消",
+      "save": "保存"
+    }
+  },
   "memory": {
     "page": {
       "title": "记忆"
@@ -8785,6 +8868,7 @@
         "agents": "智能体",
         "workflowRuns": "工作流运行记录",
         "memory": "记忆",
+        "artifacts": "制品",
         "mcpServers": "MCP 服务器",
         "skills": "技能中心",
         "guardrails": "护栏",
@@ -8830,6 +8914,7 @@
       "workflows": "跟踪和查看持久化工作流的运行历史",
       "mcpServers": "配置 Model Context Protocol（MCP）服务器",
       "memory": "查看和管理 /v1/memory 中存储的智能体记忆",
+      "artifacts": "浏览和共享你的智能体通过网关发布的页面",
       "guardrails": "配置内容审核和安全护栏",
       "policies": "制定访问控制和使用策略",
       "searchTools": "配置 RAG 搜索和检索工具",

@@ -4,16 +4,16 @@ import pytest
 
 from litellm.proxy.artifacts.access import ANONYMOUS, Viewer, can_edit, can_view, listing_filter
 
-OWNER = Viewer(user_id="owner", email="owner@example.com", team_ids=frozenset({"team-a"}))
-TEAMMATE = Viewer(user_id="mate", email="mate@example.com", team_ids=frozenset({"team-a"}))
-OUTSIDER = Viewer(user_id="out", email="out@example.com", team_ids=frozenset({"team-b"}))
-INVITED = Viewer(user_id="guest", email="guest@example.com")
-NO_EMAIL = Viewer(user_id="svc")
+OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a"}))
+TEAMMATE = Viewer(user_id="mate", team_ids=frozenset({"team-a"}))
+OUTSIDER = Viewer(user_id="out", team_ids=frozenset({"team-b"}))
+INVITED = Viewer(user_id="guest")
+NO_TEAM = Viewer(user_id="svc")
 ADMIN = Viewer(user_id="root", is_admin=True)
 
 
-def _artifact(visibility: str, shared_with: tuple[str, ...] = (), team_id: str | None = "team-a") -> SimpleNamespace:
-    return SimpleNamespace(user_id="owner", team_id=team_id, visibility=visibility, shared_with=list(shared_with))
+def _artifact(visibility: str, invited: tuple[str, ...] = (), team_id: str | None = "team-a") -> SimpleNamespace:
+    return SimpleNamespace(user_id="owner", team_id=team_id, visibility=visibility, shared_with_user_ids=list(invited))
 
 
 @pytest.mark.parametrize(
@@ -27,7 +27,7 @@ def _artifact(visibility: str, shared_with: tuple[str, ...] = (), team_id: str |
         ("team", OUTSIDER, False),
         ("team", ANONYMOUS, False),
         ("org", OUTSIDER, True),
-        ("org", NO_EMAIL, True),
+        ("org", NO_TEAM, True),
         ("org", ANONYMOUS, False),
         ("public", OUTSIDER, False),
         ("public", ANONYMOUS, False),
@@ -44,23 +44,23 @@ def test_public_artifact_opens_for_anyone_only_when_public_links_are_on(viewer):
     assert can_view(_artifact("private"), viewer, allow_public_links=True) is False
 
 
-def test_invited_email_can_view_a_private_artifact_and_others_cannot():
-    artifact = _artifact("private", shared_with=("guest@example.com",))
+def test_invited_user_id_can_view_a_private_artifact_and_others_cannot():
+    artifact = _artifact("private", invited=("guest",))
 
     assert can_view(artifact, INVITED, allow_public_links=False) is True
     assert can_view(artifact, OUTSIDER, allow_public_links=False) is False
-    assert can_view(artifact, NO_EMAIL, allow_public_links=False) is False
+    assert can_view(artifact, NO_TEAM, allow_public_links=False) is False
 
 
 def test_team_artifact_without_a_team_is_not_open_to_viewers_without_a_team():
-    assert can_view(_artifact("team", team_id=None), NO_EMAIL, allow_public_links=False) is False
+    assert can_view(_artifact("team", team_id=None), NO_TEAM, allow_public_links=False) is False
 
 
 @pytest.mark.parametrize(
     ("viewer", "allowed"), [(OWNER, True), (ADMIN, True), (TEAMMATE, False), (INVITED, False), (ANONYMOUS, False)]
 )
 def test_only_the_owner_or_an_admin_can_edit(viewer, allowed):
-    assert can_edit(_artifact("team", shared_with=("guest@example.com",)), viewer) is allowed
+    assert can_edit(_artifact("team", invited=("guest",)), viewer) is allowed
 
 
 def test_listing_filter_matches_nothing_for_a_viewer_without_identity():
@@ -76,11 +76,13 @@ def test_listing_filter_for_a_user_covers_owned_org_invited_and_team_rows():
         "OR": [
             {"user_id": "mate"},
             {"visibility": "org"},
-            {"shared_with": {"has": "mate@example.com"}},
+            {"shared_with_user_ids": {"has": "mate"}},
             {"visibility": "team", "team_id": {"in": ["team-a"]}},
         ]
     }
 
 
-def test_listing_filter_without_email_or_teams_has_no_invite_or_team_clause():
-    assert listing_filter(NO_EMAIL) == {"OR": [{"user_id": "svc"}, {"visibility": "org"}]}
+def test_listing_filter_without_teams_has_no_team_clause():
+    assert listing_filter(NO_TEAM) == {
+        "OR": [{"user_id": "svc"}, {"visibility": "org"}, {"shared_with_user_ids": {"has": "svc"}}]
+    }

@@ -16,6 +16,7 @@ export const pageDescriptions: Record<string, ParseKeys> = {
   workflows: "shell.pageDescriptions.workflows",
   "mcp-servers": "shell.pageDescriptions.mcpServers",
   memory: "shell.pageDescriptions.memory",
+  artifacts: "shell.pageDescriptions.artifacts",
   guardrails: "shell.pageDescriptions.guardrails",
   policies: "shell.pageDescriptions.policies",
   "search-tools": "shell.pageDescriptions.searchTools",

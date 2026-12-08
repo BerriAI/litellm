@@ -1174,7 +1174,9 @@ if MCP_AVAILABLE:
             if start:
                 async with _subscription_authorization(ctx) as authorization:
                     # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
-                    if artifact_tool_definitions() and not await subscriptions.has_targets(authorization):
+                    if await artifact_tool_definitions(
+                        (await authorization()).user_api_key_auth
+                    ) and not await subscriptions.has_targets(authorization):
                         return
                     await subscriptions.legacy_session(ctx, authorization)
 

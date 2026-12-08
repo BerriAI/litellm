@@ -37,7 +37,14 @@ class FakeArtifactTable:
         return list(self.rows.values())
 
     async def create(self, data):
-        row = SimpleNamespace(**{"description": None, "tags": [], "shared_with": [], "updated_at": UPDATED_AT, **data})
+        defaults = {
+            "description": None,
+            "tags": [],
+            "shared_with": [],
+            "shared_with_user_ids": [],
+            "updated_at": UPDATED_AT,
+        }
+        row = SimpleNamespace(**{**defaults, **data})
         self.rows[row.artifact_id] = row
         return row
 
@@ -58,6 +65,14 @@ class FakeUserTable:
         user = self.users.get(where["user_id"])
         return None if user is None else {"user_id": where["user_id"], **user}
 
+    async def find_many(self, where, take=None):
+        wanted = {clause["user_email"]["equals"].lower() for clause in where["OR"]}
+        return [
+            SimpleNamespace(user_id=user_id, user_email=user.get("user_email"))
+            for user_id, user in self.users.items()
+            if str(user.get("user_email", "")).strip().lower() in wanted
+        ]
+
 
 class FakeFileContentTable:
     def __init__(self) -> None:
@@ -76,10 +91,21 @@ class FakeFileContentTable:
         self.rows.pop(where["id"], None)
 
 
+USERS: Final = {
+    "owner": {"user_email": "owner@example.com", "teams": ["team-a"]},
+    "mate": {"user_email": "mate@example.com", "teams": ["team-a"]},
+    "out": {"user_email": "out@example.com"},
+    "guest": {"user_email": "Guest@Example.com"},
+    "root": {"user_role": "proxy_admin"},
+}
+
+
 def fake_prisma(users: dict[str, dict[str, object]] | None = None) -> SimpleNamespace:
     database = SimpleNamespace(
         litellm_artifacttable=FakeArtifactTable(),
-        litellm_usertable=FakeUserTable(users or {}),
+        litellm_usertable=FakeUserTable(
+            {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
+        ),
         litellm_managedfilecontenttable=FakeFileContentTable(),
     )
     return SimpleNamespace(db=database, writer_db=database)

@@ -51,6 +51,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 from litellm.repositories.budget_scope_repository import DELETE_TEAM_SCOPES_SQL
 from litellm.proxy.management_endpoints.team_endpoints import (
     _LOCK_DELETED_TEAM_MEMBERS_SQL,
+    _DETACH_DELETED_TEAMS_FROM_ARTIFACTS_SQL,
     _STRIP_DELETED_TEAMS_FROM_USERS_SQL,
     DeletedTeams,
     UpdateTeamMemberPermissionsRequest,
@@ -9742,6 +9743,7 @@ async def test_delete_team_sweeps_references_outside_members_with_roles(
     )
     assert mock_lock_tx.execute_raw.await_args_list == [
         call(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, ["team-doomed"]),
+        call(_DETACH_DELETED_TEAMS_FROM_ARTIFACTS_SQL, ["team-doomed"]),
         call(DELETE_TEAM_SCOPES_SQL, ["team-doomed"]),
     ]
 

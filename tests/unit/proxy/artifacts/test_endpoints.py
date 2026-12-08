@@ -2,23 +2,25 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.access import Viewer
-from litellm.proxy.artifacts.endpoints import router
+from litellm.proxy.artifacts.endpoints import ARTIFACT_PAGE_HEADERS, router
 from litellm.proxy.artifacts.service import PublishRequest
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.mcp_server import byok_oauth_endpoints
 from tests.unit.proxy.artifacts.fakes import db_settings, fake_prisma
 
-OWNER = Viewer(user_id="owner", email="owner@example.com", team_ids=frozenset({"team-a"}))
+OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a"}), publish_team_id="team-a")
 PAGE = "<script>document.title = document.cookie</script><p>report</p>"
 
 
 @pytest.fixture
 def gateway(monkeypatch):
     """A gateway with artifacts on and database storage. ``sign_in(user_id)`` sets who the browser session is."""
-    prisma = fake_prisma({"owner": {"user_email": "owner@example.com", "teams": ["team-a"]}, "out": {}})
+    prisma = fake_prisma()
     session: dict[str, str | None] = {"user_id": None}
 
     async def live_browser_session_key(request):
@@ -30,6 +32,9 @@ def gateway(monkeypatch):
     monkeypatch.setattr(byok_oauth_endpoints, "live_browser_session_key", live_browser_session_key)
     app = FastAPI()
     app.include_router(router)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id=session["user_id"], team_id=UI_SESSION_TOKEN_TEAM_ID
+    )
     client = TestClient(app, follow_redirects=False)
     client.prisma = prisma
     client.sign_in = lambda user_id: session.update(user_id=user_id)
@@ -50,7 +55,11 @@ async def test_owner_gets_the_page_sandboxed_so_it_cannot_use_the_gateway_sessio
 
     assert (response.status_code, response.text) == (200, PAGE)
     assert response.headers["content-type"] == "text/html; charset=utf-8"
-    assert response.headers["content-security-policy"] == "sandbox allow-scripts"
+    assert response.headers["content-security-policy"] == (
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'self'"
+    )
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["referrer-policy"] == "no-referrer"
     assert response.headers["cache-control"] == "private, no-store"
@@ -92,12 +101,12 @@ async def test_public_artifact_opens_without_a_session_only_while_public_links_a
     blocked = gateway.get(f"/artifacts/{published.artifact_id}")
 
     assert (allowed.status_code, allowed.text) == (200, PAGE)
-    assert allowed.headers["content-security-policy"] == "sandbox allow-scripts"
+    assert allowed.headers["content-security-policy"] == ARTIFACT_PAGE_HEADERS["Content-Security-Policy"]
     assert blocked.status_code == 303
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/artifacts", "/artifacts/{id}"])
+@pytest.mark.parametrize("path", ["/artifacts", "/artifacts/{id}", "/artifact/list"])
 async def test_routes_answer_404_while_artifacts_are_not_configured(gateway, monkeypatch, path):
     published = await _publish(gateway.prisma)
     gateway.sign_in("owner")
@@ -106,51 +115,71 @@ async def test_routes_answer_404_while_artifacts_are_not_configured(gateway, mon
     assert gateway.get(path.format(id=published.artifact_id)).status_code == 404
 
 
-def test_list_page_sends_a_browser_without_a_session_to_sign_in(gateway):
+def test_list_url_sends_the_browser_to_the_dashboard_tab(gateway):
     response = gateway.get("/artifacts")
 
-    assert (response.status_code, response.headers["location"]) == (303, "/sso/key/generate?return_to=%2Fartifacts")
+    assert (response.status_code, response.headers["location"]) == (303, "/ui/?page=artifacts")
 
 
 @pytest.mark.asyncio
-async def test_list_page_shows_only_what_the_viewer_can_open_and_escapes_what_the_model_wrote(gateway):
-    private = await _publish(gateway.prisma, title="Private plan")
-    shared = await _publish(
-        gateway.prisma,
-        title="<img src=x onerror=alert(1)>",
-        description='"><script>alert(2)</script>',
-        tags=["<b>q4</b>"],
-        visibility="org",
-    )
+async def test_list_api_returns_only_what_the_session_user_can_open_and_who_may_edit(gateway):
+    private = await _publish(gateway.prisma, title="Private plan", share_with=["guest@example.com"])
+    shared = await _publish(gateway.prisma, title="Shared", visibility="org")
+
     gateway.sign_in("out")
+    for_other = gateway.get("/artifact/list").json()
+    gateway.sign_in("owner")
+    for_owner = gateway.get("/artifact/list").json()
 
-    response = gateway.get("/artifacts")
-
-    assert response.status_code == 200
-    assert response.headers["content-security-policy"].startswith("default-src 'none'")
-    assert f'href="/artifacts/{shared.artifact_id}"' in response.text
-    assert private.artifact_id not in response.text and "Private plan" not in response.text
-    assert "&lt;img src=x onerror=alert(1)&gt;" in response.text
-    assert "&quot;&gt;&lt;script&gt;alert(2)&lt;/script&gt;" in response.text
-    assert "&lt;b&gt;q4&lt;/b&gt;" in response.text
-    assert "<script>" not in response.text and "<img" not in response.text
+    assert for_other["allow_public_links"] is False
+    assert [(a["artifact_id"], a["can_edit"], a["shared_with"]) for a in for_other["artifacts"]] == [
+        (shared.artifact_id, False, [])
+    ]
+    assert {(a["artifact_id"], a["can_edit"], tuple(a["shared_with"])) for a in for_owner["artifacts"]} == {
+        (private.artifact_id, True, ("guest@example.com",)),
+        (shared.artifact_id, True, ()),
+    }
 
 
 @pytest.mark.asyncio
-async def test_list_page_passes_search_and_tag_to_the_listing_and_keeps_them_in_the_form(gateway):
-    await _publish(gateway.prisma)
+async def test_list_api_passes_search_tag_and_visibility_to_the_listing(gateway):
     gateway.sign_in("owner")
 
-    response = gateway.get("/artifacts", params={"search": 'churn"', "tag": "Finance"})
+    response = gateway.get("/artifact/list", params={"search": "churn", "tag": "Finance", "visibility": "org"})
 
-    where = gateway.prisma.db.litellm_artifacttable.last_where
-    assert where["AND"][1:] == [
+    assert response.status_code == 200, response.text
+    assert gateway.prisma.db.litellm_artifacttable.last_where["AND"][1:] == [
         {
             "OR": [
-                {"title": {"contains": 'churn"', "mode": "insensitive"}},
-                {"description": {"contains": 'churn"', "mode": "insensitive"}},
+                {"title": {"contains": "churn", "mode": "insensitive"}},
+                {"description": {"contains": "churn", "mode": "insensitive"}},
             ]
         },
         {"tags": {"has": "finance"}},
+        {"visibility": "org"},
     ]
-    assert 'value="churn&quot;"' in response.text and 'value="Finance"' in response.text
+
+
+@pytest.mark.asyncio
+async def test_owner_changes_sharing_and_deletes_through_the_api_and_others_get_404(gateway):
+    published = await _publish(gateway.prisma)
+    path = f"/artifact/{published.artifact_id}"
+
+    gateway.sign_in("out")
+    denied = [gateway.patch(path, json={"visibility": "org"}), gateway.delete(path)]
+    gateway.sign_in("owner")
+    public = gateway.patch(path, json={"visibility": "public"})
+    updated = gateway.patch(path, json={"visibility": "org", "share_with": ["guest@example.com"]})
+    row = gateway.prisma.db.litellm_artifacttable.rows[published.artifact_id]
+    deleted = gateway.delete(path)
+
+    assert [(r.status_code, r.json()) for r in denied] == [(404, {"detail": "Artifact not found"})] * 2
+    assert (public.status_code, public.json()) == (400, {"detail": "Public links are disabled on this gateway"})
+    assert (updated.status_code, updated.json()["visibility"], updated.json()["shared_with"]) == (
+        200,
+        "org",
+        ["guest@example.com"],
+    )
+    assert (row.visibility, row.shared_with_user_ids) == ("org", ["guest"])
+    assert (deleted.status_code, deleted.json()) == (200, {"artifact_id": published.artifact_id})
+    assert gateway.prisma.db.litellm_artifacttable.rows == {}

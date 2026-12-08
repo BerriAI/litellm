@@ -1209,6 +1209,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/artifact/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifacts
+         * @description The artifacts the caller can open, newest first, filtered by title or description text, tag and visibility.
+         */
+        get: operations["list_artifacts_artifact_list_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifact/{artifact_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Artifact
+         * @description Delete an artifact and its stored page. Only its owner or a proxy admin may.
+         */
+        delete: operations["delete_artifact_artifact__artifact_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update Artifact
+         * @description Change who can open an artifact. Only its owner or a proxy admin may.
+         */
+        patch: operations["update_artifact_artifact__artifact_id__patch"];
+        trace?: never;
+    };
+    "/artifacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Artifact Pages
+         * @description The list of artifacts is the dashboard's Artifacts tab, which signs the viewer in itself.
+         */
+        get: operations["list_artifact_pages_artifacts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/artifacts/{artifact_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * View Artifact
+         * @description An artifact that does not exist and one the viewer may not open both answer 404. A browser with no
+         *     session is sent to sign in for every id, so the redirect says nothing about whether the id exists.
+         */
+        get: operations["view_artifact_artifacts__artifact_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/assemblyai/{endpoint}": {
         parameters: {
             query?: never;
@@ -29602,6 +29687,51 @@ export interface components {
              */
             type: "apply_patch";
         };
+        /** ArtifactListResponse */
+        ArtifactListResponse: {
+            /** Allow Public Links */
+            allow_public_links: boolean;
+            /** Artifacts */
+            artifacts: components["schemas"]["ArtifactSummary"][];
+        };
+        /**
+         * ArtifactSharingUpdate
+         * @description A change to who can open an artifact, made from the dashboard. The page itself is replaced by publishing.
+         */
+        ArtifactSharingUpdate: {
+            /** Share With */
+            share_with?: string[] | null;
+            visibility?: components["schemas"]["ArtifactVisibility"] | null;
+        };
+        /** ArtifactSummary */
+        ArtifactSummary: {
+            /** Artifact Id */
+            artifact_id: string;
+            /** Can Edit */
+            can_edit: boolean;
+            /** Description */
+            description: string | null;
+            /** Is Owner */
+            is_owner: boolean;
+            /** Owner User Id */
+            owner_user_id: string;
+            /** Shared With */
+            shared_with: string[];
+            /** Tags */
+            tags: string[];
+            /** Team Id */
+            team_id: string | null;
+            /** Title */
+            title: string;
+            /** Updated At */
+            updated_at: string | null;
+            visibility: components["schemas"]["ArtifactVisibility"];
+        };
+        /**
+         * ArtifactVisibility
+         * @enum {string}
+         */
+        ArtifactVisibility: "private" | "team" | "org" | "public";
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -59795,6 +59925,158 @@ export interface operations {
                     "application/json": components["schemas"]["ApplyGuardrailResponse"] | {
                         [key: string]: components["schemas"]["JsonValue"];
                     } | components["schemas"]["JsonValue"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifacts_artifact_list_get: {
+        parameters: {
+            query?: {
+                search?: string;
+                tag?: string;
+                visibility?: components["schemas"]["ArtifactVisibility"] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_artifact_artifact__artifact_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_artifact_artifact__artifact_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArtifactSharingUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactSummary"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_artifact_pages_artifacts_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    view_artifact_artifacts__artifact_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                artifact_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

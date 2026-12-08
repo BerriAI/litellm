@@ -1860,6 +1860,89 @@
       }
     }
   },
+  "artifacts": {
+    "view": {
+      "title": "Artifacts",
+      "intro": "Pages your agents published through the gateway. You see your own artifacts and the ones shared with you (admins see all).",
+      "toasts": {
+        "shared": "Updated sharing for {{name}}",
+        "shareFailed": "Could not update sharing: {{error}}",
+        "deleted": "Deleted {{name}}",
+        "deleteFailed": "Delete failed: {{error}}"
+      },
+      "deleteModal": {
+        "title": "Delete artifact",
+        "message": "The page and its link stop working. This action cannot be undone.",
+        "infoTitle": "Artifact",
+        "fields": {
+          "title": "Title",
+          "artifactId": "Artifact ID",
+          "owner": "Owner"
+        }
+      }
+    },
+    "visibility": {
+      "private": "Private",
+      "team": "Team",
+      "org": "Organization",
+      "public": "Public link"
+    },
+    "visibilityHelp": {
+      "private": "Only you and the people you invite can open it.",
+      "team": "Members of the artifact's team can open it.",
+      "org": "Any signed-in user of this gateway can open it.",
+      "public": "Anyone with the link can open it, without signing in."
+    },
+    "table": {
+      "empty": {
+        "titleFiltered": "No matching artifacts",
+        "title": "No artifacts yet",
+        "descriptionFiltered": "No artifacts match these filters.",
+        "description": "Pages published with the publish_artifact MCP tool will appear here."
+      },
+      "loading": "Loading artifacts…",
+      "searchPlaceholder": "Search title or description…",
+      "filters": {
+        "tag": "Filter by tag",
+        "visibility": "Visibility",
+        "anyVisibility": "Any visibility"
+      },
+      "filterByTag": "Filter by tag {{tag}}",
+      "you": "You",
+      "actions": {
+        "open": "Open actions for {{name}}",
+        "view": "View",
+        "openInNewTab": "Open in new tab",
+        "share": "Share",
+        "delete": "Delete"
+      },
+      "columns": {
+        "title": "Title",
+        "tags": "Tags",
+        "visibility": "Visibility",
+        "owner": "Owner",
+        "updated": "Updated",
+        "actions": "Actions"
+      }
+    },
+    "viewer": {
+      "title": "Artifact",
+      "copyLink": "Copy link",
+      "linkCopied": "Link copied",
+      "openInNewTab": "Open in new tab",
+      "share": "Share"
+    },
+    "shareDialog": {
+      "title": "Share {{name}}",
+      "description": "Choose who can open this artifact. Changes apply to the next request.",
+      "visibility": "Visibility",
+      "invite": "Invite people",
+      "invitePlaceholder": "alice@example.com, bob@example.com",
+      "inviteHelp": "Email addresses of gateway users who have signed in, separated by commas or new lines. Leave empty to remove all invites.",
+      "cancel": "Cancel",
+      "save": "Save"
+    }
+  },
   "memory": {
     "page": {
       "title": "Memory"
@@ -8817,6 +8900,7 @@
         "agents": "Agents",
         "workflowRuns": "Workflow Runs",
         "memory": "Memory",
+        "artifacts": "Artifacts",
         "mcpServers": "MCP Servers",
         "skills": "Skills Hub",
         "guardrails": "Guardrails",
@@ -8862,6 +8946,7 @@
       "workflows": "Track and inspect durable workflow run history",
       "mcpServers": "Configure Model Context Protocol servers",
       "memory": "Inspect and manage agent memory entries stored under /v1/memory",
+      "artifacts": "Browse and share pages your agents published through the gateway",
       "guardrails": "Set up content moderation and safety guardrails",
       "policies": "Define access control and usage policies",
       "searchTools": "Configure RAG search and retrieval tools",

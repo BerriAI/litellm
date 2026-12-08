@@ -21,17 +21,19 @@ class ArtifactAccessRow(Protocol):
     @property
     def visibility(self) -> str: ...
     @property
-    def shared_with(self) -> Sequence[str]: ...
+    def shared_with_user_ids(self) -> Sequence[str]: ...
 
 
 @dataclass(frozen=True, slots=True)
 class Viewer:
-    """The caller as the gateway resolved it. ``user_id`` is None for a browser with no session."""
+    """The caller as the gateway resolved it. ``user_id`` is None for a browser with no session. A key sees team
+    artifacts of the one team it is bound to and publishes into it; a browser session sees every team its user is
+    in and publishes into none."""
 
     user_id: str | None = None
-    email: str | None = None
     team_ids: frozenset[str] = frozenset()
     is_admin: bool = False
+    publish_team_id: str | None = None
 
 
 ANONYMOUS: Final = Viewer()
@@ -54,7 +56,7 @@ def can_view(artifact: ArtifactAccessRow, viewer: Viewer, *, allow_public_links:
         return False
     if can_edit(artifact, viewer):
         return True
-    if viewer.email is not None and viewer.email in artifact.shared_with:
+    if viewer.user_id in artifact.shared_with_user_ids:
         return True
     if artifact.visibility == ArtifactVisibility.ORG:
         return True
@@ -76,9 +78,9 @@ def listing_filter(viewer: Viewer) -> Mapping[str, object] | None:
         "OR": [
             {"user_id": viewer.user_id},
             {"visibility": ArtifactVisibility.ORG.value},
-            *([{"shared_with": {"has": viewer.email}}] if viewer.email is not None else []),
+            {"shared_with_user_ids": {"has": viewer.user_id}},
             *(
-                # bounded-ok: the teams on one user row plus the team of the key in use
+                # bounded-ok: the teams on one user row, or the one team of the key in use
                 [{"visibility": ArtifactVisibility.TEAM.value, "team_id": {"in": sorted(viewer.team_ids)}}]
                 if viewer.team_ids
                 else []

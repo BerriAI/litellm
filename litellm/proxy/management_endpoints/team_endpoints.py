@@ -560,6 +560,15 @@ _LOCK_DELETED_TEAM_MEMBERS_SQL: Final = """
 SELECT user_id, teams FROM "LiteLLM_UserTable" WHERE teams && $1::text[] ORDER BY user_id COLLATE "C" FOR UPDATE
 """
 
+# A team id can be reused by ``/team/new`` once the team is gone, so artifacts shared with the deleted team go back
+# to their owner alone instead of opening to whoever recreates that id.
+_DETACH_DELETED_TEAMS_FROM_ARTIFACTS_SQL: Final = """
+UPDATE "LiteLLM_ArtifactTable"
+SET team_id = NULL,
+    visibility = CASE WHEN visibility = 'team' THEN 'private' ELSE visibility END
+WHERE team_id = ANY($1::text[])
+"""
+
 _STRIP_DELETED_TEAMS_FROM_USERS_SQL: Final = """
 UPDATE "LiteLLM_UserTable"
 SET teams = ARRAY(
@@ -5410,6 +5419,7 @@ async def _sweep_deleted_team_references_tx(
     """
     locked: Final = _DetachedMembers.validate_python(await tx.query_raw(_LOCK_DELETED_TEAM_MEMBERS_SQL, list(team_ids)))
     _ = await tx.execute_raw(_STRIP_DELETED_TEAMS_FROM_USERS_SQL, list(team_ids))
+    _ = await tx.execute_raw(_DETACH_DELETED_TEAMS_FROM_ARTIFACTS_SQL, list(team_ids))
 
     membership_filter: Final[_TeamIdInFilter] = {"team_id": {"in": tuple(team_ids)}}
     _ = await tx.litellm_teammembership.delete_many(where=membership_filter)

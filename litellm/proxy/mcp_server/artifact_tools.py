@@ -5,9 +5,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.artifacts import service
 from litellm.proxy.artifacts.access import ArtifactVisibility
 from litellm.proxy.artifacts.service import ArtifactError, ArtifactSettings, ArtifactSummary, PublishRequest
@@ -22,11 +22,13 @@ ARTIFACT_TOOL_NAMES: Final = frozenset(
     {PUBLISH_ARTIFACT_TOOL_NAME, LIST_ARTIFACTS_TOOL_NAME, DELETE_ARTIFACT_TOOL_NAME}
 )
 
+ARTIFACT_SERVER_NAME: Final = "litellm_artifacts"
+
 _PUBLISH_DESCRIPTION: Final = (
     "Publish a self-contained HTML page and get a shareable link to it. Use this when the user asks for an "
     "artifact, or for a report, dashboard, diagram, prototype or other visual result they want to open in a "
     "browser or share. The page must be one complete HTML document with its CSS and JavaScript inline, and it "
-    "cannot call a backend. To change a page you published before, pass its artifact_id so the link stays the "
+    "cannot load scripts, styles, fonts or images from other sites or call a backend. To change a page you published before, pass its artifact_id so the link stays the "
     "same. Pages are private to the caller unless visibility or share_with says otherwise. Give every page a "
     "specific title, a one-sentence description and a few tags so it can be found later."
 )
@@ -111,9 +113,23 @@ def artifact_settings() -> ArtifactSettings | None:
     return service.load_artifact_settings(proxy_server.general_settings_view())
 
 
-def artifact_tool_definitions() -> tuple[Tool, ...]:
-    """The artifact tools to add to a listing, empty unless artifact storage is configured."""
-    return _ARTIFACT_TOOLS if artifact_settings() is not None else ()
+async def caller_may_use_artifacts(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
+    """Artifact tools act as the key's user across the whole gateway, so they need an authenticated caller whose
+    credential is not narrowed to named MCP servers and whose key has not opted out of MCP servers."""
+    if artifact_settings() is None or user_api_key_auth is None:
+        return False
+    if user_api_key_auth.mcp_session_resource_server_ids is not None:
+        return False
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    permission: Final = await MCPRequestHandler.key_object_permission_hydrated(user_api_key_auth)
+    granted: Final = (permission.mcp_servers if permission is not None else None) or []
+    return SpecialMCPServerNames.no_mcp_servers.value not in granted
+
+
+async def artifact_tool_definitions(user_api_key_auth: UserAPIKeyAuth | None) -> tuple[Tool, ...]:
+    """The artifact tools to add to this caller's listing, empty unless artifacts are on and the caller may use them."""
+    return _ARTIFACT_TOOLS if await caller_may_use_artifacts(user_api_key_auth) else ()
 
 
 def artifact_url(artifact_id: str) -> str:
@@ -155,22 +171,55 @@ async def _run(
     return _result(f"Deleted artifact {artifact_id}")
 
 
+async def _apply_pre_mcp_call_guardrails(
+    name: str, arguments: Mapping[str, object], user_api_key_auth: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    """Run the gateway's ``pre_mcp_call`` guardrails over an artifact tool call, as an upstream tool call gets, so
+    a page is scanned before it is stored. A guardrail that blocks raises; one that rewrites returns new arguments."""
+    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.types.utils import CallTypes
+
+    hook_kwargs: Final = {
+        "name": name,
+        "arguments": dict(arguments),
+        "server_name": ARTIFACT_SERVER_NAME,
+        "user_api_key_auth": user_api_key_auth,
+        "user_api_key_user_id": user_api_key_auth.user_id,
+        "user_api_key_team_id": user_api_key_auth.team_id,
+        "user_api_key_end_user_id": user_api_key_auth.end_user_id,
+        "user_api_key_hash": getattr(user_api_key_auth, "api_key_hash", None),
+    }
+    request: Final = proxy_logging_obj.create_mcp_request_object_from_kwargs(hook_kwargs)  # pyright: ignore[reportUnknownMemberType]  # ProxyLogging takes a bare dict
+    modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
+        user_api_key_dict=user_api_key_auth,
+        data=proxy_logging_obj.convert_mcp_to_llm_format(request, hook_kwargs),
+        call_type=CallTypes.call_mcp_tool.value,
+    )
+    if not modified:
+        return arguments
+    return TypeAdapter(Mapping[str, object]).validate_python(
+        proxy_logging_obj.convert_mcp_hook_response_to_kwargs(modified, hook_kwargs)["arguments"]  # pyright: ignore[reportUnknownMemberType]  # ProxyLogging returns a bare dict
+    )
+
+
 async def dispatch_artifact_tool(
     name: str, arguments: Mapping[str, object] | None, user_api_key_auth: UserAPIKeyAuth | None
 ) -> CallToolResult | None:
     """Run an artifact tool, or return None when ``name`` is not one so the caller keeps routing. The names are
-    not reserved while artifacts are off, so an upstream server's tool of the same name still works."""
+    not reserved while artifacts are off or the caller may not use them, so an upstream server's tool of the same
+    name still works."""
     if name not in ARTIFACT_TOOL_NAMES:
         return None
     settings: Final = artifact_settings()
-    if settings is None:
+    if settings is None or user_api_key_auth is None or not await caller_may_use_artifacts(user_api_key_auth):
         return None
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_auth is None or prisma_client is None:
-        return _result("Artifacts need an authenticated caller and a connected database", is_error=True)
+    if prisma_client is None:
+        return _result("Artifacts need a connected database", is_error=True)
+    guarded_arguments: Final = await _apply_pre_mcp_call_guardrails(name, arguments or {}, user_api_key_auth)
     try:
-        return await _run(name, arguments or {}, prisma_client, settings, user_api_key_auth)
+        return await _run(name, guarded_arguments, prisma_client, settings, user_api_key_auth)
     except ValidationError as error:
         problems: Final = "; ".join(
             f"{'.'.join(str(part) for part in problem['loc'])}: {problem['msg']}" for problem in error.errors()

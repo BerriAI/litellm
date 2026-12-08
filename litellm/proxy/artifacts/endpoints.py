@@ -1,21 +1,30 @@
-"""Browser routes for artifacts: the page itself and the list of pages the signed-in viewer can open.
+"""Routes for artifacts: the page a browser opens, and the JSON API behind the dashboard's Artifacts tab.
 
-These routes authenticate the dashboard session cookie themselves, since a browser opening a link sends no API
-key. Artifact HTML is model-written, so it is served sandboxed: the page runs in an opaque origin and cannot read
-the viewer's gateway cookies or call gateway APIs as the viewer.
+The page route authenticates the dashboard session cookie itself, since a browser opening a link sends no API key.
+Artifact HTML is model-written, so it is served sandboxed with every outside resource denied: the page runs in an
+opaque origin, cannot read the viewer's gateway cookies or call gateway APIs as the viewer, and can be framed only
+by the dashboard.
 """
 
-from collections.abc import Sequence
-from html import escape
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse, Response
+from pydantic import BaseModel
 
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.artifacts import service
-from litellm.proxy.artifacts.access import ANONYMOUS, Viewer
-from litellm.proxy.artifacts.service import ARTIFACT_NOT_FOUND, ArtifactSettings, ArtifactSummary
+from litellm.proxy.artifacts.access import ANONYMOUS, ArtifactVisibility, Viewer
+from litellm.proxy.artifacts.service import (
+    ARTIFACT_NOT_FOUND,
+    ArtifactError,
+    ArtifactSettings,
+    ArtifactSharingUpdate,
+    ArtifactSummary,
+)
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -23,22 +32,16 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 ARTIFACT_PAGE_HEADERS: Final = {
-    "Content-Security-Policy": "sandbox allow-scripts",
+    "Content-Security-Policy": (
+        "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'self'"
+    ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "private, no-store",
 }
-_LIST_PAGE_HEADERS: Final = {
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
-    "X-Content-Type-Options": "nosniff",
-    "Cache-Control": "private, no-store",
-}
-_LIST_PAGE_STYLE: Final = (
-    "body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#1f2937}"
-    "form{display:flex;gap:.5rem;margin:1rem 0}input{padding:.4rem;flex:1}"
-    "li{margin:.9rem 0;list-style:none}ul{padding:0}small{color:#6b7280}"
-    ".tag{background:#eef2ff;border-radius:.6rem;padding:0 .5rem;margin-right:.3rem;font-size:.8rem}"
-)
+DASHBOARD_ARTIFACTS_PATH: Final = "/ui/?page=artifacts"
 
 
 def _enabled() -> "tuple[PrismaClient, ArtifactSettings]":
@@ -70,38 +73,77 @@ def _sign_in_redirect(path: str) -> RedirectResponse:
     return RedirectResponse(url=f"{root}/sso/key/generate?{urlencode({'return_to': f'{root}{path}'})}", status_code=303)
 
 
-def _list_item(artifact: ArtifactSummary) -> str:
-    tags: Final = "".join(f'<span class="tag">{escape(tag)}</span>' for tag in artifact.tags)
-    owner: Final = "you" if artifact.is_owner else escape(artifact.owner_user_id)
-    return (
-        f'<li><a href="{_root_path()}/artifacts/{escape(artifact.artifact_id, quote=True)}">'
-        f"{escape(artifact.title)}</a> {tags}<br>"
-        f"<small>{escape(artifact.description or '')}</small><br>"
-        f"<small>{escape(artifact.visibility)} · owner: {owner} · updated {escape(artifact.updated_at or '')}"
-        "</small></li>"
-    )
-
-
-def _list_page(artifacts: Sequence[ArtifactSummary], search: str, tag: str) -> str:
-    items: Final = "".join(_list_item(artifact) for artifact in artifacts) or "<li>No artifacts found.</li>"
-    return (
-        '<!doctype html><html><head><meta charset="utf-8"><title>Artifacts</title>'
-        f"<style>{_LIST_PAGE_STYLE}</style></head><body><h1>Artifacts</h1>"
-        '<form method="get">'
-        f'<input name="search" placeholder="Search title or description" value="{escape(search, quote=True)}">'
-        f'<input name="tag" placeholder="Tag" value="{escape(tag, quote=True)}">'
-        f"<button>Filter</button></form><ul>{items}</ul></body></html>"
-    )
-
-
 @router.get("/artifacts", include_in_schema=False)
-async def list_artifact_pages(request: Request, search: str = "", tag: str = "") -> Response:
+async def list_artifact_pages() -> Response:
+    """The list of artifacts is the dashboard's Artifacts tab, which signs the viewer in itself."""
+    _ = _enabled()
+    return RedirectResponse(url=f"{_root_path()}{DASHBOARD_ARTIFACTS_PATH}", status_code=303)
+
+
+async def _api_viewer(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
+    """A dashboard session key stands for its signed-in user, as the session cookie does on the page route. Any
+    other key keeps the reach it has through the MCP tools."""
+    if key.team_id == UI_SESSION_TOKEN_TEAM_ID:
+        return await service.viewer_for_user(prisma_client, key.user_id)
+    return await service.viewer_for_key(prisma_client, key)
+
+
+class ArtifactListResponse(BaseModel):
+    artifacts: tuple[ArtifactSummary, ...]
+    allow_public_links: bool
+
+
+def _refused(error: ArtifactError) -> HTTPException:
+    message: Final = str(error)
+    return HTTPException(status_code=404 if message == ARTIFACT_NOT_FOUND else 400, detail=message)
+
+
+@router.get("/artifact/list", tags=["artifacts"])
+async def list_artifacts(
+    search: str = "",
+    tag: str = "",
+    visibility: ArtifactVisibility | None = None,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+) -> ArtifactListResponse:
+    """The artifacts the caller can open, newest first, filtered by title or description text, tag and visibility."""
     prisma_client, settings = _enabled()
-    viewer: Final = await _viewer(request, prisma_client)
-    if viewer.user_id is None:
-        return _sign_in_redirect("/artifacts")
-    artifacts: Final = await service.list_artifacts(prisma_client, settings, viewer, search=search, tag=tag)
-    return HTMLResponse(_list_page(artifacts, search, tag), headers=_LIST_PAGE_HEADERS)
+    viewer: Final = await _api_viewer(prisma_client, user_api_key_dict)
+    return ArtifactListResponse(
+        artifacts=await service.list_artifacts(
+            prisma_client, settings, viewer, search=search, tag=tag, visibility=visibility
+        ),
+        allow_public_links=settings.allow_public_links,
+    )
+
+
+@router.patch("/artifact/{artifact_id}", tags=["artifacts"])
+async def update_artifact(
+    artifact_id: str,
+    data: ArtifactSharingUpdate,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+) -> ArtifactSummary:
+    """Change who can open an artifact. Only its owner or a proxy admin may."""
+    prisma_client, settings = _enabled()
+    viewer: Final = await _api_viewer(prisma_client, user_api_key_dict)
+    try:
+        return await service.update_artifact(prisma_client, settings, viewer, artifact_id, data)
+    except ArtifactError as error:
+        raise _refused(error) from error
+
+
+@router.delete("/artifact/{artifact_id}", tags=["artifacts"])
+async def delete_artifact(
+    artifact_id: str,
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+) -> dict[str, str]:
+    """Delete an artifact and its stored page. Only its owner or a proxy admin may."""
+    prisma_client, settings = _enabled()
+    viewer: Final = await _api_viewer(prisma_client, user_api_key_dict)
+    try:
+        await service.delete_artifact(prisma_client, settings, viewer, artifact_id)
+    except ArtifactError as error:
+        raise _refused(error) from error
+    return {"artifact_id": artifact_id}
 
 
 @router.get("/artifacts/{artifact_id}", include_in_schema=False)

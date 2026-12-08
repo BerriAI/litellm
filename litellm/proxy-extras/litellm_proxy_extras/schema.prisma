@@ -2059,6 +2059,7 @@ model LiteLLM_ArtifactTable {
   team_id     String?
   visibility  String   @default("private")
   shared_with String[] @default([])
+  shared_with_user_ids String[] @default([])
   storage_url String
   created_at  DateTime @default(now())
   updated_at  DateTime @default(now()) @updatedAt

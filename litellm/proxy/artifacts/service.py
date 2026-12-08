@@ -1,13 +1,15 @@
 """Publish, list, read and delete artifacts: one metadata row in Postgres per artifact, the HTML in object storage."""
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.llms.base_llm.files.litellm_db_storage_backend import (
     LITELLM_DB_STORAGE_BACKEND_NAME,
     LITELLM_DB_STORAGE_URL_PREFIX,
@@ -38,6 +40,9 @@ ARTIFACT_NOT_FOUND: Final = "Artifact not found"
 # The MCP transport refuses request bodies over 4 MB, so a page has to fit one with room for JSON escaping.
 MAX_ARTIFACT_BYTES: Final = 3 * 1024 * 1024
 MAX_LISTED_ARTIFACTS: Final = 100
+MAX_TAG_LENGTH: Final = 64
+MAX_EMAIL_LENGTH: Final = 254
+MAX_SHARE_RECIPIENTS: Final = 100
 _HTML_CONTENT_TYPE: Final = "text/html; charset=utf-8"
 
 
@@ -69,9 +74,24 @@ class PublishRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     artifact_id: str | None = None
     description: str | None = Field(default=None, max_length=1000)
-    tags: tuple[str, ...] | None = Field(default=None, max_length=20)
+    tags: tuple[Annotated[str, StringConstraints(max_length=MAX_TAG_LENGTH)], ...] | None = Field(
+        default=None, max_length=20
+    )
     visibility: ArtifactVisibility | None = None
-    share_with: tuple[str, ...] | None = Field(default=None, max_length=100)
+    share_with: tuple[Annotated[str, StringConstraints(max_length=MAX_EMAIL_LENGTH)], ...] | None = Field(
+        default=None, max_length=MAX_SHARE_RECIPIENTS
+    )
+
+
+class ArtifactSharingUpdate(BaseModel):
+    """A change to who can open an artifact, made from the dashboard. The page itself is replaced by publishing."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+    visibility: ArtifactVisibility | None = None
+    share_with: tuple[Annotated[str, StringConstraints(max_length=MAX_EMAIL_LENGTH)], ...] | None = Field(
+        default=None, max_length=MAX_SHARE_RECIPIENTS
+    )
 
 
 class ArtifactSummary(BaseModel):
@@ -81,12 +101,13 @@ class ArtifactSummary(BaseModel):
     title: str
     description: str | None
     tags: tuple[str, ...]
-    visibility: str
+    visibility: ArtifactVisibility
     shared_with: tuple[str, ...]
     owner_user_id: str
     team_id: str | None
     updated_at: str | None
     is_owner: bool
+    can_edit: bool
 
 
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
@@ -146,31 +167,42 @@ def _table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM
     return ArtifactRepository(prisma_client).table
 
 
-async def viewer_for_user(
-    prisma_client: "PrismaClient", user_id: str | None, *, key_team_id: str | None = None, key_is_admin: bool = False
-) -> Viewer:
-    """Email, teams and role are read from the user row on every call, so leaving a team or losing admin takes
-    effect on the next request. A user with no row keeps only what the key itself proves."""
+async def viewer_for_user(prisma_client: "PrismaClient", user_id: str | None) -> Viewer:
+    """A browser session. Teams and role are read from the user row on every call, so leaving a team or losing admin
+    takes effect on the next request."""
     if not user_id:
         return Viewer()
     user: Final = await UserRepository(prisma_client).find_by_id(user_id)
-    key_teams: Final = frozenset({key_team_id} if key_team_id else ())
     if user is None:
-        return Viewer(user_id=user_id, team_ids=key_teams, is_admin=key_is_admin)
+        return Viewer(user_id=user_id)
     return Viewer(
         user_id=user_id,
-        email=normalize_email(user.user_email) if user.user_email else None,
-        team_ids=key_teams | frozenset(user.teams),
-        is_admin=key_is_admin or user.user_role == LitellmUserRoles.PROXY_ADMIN.value,
+        team_ids=frozenset(user.teams),
+        is_admin=user.user_role == LitellmUserRoles.PROXY_ADMIN.value,
     )
 
 
+async def _key_speaks_for_its_user(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> bool:
+    """A key carries its user's ownership only when that user or a proxy admin issued it. A team admin can mint a
+    key for a teammate, and that key must not open, replace or delete the teammate's private artifacts."""
+    if key.created_by is None or key.created_by in (key.user_id, LITELLM_PROXY_ADMIN_NAME):
+        return True
+    creator: Final = await UserRepository(prisma_client).find_by_id(key.created_by)
+    return creator is not None and creator.user_role == LitellmUserRoles.PROXY_ADMIN.value
+
+
 async def viewer_for_key(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> Viewer:
-    return await viewer_for_user(
-        prisma_client,
-        key.user_id,
-        key_team_id=key.team_id,
-        key_is_admin=key.user_role == LitellmUserRoles.PROXY_ADMIN,
+    """An API key. Its team reach is the one team the key is bound to, never the other teams its user is in, so a
+    Team A key neither lists Team B's artifacts nor publishes into Team B."""
+    if not key.user_id or not await _key_speaks_for_its_user(prisma_client, key):
+        return Viewer()
+    user: Final = await UserRepository(prisma_client).find_by_id(key.user_id)
+    return Viewer(
+        user_id=key.user_id,
+        team_ids=frozenset({key.team_id} if key.team_id else ()),
+        is_admin=key.user_role == LitellmUserRoles.PROXY_ADMIN
+        or (user is not None and user.user_role == LitellmUserRoles.PROXY_ADMIN.value),
+        publish_team_id=key.team_id,
     )
 
 
@@ -180,13 +212,33 @@ def _summary(row: "prisma_models.LiteLLM_ArtifactTable", viewer: Viewer) -> Arti
         title=row.title,
         description=row.description,
         tags=tuple(row.tags),
-        visibility=row.visibility,
+        visibility=ArtifactVisibility(row.visibility),
         shared_with=tuple(row.shared_with) if can_edit(row, viewer) else (),
         owner_user_id=row.user_id,
         team_id=row.team_id,
         updated_at=row.updated_at.isoformat() if row.updated_at else None,
         is_owner=row.user_id == viewer.user_id,
+        can_edit=can_edit(row, viewer),
     )
+
+
+async def _invited_user_ids(prisma_client: "PrismaClient", emails: Sequence[str]) -> tuple[str, ...]:
+    """Bind each invited address to the one account holding it now. Access is then checked against the user id, so
+    someone who later edits their own profile email to an invited address gains nothing."""
+    if not emails:
+        return ()
+    users: Final = await UserRepository(prisma_client).table.find_many(
+        where={"OR": [{"user_email": {"equals": email, "mode": "insensitive"}} for email in emails]},
+        take=MAX_SHARE_RECIPIENTS * 2,
+    )
+    holders: Final = Counter(normalize_email(user.user_email) for user in users if user.user_email)
+    unusable: Final = [email for email in emails if holders[email] != 1]
+    if unusable:
+        raise ArtifactError(
+            "share_with needs addresses that belong to exactly one gateway user who has signed in: "
+            + ", ".join(unusable)
+        )
+    return tuple(sorted(user.user_id for user in users))
 
 
 def _shared_with(emails: Sequence[str]) -> tuple[str, ...]:
@@ -201,13 +253,33 @@ def _tags(tags: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted({tag.strip().lower() for tag in tags if tag.strip()}))
 
 
+async def _share_fields(prisma_client: "PrismaClient", share_with: Sequence[str] | None) -> Mapping[str, object]:
+    """The columns a new invite list writes, or nothing when the caller left the list alone."""
+    if share_with is None:
+        return {}
+    invited: Final = _shared_with(share_with)
+    return {
+        "shared_with": list(invited),
+        "shared_with_user_ids": list(await _invited_user_ids(prisma_client, invited)),
+    }
+
+
+def _check_visibility(visibility: ArtifactVisibility, team_id: str | None, settings: ArtifactSettings) -> None:
+    if visibility == ArtifactVisibility.PUBLIC and not settings.allow_public_links:
+        raise ArtifactError("Public links are disabled on this gateway")
+    if visibility == ArtifactVisibility.TEAM and team_id is None:
+        raise ArtifactError("Team visibility needs an artifact published with a key that belongs to a team")
+
+
 async def publish_artifact(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, request: PublishRequest
 ) -> ArtifactSummary:
     """Create an artifact, or replace the page of one the viewer owns when ``artifact_id`` is given. The owner and
     team come from the viewer, never from the request."""
     if viewer.user_id is None:
-        raise ArtifactError("Publishing an artifact needs a key that belongs to a user")
+        raise ArtifactError(
+            "Publishing an artifact needs a key that belongs to a user and was issued by that user or an admin"
+        )
     content: Final = request.html.encode()
     if len(content) > MAX_ARTIFACT_BYTES:
         raise ArtifactError(f"Artifact HTML is larger than {MAX_ARTIFACT_BYTES} bytes")
@@ -220,22 +292,19 @@ async def publish_artifact(
     visibility: Final = request.visibility or (
         ArtifactVisibility(existing.visibility) if existing else ArtifactVisibility.PRIVATE
     )
-    team_id: Final = existing.team_id if existing else next(iter(sorted(viewer.team_ids)), None)
-    if visibility == ArtifactVisibility.PUBLIC and not settings.allow_public_links:
-        raise ArtifactError("Public links are disabled on this gateway")
-    if visibility == ArtifactVisibility.TEAM and team_id is None:
-        raise ArtifactError("Team visibility needs a key that belongs to a team")
+    team_id: Final = existing.team_id if existing else viewer.publish_team_id
+    _check_visibility(visibility, team_id, settings)
     fields: Final[Mapping[str, object]] = {
         "title": request.title,
         "visibility": visibility.value,
         **({"description": request.description} if request.description is not None else {}),
         **({"tags": list(_tags(request.tags))} if request.tags is not None else {}),
-        **({"shared_with": list(_shared_with(request.share_with))} if request.share_with is not None else {}),
+        **await _share_fields(prisma_client, request.share_with),
     }
     artifact_id: Final = existing.artifact_id if existing else str(uuid.uuid4())
     backend: Final = storage_backend_for(settings, prisma_client)
     storage_url: Final = await backend.upload_file(
-        content, f"{artifact_id}.html", _HTML_CONTENT_TYPE, file_naming_strategy="original_filename"
+        content, f"{artifact_id}.html", _HTML_CONTENT_TYPE, path_prefix=artifact_id, file_naming_strategy="uuid"
     )
     if existing:
         updated: Final = await table.update(
@@ -271,6 +340,7 @@ async def list_artifacts(
     *,
     search: str | None = None,
     tag: str | None = None,
+    visibility: ArtifactVisibility | None = None,
 ) -> tuple[ArtifactSummary, ...]:
     access: Final = listing_filter(viewer)
     text: Final = search.strip() if search else ""
@@ -290,6 +360,7 @@ async def list_artifacts(
             else []
         ),
         *([{"tags": {"has": wanted_tag}}] if wanted_tag else []),
+        *([{"visibility": visibility.value}] if visibility is not None else []),
     )
     rows: Final = await _table(prisma_client).find_many(
         where={"AND": list(clauses)}, order={"updated_at": "desc"}, take=MAX_LISTED_ARTIFACTS
@@ -297,6 +368,31 @@ async def list_artifacts(
     return tuple(
         _summary(row, viewer) for row in rows if can_view(row, viewer, allow_public_links=settings.allow_public_links)
     )
+
+
+async def update_artifact(
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    viewer: Viewer,
+    artifact_id: str,
+    request: ArtifactSharingUpdate,
+) -> ArtifactSummary:
+    table: Final = _table(prisma_client)
+    existing: Final = await table.find_unique(where={"artifact_id": artifact_id})
+    if existing is None or not can_edit(existing, viewer):
+        raise ArtifactError(ARTIFACT_NOT_FOUND)
+    if request.visibility is not None:
+        _check_visibility(request.visibility, existing.team_id, settings)
+    updated: Final = await table.update(
+        where={"artifact_id": artifact_id},
+        data={
+            **({"visibility": request.visibility.value} if request.visibility is not None else {}),
+            **await _share_fields(prisma_client, request.share_with),
+        },
+    )
+    if updated is None:
+        raise ArtifactError(ARTIFACT_NOT_FOUND)
+    return _summary(updated, viewer)
 
 
 async def delete_artifact(

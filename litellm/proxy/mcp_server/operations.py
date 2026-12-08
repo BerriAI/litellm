@@ -1255,7 +1255,7 @@ async def _raise_if_initialize_grants_no_mcp_servers(
         )
     from litellm.proxy.mcp_server.artifact_tools import artifact_tool_definitions
 
-    if artifact_tool_definitions():
+    if await artifact_tool_definitions(user_api_key_auth):
         return
     no_servers_denial: Final[_McpDeniedDetail] = {
         "error": (
@@ -3644,7 +3644,10 @@ async def _execute_handle_list_tools(
             if params.cursor is not None:
                 raise MCPError(code=INVALID_PARAMS, message="Invalid pagination cursor; start a fresh listing")
             return ListToolsResult(
-                tools=[*artifact_tool_definitions(), *(Tool.model_validate(d) for d in get_virtual_tool_definitions())]
+                tools=[
+                    *(await artifact_tool_definitions(user_api_key_auth)),
+                    *(Tool.model_validate(d) for d in get_virtual_tool_definitions()),
+                ]
             )
 
         from litellm.proxy.mcp_server.catalog import list_gateway_catalog
@@ -3657,7 +3660,7 @@ async def _execute_handle_list_tools(
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
         if params.cursor is None:
-            return result.model_copy(update={"tools": [*artifact_tool_definitions(), *result.tools]})
+            return result.model_copy(update={"tools": [*(await artifact_tool_definitions(user_api_key_auth)), *result.tools]})
         return result
     except MCPError:
         raise
