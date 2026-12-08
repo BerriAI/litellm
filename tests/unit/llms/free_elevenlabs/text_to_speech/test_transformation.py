@@ -421,6 +421,159 @@ async def test_aspeech_surfaces_free_elevenlabs_rejections_as_litellm_errors():
         await litellm.aspeech(model="free-elevenlabs/tts-1", input="Hello from LiteLLM", voice="alloy")
 
 
+@respx.mock
+def test_speech_rejects_an_upstream_redirect_to_an_internal_service():
+    respx.post(_URL).mock(
+        return_value=httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+    )
+    internal: Final = respx.get("http://169.254.169.254/latest/meta-data/").mock(
+        return_value=httpx.Response(200, text="internal-only", headers={"content-type": "text/plain"})
+    )
+
+    with pytest.raises(litellm.BadGatewayError, match="does not follow redirects") as error:
+        _speak()
+
+    assert error.value.status_code == 502
+    assert "internal-only" not in str(error.value)
+    assert internal.called, "the shared client followed the redirect, so the provider must reject its history"
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://169.254.169.254/v1",
+        "https://169.254.170.2/v1",
+        "https://[fe80::1]/v1",
+        "https://[fd00:ec2::254]/v1",
+        "https://metadata.google.internal/v1",
+        "http://169.254.169.254/v1",
+    ],
+)
+def test_speech_rejects_link_local_and_metadata_api_bases(api_base: str):
+    with pytest.raises(litellm.BadRequestError, match="link-local or cloud metadata"):
+        _speak(api_base=api_base)
+
+
+_TEAM_MODEL_INFO: Final = {"id": "team-deployment-1", "team_id": "team-1"}
+
+
+def test_speech_rejects_a_team_deployment_without_its_own_api_base(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "https://tts.example.com/v1")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+
+    with pytest.raises(litellm.BadRequestError, match="team deployments must set their own api_base"):
+        _speak(model_info=_TEAM_MODEL_INFO)
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://10.0.0.5/v1",
+        "https://192.168.1.10/v1",
+        "https://[::1]/v1",
+        "http://127.0.0.1:8790/v1",
+        "https://localhost/v1",
+    ],
+)
+def test_speech_rejects_a_team_deployment_on_a_private_or_loopback_api_base(api_base: str):
+    with pytest.raises(litellm.BadRequestError, match="public https api_base"):
+        _speak(api_base=api_base, model_info=_TEAM_MODEL_INFO)
+
+
+@respx.mock
+def test_speech_withholds_the_environment_key_from_a_team_deployment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "https://tts.example.com/v1")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
+
+    _speak(api_base="https://tts.example.com/v1", model_info=_TEAM_MODEL_INFO)
+
+    assert route.calls[-1].request.headers.get("authorization") in ("", None)
+
+
+@respx.mock
+def test_speech_sends_a_team_deployments_own_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "https://tts.example.com/v1")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
+
+    _speak(api_base="https://tts.example.com/v1", api_key="team-key", model_info=_TEAM_MODEL_INFO)
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer team-key"
+
+
+@respx.mock
+def test_speech_keeps_the_environment_fallback_for_a_deployment_without_a_team(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FREE_ELEVENLABS_API_BASE", "https://tts.example.com/v1")
+    monkeypatch.setenv("FREE_ELEVENLABS_API_KEY", "env-key")
+    route: Final = _audio_route("https://tts.example.com/v1/audio/speech")
+
+    _speak(model_info={"id": "admin-deployment-1"})
+
+    assert route.calls[-1].request.headers["authorization"] == "Bearer env-key"
+
+
+@respx.mock
+def test_speech_rejects_a_response_larger_than_the_size_limit():
+    _audio_route(content=b"x" * (32 * 1024 * 1024 + 1))
+
+    with pytest.raises(litellm.BadGatewayError, match="size limit") as error:
+        _speak()
+
+    assert error.value.status_code == 502
+
+
+@respx.mock
+def test_speech_streams_audio_when_the_caller_requests_streaming():
+    _audio_route()
+
+    response: Final = _speak(stream=True)
+
+    assert b"".join(response.iter_bytes()) == _AUDIO
+
+
+@respx.mock
+def test_speech_rejects_an_oversized_declared_length_before_streaming_the_body():
+    respx.post(_URL).mock(
+        return_value=httpx.Response(
+            200,
+            content=_AUDIO,
+            headers={"content-type": "audio/mpeg", "content-length": str(32 * 1024 * 1024 + 1)},
+        )
+    )
+
+    with pytest.raises(litellm.BadGatewayError, match="size limit"):
+        _speak(stream=True)
+
+
+@pytest.mark.parametrize("content_type", ["audio/mpeg, text/html", "audio/mpeg,text/html", "audio/", "audio/mpeg/extra"])
+@respx.mock
+def test_speech_rejects_an_ambiguous_response_content_type(content_type: str):
+    _audio_route(content_type=content_type)
+
+    with pytest.raises(litellm.BadGatewayError, match="instead of audio"):
+        _speak()
+
+
+@respx.mock
+def test_speech_accepts_a_content_type_with_parameters():
+    _audio_route(content_type="audio/mpeg; charset=binary")
+
+    response: Final = _speak()
+
+    assert response.content == _AUDIO
+
+
+@respx.mock
+def test_speech_bounds_an_oversized_upstream_error_body():
+    respx.post(_URL).mock(return_value=httpx.Response(400, json={"detail": "x" * 100_000}))
+
+    with pytest.raises(litellm.BadRequestError) as error:
+        _speak()
+
+    assert len(str(error.value)) < 20_000
+
+
 def test_free_elevenlabs_models_are_listed_as_free_audio_speech_models():
     info: Final = litellm.get_model_info(model="free-elevenlabs/tts-1")
 
