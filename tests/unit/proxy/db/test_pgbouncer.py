@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -21,6 +22,7 @@ from typing import Final, cast
 import pytest
 
 from litellm._logging import verbose_proxy_logger
+from litellm.proxy.db import pgbouncer as pgbouncer_module
 from litellm.proxy.db.pgbouncer import (
     PGBOUNCER_POOLED_ENV_VAR,
     PgBouncerError,
@@ -875,3 +877,68 @@ class TestPgBouncerSettings:
     def test_defaults_are_off(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv("LITELLM_PGBOUNCER_ENABLED", raising=False)
         assert PgBouncerSettings().enabled is False
+
+
+class TestPgBouncerReadinessErrors:
+    def test_a_unix_socket_that_cannot_be_created_reads_as_closed(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        def no_descriptors_left(*_args: object, **_kwargs: object) -> socket.socket:
+            raise OSError(24, "Too many open files")
+
+        monkeypatch.setattr(pgbouncer_module.socket, "socket", no_descriptors_left)
+        assert pgbouncer_module._unix_socket_open(socket_dir / ".s.PGSQL.6432") is False
+
+    def test_start_stops_the_pooler_when_the_readiness_check_raises(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),), port=port, socket_path=unix_socket_path(socket_dir, port)
+        )
+
+        def interrupted(process: object) -> None:
+            assert _wait_until(lambda: _listening(port))
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(pooler, "_wait_ready", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            pooler.start()
+        pid: Final = pooler.pid
+        assert pid is not None
+        assert _wait_until(lambda: not _listening(port))
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_a_restart_whose_readiness_check_raises_is_ended_and_retried(
+        self, socket_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        port: Final = _free_port()
+        pooler: Final = PgBouncerProcess(
+            argv=(str(_fake_pooler(socket_dir, port)),),
+            port=port,
+            socket_path=unix_socket_path(socket_dir, port),
+            restart_delay_seconds=0.1,
+        )
+        assert pooler.start() is None
+        first_pid: Final = pooler.pid
+        assert first_pid is not None
+
+        real_wait_ready: Final = pooler._wait_ready
+        failed_pids: list[int] = []
+
+        def fails_once(process: subprocess.Popen[bytes]) -> PgBouncerError | None:
+            if not failed_pids:
+                failed_pids.append(process.pid)
+                raise OSError(24, "Too many open files")
+            return real_wait_ready(process)
+
+        monkeypatch.setattr(pooler, "_wait_ready", fails_once)
+        with caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name):
+            os.kill(first_pid, signal.SIGKILL)
+            assert _wait_until(lambda: any("readiness check failed" in record.message for record in caplog.records))
+            assert _wait_until(lambda: pooler.pid not in (None, first_pid, *failed_pids) and _listening(port))
+        with pytest.raises(ProcessLookupError):
+            os.kill(failed_pids[0], 0)
+        pooler.stop()
+        assert _wait_until(lambda: not _listening(port))
