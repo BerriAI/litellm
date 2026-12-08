@@ -3024,7 +3024,6 @@ def _missing_provider_key_error(ctx: CompletionDispatchContext) -> Authenticatio
         and not (ctx.api_key or litellm.api_key or uses_openai_client)
         and not any(name.lower() == "authorization" for name in forwarded_headers or ())
     ):
-        # without this the dispatcher falls back to OPENAI_API_KEY and sends it to Hyperbolic
         return AuthenticationError(
             message="Set HYPERBOLIC_API_KEY or pass api_key", llm_provider="hyperbolic", model=ctx.model
         )
