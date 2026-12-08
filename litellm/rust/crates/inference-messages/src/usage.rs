@@ -6,8 +6,9 @@
 use litellm_cost::call::{InferenceGeo, Speed};
 use litellm_cost::query::{CacheReads, CacheWrites, Modalities, TokenUsage, WebSearchUse};
 use litellm_llms_types::formats::messages::{
-    CacheCreationUsage, MessagesUsage, Speed as WireSpeed, UsageIteration,
+    CacheCreationUsage, MessagesUsage, Speed as WireSpeed, UsageIteration, UsageIterationType,
 };
+use litellm_llms_types::recognized::Recognized;
 use serde_json::{Map, Value};
 
 /// A call's billed quantities and the service tier the provider says it served
@@ -112,6 +113,55 @@ pub(crate) fn meter_usage(
         },
         served_tier: usage.service_tier.clone(),
     })
+}
+
+/// An `advisor_message` iteration that names the model that ran it, metered alone. Anthropic bills it at that model's
+/// rates (<https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool#usage-and-billing>). It carries
+/// no speed and no inference geo, which the usage reports for the call and not per iteration
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Advisor {
+    /// Where the iteration sits in `usage.iterations`
+    pub(crate) index: usize,
+    pub(crate) model: String,
+    pub(crate) usage: TokenUsage,
+}
+
+pub(crate) fn advisors(usage: &MessagesUsage) -> Vec<Advisor> {
+    usage
+        .iterations
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, it)| {
+            it.iteration_type == Recognized::Known(UsageIterationType::AdvisorMessage)
+        })
+        .filter_map(|(index, it)| {
+            let alone = MessagesUsage {
+                iterations: Some(vec![it.clone()]),
+                ..MessagesUsage::default()
+            };
+            Some(Advisor {
+                index,
+                model: it.model.clone().filter(|model| !model.is_empty())?,
+                usage: meter_usage(&alone, UsageContext::default()).ok()?.usage,
+            })
+        })
+        .collect()
+}
+
+/// `usage` without the iterations at `indices`
+pub(crate) fn without_iterations(usage: &MessagesUsage, indices: &[usize]) -> MessagesUsage {
+    MessagesUsage {
+        iterations: usage.iterations.as_ref().map(|iterations| {
+            iterations
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !indices.contains(index))
+                .map(|(_, it)| it.clone())
+                .collect()
+        }),
+        ..usage.clone()
+    }
 }
 
 /// The token counts `calculate_usage` reads: the usage's own, or the sums over its iterations when it has any

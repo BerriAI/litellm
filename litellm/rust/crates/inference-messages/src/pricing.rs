@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::BoxStream};
-use litellm_cost::adjust::Margin;
+use litellm_cost::adjust::{Discount, Margin};
 use litellm_cost::candidates::{
     AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, price_token_call,
 };
 use litellm_cost::query::TokenUsage;
-use litellm_cost::receipt::Receipt;
+use litellm_cost::receipt::{Breakdown, Receipt};
 use litellm_framer::sse::{SseCodec, SseEvent};
 use litellm_host::interceptors::{Cost, PricedCost, StreamMeter};
 use litellm_llms_types::formats::messages::{MessagesResponse, MessagesUsage};
@@ -23,7 +23,7 @@ use tokio_util::codec::Decoder;
 
 use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
-use crate::usage::{Metered, UsageContext, meter_usage};
+use crate::usage::{Advisor, Metered, UsageContext, advisors, meter_usage, without_iterations};
 
 /// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
 /// A host sends none for a call Python prices another way (custom pricing, a pricing provider override), and the route
@@ -114,7 +114,43 @@ pub fn price_call<T: PricingTable + ?Sized>(
 /// The quantities a call is priced on. A `free` call costs nothing at all, the operator's fixed margin included
 struct Billed {
     metered: Metered,
+    /// The usage `metered` was read from, which names the advisor iterations billed on their own model
+    reported: MessagesUsage,
+    context: UsageContext,
     free: bool,
+}
+
+/// One receipt for a call whose advisor iteration `advisor` priced on its own model's row. The row, rates and
+/// adjustment rules shown stay the executor's, every amount is the sum of both, and the operator's fixed margin is
+/// charged once for the call
+fn with_advisor(executor: Receipt, advisor: Receipt) -> Receipt {
+    let total = executor.total + advisor.total - advisor.margin.fixed;
+    Receipt {
+        lines: [executor.lines, advisor.lines].concat(),
+        prompt: executor.prompt + advisor.prompt,
+        completion: executor.completion + advisor.completion,
+        tools: executor.tools + advisor.tools,
+        additional: executor.additional + advisor.additional,
+        discount: Discount {
+            amount: executor.discount.amount + advisor.discount.amount,
+            ..executor.discount
+        },
+        margin: Margin {
+            total: executor.margin.total + advisor.margin.total - advisor.margin.fixed,
+            ..executor.margin
+        },
+        breakdown: Breakdown {
+            cache_read: executor.breakdown.cache_read + advisor.breakdown.cache_read,
+            cache_creation: executor.breakdown.cache_creation + advisor.breakdown.cache_creation,
+            reasoning: executor.breakdown.reasoning + advisor.breakdown.reasoning,
+        },
+        cache_savings: match (executor.cache_savings, advisor.cache_savings) {
+            (None, None) => None,
+            (executor, advisor) => Some(executor.unwrap_or(0.0) + advisor.unwrap_or(0.0)),
+        },
+        total,
+        ..executor
+    }
 }
 
 /// The refusal categories Anthropic bills before any output
@@ -177,19 +213,47 @@ impl CallPricing {
     }
 
     fn price_metered(&self, billed: Billed, response_model: Option<String>) -> Option<PricedCost> {
-        let Billed { metered, free } = billed;
+        let Billed {
+            metered,
+            reported,
+            context,
+            free,
+        } = billed;
         let service_tier = billable_tier(
             self.requested_tier.as_deref(),
             metered.served_tier.as_deref(),
         );
+        let (advisor_indices, advisor_receipts): (Vec<usize>, Vec<Receipt>) = if free {
+            Default::default()
+        } else {
+            advisors(&reported)
+                .into_iter()
+                .filter_map(|advisor| {
+                    let index = advisor.index;
+                    Some((index, self.price_advisor(advisor, service_tier.as_ref())?))
+                })
+                .unzip()
+        };
+        let executor = without_iterations(&reported, &advisor_indices);
+        let (usage, advisor_receipts) = if advisor_indices.is_empty()
+            || executor.iterations.as_ref().is_some_and(Vec::is_empty)
+        {
+            (metered.usage, Vec::new())
+        } else {
+            (
+                meter_usage(&executor, context).ok()?.usage,
+                advisor_receipts,
+            )
+        };
         let receipt = self.pricing.price(&PricedCall {
             provider: self.provider.clone(),
             request_model: self.request_model.clone(),
             response_model,
             identity: self.identity.clone(),
-            usage: metered.usage,
+            usage,
             service_tier: service_tier.clone(),
         })?;
+        let receipt = advisor_receipts.into_iter().fold(receipt, with_advisor);
         let receipt = if free {
             Receipt {
                 margin: Margin::default(),
@@ -207,6 +271,29 @@ impl CallPricing {
         })
     }
 
+    /// The receipt of an advisor iteration on its own model's catalog row. `None` leaves its tokens on the executor's
+    /// row: its model has no row or no rate for a meter it used, or it is the executor's own model, whose deployment
+    /// may carry a row of its own
+    fn price_advisor(&self, advisor: Advisor, service_tier: Option<&String>) -> Option<Receipt> {
+        if advisor.model == self.request_model {
+            return None;
+        }
+        self.pricing
+            .price(&PricedCall {
+                provider: self.provider.clone(),
+                request_model: advisor.model,
+                response_model: None,
+                identity: PricingIdentity {
+                    deployment_id: None,
+                    base_model: None,
+                    ..self.identity.clone()
+                },
+                usage: advisor.usage,
+                service_tier: service_tier.cloned(),
+            })
+            .filter(|receipt| receipt.defaulted_to_zero.is_empty())
+    }
+
     /// The billed quantities of `usage` on an answer that stopped as `stop` says
     fn billed(&self, usage: &MessagesUsage, stop: &Stop, context: UsageContext) -> Option<Billed> {
         let metered = meter_usage(usage, context).ok()?;
@@ -219,11 +306,15 @@ impl CallPricing {
                     usage: TokenUsage::default(),
                     ..metered
                 },
+                reported: usage.clone(),
+                context,
                 free: true,
             });
         }
         Some(Billed {
             metered,
+            reported: usage.clone(),
+            context,
             free: false,
         })
     }
@@ -1541,6 +1632,165 @@ mod tests {
         assert_eq!(
             settled_after(Arc::new(Recording::default()), frames(&WHOLE), 4).await,
             None
+        );
+    }
+
+    const EXECUTOR: &str = "claude-sonnet-5-5";
+
+    fn bundled(model: &str, pricing: impl Pricing + 'static) -> Arc<CallPricing> {
+        Arc::new(CallPricing::new(
+            Arc::new(pricing),
+            PricingIdentity::default(),
+            "anthropic".into(),
+            model.into(),
+            RequestedPricing::default(),
+        ))
+    }
+
+    fn cost_map() -> Bundled {
+        Bundled(litellm_model_catalog::CostMap::from_bundled())
+    }
+
+    fn executor_iteration() -> Value {
+        json!({"type": "message", "input_tokens": 900, "output_tokens": 70, "cache_read_input_tokens": 400,
+            "cache_creation_input_tokens": 0})
+    }
+
+    /// An iteration with every token kind an advisor can report, a 5m and a 1h cache write included
+    fn advisor_iteration(kind: &str, model: Value) -> Value {
+        json!({"type": kind, "model": model, "input_tokens": 2600, "output_tokens": 1100,
+            "cache_read_input_tokens": 28000, "cache_creation_input_tokens": 900,
+            "cache_creation": {"ephemeral_5m_input_tokens": 600, "ephemeral_1h_input_tokens": 300}})
+    }
+
+    fn iterations(iterations: &[Value]) -> Value {
+        json!({"output_tokens": 70, "iterations": iterations})
+    }
+
+    /// The receipt of a body `pricing`'s own model answered
+    fn receipt(pricing: &CallPricing, usage: Value) -> Receipt {
+        let answer = MessagesResponse {
+            model: pricing.request_model.clone(),
+            ..body(text(), usage)
+        };
+        let cost = pricing.message(&answer);
+        let Cost::Priced(priced) = cost else {
+            panic!("expected a priced body, got {cost:?}");
+        };
+        priced.receipt
+    }
+
+    fn close(left: f64, right: f64) -> bool {
+        (left - right).abs() < 1e-12
+    }
+
+    #[rstest]
+    fn an_advisor_iteration_bills_on_the_advisor_models_row() {
+        let executor = bundled(EXECUTOR, cost_map());
+        let advisor = advisor_iteration("advisor_message", json!(MODEL));
+        let alone = advisor_iteration("message", json!(MODEL));
+
+        let whole = receipt(
+            &executor,
+            iterations(&[executor_iteration(), advisor, executor_iteration()]),
+        );
+
+        let executor_share = receipt(
+            &executor,
+            iterations(&[executor_iteration(), executor_iteration()]),
+        );
+        let advisor_share = receipt(
+            &bundled(MODEL, cost_map()),
+            iterations(std::slice::from_ref(&alone)),
+        );
+        let at_executor_rates = receipt(&executor, iterations(&[alone]));
+        assert!(!close(advisor_share.total, at_executor_rates.total));
+        assert!(
+            close(whole.total, executor_share.total + advisor_share.total),
+            "{} != {} + {}",
+            whole.total,
+            executor_share.total,
+            advisor_share.total
+        );
+        assert!(close(
+            whole.breakdown.cache_creation,
+            executor_share.breakdown.cache_creation + advisor_share.breakdown.cache_creation
+        ));
+        assert!(close(
+            whole.breakdown.cache_read,
+            executor_share.breakdown.cache_read + advisor_share.breakdown.cache_read
+        ));
+        assert_eq!(whole.candidate, executor_share.candidate);
+    }
+
+    #[rstest]
+    #[case::a_model_with_no_row(json!("claude-not-in-the-cost-map"))]
+    #[case::no_model(json!(null))]
+    #[case::the_executors_model(json!(EXECUTOR))]
+    fn an_advisor_iteration_without_a_row_of_its_own_bills_on_the_executors_row(
+        #[case] model: Value,
+    ) {
+        let executor = bundled(EXECUTOR, cost_map());
+
+        let whole = receipt(
+            &executor,
+            iterations(&[
+                executor_iteration(),
+                advisor_iteration("advisor_message", model.clone()),
+            ]),
+        );
+
+        let summed = receipt(
+            &executor,
+            iterations(&[executor_iteration(), advisor_iteration("message", model)]),
+        );
+        assert_eq!(
+            (whole.total, whole.lines, whole.row),
+            (summed.total, summed.lines, summed.row)
+        );
+    }
+
+    #[rstest]
+    fn a_call_with_an_advisor_carries_the_fixed_margin_once() {
+        let advisor = advisor_iteration("advisor_message", json!(MODEL));
+
+        let whole = receipt(
+            &bundled(EXECUTOR, FixedFee),
+            iterations(&[executor_iteration(), advisor]),
+        );
+
+        let unadjusted = receipt(
+            &bundled(EXECUTOR, Recording::default()),
+            iterations(&[
+                executor_iteration(),
+                advisor_iteration("message", json!(MODEL)),
+            ]),
+        );
+        assert_eq!((whole.margin.fixed, whole.margin.total), (0.5, 0.5));
+        assert!(close(whole.total, unadjusted.total + 0.5));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_stream_with_an_advisor_iteration_costs_what_its_message_body_costs() {
+        let usage = iterations(&[
+            executor_iteration(),
+            advisor_iteration("advisor_message", json!("claude-haiku-5-5")),
+        ]);
+        let meter = StreamMeter::default();
+
+        read(
+            bundled(EXECUTOR, cost_map()),
+            meter.clone(),
+            &stream(text(), usage.clone()).replace(MODEL, EXECUTOR),
+        )
+        .await;
+
+        let streamed = meter.settled_cost().map(|priced| priced.receipt.total);
+        let whole = receipt(&bundled(EXECUTOR, cost_map()), usage).total;
+        assert!(
+            streamed.is_some_and(|streamed| close(streamed, whole)),
+            "{streamed:?} != {whole}"
         );
     }
 }
