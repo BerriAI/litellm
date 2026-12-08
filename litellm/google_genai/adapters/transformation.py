@@ -443,6 +443,7 @@ class _PendingToolCalls:
         self._call_by_explicit_id: Final = dict[tuple[str, str], str]()
         self._default_id_by_call: Final = dict[str, str]()
         self._taken_ids: Final = set[str]()
+        self._settled: Final = set[str]()
 
     def clear(self) -> None:
         self._unmatched.clear()
@@ -476,8 +477,11 @@ class _PendingToolCalls:
         del self._unmatched[call_id]
         return call_id
 
+    def settle(self) -> None:
+        self._settled.update(self._unmatched)
+
     def unanswered(self) -> tuple[tuple[str, str | None], ...]:
-        return tuple(self._unmatched.items())
+        return tuple((call_id, name) for call_id, name in self._unmatched.items() if call_id not in self._settled)
 
     def _pop(self, default_id: str, explicit_id: str | None) -> str | None:
         queue: Final = self._queues.get((default_id, explicit_id))
@@ -573,6 +577,8 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
     def reconcile_model_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
         if any(message["role"] == "assistant" and message.get("tool_calls") for message, _ in turn):
             pending.clear()
+        else:
+            pending.settle()
         for message, _ in turn:
             if message["role"] == "assistant" and (tool_calls := message.get("tool_calls")):
                 yield ChatCompletionAssistantMessage(

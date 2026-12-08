@@ -2087,6 +2087,20 @@ def test_native_function_calls_split_across_consecutive_model_contents_share_one
     ]
 
 
+def test_native_model_turn_with_calls_then_text_still_drops_earlier_waiting_calls() -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather?"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "Rome"}}}]},
+        {"role": "user", "parts": [{"text": "Skip that one"}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "London"}}}]},
+        {"role": "model", "parts": [{"text": "Checking."}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"city": "London"}}}]},
+    ]
+    assert _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents)) == (
+        ("London", '{"city": "London"}'),
+    )
+
+
 def test_native_interleaved_text_between_function_calls_preserves_fifo_pairing() -> None:
     contents: Final = [
         {
@@ -2997,6 +3011,65 @@ def test_partial_answer_gives_each_unanswered_call_a_no_result_message() -> None
         rome_call["id"]: missing_tool_result_message(rome_call["id"], "get_weather")["content"],
     }
     assert sorted(tool_result_ids) == sorted(tool_use_ids)
+
+
+_WAITING_FOR_THE_REST: Final = {"role": "model", "parts": [{"text": "Waiting for the rest."}]}
+
+
+@pytest.mark.parametrize(
+    "id_fields",
+    [
+        pytest.param(({"id": "a"}, {"id": "b"}, {"id": "c"}), id="calls_with_ids"),
+        pytest.param(({}, {}, {}), id="calls_with_no_id"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("turns_before_first_reply", "skipped_cities"),
+    [
+        pytest.param((), ("Rome", "Oslo"), id="first_reply_right_after_the_calls"),
+        pytest.param(
+            ({"role": "user", "parts": [{"text": "Still loading"}]}, _WAITING_FOR_THE_REST),
+            (),
+            id="every_reply_late",
+        ),
+    ],
+)
+def test_replies_split_across_late_turns_get_no_result_messages_only_right_after_the_calls(
+    id_fields: tuple[Mapping[str, str], ...],
+    turns_before_first_reply: tuple[Mapping[str, object], ...],
+    skipped_cities: tuple[str, ...],
+) -> None:
+    cities: Final = (("Paris", 18), ("Rome", 21), ("Oslo", 9))
+    replies: Final = tuple(
+        {
+            "role": "user",
+            "parts": [{"functionResponse": {**id_field, "name": "get_weather", "response": {"temp_c": temp_c}}}],
+        }
+        for id_field, (_, temp_c) in zip(id_fields, cities, strict=True)
+    )
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Weather in Paris, Rome and Oslo?"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {**id_field, "name": "get_weather", "args": {"city": city}}}
+                for id_field, (city, _) in zip(id_fields, cities, strict=True)
+            ],
+        },
+        *turns_before_first_reply,
+        replies[0],
+        _WAITING_FOR_THE_REST,
+        replies[1],
+        _WAITING_FOR_THE_REST,
+        replies[2],
+    ]
+    skipped: Final = missing_tool_result_message("", "get_weather")["content"]
+    assert _city_results(GoogleGenAIAdapter()._transform_contents_to_messages(contents)) == (
+        ("Paris", '{"temp_c": 18}'),
+        *((city, skipped) for city in skipped_cities),
+        ("Rome", '{"temp_c": 21}'),
+        ("Oslo", '{"temp_c": 9}'),
+    )
 
 
 def test_partial_answer_leaves_an_unanswered_call_of_another_function_as_sent() -> None:
