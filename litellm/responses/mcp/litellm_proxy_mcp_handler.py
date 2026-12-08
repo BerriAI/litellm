@@ -37,6 +37,7 @@ from litellm.proxy.mcp_server.utils import (
     split_server_prefix_from_name,
     strip_known_server_prefix,
 )
+from litellm.responses.litellm_completion_transformation.custom_tools import signed_tool_call_id
 from litellm.responses.main import aresponses  # noqa: TID251  # inner call must skip the MCP gateway that invoked it
 from litellm.responses.mcp.tool_precheck import (
     LITELLM_PROXY_MCP_SERVER_URL_PREFIX,
@@ -1344,6 +1345,7 @@ class LiteLLM_Proxy_MCP_Handler:
                                 "call_id": call_id,
                                 "name": name,
                                 "arguments": arguments,
+                                **({"id": output_item["id"]} if signed_tool_call_id(output_item) is not None else {}),
                             }
                         )
                 elif output_item.get("type") == "reasoning" and preserve_reasoning:

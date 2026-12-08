@@ -37,10 +37,10 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.litellm_completion_transformation.transformation import (
-    SIGNED_TOOL_IDS_BY_CALL_ID,
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
 )
+from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.llms.vertex_ai import HttpxPartType
 
@@ -702,13 +702,10 @@ def test_responses_function_call_replays_its_thought_signature_to_gemini(client_
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("client_keeps_item_id", [True, False])
-@pytest.mark.parametrize("answered_by_the_worker_that_made_the_call", [True, False])
 def test_responses_function_call_sent_back_by_default_replays_its_thought_signature_to_gemini(
-    stream: bool, client_keeps_item_id: bool, answered_by_the_worker_that_made_the_call: bool
+    stream: bool, client_keeps_item_id: bool
 ):
     function_call: Final = _responses_function_call_items(stream, {})[0]
-    if not answered_by_the_worker_that_made_the_call:
-        SIGNED_TOOL_IDS_BY_CALL_ID.flush_cache()
     replayed_item: Final = {
         "type": "function_call",
         "call_id": function_call.call_id,
@@ -735,11 +732,30 @@ def test_responses_function_call_sent_back_by_default_replays_its_thought_signat
     sent_parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
     function_responses: Final = [part["function_response"] for part in sent_parts if "function_response" in part]
     assert len(replayed_signatures) == 1
-    assert (replayed_signatures[0] == LONG_SIGNATURE) is (
-        client_keeps_item_id or answered_by_the_worker_that_made_the_call
-    )
+    assert (replayed_signatures[0] == LONG_SIGNATURE) is client_keeps_item_id
     assert replayed_signatures[0]
     assert [response["name"] for response in function_responses] == ["get_weather"]
+
+
+def test_mcp_follow_up_turn_replays_the_gemini_thought_signature():
+    function_call: Final = _responses_function_call_items(False, {})[0]
+    follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
+        response=ResponsesAPIResponse.model_construct(output=[function_call]),
+        tool_results=[{"tool_call_id": function_call.call_id, "result": '{"temp_c": 21}'}],
+        original_input=USER_TURN["content"],
+    )
+
+    with respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        litellm.responses(
+            model="gemini/gemini-3.5-flash",
+            input=follow_up_input,
+            tools=[RESPONSES_WEATHER_TOOL],
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    assert _replayed_signatures(sent_body) == [LONG_SIGNATURE]
 
 
 def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_output():
@@ -780,7 +796,6 @@ def _stored_spend_log(function_call: object) -> dict[str, object]:
 @pytest.mark.asyncio
 async def test_tool_output_sent_with_previous_response_id_answers_the_stored_signed_call():
     function_call: Final = _responses_function_call_items(False, {})[0]
-    SIGNED_TOOL_IDS_BY_CALL_ID.flush_cache()
     history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
         _stored_spend_log(function_call), {"input": USER_TURN["content"]}, []
     )
@@ -853,7 +868,6 @@ def test_client_tool_search_call_gets_a_bounded_call_id_and_replays_its_signatur
     search_calls: Final = [item for item in items if item.type == "tool_search_call"]
     assert len(search_calls) == 1
     assert _is_bounded(search_calls[0].call_id)
-    SIGNED_TOOL_IDS_BY_CALL_ID.flush_cache()
 
     with respx.mock:
         route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
