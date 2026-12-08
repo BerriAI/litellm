@@ -913,13 +913,11 @@ def convert_to_anthropic_image_obj(
         if openai_image_url.startswith("http"):
             openai_image_url = convert_url_to_base64(url=openai_image_url, max_bytes=max_bytes)
         parsed: Final = parse_data_uri(openai_image_url)
-        if parsed is None or not parsed.is_base64:
-            raise ValueError("expected a base64 data URI")
-
+        if parsed is not None and parsed.is_base64:
+            return GenericImageParsingChunk(type="base64", media_type=format or parsed.media_type, data=parsed.data)
+        media_type, base64_data = openai_image_url.split("data:")[1].split(";base64,")
         return GenericImageParsingChunk(
-            type="base64",
-            media_type=format or parsed.media_type,
-            data=parsed.data,
+            type="base64", media_type=format or media_type.replace("\\/", "/"), data=base64_data
         )
     except litellm.ImageFetchError:
         raise
@@ -2069,7 +2067,10 @@ def _is_anthropic_document_data_uri(url: str) -> bool:
     # other mimes here would produce a document block the API rejects, so we
     # leave them on the image code path.
     parsed: Final = parse_data_uri(url)
-    return parsed is not None and parsed.media_type in _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES
+    if parsed is not None:
+        return parsed.media_type in _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES
+    match: Final = re.match(r"data:([^;,]+)", url)
+    return match is not None and match.group(1) in _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES
 
 
 def convert_to_anthropic_tool_result(
@@ -4662,9 +4663,12 @@ class BedrockImageProcessor:
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
         parsed: Final = parse_data_uri(image_url)
-        if parsed is None or not parsed.is_base64 or not parsed.media_type:
-            return image_url.rpartition(",")[2], "image/jpeg", "jpeg"
-        return parsed.data, parsed.media_type, parsed.media_type.rpartition("/")[2]
+        if parsed is not None and parsed.is_base64 and parsed.media_type:
+            return parsed.data, parsed.media_type, parsed.media_type.rpartition("/")[2]
+        image_metadata, img_without_base_64 = image_url.split(",")
+        mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)
+        mime_type: Final = mime_type_match.group(1).split(";")[0] if mime_type_match else "image/jpeg"
+        return img_without_base_64, mime_type, mime_type.split("/")[1]
 
     @staticmethod
     def validate_format(mime_type: str, image_format: str) -> str:

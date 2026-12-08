@@ -286,13 +286,7 @@ def has_data_scheme(url: str) -> bool:
 
 
 def parse_data_uri(url: str) -> DataUri | None:
-    """Split a `data:` URI into its bare media type, its other parameters (e.g. `charset=utf-8`) and payload.
-
-    Surrounding C0 controls and spaces are ignored, as the WHATWG URL parser does, and so are spaces around a
-    parameter, as in a fetched `application/pdf; qs=0.001` Content-Type. Everything else must be the spelling the
-    rate limiter, the token counter and log trimming also read: a lowercase `data:` scheme, a lowercase `;base64`
-    marker closing the header, a media type with no whitespace, no empty parameter, and a header within
-    MAX_DATA_URI_HEADER_CHARS characters and MAX_DATA_URI_PARAMETERS parameters."""
+    """The data URI spellings providers accept, which are the ones token counting and log trimming also read."""
     trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
     comma: Final = trimmed.find(",", 0, MAX_DATA_URI_HEADER_CHARS + 1) if trimmed.startswith("data:") else -1
     if comma < 0:
@@ -312,10 +306,7 @@ _LENIENT_BASE64_MARKER: Final = re.compile(r"(?:^|;)\s*base64\s*(?:;|$)", re.IGN
 
 
 def parse_data_uri_leniently(url: str) -> DataUri | None:
-    """Read the media type and payload of a `data:` URI in any spelling a client or an upstream API might accept.
-
-    Any case, any spacing, any number of parameters and a `base64` marker anywhere in the header. Guardrails scan
-    attachments with this, so no spelling that reaches a provider slips past them. Parameters are not read."""
+    """Media type and payload of a data URI in any spelling, so guardrails scan whatever an upstream API accepts."""
     trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
     if not has_data_scheme(trimmed):
         return None
@@ -327,6 +318,11 @@ def parse_data_uri_leniently(url: str) -> DataUri | None:
         data,
         _LENIENT_BASE64_MARKER.search(header) is not None,
     )
+
+
+def pdf_data_uri_payload(data: str) -> str | None:
+    parsed: Final = parse_data_uri(data)
+    return parsed.data if parsed is not None and parsed.is_base64 and parsed.media_type == "application/pdf" else None
 
 
 def is_pdf_media_type(media_type: str) -> bool:

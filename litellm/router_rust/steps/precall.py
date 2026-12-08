@@ -21,10 +21,10 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm._logging import verbose_router_logger
-from litellm.constants import PDF_DATA_URL_PREFIX
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.prompt_templates.image_handling import pdf_data_uri_payload
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_plain_embedding_text
 from litellm.litellm_core_utils.token_counter import (
@@ -836,7 +836,7 @@ def _is_inline_pdf_part(value: object) -> bool:
             | {"type": "input_file", "file_data": str() as data}
             | {"type": "document", "source": {"type": "url", "url": str() as data}}
         ):
-            return data.startswith(PDF_DATA_URL_PREFIX)
+            return pdf_data_uri_payload(data) is not None
         case {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": str() as data}}:
             return bool(data)
         case _:

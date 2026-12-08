@@ -692,3 +692,15 @@ async def test_async_nova_embedding_with_a_base64_encoding_format_returns_the_ve
     assert sent.url.path.endswith("/invoke")
     assert SENT_BODY.validate_json(sent.content) == NOVA_REQUEST_WITHOUT_ENCODING_FORMAT
     assert [_decoded_like_the_openai_sdk(item.embedding) for item in response.data] == [pytest.approx([0.3, 0.2, 0.1])]
+
+
+@pytest.mark.parametrize(
+    "data_url, expected",
+    [
+        ("data:image/PNG;charset=utf-8;base64,iVBORw0KGgo=", ("image/png", "iVBORw0KGgo=")),
+        ("data:image/png;;base64,iVBORw0KGgo=", ("image/png", "iVBORw0KGgo=")),
+        ("data:image/png;name=" + "a" * 120 + ";base64,iVBORw0KGgo=", ("image/png", "iVBORw0KGgo=")),
+    ],
+)
+def test_nova_reads_a_data_url_outside_the_strict_spelling_as_it_did_before(data_url: str, expected: tuple[str, str]):
+    assert AmazonNovaEmbeddingConfig()._parse_data_url(data_url) == expected

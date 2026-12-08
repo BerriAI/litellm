@@ -195,9 +195,14 @@ class AmazonNovaEmbeddingConfig:
                 base64_data: The base64-encoded data without the prefix
         """
         parsed: Final = parse_data_uri(data_url)
-        if parsed is None:
+        if parsed is not None:
+            return parsed.media_type, parsed.data
+        if not data_url.startswith("data:"):
             raise ValueError(f"Invalid data URL format: {data_url[:50]}...")
-        return parsed.media_type, parsed.data
+        if "," not in data_url:
+            raise ValueError(f"Invalid data URL format (missing comma): {data_url[:50]}...")
+        metadata, base64_data = data_url.split(",", 1)
+        return metadata[5:].split(";")[0], base64_data
 
     def _transform_request(
         self,
@@ -259,7 +264,7 @@ class AmazonNovaEmbeddingConfig:
             and "audio" not in embedding_params
         ):
             # Check if input is a data URL (e.g., data:image/jpeg;base64,...)
-            if parse_data_uri(input) is not None:
+            if input.startswith("data:") or parse_data_uri(input) is not None:
                 # Parse the data URL to extract media type and base64 data
                 media_type, base64_data = self._parse_data_url(input)
 

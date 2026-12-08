@@ -129,23 +129,35 @@ def _parse_data_url(data_url: str, mime_type_override: str | None = None) -> tup
     Raises:
         ValueError: If data URL format is invalid or MIME type is unsupported
     """
-    parsed: Final = parse_data_uri(data_url)
-    if parsed is None:
-        raise ValueError(f"Invalid data URL format: {data_url[:50]}...")
+    media_type, base64_data = _data_url_parts(data_url)
 
     if mime_type_override is not None:
-        return mime_type_override, parsed.data
+        return mime_type_override, base64_data
 
-    if parsed.media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
+    if media_type not in SUPPORTED_EMBEDDING_MIME_TYPES:
         raise ValueError(
-            f"Unsupported MIME type for embedding: {parsed.media_type}. "
+            f"Unsupported MIME type for embedding: {media_type}. "
             f"Supported types: {', '.join(sorted(SUPPORTED_EMBEDDING_MIME_TYPES))}"
         )
 
-    return parsed.media_type, parsed.data
+    return media_type, base64_data
+
+
+def _data_url_parts(data_url: str) -> tuple[str, str]:
+    parsed: Final = parse_data_uri(data_url)
+    if parsed is not None:
+        return parsed.media_type, parsed.data
+    if not data_url.startswith("data:"):
+        raise ValueError(f"Invalid data URL format: {data_url[:50]}...")
+    if "," not in data_url:
+        raise ValueError(f"Invalid data URL format (missing comma): {data_url[:50]}...")
+    metadata, base64_data = data_url.split(",", 1)
+    return metadata[5:].split(";")[0], base64_data
 
 
 def _is_data_url(s: str) -> bool:
+    if s.startswith("data:") and ";base64," in s:
+        return True
     parsed: Final = parse_data_uri(s)
     return parsed is not None and parsed.is_base64
 

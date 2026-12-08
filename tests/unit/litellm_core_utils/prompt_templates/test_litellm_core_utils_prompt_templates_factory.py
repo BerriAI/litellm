@@ -65,6 +65,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     sanitize_anthropic_tool_use_id,
     sanitize_messages_for_tool_calling,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import MAX_SALVAGED_TOOL_ARGUMENT_OBJECTS
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
@@ -11424,3 +11425,39 @@ def test_gemini_tool_result_promotes_a_data_uri_image_in_any_spelling(prefix: st
 
     assert "'inline_data': {'data': 'iVBORw0KGgo=', 'mime_type': 'image/png'}" in str(plain)
     assert converted(prefix + "iVBORw0KGgo=") == plain
+
+
+_LONG_NAME: Final = "a" * 120
+
+
+@pytest.mark.parametrize(
+    "url, media_type",
+    [
+        ("data:image/png;;base64,iVBORw0KGgo=", "image/png;"),
+        (f"data:image/png;name={_LONG_NAME};base64,iVBORw0KGgo=", f"image/png;name={_LONG_NAME}"),
+    ],
+)
+def test_anthropic_reader_keeps_its_earlier_reading_outside_the_strict_spelling(url: str, media_type: str):
+    assert parse_data_uri(url) is None
+    assert convert_to_anthropic_image_obj(openai_image_url=url, format=None) == {
+        "type": "base64",
+        "media_type": media_type,
+        "data": "iVBORw0KGgo=",
+    }
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "data:image/png;;base64,iVBORw0KGgo=",
+        f"data:image/png;name={_LONG_NAME};base64,iVBORw0KGgo=",
+        "data:image/png;" + "p=q;" * 17 + "base64,iVBORw0KGgo=",
+        "data:image/png;base64;x=y,iVBORw0KGgo=",
+        "data:image /png;base64,iVBORw0KGgo=",
+    ],
+)
+def test_bedrock_converse_keeps_its_earlier_reading_outside_the_strict_spelling(url: str):
+    image: Final = BedrockImageProcessor.process_image_sync(url)["image"]
+
+    assert parse_data_uri(url) is None or not parse_data_uri(url).is_base64
+    assert (image["format"], image["source"]["bytes"]) == ("png", "iVBORw0KGgo=")

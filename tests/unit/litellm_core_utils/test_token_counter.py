@@ -4732,3 +4732,12 @@ def test_an_image_the_provider_reader_accepts_is_sized_like_its_plain_spelling(h
 
     assert parse_data_uri(header + encoded) is not None
     assert count(header + encoded) == count("data:image/png;base64," + encoded)
+
+
+@pytest.mark.parametrize("header", ["data:application/PDF;base64,", "data:application/pdf;charset=utf-8;base64,"])
+def test_a_pdf_the_provider_reader_accepts_is_counted_like_its_plain_spelling(header: str):
+    pages: Final = _pdf_base64(("Revenue grew eleven percent.", "Churn fell to two percent."))
+    plain: Final = _count_user_content([{"type": "file", "file": {"file_data": "data:application/pdf;base64," + pages}}])
+
+    assert parse_data_uri(header + pages) is not None
+    assert _count_user_content([{"type": "file", "file": {"file_data": header + pages}}]) == plain

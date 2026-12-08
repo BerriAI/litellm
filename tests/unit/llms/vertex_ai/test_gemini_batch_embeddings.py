@@ -157,6 +157,7 @@ def test_is_multimodal_input_detection():
     assert _is_multimodal_input("data:image/png;base64,iVBORw0KGgo=") is True
     assert _is_multimodal_input(["text", "data:image/png;base64,abc"]) is True
     assert _is_multimodal_input(" data:image/png;charset=utf-8;base64,iVBORw0KGgo=") is True
+    assert _is_multimodal_input("data:image/png;;base64,iVBORw0KGgo=") is True
 
     assert _is_multimodal_input("files/abc123") is True
     assert _is_multimodal_input(["text", "files/myfile"]) is True

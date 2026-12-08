@@ -23,7 +23,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import OPENAI_CHAT_PDF_FILE_TOKENS, PDF_DATA_URL_PREFIX
+from litellm.constants import OPENAI_CHAT_PDF_FILE_TOKENS
 from litellm.google_genai.adapters.transformation import (
     GOOGLE_GENAI_CONFIG_FIELDS,
     genai_media_part,
@@ -36,6 +36,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
     deployment_pricing_models,
     str_keyed,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import pdf_data_uri_payload
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
@@ -242,7 +243,7 @@ def _as_list(value: object) -> Sequence[object]:
 
 def _is_inline_pdf_file(part: Mapping[str, object]) -> bool:
     file_data: Final = str_keyed(part.get("file")).get("file_data")
-    return part.get("type") == "file" and isinstance(file_data, str) and file_data.startswith(PDF_DATA_URL_PREFIX)
+    return part.get("type") == "file" and isinstance(file_data, str) and pdf_data_uri_payload(file_data) is not None
 
 
 def _counted_name(model: str, deployment: object) -> str:

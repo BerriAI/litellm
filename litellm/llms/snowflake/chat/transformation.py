@@ -10,6 +10,7 @@ Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api
 
 import copy
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict
 
@@ -157,7 +158,10 @@ def _str_field(container: object, key: str) -> str | None:
 
 def _data_uri_media_type(url: str) -> str:
     parsed: Final = parse_data_uri(url)
-    return parsed.media_type if parsed else ""
+    if parsed is not None:
+        return parsed.media_type
+    match: Final = re.match(r"data:([^;,]+)", url)
+    return match.group(1) if match else ""
 
 
 def _convert_media_block_to_anthropic(block: object) -> object:

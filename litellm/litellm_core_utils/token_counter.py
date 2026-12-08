@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.image_handling import pdf_data_uri_payload
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -683,7 +684,8 @@ _DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
 
 
 def _is_pdf_block(block: Mapping[str, object]) -> bool:
-    return (_block_str_field(block, "file", "file_data") or "").startswith("data:application/pdf")
+    file_data: Final = _block_str_field(block, "file", "file_data") or ""
+    return file_data.startswith("data:application/pdf") or pdf_data_uri_payload(file_data) is not None
 
 
 def _bedrock_data_uri_media_scope(
@@ -1887,9 +1889,8 @@ def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
 
 
 def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
-    if not data_url.startswith(PDF_DATA_URL_PREFIX) or data_url.startswith(
-        TRUNCATED_BASE64_MARKER, len(PDF_DATA_URL_PREFIX)
-    ):
+    payload: Final = pdf_data_uri_payload(data_url)
+    if payload is None or payload.startswith(TRUNCATED_BASE64_MARKER):
         return None
     try:
         from pypdf import PdfReader
@@ -1898,7 +1899,7 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
         return None
     return _pdf_or_none(
         lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
-            _PdfReader, PdfReader(io.BytesIO(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])))
+            _PdfReader, PdfReader(io.BytesIO(base64.b64decode(payload)))
         )
     )
 
@@ -2124,8 +2125,8 @@ def _inline_pdf_data_url(block: Mapping[str, object]) -> str | None:
         case {"type": "file", "file": {"file_data": str() as data}} | {
             "type": "document",
             "source": {"type": "url", "url": str() as data},
-        } if data.startswith(PDF_DATA_URL_PREFIX):
-            return data
+        } if (payload := pdf_data_uri_payload(data)) is not None:
+            return f"{PDF_DATA_URL_PREFIX}{payload}"
         case {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": str() as data}}:
             return f"{PDF_DATA_URL_PREFIX}{data}"
         case _:
