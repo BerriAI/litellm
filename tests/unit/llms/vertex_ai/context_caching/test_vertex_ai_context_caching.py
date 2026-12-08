@@ -3367,7 +3367,7 @@ async def test_a_web_video_reaches_the_vertex_cache_typed_by_its_link_whatever_t
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_a_worker_that_could_not_fetch_a_web_video_uses_the_full_cache_another_worker_built(
+async def test_a_worker_that_could_not_fetch_a_web_video_finds_the_full_cache_another_worker_built_a_minute_later(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, use_async: bool
 ) -> None:
     system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
@@ -3375,9 +3375,11 @@ async def test_a_worker_that_could_not_fetch_a_web_video_uses_the_full_cache_ano
         *_video_link_opening(f"https://videos.example.com/shared-{use_async}.mp4")
     )
     vertex_calls: Final[list[httpx.Request]] = []
-    worker: Final = ContextCachingEndpoints(known_caches=KnownCachedContents())
+    clock: Final = MagicMock(return_value=time.time())
+    worker: Final = ContextCachingEndpoints(known_caches=KnownCachedContents(clock=clock))
 
-    async def uncached_turns(endpoints: ContextCachingEndpoints) -> list[AllMessageValues]:
+    async def uncached_turns(endpoints: ContextCachingEndpoints, seconds_later: float = 0) -> list[AllMessageValues]:
+        clock.return_value = clock.return_value + seconds_later
         (uncached, _, _), _ = await _vertex_cache_check(
             [system, *turns], {}, "gemini-2.5-flash", use_async, endpoints=endpoints, vertex_calls=vertex_calls
         )
@@ -3388,7 +3390,8 @@ async def test_a_worker_that_could_not_fetch_a_web_video_uses_the_full_cache_ano
     _serve_images(monkeypatch, 200)
     assert await uncached_turns(ContextCachingEndpoints(known_caches=KnownCachedContents())) == turns[-2:]
 
-    assert await uncached_turns(worker) == turns[-2:]
+    assert await uncached_turns(worker, 30) == turns
+    assert await uncached_turns(worker, 31) == turns[-2:]
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
@@ -3499,7 +3502,8 @@ async def test_a_web_video_the_proxy_cannot_fetch_is_not_fetched_again_until_the
         return calls
 
     await ask("What happens first?", 0)
-    next_turn_calls: Final = await ask("And then?", retry_seconds - 1)
+    next_turn_calls: Final = await ask("And then?", 30)
+    await ask("What comes after that?", retry_seconds - 31)
     assert missing_images == [video_url]
     assert [call.method for call in next_turn_calls if call.url.path.endswith("/cachedContents")] == ["GET", "POST"]
 

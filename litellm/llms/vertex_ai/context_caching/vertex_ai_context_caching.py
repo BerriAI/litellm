@@ -761,6 +761,10 @@ class ContextCachingEndpoints(VertexBase):
         scope: Final = KnownCachedContents.scope(
             url, custom_llm_provider, headers, vertex_project=target.project, vertex_location=target.location
         )
+        if downloads_web_media_gemini_fetches and not self._known_caches.claims_cache_lookup(
+            scope, generated_cache_key
+        ):
+            return without_web_media_downloads()
         try:
             google_cache_name: Final = self.check_cache(
                 cache_key=generated_cache_key,
@@ -953,6 +957,10 @@ class ContextCachingEndpoints(VertexBase):
         )
 
         async def lookup_or_create() -> str | None:
+            if downloads_web_media_gemini_fetches and not self._known_caches.claims_cache_lookup(
+                scope, generated_cache_key
+            ):
+                raise _CacheCannotDownloadWebMediaError("An earlier request could not download this web media.")
             google_cache_name: Final = await self.async_check_cache(
                 cache_key=generated_cache_key,
                 client=http_client,

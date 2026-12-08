@@ -10,6 +10,7 @@ from typing import Final, Literal
 
 KNOWN_CACHE_EXPIRY_MARGIN_SECONDS: Final = 10.0
 MAX_KNOWN_CACHED_CONTENTS: Final = 10_000
+FALLBACK_CACHE_LOOKUP_INTERVAL_SECONDS: Final = 60.0
 _CACHE_REJECTED_STATUS_CODES: Final = frozenset({400, 403, 404})
 _NAMES_CACHED_CONTENT: Final = re.compile(r"cached?\s*content", re.IGNORECASE)
 _FORBIDS_FIELDS_BESIDE_A_CACHE: Final = re.compile(r"system[_\s]instruction", re.IGNORECASE)
@@ -51,7 +52,7 @@ class KnownCachedContents:
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock: Final = clock
         self._entries: dict[tuple[tuple[str, str], str], tuple[str, float]] = {}  # mutable-ok: guarded by _lock
-        self._fallbacks: dict[tuple[tuple[str, str], str], float] = {}  # mutable-ok: guarded by _lock
+        self._fallbacks: dict[tuple[tuple[str, str], str], tuple[float, float]] = {}  # mutable-ok: guarded by _lock
         self._lock: Final = threading.Lock()
         self._inflight: weakref.WeakKeyDictionary[  # mutable-ok: private, guarded by _lock
             asyncio.AbstractEventLoop, dict[tuple[tuple[str, str], str], asyncio.Future[str | None]]
@@ -111,13 +112,30 @@ class KnownCachedContents:
         now: Final = self._clock()
         with self._lock:
             kept: Final = tuple(
-                (key, until) for key, until in self._fallbacks.items() if until > now and key != (scope, cache_key)
+                (key, times) for key, times in self._fallbacks.items() if times[0] > now and key != (scope, cache_key)
             )
-            self._fallbacks = dict((*kept[-(MAX_KNOWN_CACHED_CONTENTS - 1) :], ((scope, cache_key), now + seconds)))
+            next_lookup: Final = now + FALLBACK_CACHE_LOOKUP_INTERVAL_SECONDS
+            self._fallbacks = dict(
+                (*kept[-(MAX_KNOWN_CACHED_CONTENTS - 1) :], ((scope, cache_key), (now + seconds, next_lookup)))
+            )
 
     def falls_back(self, scope: tuple[str, str], cache_key: str) -> bool:
         with self._lock:
-            return self._fallbacks.get((scope, cache_key), 0.0) > self._clock()
+            return self._fallbacks.get((scope, cache_key), (0.0, 0.0))[0] > self._clock()
+
+    def claims_cache_lookup(self, scope: tuple[str, str], cache_key: str) -> bool:
+        now: Final = self._clock()
+        with self._lock:
+            falls_back_until, next_lookup = self._fallbacks.get((scope, cache_key), (0.0, 0.0))
+            if falls_back_until <= now:
+                return True
+            if next_lookup > now:
+                return False
+            self._fallbacks = {
+                **self._fallbacks,
+                (scope, cache_key): (falls_back_until, now + FALLBACK_CACHE_LOOKUP_INTERVAL_SECONDS),
+            }
+            return True
 
     def forget_rejected(self, cached_content: str | None, status_code: int) -> None:
         if cached_content is None or status_code not in _CACHE_REJECTED_STATUS_CODES:
