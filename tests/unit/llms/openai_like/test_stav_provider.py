@@ -213,3 +213,13 @@ def test_stav_reported_cost_is_not_read_as_usd():
 
     assert billed_usage_cost(response, "openai") == pytest.approx(0.5)
     assert billed_usage_cost(response, "stav") is None
+
+
+def test_stav_reported_cost_is_never_read_on_the_streaming_and_responses_paths():
+    from litellm.litellm_core_utils.core_helpers import provider_reported_usage_cost
+    from litellm.types.llms.openai import ResponseAPIUsage
+
+    usage: Final = ResponseAPIUsage(input_tokens=10, output_tokens=3, total_tokens=13, cost=0.5)
+
+    assert provider_reported_usage_cost(usage, "openai") == pytest.approx(0.5)
+    assert provider_reported_usage_cost(usage, "stav") is None
