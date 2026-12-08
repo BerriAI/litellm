@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 from litellm.redis.stores.auth_cache import AuthObject
 import litellm
+from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import inherit_message_logging_privacy
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -17,6 +18,7 @@ from litellm.proxy import common_request_processing, proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_model
 from litellm.proxy.proxy_server import UserApiKeyCache
+from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy._types import ProxyException
 from litellm.proxy.hooks.parallel_request_limiter_v3 import get_or_create_request_stash, get_request_stash
 from litellm.proxy.native_compaction import with_proxy_compaction_executor
@@ -139,6 +141,62 @@ async def test_real_proxy_child_auth_privacy_and_body_policy(
     if policy.endswith("alias"):
         with pytest.raises(ProxyException):
             await can_key_call_model("compactor", None, auth, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ("chat", "messages"))
+@pytest.mark.parametrize(
+    ("parent_metadata", "counted_session"),
+    (
+        pytest.param(
+            {"session_id": "parent-session", SESSION_ID_GENERATED_METADATA_KEY: True}, None, id="minted-by-the-proxy"
+        ),
+        pytest.param({"session_id": "parent-session"}, "parent-session", id="sent-by-the-caller"),
+    ),
+)
+async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_when_the_caller_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: Literal["chat", "messages"],
+    parent_metadata: Mapping[str, object],
+    counted_session: str | None,
+) -> None:
+    cache: Final = UserApiKeyCache()
+    token: Final = proxy_server.hash_token("sk-compaction-fixture")
+    await cache.async_set_cache(
+        key=AuthObject.virtual_key(token),
+        value=UserAPIKeyAuth.model_validate(MappingProxyType({"token": token, "models": ("compactor",)})),
+    )
+    metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
+    routed: Final[list[Mapping[str, object]]] = []
+
+    async def route(
+        data: Mapping[str, object], llm_router: Router | None, user_model: str | None,
+        route_type: str, user_api_key_dict: UserAPIKeyAuth | None,
+    ) -> Awaitable[ModelResponse]:
+        routed.append(data)
+        return asyncio.sleep(0, result=ModelResponse(id="summary", model="compactor"))
+
+    async def child() -> Mapping[str, object]:
+        executor: Final = compaction_executor.get()
+        assert executor is not None
+        return await executor(protocol, MappingProxyType({
+            "model": "compactor", "messages": [{"role": "user", "content": "history"}],
+            "litellm_session_id": "parent-session", metadata_key: dict(parent_metadata),
+        }))
+
+    monkeypatch.setattr(litellm, "max_budget", 0.0)
+    monkeypatch.setattr(proxy_server.app, "dependency_overrides", {})
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-fixture")
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {"missing_session_id": "generate"})
+    monkeypatch.setattr(common_request_processing, "route_request", route)
+    assert (await with_proxy_compaction_executor(child(), _request(proxy_server.app)))["id"] == "summary"
+    (data,) = routed
+    assert caller_session_for_accounting(MappingProxyType({"litellm_params": MappingProxyType({
+        "litellm_session_id": data["litellm_session_id"], metadata_key: data[metadata_key],
+    })})) == counted_session
 
 
 @pytest.mark.asyncio
