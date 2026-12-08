@@ -804,6 +804,9 @@ async def _no_hosted_redirect_origin() -> str | None:
     return None
 
 
+_MOYAI_NOT_CONNECTED: Final = "the Moyai deployment this sign-in was issued to is not connected"
+
+
 async def _connected_app_for(
     redirect_uris: Iterable[str], lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]]
 ) -> str | None:
@@ -1757,6 +1760,7 @@ async def aggregate_token(
             resource=resource,
             now=signing.now,
             issue=issue,
+            lookup_hosted_redirect_origin=lookup_hosted_redirect_origin,
         )
     if grant_type == "refresh_token":
         return await _refresh_token_grant(
@@ -1992,6 +1996,7 @@ async def _authorization_code_grant(
     resource: str | None,
     now: datetime,
     issue: _GrantIssuer,
+    lookup_hosted_redirect_origin: Callable[[], Awaitable[str | None]],
 ) -> Response:
     if not code or not redirect_uri or not code_verifier:
         return _oauth_error(400, "invalid_request", "code, redirect_uri, and code_verifier are required")
@@ -2009,6 +2014,8 @@ async def _authorization_code_grant(
     if not _pkce_verifier_matches(code_verifier, parsed.code_challenge):
         return _oauth_error(400, "invalid_grant", "PKCE verification failed")
     hosted: Final = parsed.audience is not None and not is_loopback_redirect_host(urlparse(parsed.redirect_uri))
+    if hosted and await _connected_app_for((parsed.redirect_uri,), lookup_hosted_redirect_origin) is None:
+        return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     proof: Final = await issue.token_endpoint_proof() if hosted else None
     if isinstance(proof, Response):
         return proof
@@ -2099,9 +2106,7 @@ async def _refresh_token_grant(
     if bound_key is not None:
         client: Final = open_gateway_dcr_client(client_id)
         if client is None or await _connected_app_for(client.redirect_uris, lookup_hosted_redirect_origin) is None:
-            return _oauth_error(
-                400, "invalid_grant", "the Moyai deployment this sign-in was issued to is not connected"
-            )
+            return _oauth_error(400, "invalid_grant", _MOYAI_NOT_CONNECTED)
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
     # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's

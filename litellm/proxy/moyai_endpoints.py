@@ -26,7 +26,6 @@ from litellm._internal_context import with_service_target
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
 from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
     UI_SETTINGS_CACHE_KEY,
     UI_SETTINGS_CACHE_TTL,
@@ -236,7 +235,6 @@ async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> N
         },
     )
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
-    await publish_cache_invalidation(cache_key=UI_SETTINGS_CACHE_KEY)
 
 
 @router.post(

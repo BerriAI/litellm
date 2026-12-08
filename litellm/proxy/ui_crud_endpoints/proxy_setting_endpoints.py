@@ -36,7 +36,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
@@ -1881,15 +1880,21 @@ UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
-async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
+    """One saved UI setting, read from the primary database on every call. For a setting that decides
+    access, where a cached or replica copy must not outlive an admin's change."""
     record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
         where={"id": "ui_settings"}
     )
     if record is None:
-        return False
+        return None
     stored: Final = record.ui_settings
     parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
-    return parsed is not None and parsed.get("allow_lens_self_opt_out") is True
+    return None if parsed is None else parsed.get(name)
+
+
+async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+    return await ui_setting_from_primary(prisma_client, "allow_lens_self_opt_out") is True
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
@@ -1911,7 +1916,7 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     if prisma_client is None:
         return {}
 
-    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
+    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
         where={"id": "ui_settings"}
     )
     ui_settings: dict[str, JsonValue] = {}
@@ -2255,7 +2260,6 @@ async def update_ui_settings(
 
     sanitized: Final = {k: v for k, v in ui_settings.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=sanitized, ttl=UI_SETTINGS_CACHE_TTL)
-    await publish_cache_invalidation(cache_key=UI_SETTINGS_CACHE_KEY)
 
     asyncio.create_task(
         create_config_audit_log(

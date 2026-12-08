@@ -2103,6 +2103,29 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(connected_now):
+    """A code an admin's disconnect overtakes buys no credential. The refusal spends nothing, so the
+    same code is redeemed once the deployment is connected again."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+
+    disconnected = {**grant, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(code, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == []
+
+    reconnected = await _redeem(code, client_id, request=_token_request(), **grant)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
 async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
     """Once an admin disconnects Moyai, or connects a different deployment, the sign-ins the old one
     holds stop renewing, so its access ends when the ten-minute credential runs out. A refused renewal
