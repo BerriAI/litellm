@@ -3130,6 +3130,63 @@ def test_malformed_stored_logging_items_do_not_drop_valid_siblings(source: str, 
     assert result.callback_vars == {"langfuse_secret_key": "legacy-secret"}
 
 
+@pytest.mark.parametrize("source", ["metadata", "team_metadata"])
+def test_invalid_stored_logging_entry_is_skipped_without_logging_its_secrets(
+    source: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry: Final = {
+        "callback_name": "langfuse",
+        "callback_type": "success",
+        "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "sk-canary"},
+    }
+    auth: Final = UserAPIKeyAuth.model_validate({"api_key": "test-key", source: {"logging": [entry]}})
+
+    with caplog.at_level(logging.WARNING):
+        result: Final = get_dynamic_logging_metadata(auth, MagicMock())
+
+    assert result is None
+    assert "Ignoring invalid" in caplog.text
+    assert "sk-canary" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "callback_settings",
+    [
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": {"bogus_var": "x", "langfuse_secret_key": "sk-canary"}},
+            id="unknown-callback-var-beside-a-valid-one",
+        ),
+        pytest.param("langfuse", id="string"),
+        pytest.param(
+            {"success_callback": "langfuse", "callback_vars": {"langfuse_secret_key": "sk-canary"}},
+            id="callback-list-is-a-string",
+        ),
+        pytest.param(
+            {"success_callback": ["langfuse"], "callback_vars": ["sk-canary"]}, id="callback-vars-not-an-object"
+        ),
+    ],
+)
+def test_malformed_team_callback_settings_are_skipped_without_logging_their_secrets(
+    callback_settings: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {
+        "litellm_settings": {"default_team_settings": [{"team_id": "team-legacy", "success_callback": ["langsmith"]}]}
+    }
+    auth: Final = UserAPIKeyAuth(
+        api_key="test-key", team_id="team-legacy", team_metadata={"callback_settings": callback_settings}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=proxy_config)
+
+    assert result is None
+    assert "Ignoring invalid team callback_settings" in caplog.text
+    assert "sk-canary" not in caplog.text
+
+
 def test_add_team_callback_rejects_env_reference():
     with pytest.raises(PydanticValidationError) as exc_info:
         AddTeamCallback(

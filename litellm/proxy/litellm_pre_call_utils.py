@@ -70,7 +70,6 @@ from litellm.litellm_core_utils.core_helpers import (
     is_github_copilot_chat_user_agent,
     is_opencode_user_agent,
     iter_items,
-    keyword_arguments,
     normalize_drop_params,
     require_attributes,
 )
@@ -1506,8 +1505,13 @@ def convert_key_logging_metadata_to_callback(
     return team_callback_settings_obj
 
 
-class _CallbackModelFields(TypedDict, total=False, extra_items=object):
-    pass
+def _validation_error_summary(error: PydanticValidationError) -> str:
+    return _sanitize_for_log(
+        "; ".join(
+            f"{'.'.join(str(part) for part in detail['loc']) or 'value'}: {detail['msg']}"
+            for detail in error.errors(include_url=False, include_context=False, include_input=False)
+        )
+    )
 
 
 def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCallback | None:
@@ -1521,12 +1525,27 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         return None
     try:
         return AddTeamCallback.model_validate(item)
-    except (PydanticValidationError, ValueError) as e:
+    except PydanticValidationError as e:
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata: %s",
             source,
-            _sanitize_for_log(str(e)),
+            _validation_error_summary(e),
         )
+        return None
+
+
+def _validated_team_callback_settings(callback_settings: object) -> TeamCallbackMetadata | None:
+    fields: Final = as_str_mapping(callback_settings)
+    if fields is None:
+        verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected an object")
+        return None
+    if has_invalid_logging_callback_vars(fields):
+        verbose_proxy_logger.warning("Ignoring invalid team callback_settings, expected callback_vars to be an object")
+        return None
+    try:
+        return TeamCallbackMetadata.model_validate(dict(fields))
+    except PydanticValidationError as e:
+        verbose_proxy_logger.warning("Ignoring invalid team callback_settings: %s", _validation_error_summary(e))
         return None
 
 
@@ -1598,10 +1617,7 @@ def get_dynamic_logging_metadata(
         }
         """
         team_metadata: Final = decoded_json_object(decrypted_callback_metadata(user_api_key_dict.team_metadata))
-        callback_settings: Final = team_metadata.get("callback_settings", None) or {}
-        callback_settings_obj = TeamCallbackMetadata(
-            **_CallbackModelFields(**keyword_arguments(callback_settings, TeamCallbackMetadata))
-        )
+        callback_settings_obj = _validated_team_callback_settings(team_metadata.get("callback_settings", None) or {})
         verbose_proxy_logger.debug("Team callback settings activated: %s", callback_settings_obj)
     #########################################################################################
     # Enter here when configured on the config.yaml file.
