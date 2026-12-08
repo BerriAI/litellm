@@ -1424,11 +1424,22 @@ async def test_rewritten_data_uri_keeps_every_media_type_parameter(monkeypatch: 
     assert result["file"]["file_data"] == "data:audio/pcm;rate=24000;base64," + base64.b64encode(b"clean").decode()
 
 
-@pytest.mark.parametrize("header", ["data:image/png;base64,", "data:image/png;n=a,b;base64,"])
+_UNSCANNED: Final = base64.b64encode(b"unscanned-original").decode()
+
+
+@pytest.mark.parametrize(
+    "header, rewritten_header",
+    [
+        ("data:image/png;base64,", "data:image/png;base64,"),
+        ("data:Image/PNG;charset=x;base64,", "data:image/png;charset=x;base64,"),
+        ("data:image/png;n=a,b;base64,", "data:image/png;base64,"),
+        (f"data:image/png;base64;x=y,{_UNSCANNED},;base64,", "data:image/png;base64,"),
+    ],
+)
 @pytest.mark.parametrize("kind", ["image_url", "file"])
 @pytest.mark.asyncio
-async def test_a_sanitized_attachment_keeps_the_header_the_guardrail_read(
-    monkeypatch: pytest.MonkeyPatch, header: str, kind: str
+async def test_a_sanitized_attachment_holds_only_the_sanitized_bytes_under_a_readable_header(
+    monkeypatch: pytest.MonkeyPatch, header: str, rewritten_header: str, kind: str
 ) -> None:
     monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
     monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
@@ -1462,4 +1473,4 @@ async def test_a_sanitized_attachment_keeps_the_header_the_guardrail_read(
             )
 
     rewritten = result["image_url"]["url"] if kind == "image_url" else result["file"]["file_data"]
-    assert rewritten == header + base64.b64encode(b"clean").decode()
+    assert rewritten == rewritten_header + base64.b64encode(b"clean").decode()

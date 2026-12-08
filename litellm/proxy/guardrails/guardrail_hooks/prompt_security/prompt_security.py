@@ -17,7 +17,11 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items, joined, length_of, require_get
-from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently, with_data_uri_payload
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    DataUri,
+    parse_data_uri_header,
+    parse_data_uri_leniently,
+)
 from litellm.llms.base_llm.guardrail_translation.utils import (
     message_slot_texts,
     message_with_slot_texts,
@@ -110,6 +114,17 @@ class _SanitizeResult(TypedDict):
     content: ReadOnly[str | None]
     metadata: ReadOnly[_SanitizeMetadata]
     violations: ReadOnly[Sequence[str]]
+
+
+def _sanitized_data_uri(url: str, scanned: DataUri, payload: str) -> str:
+    """A data URI holding only `payload`: the strict spelling keeps its parameters, any other keeps just its type."""
+    header: Final = parse_data_uri_header(url)
+    media_type: Final = (
+        ";".join((header.media_type, *header.parameters))
+        if header is not None and header.is_base64
+        else scanned.media_type
+    )
+    return f"data:{media_type};base64,{payload}"
 
 
 class PromptSecurityGuardrail(CustomGuardrail):
@@ -632,7 +647,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
                 sanitized_content: Final = sanitization_result.get("content", "")
                 if sanitized_content:
                     sanitized_encoded: Final = base64.b64encode(sanitized_content.encode()).decode()
-                    sanitized_url: Final = with_data_uri_payload(url, data_uri, sanitized_encoded)
+                    sanitized_url: Final = _sanitized_data_uri(url, data_uri, sanitized_encoded)
                     if isinstance(image_url_data, dict):
                         image_url_data["url"] = sanitized_url
                     else:
@@ -698,7 +713,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
                     ).decode()
 
                     if data_uri is not None:
-                        sanitized_url: Final = with_data_uri_payload(url, data_uri, sanitized_encoded)
+                        sanitized_url: Final = _sanitized_data_uri(url, data_uri, sanitized_encoded)
                         if isinstance(doc_data, dict):
                             doc_data[url_key] = sanitized_url
                     elif isinstance(doc_data, dict):
