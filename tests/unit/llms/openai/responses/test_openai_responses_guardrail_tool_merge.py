@@ -235,6 +235,41 @@ def test_dropping_one_of_two_identical_chat_forms_sends_neither_originals_hidden
     assert list(merge_guardrailed_tools(original, groups, flat)) == original
 
 
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_twin_dropped", "second_twin_dropped"])
+def test_dropping_one_of_two_identical_namespace_members_keeps_the_other_in_its_namespace(dropped):
+    member = _function("lookup", "Look up a record")
+    namespace = {"type": "namespace", "name": "crm", "description": "CRM", "tools": [member, copy.deepcopy(member)]}
+    original = [namespace, _function("other")]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    merged = merge_guardrailed_tools(original, groups, [tool for index, tool in enumerate(flat) if index != dropped])
+
+    assert merged == ({**namespace, "tools": [member]}, original[1])
+
+
+def test_dropping_one_of_two_namespace_members_that_differ_only_in_hidden_fields_is_refused():
+    namespace = {
+        "type": "namespace",
+        "name": "crm",
+        "tools": [{**_function("lookup"), "x_vendor": "first"}, {**_function("lookup"), "x_vendor": "second"}],
+    }
+    groups = _groups([namespace])
+    flat = _flat(groups)
+    assert flat[0] == flat[1]
+
+    assert merge_guardrailed_tools([namespace], groups, flat[1:]) is None
+
+
+def test_dropping_one_of_two_identical_custom_tools_keeps_the_other_original():
+    custom = {"type": "custom", "name": "grep", "description": "Grep", "format": {"type": "text"}}
+    original = [custom, copy.deepcopy(custom)]
+    groups = _groups(original)
+    flat = _flat(groups)
+
+    assert merge_guardrailed_tools(original, groups, flat[1:]) == (custom,)
+
+
 def test_merging_many_tools_reads_each_tool_a_bounded_number_of_times():
     reads = []
 
