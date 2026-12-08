@@ -4770,6 +4770,7 @@ class _Driver:
         self._level_errors: Final[dict[int, BaseException]] = dict(  # mutable-ok: filled as the call runs
             (stream_failure,) if stream_failure else ()
         )
+        self._first_base_attempt_error: BaseException | None = stream_failure[1] if stream_failure else None
         self._ending_error: BaseException | None = None
         self._answer_without_an_image: BaseException | None = None
         self._attempt_errors: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
@@ -4824,6 +4825,7 @@ class _Driver:
         self._ending_error = None
         self._answer_without_an_image = None
         self._level_errors.clear()
+        self._first_base_attempt_error = None
         self._hop_first.clear()
         self._attempt_errors.clear()
         self._raises_stream_origin = False
@@ -5484,14 +5486,17 @@ class _Driver:
             self._ending_error = error
         if _answered_without_an_image(error) and self._answer_without_an_image is None:
             self._answer_without_an_image = error
-        level: Final = step.get("fallback_level")
+        fallback_level: Final = step.get("fallback_level")
+        level: Final = fallback_level if isinstance(fallback_level, int) else 0
+        if level == self._base_level and self._first_base_attempt_error is None:
+            self._first_base_attempt_error = error
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
-            self._chain_to_hop_first(error, level if isinstance(level, int) else 0)
-        self._level_errors[level if isinstance(level, int) else 0] = error
+            self._chain_to_hop_first(error, level)
+        self._level_errors[level] = error
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
-            self._attempt_errors[(level if isinstance(level, int) else 0, attempted_on)] = error
+            self._attempt_errors[(level, attempted_on)] = error
         logged: Final = logged_call(
             call.host_op if call is not None else self._plan.host_op,
             served or self._request,  # pyright: ignore[reportUnknownArgumentType]  # see above
@@ -5504,7 +5509,7 @@ class _Driver:
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
         outside_deployment: Final = request_scoped or _raised_before_provider(error)
-        if isinstance(level, int) and level in self._order_hops:
+        if isinstance(fallback_level, int) and fallback_level in self._order_hops:
             self._order_attempt_failed = True
         return {
             **attempt_failure(error),
@@ -6205,9 +6210,9 @@ class _Driver:
                 step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
             )
         if self._order_failure is not None:
-            first, last, label = self._order_failure
+            own, last, label = self._order_failure
             message: Final[object] = getattr(primary, "message", None)
-            terminal_order_error: Final = primary is first or primary is last
+            terminal_order_error: Final = primary is own or primary is last
             if terminal_order_error and isinstance(message, str):
                 exposes_order_failure: Final = (
                     self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # see above
@@ -6215,6 +6220,7 @@ class _Driver:
                     and not self._is_create_that_may_already_exist(primary)
                 )
                 if exposes_order_failure:
+                    first: Final = self._first_base_attempt_error or own
                     first_detail: Final = (
                         message if primary is first else self._fallback_detail(primary, provider_error(first))
                     )

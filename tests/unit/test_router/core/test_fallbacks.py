@@ -874,6 +874,37 @@ async def test_an_exhausted_order_chain_names_the_terminal_hop_without_intermedi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("orders", [2, 3], ids=["two-orders", "three-orders"])
+async def test_an_exhausted_order_chain_keeps_the_first_attempt_when_retried(
+    make_core: MakeCore, host: ScriptedHost, orders: int
+) -> None:
+    show_router_debug(host)
+    core: Final = build(
+        make_core,
+        model_list=[deployment("a", f"a{order}", order=order) for order in range(1, orders + 1)],
+        num_retries=1,
+        disable_cooldowns=orders == 2,
+    )
+    host.answer("openai/a1", rate_limit(message="first attempt"), rate_limit(message="retry attempt"))
+    if orders == 3:
+        host.answer("openai/a2", rate_limit(message="retry attempt"))
+    host.answer(f"openai/a{orders}", rate_limit(message="terminal attempt"), rate_limit(message="terminal attempt"))
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await complete(core)
+
+    assert raised.value.status_code == 429
+    assert host.deployments_called("acompletion") == (["a1", "a1", "a2", "a2"] if orders == 2 else ["a1", "a2", "a3"])
+    terminal_retry_note: Final = " LiteLLM Retried: 1 times, LiteLLM Max Retries: 1" if orders == 2 else ""
+    assert raised.value.message == (
+        "litellm.RateLimitError: first attempt\n\n"
+        "LiteLLM: model group 'a' failed with the error above. "
+        f"Deployment at order {orders} in model group 'a' also failed: litellm.RateLimitError: terminal attempt"
+        f"{terminal_retry_note}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_depth_limited_order_chain_does_not_report_a_later_failure(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

@@ -62,7 +62,7 @@ def order_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
                 }
             )
         )
-        with owned_proxy(session_gateway, directory, {}, config=config, state=OwnedState.PRIVATE) as proxy:
+        with owned_proxy(session_gateway, directory, {}, config=config, workers=2, state=OwnedState.PRIVATE) as proxy:
             yield proxy, wire
 
 
