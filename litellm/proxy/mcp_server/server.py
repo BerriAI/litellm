@@ -1011,6 +1011,15 @@ if MCP_AVAILABLE:
             raise MCPError(code=INVALID_REQUEST, message="Team attribution must match the SSE connection bearer.")
         return target
 
+    def _sse_message_attribution(
+        user_api_key_auth: UserAPIKeyAuth | None, scope: Scope
+    ) -> MCPPassthroughAttribution | object | None:
+        if TEAM_HEADER in StarletteRequest(scope).headers or (
+            user_api_key_auth is not None and user_api_key_auth.team_id
+        ):
+            return user_api_key_auth.mcp_passthrough_attribution if user_api_key_auth is not None else None
+        return _USE_SSE_CONNECTION_TEAM
+
     async def _legacy_message_billing_auth(
         auth: UserAPIKeyAuth | None, scope: Mapping[str, object], connection: MCPAuthenticatedUser | None
     ) -> UserAPIKeyAuth | None:
@@ -3102,12 +3111,7 @@ if MCP_AVAILABLE:
                 "user": AuthenticatedUser(AccessToken(token=owner, client_id=owner, scopes=[])),
             }
             if scope["method"] == "POST":
-                transport_scope[_MCP_SSE_MESSAGE_ATTRIBUTION] = (
-                    (user_api_key_auth.mcp_passthrough_attribution if user_api_key_auth is not None else None)
-                    if TEAM_HEADER in StarletteRequest(scope).headers
-                    or (user_api_key_auth is not None and user_api_key_auth.team_id)
-                    else _USE_SSE_CONNECTION_TEAM
-                )
+                transport_scope[_MCP_SSE_MESSAGE_ATTRIBUTION] = _sse_message_attribution(user_api_key_auth, scope)
                 await sse.handle_post_message(transport_scope, receive, send)
                 return
 
