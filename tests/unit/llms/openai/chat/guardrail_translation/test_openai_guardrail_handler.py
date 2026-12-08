@@ -3165,3 +3165,25 @@ class TestContentFilterReadsLoadedToolNames:
         await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
 
         assert data["messages"] == _tool_search_turn_loading("persimmon_lookup")["messages"]
+
+    @pytest.mark.asyncio
+    async def test_a_flat_name_the_function_does_not_carry_leaves_the_reference_scanned(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="block-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)],
+        )
+        data: Final = {
+            **_tool_search_turn_loading("persimmon_lookup"),
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "persimmon_lookup",
+                    "function": {"name": "fig_lookup", "parameters": {"type": "object"}},
+                }
+            ],
+        }
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert blocked.value.status_code == 400

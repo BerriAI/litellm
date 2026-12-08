@@ -1158,16 +1158,20 @@ async def test_during_call_hook_still_scans_tool_result_turn_carrying_text():
     assert "18C and sunny" not in sent
 
 
-_LOADED_TOOL_REFERENCES: Final = (
-    {"type": "tool_reference", "tool_name": "fig_lookup"},
-    {"type": "tool_reference", "tool_name": "persimmon_lookup"},
-)
+_LONG_TOOL_NAME: Final = "mcp__orchard_inventory_service__look_up_a_fig_variety_by_its_catalog_identifier"
 
 
-def _chat_request_loading_tools() -> dict[str, object]:
+def _loaded_tool_references(declared_tool: str) -> list[dict[str, str]]:
+    return [
+        {"type": "tool_reference", "tool_name": declared_tool},
+        {"type": "tool_reference", "tool_name": "persimmon_lookup"},
+    ]
+
+
+def _chat_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[str, object]:
     return {
         "model": "gpt-5",
-        "tools": [{"type": "function", "function": {"name": "fig_lookup", "parameters": {"type": "object"}}}],
+        "tools": [{"type": "function", "function": {"name": declared_tool, "parameters": {"type": "object"}}}],
         "messages": [
             {
                 "role": "assistant",
@@ -1176,16 +1180,16 @@ def _chat_request_loading_tools() -> dict[str, object]:
                     {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
                 ],
             },
-            {"role": "tool", "tool_call_id": "call_1", "content": list(_LOADED_TOOL_REFERENCES)},
+            {"role": "tool", "tool_call_id": "call_1", "content": _loaded_tool_references(declared_tool)},
             {"role": "user", "content": "my SSN is 123-45-6789"},
         ],
     }
 
 
-def _messages_request_loading_tools() -> dict[str, object]:
+def _messages_request_loading_tools(declared_tool: str = "fig_lookup") -> dict[str, object]:
     return {
         "model": "claude-sonnet-5-5",
-        "tools": [{"name": "fig_lookup", "input_schema": {"type": "object"}, "defer_loading": True}],
+        "tools": [{"name": declared_tool, "input_schema": {"type": "object"}, "defer_loading": True}],
         "messages": [
             {
                 "role": "assistant",
@@ -1194,7 +1198,7 @@ def _messages_request_loading_tools() -> dict[str, object]:
             {
                 "role": "user",
                 "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": list(_LOADED_TOOL_REFERENCES)}
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": _loaded_tool_references(declared_tool)}
                 ],
             },
             {"role": "assistant", "content": "Both tools are loaded."},
@@ -1209,8 +1213,10 @@ def _messages_request_loading_tools() -> dict[str, object]:
     [
         (OpenAIChatCompletionsHandler(), _chat_request_loading_tools()),
         (AnthropicMessagesHandler(), _messages_request_loading_tools()),
+        (OpenAIChatCompletionsHandler(), _chat_request_loading_tools(_LONG_TOOL_NAME)),
+        (AnthropicMessagesHandler(), _messages_request_loading_tools(_LONG_TOOL_NAME)),
     ],
-    ids=["chat", "messages"],
+    ids=["chat", "messages", "chat-long-tool-name", "messages-long-tool-name"],
 )
 async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
     handler: OpenAIChatCompletionsHandler | AnthropicMessagesHandler, request_body: dict[str, object]
@@ -1234,7 +1240,7 @@ async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
 
     sent: Final = json.dumps(result["messages"])
     assert "123-45-6789" not in sent
-    assert sent.count('"tool_reference"') == len(_LOADED_TOOL_REFERENCES)
+    assert sent.count('"tool_reference"') == 2
 
 
 @pytest.mark.asyncio
