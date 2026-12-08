@@ -6846,6 +6846,41 @@ async def test_model_armor_scans_the_text_the_provider_receives_when_prompt_and_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hook", ["pre_call", "during_call"])
+@pytest.mark.parametrize("call_type", ["aimage_edit", "avideo_generation"])
+async def test_model_armor_blocks_flagged_message_sent_beside_a_clean_prompt(hook: str, call_type: str):
+    guardrail = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-test",
+        event_hook=hook,
+    )
+    guardrail._ensure_access_token_async = AsyncMock(return_value=("test-token", "test-project"))
+    post = AsyncMock(
+        side_effect=[
+            _armor_http_response({"filterMatchState": "NO_MATCH_FOUND"}),
+            _armor_http_response(_armor_block()),
+        ]
+    )
+    request_data = {
+        "model": "media-model",
+        "prompt": "a red bicycle",
+        "messages": [{"role": "user", "content": "a flagged chat message"}],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with patch.object(guardrail.async_handler, "post", post), pytest.raises(HTTPException) as exc_info:
+        await _run_request_hook(guardrail, hook, request_data, call_type)
+
+    assert exc_info.value.status_code == 400
+    assert [call.kwargs["json"] for call in post.call_args_list] == [
+        {"userPromptData": {"text": "a red bicycle"}},
+        {"userPromptData": {"text": "a flagged chat message"}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call"])
 async def test_model_armor_masks_the_user_message_of_an_image_generation_request(hook: str):
     guardrail = ModelArmorGuardrail(
         template_id="test-template",

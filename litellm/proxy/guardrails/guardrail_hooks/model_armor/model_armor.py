@@ -787,6 +787,41 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                     detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
                 )
 
+    async def _scan_request_text(
+        self,
+        data: dict,  # mutable-ok: the verdict is recorded on the request's own metadata
+        content: str,
+    ) -> str | None:
+        """Scan one request text, record the verdict on the request, raise when blocked, and return its masked form."""
+        from litellm.proxy.common_utils.callback_utils import (
+            add_guardrail_to_applied_guardrails_header,
+        )
+
+        armor_response: Final = await self.make_model_armor_request(
+            content=content,
+            source="user_prompt",
+            request_data=data,
+        )
+        blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
+        _, metadata = get_or_create_metadata_bucket(data)
+        metadata["_model_armor_response"] = self._append_armor_response(
+            metadata.get("_model_armor_response"),
+            self._build_logging_response(armor_response),
+        )
+        metadata["_model_armor_status"] = (
+            "blocked" if blocked or metadata.get("_model_armor_status") == "blocked" else "success"
+        )
+        add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+        if blocked:
+            raise HTTPException(
+                status_code=400,
+                detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
+            )
+        if not self.mask_request_content:
+            return None
+        sanitized_content: Final = self._get_sanitized_content(armor_response)
+        return sanitized_content if sanitized_content and sanitized_content != content else None
+
     @log_guardrail_information
     async def async_pre_call_hook(
         self,
@@ -798,10 +833,6 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         """Pre-call hook to sanitize user prompts."""
         verbose_proxy_logger.debug("Inside Model Armor Pre-Call Hook")
 
-        from litellm.proxy.common_utils.callback_utils import (
-            add_guardrail_to_applied_guardrails_header,
-        )
-
         event_type = GuardrailEventHooks.pre_call
         if call_type == CallTypes.call_mcp_tool.value:
             event_type = GuardrailEventHooks.pre_mcp_call
@@ -810,6 +841,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             get_last_user_message,
+            set_last_user_message,
         )
 
         messages: Final = data.get("messages")
@@ -822,61 +854,14 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if messages:
             await self._scan_request_files(messages=messages, data=data)
 
-        content: Final = prompt if scans_prompt else get_last_user_message(messages)
-        if not content:
-            return data
-
-        # Make Model Armor request
         try:
-            armor_response: Final = await self.make_model_armor_request(
-                content=content,
-                source="user_prompt",
-                request_data=data,
-            )
-
-            # Store the armor response for logging
-            # Attach Model Armor response + evaluation status directly to the per-request metadata to avoid
-            #   race-conditions between concurrent requests which share the same guardrail instance.
-            #   This ensures each request logs its own Model Armor response instead of a potentially stale value
-            #   overwritten by another coroutine.
-            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
-            if isinstance(data, dict):
-                _, metadata = get_or_create_metadata_bucket(data)  # ensures metadata exists and is unique per request
-                # Accumulate so a prior file scan on the same request is not overwritten by this text scan.
-                metadata["_model_armor_response"] = self._append_armor_response(
-                    metadata.get("_model_armor_response"),
-                    self._build_logging_response(armor_response),
-                )
-                # Pre-compute guardrail status for downstream logging. A blocked response will eventually raise
-                #   an HTTPException, however in scenarios where the caller decides to ignore the exception (e.g.
-                #   fail_on_error=False) we still want the correct status reflected.
-                if blocked or metadata.get("_model_armor_status") == "blocked":
-                    metadata["_model_armor_status"] = "blocked"
-                else:
-                    metadata["_model_armor_status"] = "success"
-
-            # Add guardrail to applied_guardrails BEFORE potential blocking
-            # This ensures guardrail is recorded even when it blocks the request
-            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
-
-            # Check if content should be blocked
-            if blocked:
-                raise HTTPException(
-                    status_code=400,
-                    detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
-                )
-
-            # If mask_request_content is enabled, update messages with sanitized content
-            if self.mask_request_content:
-                sanitized_content: Final = self._get_sanitized_content(armor_response)
-                if sanitized_content and sanitized_content != content:
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
-                    )
-
-                    data["prompt" if scans_prompt else "messages"] = (
-                        sanitized_content if scans_prompt else set_last_user_message(messages, sanitized_content)
-                    )
+            masked_prompt: Final = await self._scan_request_text(data, prompt) if scans_prompt and prompt else None
+            if masked_prompt:
+                data["prompt"] = masked_prompt
+            user_message: Final = get_last_user_message(messages) if messages else None
+            masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
+            if masked_message:
+                data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
@@ -900,10 +885,6 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         """During-call hook to sanitize user prompts in parallel with LLM call."""
         verbose_proxy_logger.debug("Inside Model Armor Moderation Hook")
 
-        from litellm.proxy.common_utils.callback_utils import (
-            add_guardrail_to_applied_guardrails_header,
-        )
-
         event_type = GuardrailEventHooks.during_call
         if call_type == CallTypes.call_mcp_tool.value:
             event_type = GuardrailEventHooks.during_mcp_call
@@ -912,6 +893,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             get_last_user_message,
+            set_last_user_message,
         )
 
         messages: Final = data.get("messages")
@@ -924,54 +906,14 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if messages:
             await self._scan_request_files(messages=messages, data=data)
 
-        content: Final = prompt if scans_prompt else get_last_user_message(messages)
-        if not content:
-            return data
-
-        # Make Model Armor request
         try:
-            armor_response: Final = await self.make_model_armor_request(
-                content=content,
-                source="user_prompt",
-                request_data=data,
-            )
-
-            blocked: Final = self._should_block_content(armor_response, allow_sanitization=self.mask_request_content)
-            # Store the armor response for logging
-            if isinstance(data, dict):
-                _, metadata = get_or_create_metadata_bucket(data)
-                # Accumulate so a prior file scan on the same request is not overwritten by this text scan.
-                metadata["_model_armor_response"] = self._append_armor_response(
-                    metadata.get("_model_armor_response"),
-                    self._build_logging_response(armor_response),
-                )
-                if blocked or metadata.get("_model_armor_status") == "blocked":
-                    metadata["_model_armor_status"] = "blocked"
-                else:
-                    metadata["_model_armor_status"] = "success"
-
-            # Add guardrail to applied_guardrails BEFORE potential blocking
-            # This ensures guardrail is recorded even when it blocks the request
-            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
-
-            # Check if content should be blocked
-            if blocked:
-                raise HTTPException(
-                    status_code=400,
-                    detail=self._build_block_error_detail("Content blocked by Model Armor", armor_response),
-                )
-
-            # If mask_request_content is enabled, update messages with sanitized content
-            if self.mask_request_content:
-                sanitized_content: Final = self._get_sanitized_content(armor_response)
-                if sanitized_content and sanitized_content != content:
-                    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                        set_last_user_message,
-                    )
-
-                    data["prompt" if scans_prompt else "messages"] = (
-                        sanitized_content if scans_prompt else set_last_user_message(messages, sanitized_content)
-                    )
+            masked_prompt: Final = await self._scan_request_text(data, prompt) if scans_prompt and prompt else None
+            if masked_prompt:
+                data["prompt"] = masked_prompt
+            user_message: Final = get_last_user_message(messages) if messages else None
+            masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
+            if masked_message:
+                data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
 
         except ModelArmorAPIError as e:
             self._raise_if_fail_closed(e)
