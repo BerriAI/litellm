@@ -11,6 +11,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes, require_get, subscript
 from litellm.llms.custom_httpx.http_handler import (
@@ -40,6 +41,8 @@ def get_utc_datetime():
 
 
 class LagoLogger(CustomLogger):
+    logs_billed_stream_failures = True
+
     def __init__(self) -> None:
         super().__init__()
         self.validate_environment()
@@ -78,7 +81,14 @@ class LagoLogger(CustomLogger):
         model: Final = kwargs.get("model")
         usage: Mapping[str, object] = {}
 
-        if (
+        billed_usage: Final = billed_stream_failure_usage(kwargs)
+        if billed_usage is not None:
+            usage = {
+                "prompt_tokens": billed_usage.prompt_tokens,
+                "completion_tokens": billed_usage.completion_tokens,
+                "total_tokens": billed_usage.total_tokens,
+            }
+        elif (
             isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
         ) and has_attributes(response_obj, _HasUsage, "usage"):
             response_usage: Final = require_attributes(response_obj.usage, _SupportsGet, "get")
@@ -169,7 +179,16 @@ class LagoLogger(CustomLogger):
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
-    ):
+    ) -> None:
+        await self._send_event(kwargs, response_obj)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if billed_stream_failure_usage(kwargs) is not None:
+            await self._send_event(kwargs, {})
+
+    async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
         try:
             verbose_logger.debug("ENTERS LAGO CALLBACK")
             _url = os.getenv("LAGO_API_BASE")

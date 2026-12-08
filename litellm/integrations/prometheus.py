@@ -37,6 +37,7 @@ from litellm.exceptions import (
     validate_rate_limit_category,
     validate_rate_limit_type,
 )
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus_helpers import (
     PrometheusLabelFactoryContext,
@@ -687,6 +688,7 @@ def _success_has_no_payload_by_design(kwargs: Mapping[str, object], response_obj
 
 
 class PrometheusLogger(CustomLogger):
+    logs_billed_stream_failures = True
     # Class variables or attributes
 
     _ADDITIVE_GUARDRAIL_MODES = frozenset((GuardrailEventHooks.pre_call.value, GuardrailEventHooks.post_call.value))
@@ -3113,6 +3115,14 @@ class PrometheusLogger(CustomLogger):
                 label_context=PrometheusLabelFactoryContext(enum_values),
             )
             self.set_llm_deployment_failure_metrics(kwargs)
+            billed_usage: Final = billed_stream_failure_usage(kwargs)
+            if billed_usage is not None:
+                self._increment_billed_usage_metrics(
+                    billed_usage,
+                    _response_cost_of(_LOGGED_FIELDS.validate_python(standard_logging_payload)),
+                    _logged_fields(standard_logging_payload),
+                    replace(enum_values, org_id=user_api_key_org_id),
+                )
             failure_metadata: Final = _REQUEST_METADATA_ADAPTER.validate_python(
                 get_litellm_metadata_from_kwargs(kwargs)
             )
@@ -3476,6 +3486,15 @@ class PrometheusLogger(CustomLogger):
             return
         if not isinstance(response_cost, (int, float)) or response_cost <= 0:
             return
+        self._increment_billed_usage_metrics(usage, float(response_cost), logged, enum_values)
+
+    def _increment_billed_usage_metrics(
+        self,
+        usage: litellm.Usage,
+        response_cost: float,
+        logged: Mapping[str, object],
+        enum_values: UserAPIKeyLabelValues,
+    ) -> None:
         billed_model: Final = logged.get("model")
         provider: Final = logged.get("custom_llm_provider")
         billed_group: Final = logged.get("model_group")

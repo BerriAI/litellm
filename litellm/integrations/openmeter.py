@@ -9,6 +9,7 @@ from typing import Final, Protocol
 import httpx
 
 import litellm
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
@@ -39,6 +40,8 @@ def get_utc_datetime():
 
 
 class OpenMeterLogger(CustomLogger):
+    logs_billed_stream_failures = True
+
     def __init__(self) -> None:
         super().__init__()
         self.validate_environment()
@@ -66,7 +69,14 @@ class OpenMeterLogger(CustomLogger):
         cost: Final = kwargs.get("response_cost", None)
         model: Final = kwargs.get("model")
         usage = {}
-        if (
+        billed_usage: Final = billed_stream_failure_usage(kwargs)
+        if billed_usage is not None:
+            usage = {
+                "prompt_tokens": billed_usage.prompt_tokens,
+                "completion_tokens": billed_usage.completion_tokens,
+                "total_tokens": billed_usage.total_tokens,
+            }
+        elif (
             isinstance(response_obj, litellm.ModelResponse) or isinstance(response_obj, litellm.EmbeddingResponse)
         ) and has_attributes(response_obj, _HasUsage, "usage"):
             response_usage: Final = require_attributes(response_obj.usage, _SupportsGet, "get")
@@ -139,7 +149,16 @@ class OpenMeterLogger(CustomLogger):
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
-    ):
+    ) -> None:
+        await self._send_event(kwargs, response_obj)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if billed_stream_failure_usage(kwargs) is not None:
+            await self._send_event(kwargs, {})
+
+    async def _send_event(self, kwargs: Mapping[str, object], response_obj: object) -> None:
         _url = os.getenv("OPENMETER_API_ENDPOINT", "https://openmeter.cloud")
         if _url.endswith("/"):
             _url += "api/v1/events"
