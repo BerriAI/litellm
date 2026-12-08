@@ -63,6 +63,7 @@ from litellm._uuid import uuid
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
+    PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELLM,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
@@ -252,6 +253,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
     return (
         not key.startswith("user_api_key_")
         and key not in ROUTER_RESERVED_METADATA_FIELDS
+        and key not in PROXY_STAMPED_AGENT_METADATA_KEYS
         and key
         not in (
             "used_client_oauth_token",

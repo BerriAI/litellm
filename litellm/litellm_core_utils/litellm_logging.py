@@ -1106,6 +1106,7 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
+    price_region: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_id: str | None = None
@@ -2896,11 +2897,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     optional_params=self.optional_params,
                     model=model_value,
                 ),
-                "region_name": _resolve_mantle_region_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=self.model_call_details.get("litellm_params"),
-                    model=model_value,
-                ),
+                "region_name": self.region_for_cost(cost_custom_llm_provider, model_value),
             }
         except Exception as e:  # error creating kwargs for cost calculation
             debug_info = StandardLoggingModelCostFailureDebugInformation(
@@ -3082,11 +3079,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=self.custom_pricing_for(result),
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-                model=model,
-            ),
+            region_name=self.region_for_cost(custom_llm_provider, model),
             litellm_logging_obj=self,
         )
         diagnostic: Final = (
@@ -3148,11 +3141,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=custom_pricing,
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-                model=model,
-            ),
+            region_name=self.region_for_cost(custom_llm_provider, model),
             litellm_logging_obj=self,
         )
         if pricing is None:
@@ -3175,6 +3164,17 @@ class Logging(LiteLLMLoggingBaseClass):
     def set_per_call_pricing(self, custom_model_info: ModelInfo | None) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``."""
         self.custom_model_info = custom_model_info
+
+    def set_price_region(self, region: str | None) -> None:
+        self.price_region = region
+
+    def region_for_cost(self, custom_llm_provider: str | None, model: str | None) -> str | None:
+        mantle_region: Final = _resolve_mantle_region_for_cost(
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=self.model_call_details.get("litellm_params"),
+            model=model,
+        )
+        return mantle_region or (self.price_region if custom_llm_provider == "bedrock" else None)
 
     def _per_call_pricing(self, custom_pricing: bool) -> Mapping[str, object] | None:
         if not custom_pricing:
