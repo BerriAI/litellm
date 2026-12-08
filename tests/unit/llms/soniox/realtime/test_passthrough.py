@@ -3,6 +3,7 @@ from typing import Final
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.soniox.realtime.passthrough import (
     SONIOX_REALTIME_REGISTRY_KEY,
     SonioxPassthroughSession,
@@ -38,13 +39,17 @@ def test_soniox_passthrough_accepts_tls_and_local_test_upstreams(api_base: str, 
 
 def test_soniox_stream_rate_prefers_deployment_then_registered_price() -> None:
     model: Final = "soniox/stt-rt-v6"
-    assert soniox_realtime_second_rate(model) == 0.00003333
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    assert soniox_realtime_second_rate(model) == catalog[model]["input_cost_per_second"]
     litellm.register_model({model: {"input_cost_per_second": 0.0002, "supported_endpoints": ["/soniox"]}})
     litellm.register_model({model: {"input_cost_per_second": 0.0004}}, persist_across_reloads=False)
 
     assert soniox_realtime_second_rate(model) == 0.0002
     assert soniox_realtime_second_rate(model, 0.0003) == 0.0003
-    assert soniox_realtime_second_rate(SONIOX_REALTIME_REGISTRY_KEY) == 0.00003333
+    assert (
+        soniox_realtime_second_rate(SONIOX_REALTIME_REGISTRY_KEY)
+        == catalog[SONIOX_REALTIME_REGISTRY_KEY]["input_cost_per_second"]
+    )
     assert soniox_realtime_second_rate("soniox/stt-async-v5", 0.0003) is None
 
 
