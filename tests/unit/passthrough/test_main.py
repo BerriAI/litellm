@@ -226,3 +226,58 @@ async def test_allm_passthrough_route_hosted_vllm_on_the_vllm_api_base_sends_its
     )
     assert response.status_code == 200
     assert route.calls[0].request.headers["authorization"] == expected_authorization
+
+
+
+_BEDROCK_INVOKE_REPLY: Final = {
+    "id": "msg_bedrock",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 5, "output_tokens": 1},
+}
+_BEDROCK_CONVERSE_REPLY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+}
+
+
+@pytest.mark.parametrize(
+    ("action", "body", "reply"),
+    [
+        (
+            "invoke",
+            {"anthropic_version": "bedrock-2023-05-31", "max_tokens": 8, "messages": [{"role": "user", "content": "Hi"}]},
+            _BEDROCK_INVOKE_REPLY,
+        ),
+        ("converse", {"messages": [{"role": "user", "content": [{"text": "Hi"}]}]}, _BEDROCK_CONVERSE_REPLY),
+    ],
+)
+@pytest.mark.asyncio
+async def test_allm_passthrough_route_bedrock_sends_a_non_ascii_x_pass_header_as_the_callers_bytes(
+    action: str, body: dict[str, object], reply: dict[str, object]
+) -> None:
+    caller_bytes: Final = "café ☕".encode()
+    sent: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=reply, request=request)
+
+    response: Final = await allm_passthrough_route(
+        method="POST",
+        endpoint=f"/model/us.anthropic.claude-haiku-5-5/{action}",
+        model="bedrock/us.anthropic.claude-haiku-5-5",
+        json=body,
+        request_headers={"x-pass-X-Request-Label": caller_bytes.decode("latin-1")},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+        aws_access_key_id="AKIAPASSTHROUGHKEY",
+        aws_secret_access_key="passthrough-secret",
+        aws_region_name="us-east-1",
+    )
+
+    assert response.status_code == 200
+    assert (b"x-request-label", caller_bytes) in sent[0].headers.raw

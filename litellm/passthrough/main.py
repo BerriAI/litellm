@@ -28,6 +28,7 @@ base_llm_http_handler = BaseLLMHTTPHandler()
 from .utils import BasePassthroughUtils
 
 _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSet()
+_ASGI_HEADER_ENCODING: Final = "latin-1"
 
 
 def raise_for_provider_status(response: httpx.Response) -> None:
@@ -577,7 +578,7 @@ def llm_passthrough_route(
         files=files,
         json=json if (signed_json_body is None and content is None) else None,
         params=params,
-        headers=headers,
+        headers=httpx.Headers(headers, encoding=_ASGI_HEADER_ENCODING),
         cookies=cookies,
     )
 
