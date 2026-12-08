@@ -219,6 +219,17 @@ def test_groq_transcription_refuses_timestamp_granularities_groq_would_reject_wi
         _transcribe_with_groq_stub([b"never sent"], **params)
 
 
+def test_groq_transcription_error_omits_rejected_timestamp_input() -> None:
+    rejected_value: Final = "unsupported-granularity"
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="timestamp_granularities") as error:
+        _transcribe_with_groq_stub(
+            [b"never sent"], response_format="verbose_json", timestamp_granularities=rejected_value
+        )
+
+    assert rejected_value not in str(error.value)
+
+
 @pytest.mark.parametrize(
     "params", [*_TIMESTAMP_GRANULARITIES_GROQ_REJECTS, {"timestamp_granularities": ["word"], "response_format": "vtt"}]
 )
