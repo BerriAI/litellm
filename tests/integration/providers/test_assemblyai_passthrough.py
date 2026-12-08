@@ -46,7 +46,12 @@ def assemblyai(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_AssemblyAI
         owned_proxy(
             rig,
             directory,
-            {"HTTPS_PROXY": tunnel.url, "NO_PROXY": "127.0.0.1,localhost", "SSL_CERT_FILE": str(cert)},
+            {
+                "HTTPS_PROXY": tunnel.url,
+                "NO_PROXY": "127.0.0.1,localhost",
+                "SSL_CERT_FILE": str(cert),
+                "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
+            },
             remove_environment=tuple(name for name in os.environ if name.upper() in _SCRUBBED),
         ) as proxy,
         proxy.scenario() as scenario,
@@ -59,8 +64,6 @@ def assemblyai(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_AssemblyAI
             use_in_pass_through=True,
         )
         yield _AssemblyAI(wire, proxy)
-
-
 
 
 def test_a_db_assemblyai_deployment_serves_the_transcript_routes(assemblyai: _AssemblyAI) -> None:
@@ -82,6 +85,18 @@ def test_a_db_assemblyai_deployment_serves_the_transcript_routes(assemblyai: _As
         ("GET", "/v2/transcript/transcript-1"),
     }
     assert posts[0].headers["authorization"] == _PROVIDER_KEY
+
+
+def test_assemblyai_status_poll_releases_the_keys_parallel_slot(assemblyai: _AssemblyAI) -> None:
+    proxy: Final = assemblyai.proxy
+    route: Final = "/assemblyai/v2/transcript/transcript-1"
+    with proxy.scenario() as scenario:
+        key: Final = scenario.key(max_parallel_requests=1)
+        first: Final = proxy.request("GET", route, key=key)
+        second: Final = proxy.request("GET", route, key=key)
+
+    assert (first.status_code, first.json()) == (200, _COMPLETED), first.text
+    assert (second.status_code, second.json()) == (200, _COMPLETED), second.text
 
 
 @pytest.mark.parametrize("route", ["/assemblyai/v2/transcript", "/eu.assemblyai/v2/transcript"])

@@ -223,6 +223,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
     normalize_litellm_params,
 )
+from litellm.router_utils.endpoint_eligibility import deployment_allows_native_endpoint
 from litellm.secret_managers.main import (
     get_secret_str,
     normalize_nonempty_secret_str,
@@ -4617,6 +4618,7 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
         deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
         and model_info.get("blocked") is not True
         and model_info.get("team_id") is None
+        and deployment_allows_native_endpoint(model_info, _SONIOX_WEBSOCKET_ROUTE)
     )
 
 
@@ -4641,7 +4643,7 @@ def _soniox_deployment_matches_upstream(
         default_max_parallel_requests=default_parallel_limit,
     )
     unsupported_settings: Final = ("litellm_credential_name", "max_budget", "rpd", "tpd")
-    if parallel_limit or any(raw_params.get(setting) is not None for setting in unsupported_settings):
+    if parallel_limit is not None or any(raw_params.get(setting) is not None for setting in unsupported_settings):
         return False
     if _soniox_has_deployment_quota(deployment):
         return False

@@ -11,6 +11,7 @@ from typing import Final
 
 import pytest
 from opentelemetry.trace import Span
+from starlette.types import Message, Receive, Scope, Send
 
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -26,6 +27,10 @@ from litellm.proxy.hooks.parallel_request_limiter import (
     SLOT_RELEASED_BEFORE_LOGGING,
     PROXY_MaxParallelRequestsHandler,
     legacy_websocket_slot_id,
+)
+from litellm.proxy.middleware.redis_request_batch_middleware import (
+    RedisRequestBatchMiddleware,
+    legacy_http_parallel_slots,
 )
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
@@ -109,6 +114,71 @@ async def test_native_websocket_keeps_its_key_slot_across_minute_rollover() -> N
     current_bucket: Final = await cache.async_get_cache(f"{identity.api_key}::{FIRST_MINUTE_OF_FEBRUARY}::request_count")
     assert old_bucket == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
     assert current_bucket == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+
+
+@pytest.mark.asyncio
+async def test_late_http_completion_cannot_erase_the_new_minutes_websocket_slot() -> None:
+    clock: Final = {"now": LAST_MICROSECOND_OF_JANUARY}
+    cache: Final = DualCache()
+    handler: Final = PROXY_MaxParallelRequestsHandler(InternalUsageCache(cache), clock=lambda: clock["now"])
+    identity: Final = UserAPIKeyAuth(api_key="test-soniox-key", max_parallel_requests=1)
+    await asyncio.create_task(handler.async_pre_call_hook(identity, cache, {}, "completion"))
+
+    clock["now"] = FIRST_MICROSECOND_OF_FEBRUARY
+    token: Final = legacy_websocket_slot_id.set("first-socket")
+    try:
+        await handler.async_pre_call_hook(identity, cache, {}, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(token)
+
+    await handler.async_log_success_event(
+        {"call_type": "completion", "litellm_params": {"metadata": {"user_api_key": identity.api_key}}},
+        Usage(total_tokens=0),
+        LAST_MICROSECOND_OF_JANUARY,
+        FIRST_MICROSECOND_OF_FEBRUARY,
+    )
+    contender: Final = legacy_websocket_slot_id.set("second-socket")
+    try:
+        with pytest.raises(ProxyRateLimitError):
+            await handler.async_pre_call_hook(identity, cache, {}, "pass_through_endpoint")
+    finally:
+        legacy_websocket_slot_id.reset(contender)
+        await handler.async_release_admitted_max_parallel_requests(identity)
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+@pytest.mark.asyncio
+async def test_http_request_releases_each_admitted_slot_on_response_or_disconnect(disconnected: bool) -> None:
+    released: Final[list[str]] = []
+    sent_after_release: Final[list[tuple[str, ...]]] = []
+
+    async def release(slot: str) -> None:
+        released.append(slot)
+
+    async def admit(slot: str) -> None:
+        slots: Final = legacy_http_parallel_slots.get()
+        assert slots is not None
+        slots.push_async_callback(release, slot)
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await admit("outer")
+        await asyncio.create_task(admit("child"))
+        await send({"type": "http.response.body", "body": b"first", "more_body": True})
+        if (await receive())["type"] == "http.disconnect" and disconnected:
+            return
+        await send({"type": "http.response.body", "body": b"last"})
+
+    async def send(message: Message) -> None:
+        sent_after_release.append(tuple(released))
+
+    await RedisRequestBatchMiddleware(app)({"type": "http"}, receive, send)
+
+    assert released == ["child", "outer"]
+    assert sent_after_release == ([()] if disconnected else [(), ("child", "outer")])
+    assert legacy_http_parallel_slots.get() is None
 
 
 class _PausedSocketCallbackCache(DualCache):

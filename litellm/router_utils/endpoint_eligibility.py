@@ -83,6 +83,15 @@ def _enforced_endpoints(model_info: object) -> tuple[str, ...] | None:
     return declaration.supported_endpoints if declaration.enforce_supported_endpoints else None
 
 
+def deployment_allows_native_endpoint(model_info: Mapping[str, object], endpoint: str) -> bool:
+    """Apply an explicit endpoint declaration to a native route outside chat routing."""
+    try:
+        flagged: Final = _ENFORCE_FLAG.validate_python(model_info.get("enforce_supported_endpoints"))
+    except ValidationError:
+        return False
+    return not flagged or endpoint in (_enforced_endpoints(model_info) or ())
+
+
 def warn_on_unenforced_endpoint_flag(model_name: str, model_info: Mapping[str, object]) -> str | None:
     try:
         flagged: Final = _ENFORCE_FLAG.validate_python(model_info.get("enforce_supported_endpoints"))

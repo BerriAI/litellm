@@ -388,7 +388,11 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             assert reserved.value.response.status_code == 403
             scenario.model(
                 name=MODEL,
-                model_info={"access_groups": ["soniox-native"]},
+                model_info={
+                    "access_groups": ["soniox-native"],
+                    "enforce_supported_endpoints": True,
+                    "supported_endpoints": ["/soniox"],
+                },
                 model=MODEL,
                 api_base=provider_env["SONIOX_REALTIME_API_BASE"],
                 api_key="oidc/env/SONIOX_API_KEY",
@@ -429,6 +433,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 ({"api_key": "oidc/env/MISSING_SONIOX_CREDENTIAL"}, {}),
                 ({"max_budget": 1.0, "budget_duration": "1d"}, {}),
                 ({"max_parallel_requests": 1}, {}),
+                ({"max_parallel_requests": 0}, {}),
                 ({"rpd": 1}, {}),
                 ({"tpd": 1000}, {}),
                 ({}, {"rpm": 1}),
@@ -451,6 +456,32 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     assert conflicting_upstream.value.response.status_code == 403
                 finally:
                     scenario.delete_model(conflicting_id)
+            endpoint_restricted: Final = uuid4().hex
+            proxy.post(
+                "/model/new",
+                {
+                    "model_name": MODEL,
+                    "litellm_params": {
+                        "model": MODEL,
+                        "api_base": provider_env["SONIOX_REALTIME_API_BASE"],
+                        "api_key": "oidc/env/SONIOX_API_KEY",
+                    },
+                    "model_info": {
+                        "id": endpoint_restricted,
+                        "access_groups": ["soniox-http-only"],
+                        "enforce_supported_endpoints": True,
+                        "supported_endpoints": ["/v1/audio/transcriptions"],
+                    },
+                },
+            )
+            endpoint_key: Final = scenario.key(models=["soniox-http-only"])
+            try:
+                with pytest.raises(InvalidStatus) as wrong_endpoint:
+                    async with connect(endpoint, additional_headers={"Authorization": f"Bearer {endpoint_key}"}):
+                        pytest.fail("A deployment for HTTP transcriptions admitted a native Soniox socket")
+                assert wrong_endpoint.value.response.status_code == 403
+            finally:
+                scenario.delete_model(endpoint_restricted)
             with pytest.raises(InvalidStatus) as missing_trace:
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
                     pytest.fail("A key for a team that requires trace IDs upgraded without a trace")
