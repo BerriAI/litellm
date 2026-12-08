@@ -33,8 +33,8 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.llms.anthropic.common_utils import (
     is_claude_code_one_shot_subagent_request,
+    rebuilt_server_tool_use_ids,
     supports_anthropic_cache_control,
-    tool_call_is_rebuilt_as_server_tool_use,
 )
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
@@ -234,13 +234,16 @@ def _as_object_list(value: object | None) -> list[object] | None:
     return _validated_object_list(value)
 
 
-def _tool_call_carries_cache_breakpoint(tool_call: object, message: object, answered_tool_ids: Container[str]) -> bool:
-    if _attribute_or_key(tool_call, "cache_control") is None:
-        return False
-
-    return not tool_call_is_rebuilt_as_server_tool_use(
-        _attribute_or_key(tool_call, "id"), _attribute_or_key(message, "provider_specific_fields"), answered_tool_ids
+def _tool_call_carries_cache_breakpoint(tool_call: object, kept_server_tool_ids: frozenset[str]) -> bool:
+    tool_call_id: Final = _attribute_or_key(tool_call, "id")
+    return _attribute_or_key(tool_call, "cache_control") is not None and not (
+        isinstance(tool_call_id, str) and tool_call_id in kept_server_tool_ids
     )
+
+
+def _kept_server_tool_ids(message: object, answered_tool_ids: Container[str]) -> frozenset[str]:
+    rebuilt_ids: Final = rebuilt_server_tool_use_ids(_attribute_or_key(message, "provider_specific_fields"))
+    return frozenset(tool_call_id for tool_call_id in rebuilt_ids if tool_call_id not in answered_tool_ids)
 
 
 def _tool_call_ids_answered_by_client_when_a_server_tool_call_is_marked(
@@ -701,12 +704,9 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         content: Final = _as_object_list(_attribute_or_key(message, "content"))
         content_count: Final = sum(1 for block in content if _carries_cache_breakpoint(block)) if content else 0
         tool_calls: Final = _as_object_list(_attribute_or_key(message, "tool_calls"))
+        kept_server_tool_ids: Final = _kept_server_tool_ids(message, answered_tool_ids) if tool_calls else frozenset()
         tool_call_count: Final = (
-            sum(
-                1
-                for tool_call in tool_calls
-                if _tool_call_carries_cache_breakpoint(tool_call, message, answered_tool_ids)
-            )
+            sum(1 for tool_call in tool_calls if _tool_call_carries_cache_breakpoint(tool_call, kept_server_tool_ids))
             if tool_calls
             else 0
         )

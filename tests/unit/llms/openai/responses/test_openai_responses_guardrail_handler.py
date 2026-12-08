@@ -696,6 +696,41 @@ class TestUnmatchedToolOutputsReachTextsGuardrails:
         assert result["input"][1] == _unmatched_output("kept")
 
 
+_CODE_RUN: Final = {
+    "type": "code_interpreter_call",
+    "id": "srvtoolu_run",
+    "code": "print(SECRET)",
+    "status": "completed",
+    "container_id": "container_1",
+    "outputs": [{"type": "logs", "logs": "SECRET printed"}, {"type": "image", "url": "https://example.com/plot.png"}],
+}
+
+
+class TestResentCodeRunsReachTextsGuardrails:
+    @pytest.mark.asyncio
+    async def test_resent_code_run_command_and_logs_are_scanned_and_rewritten_in_place(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked([{"role": "user", "content": "Run it"}, _CODE_RUN], guardrail)
+
+        assert guardrail.seen_texts == [["Run it", "print(SECRET)", "SECRET printed"]]
+        assert result["input"][1] == {
+            **_CODE_RUN,
+            "code": "print(SECRET) [GUARDRAILED]",
+            "outputs": [{"type": "logs", "logs": "SECRET printed [GUARDRAILED]"}, _CODE_RUN["outputs"][1]],
+        }
+
+    @pytest.mark.asyncio
+    async def test_skip_tool_message_keeps_a_resent_code_run_out_of_texts(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+
+        result: Final = await _masked([{"role": "user", "content": "Run it"}, _CODE_RUN], guardrail)
+
+        assert guardrail.seen_texts == [["Run it"]]
+        assert result["input"][1] == _CODE_RUN
+
+
 class TestOpenAIResponsesHandlerOutputProcessing:
     """Test output processing functionality"""
 

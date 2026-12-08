@@ -304,18 +304,37 @@ def anthropic_tool_search_result(block: object) -> AnthropicToolSearchToolResult
         return None
 
 
+def _server_tool_results(candidates: Iterable[object]) -> Iterator[tuple[str, Mapping[str, object]]]:
+    mappings: Final = filter(None, map(_as_mapping, candidates))
+    return (
+        (tool_use_id, fields)
+        for fields in mappings
+        if isinstance(tool_use_id := message_field(fields, "tool_use_id"), str)
+    )
+
+
+def anthropic_server_tool_results_by_id(
+    web_search_results: Sequence[object] | None,
+    tool_results: Sequence[object] | None,
+) -> Mapping[str, Mapping[str, object]]:
+    candidates: Final = (*(web_search_results or ()), *(tool_results or ()))
+    return MappingProxyType(dict(_server_tool_results(reversed(candidates))))
+
+
+def anthropic_server_tool_result(
+    tool_id: str, results_by_id: Mapping[str, Mapping[str, object]]
+) -> Mapping[str, object] | None:
+    return results_by_id.get(tool_id) if tool_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) else None
+
+
 def find_anthropic_server_tool_result(
     tool_id: str,
     web_search_results: Sequence[object] | None,
     tool_results: Sequence[object] | None,
-) -> dict[str, object] | None:
+) -> Mapping[str, object] | None:
     if not tool_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX):
         return None
-    candidates: Final = (*(web_search_results or ()), *(tool_results or ()))
-    return next(
-        (result for result in candidates if isinstance(result, dict) and result.get("tool_use_id") == tool_id),
-        None,
-    )
+    return anthropic_server_tool_results_by_id(web_search_results, tool_results).get(tool_id)
 
 
 def _tool_result_ids(answers: Iterable[object]) -> Iterator[str]:
