@@ -1559,6 +1559,16 @@ def _gemini_tool_file_options(
     return fields, encode_gemini_file_inspection_metadata(fields, model=model, custom_llm_provider="gemini")
 
 
+def _sized_gemini_tool_file_part(
+    part: FunctionResponsePartType, fields: Mapping[str, object], model: str | None
+) -> FunctionResponsePartType:
+    from litellm.llms.vertex_ai.gemini.transformation import original_detail_resolution
+
+    detail: Final = fields.get("resolution") or fields.get("detail")
+    resolution: Final = original_detail_resolution(part, detail if isinstance(detail, str) else None, model, "gemini")
+    return part if resolution is None else {**part, "media_resolution": resolution}
+
+
 def _gemini_anthropic_tool_image_part(source: object) -> FunctionResponsePartType | None:
     if not isinstance(source, dict) or source.get("type") != "base64":
         return None
@@ -1778,7 +1788,11 @@ def convert_to_gemini_tool_call_result(
                         and (source_part := _gemini_files_api_tool_part(file_fields, model)) is not None
                         and "file_data" in source_part
                     ):
-                        media_parts.append({"file_data": source_part["file_data"], **metadata})
+                        media_parts.append(
+                            _sized_gemini_tool_file_part(
+                                {"file_data": source_part["file_data"], **metadata}, file_fields, model
+                            )
+                        )
                         continue
                     # Extract file for inline_data (for tool results with PDF, audio, video, etc.)
                     file_data = content.get("file_data", "")
@@ -1797,10 +1811,16 @@ def convert_to_gemini_tool_call_result(
                         try:
                             file_obj = convert_to_anthropic_image_obj(file_data, format=None)
                             media_parts.append(
-                                {
-                                    "inline_data": BlobType(data=file_obj["data"], mime_type=file_obj["media_type"]),
-                                    **metadata,
-                                }
+                                _sized_gemini_tool_file_part(
+                                    {
+                                        "inline_data": BlobType(
+                                            data=file_obj["data"], mime_type=file_obj["media_type"]
+                                        ),
+                                        **metadata,
+                                    },
+                                    file_fields,
+                                    model,
+                                )
                             )
                         except Exception as e:
                             verbose_logger.warning("Failed to process file in tool response: %s", e)

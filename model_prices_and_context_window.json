@@ -31392,6 +31392,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_part_media_resolution": false,
         "supports_prompt_caching": true,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -31440,6 +31441,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_part_media_resolution": false,
         "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_response_schema": false,
@@ -31785,6 +31787,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_part_media_resolution": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -31889,6 +31892,7 @@
         ],
         "supports_function_calling": false,
         "supports_pdf_input": true,
+        "supports_part_media_resolution": false,
         "supports_prompt_caching": false,
         "supports_reasoning": true,
         "supports_response_schema": false,
