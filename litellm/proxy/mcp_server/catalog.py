@@ -1207,10 +1207,12 @@ async def list_gateway_catalog(
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import (
+        ProfileUnavailable,
         raise_unusable_profile,
         resolve_effective_servers,
         verify_profile_token,
     )
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
     from litellm.proxy.mcp_server.operations import (
         _get_allowed_mcp_servers,
         global_mcp_server_manager,
@@ -1239,6 +1241,7 @@ async def list_gateway_catalog(
         allowed: Final = resolutions.usable
         servers: Final = {server.server_id: server for server in allowed}
         rejections: Final[list[ProxyRateLimitError]] = []  # mutable-ok: concurrent fetches share first-page errors
+        token_failures: Final[list[ProfileUnavailable]] = []  # mutable-ok: concurrent fetches share first-page errors
 
         async def fetch(server_id: str, cursor: str | None) -> CatalogListResult:
             server: Final = servers[server_id]
@@ -1277,6 +1280,20 @@ async def list_gateway_catalog(
                 return page.model_copy(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}
                 )
+            except ProfileUnavailable as error:
+                if cursor is not None:
+                    raise
+                token_failures.append(error)
+                token_outcome: Final = ServerListFault(
+                    status="internal" if error.status_code == 500 else "unavailable",
+                    http_status=error.status_code,
+                )
+                return combine_optional_catalog(
+                    request,
+                    (),
+                    None,
+                    {SERVER_OUTCOMES_META_KEY: {_aggregate_server_key(server): token_outcome.model_dump(mode="json")}},
+                )
             except Exception as error:
                 outcome: Final = classify_list_exception(error)
                 challenge_rejected_credential(server, outcome, allowed)
@@ -1302,6 +1319,8 @@ async def list_gateway_catalog(
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
             raise rejections[0]
+        if params.cursor is None and servers and len(token_failures) == len(servers):
+            raise token_failures[0]
         from litellm.proxy.mcp_server.faults.list_outcomes import (
             SERVER_OUTCOMES_META_KEY,
             ServerOutcome,

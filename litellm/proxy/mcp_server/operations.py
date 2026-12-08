@@ -3451,12 +3451,10 @@ async def mcp_read_resource(
 ) -> ReadResourceResult | InputRequiredResult:
     """Read resource contents from upstream MCP servers."""
 
-    resolutions: Final = await resolve_effective_servers(
-        await _get_allowed_mcp_servers(
-            user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
-        ),
-        user_api_key_auth,
+    authorized: Final = await _get_allowed_mcp_servers(
+        user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
     )
+    resolutions: Final = await resolve_effective_servers(authorized, user_api_key_auth, preflight_token=False)
     allowed_mcp_servers, left_out = resolutions.usable, resolutions.left_out
     if left_out and not allowed_mcp_servers:
         raise_unusable_profile(left_out[0][1])
@@ -3467,11 +3465,13 @@ async def mcp_read_resource(
             detail="User not allowed to read this resource.",
         )
 
+    listable_authorized: Final = tuple(server for server in authorized if not is_mcp_stdio_blocked(server.transport))
     candidates: Final = tuple(server for server in allowed_mcp_servers if not is_mcp_stdio_blocked(server.transport))
 
     async def list_candidate(candidate: MCPServer) -> tuple[MCPServer, tuple[Resource, ...] | ResourceListingFailed]:
         try:
             with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+                await verify_profile_token(candidate, user_api_key_auth)
                 candidate_auth, candidate_headers = _prepare_mcp_server_headers(
                     server=candidate,
                     mcp_server_auth_headers=mcp_server_auth_headers,
@@ -3479,13 +3479,15 @@ async def mcp_read_resource(
                     oauth2_headers=oauth2_headers,
                     raw_headers=raw_headers,
                     user_api_key_auth=user_api_key_auth,
-                    scope_servers=candidates,
+                    scope_servers=listable_authorized,
                 )
                 listing: Final = await global_mcp_server_manager.list_resources_from_server(
                     server=candidate,
                     user_api_key_auth=user_api_key_auth,
                     mcp_auth_header=candidate_auth,
-                    extra_headers=_withhold_fanned_out_caller_authorization(candidate, candidate_headers, candidates),
+                    extra_headers=_withhold_fanned_out_caller_authorization(
+                        candidate, candidate_headers, listable_authorized
+                    ),
                     add_prefix=False,
                     raw_headers=raw_headers,
                     client_ip=client_ip,
@@ -4219,11 +4221,16 @@ GatewayResult: TypeAlias = (
 )
 
 
-def validate_continuation(operation: InteractionOperation, context: OperationContext) -> ContinuationState | None:
+async def validate_continuation(operation: InteractionOperation, context: OperationContext) -> ContinuationState | None:
     state: Final = open_continuation(operation, context, now=int(time.time()))
     if state is not None:
         target: Final = global_mcp_server_manager.get_mcp_server_by_id(state.target_id)
-        if target is None or target_digest(target) != state.target_digest:
+        effective: Final = (
+            await resolve_usable_server(target, context.user_api_key_auth, preflight_token=False)
+            if target is not None
+            else None
+        )
+        if effective is None or target_digest(effective) != state.target_digest:
             raise MCPError(code=-32602, message="MCP continuation target changed; start a fresh request")
         if set(operation.params.input_responses or {}) & set(state.gateway_responses or {}):
             raise MCPError(code=-32602, message="Cannot replace gateway input responses")
@@ -4279,7 +4286,7 @@ class GatewayOperations:
             if operation.params.request_state is not None or operation.params.input_responses:
                 raise MCPError(code=-32602, message="Continuations require the modern MCP protocol")
             return await self._execute(operation, context)
-        state: Final = validate_continuation(operation, context)
+        state: Final = await validate_continuation(operation, context)
         upstream: Final = operation.model_copy(
             update={
                 "params": operation.params.model_copy(

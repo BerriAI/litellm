@@ -4,7 +4,7 @@ from typing import Final, TypeAlias
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
-from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, UserAPIKeyAuth
+from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, SpecialMCPServerNames, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_object_permission
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
@@ -134,6 +134,8 @@ async def toolset_scope_permission(
 ) -> LiteLLM_ObjectPermissionTable:
     """The permission that pins a key with no loaded permission row to a toolset, keeping the key's profile grants."""
     key: Final = await _readable_key_permission(caller, read_key_permission) if caller.object_permission_id else None
+    if key is not None and SpecialMCPServerNames.no_mcp_servers.value in (key.mcp_servers or ()):
+        return key
     grants: Final = (
         {"mcp_auth_profiles": key.mcp_auth_profiles}
         if key is not None and "mcp_auth_profiles" in key.model_fields_set

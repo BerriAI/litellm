@@ -2444,7 +2444,7 @@ if MCP_AVAILABLE:
         ):
             return None
         try:
-            state: Final = operations.validate_continuation(operation, context)
+            state: Final = await operations.validate_continuation(operation, context)
         except MCPError as error:
             return JSONResponse(
                 status_code=400,
