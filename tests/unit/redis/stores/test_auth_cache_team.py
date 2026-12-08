@@ -14,6 +14,7 @@ from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_TeamTabl
 from litellm.proxy.auth.auth_checks import cache_team_object, get_team_object
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.spend_tracking import budget_scopes
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
@@ -47,7 +48,28 @@ CREATED_ENTRY: Final = (
     r' "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
+)
+DEFAULTS_ROW: Final = (
+    r'{"team_id":"defaults","team_alias":null,"organization_id":"org","admins":[],"members":[],"members_wi'
+    r'th_roles":[],"metadata":{},"max_budget":10.0,"soft_budget":null,"spend":0.0,"models":[],"max_paralle'
+    r'l_requests":null,"tpm_limit":100,"rpm_limit":10,"tpd_limit":null,"budget_duration":"30d","budget_res'
+    r'et_at":"2026-12-01T00:00:00+00:00","blocked":false,"created_at":"2026-11-27T08:00:00+00:00","updated'
+    r'_at":"2026-11-27T08:00:00+00:00","model_spend":{},"model_max_budget":{},"router_settings":{},"team_m'
+    r'ember_permissions":["/key/generate"],"access_group_ids":["wanted"],"policies":[],"default_team_membe'
+    r'r_models":[],"budget_limits":null,"model_id":null,"allow_team_guardrail_config":false,"object_permis'
+    r'sion_id":null,"litellm_model_table":null}'
+)
+DEFAULTS_ENTRY: Final = (
+    r'{"team_alias": null, "team_id": "defaults", "organization_id": "org", "admins": [], "members": [], "'
+    r'members_with_roles": [], "team_member_permissions": ["/key/generate"], "metadata": {}, "tpm_limit": '
+    r'100, "rpm_limit": 10, "tpd_limit": null, "max_budget": 10.0, "soft_budget": null, "budget_duration":'
+    r' "30d", "budget_limits": null, "models": [], "blocked": false, "router_settings": {}, "access_group_'
+    r'ids": ["wanted"], "default_team_member_models": [], "spend": 0.0, "max_parallel_requests": null, "bu'
+    r'dget_reset_at": "2026-12-01T00:00:00Z", "model_id": null, "model_spend": {}, "model_max_budget": {},'
+    r' "policies": [], "allow_team_guardrail_config": false, "litellm_model_table": null, "object_permissi'
+    r'on": null, "object_permission_id": null, "updated_at": "2026-11-27T08:00:00Z", "created_at": "2026-1'
+    r'1-27T08:00:00Z", "last_refreshed_at": null, "budget_scopes": null}'
 )
 FULL_ROW: Final = (
     r'{"team_id":"full","team_alias":"Full","organization_id":"org","admins":["admin"],'
@@ -92,10 +114,12 @@ FULL_ENTRY: Final = (
     r' "mcp_servers": [], "mcp_access_groups": [], "mcp_tool_permissions": null,'
     r' "vector_stores": [], "agents": [], "agent_access_groups": [], "models": [],'
     r' "mcp_toolsets": [], "blocked_tools": [], "search_tools": [],'
-    r' "mcp_tool_search_enabled": null, "skills": [], "apps": null},'
+    r' "mcp_tool_search_enabled": null,'
+    r' "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,'
+    r' "skills": [], "apps": null},'
     r' "object_permission_id": "permission",'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 
 STAMPED_ENTRY: Final = (
@@ -110,7 +134,7 @@ STAMPED_ENTRY: Final = (
     r' "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z",'
-    r' "last_refreshed_at": 1764547200.5}'
+    r' "last_refreshed_at": 1764547200.5, "budget_scopes": null}'
 )
 
 NULLS_ROW: Final = (
@@ -137,7 +161,7 @@ NULLS_ENTRY: Final = (
     r' "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 TEXT_ROW: Final = (
     r'{"team_id":"text","team_alias":null,"organization_id":null,"admins":[],"members":[],'
@@ -166,7 +190,7 @@ TEXT_ENTRY: Final = (
     r' "policies": [], "allow_team_guardrail_config": false, "litellm_model_table": null,'
     r' "object_permission": null, "object_permission_id": null,'
     r' "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z",'
-    r' "last_refreshed_at": null}'
+    r' "last_refreshed_at": null, "budget_scopes": null}'
 )
 
 
@@ -178,8 +202,14 @@ def _unstamped(entry: str) -> str:
 
 _TEAMS: Final = pytest.mark.parametrize(
     ("row", "entry"),
-    [(CREATED_ROW, CREATED_ENTRY), (FULL_ROW, FULL_ENTRY), (NULLS_ROW, NULLS_ENTRY), (TEXT_ROW, TEXT_ENTRY)],
-    ids=["as_created", "every_column_set", "json_nulls", "json_text"],
+    [
+        (CREATED_ROW, CREATED_ENTRY),
+        (FULL_ROW, FULL_ENTRY),
+        (NULLS_ROW, NULLS_ENTRY),
+        (TEXT_ROW, TEXT_ENTRY),
+        (DEFAULTS_ROW, DEFAULTS_ENTRY),
+    ],
+    ids=["as_created", "every_column_set", "json_nulls", "json_text", "upserted_with_defaults"],
 )
 
 
@@ -208,13 +238,22 @@ async def test_the_proxy_caches_a_team_it_read_from_the_database_in_the_bytes_th
 
     await get_team_object(team_id=stored["team_id"], prisma_client=MagicMock(), user_api_key_cache=cache)
 
-    assert _unstamped(json.dumps(cache.get_local(AuthObject.team(stored["team_id"])))) == entry
+    assert _unstamped(json.dumps(cache.get_local(AuthObject.team(stored["team_id"])))) == entry.replace(
+        '"budget_scopes": null', '"budget_scopes": []'
+    )
 
 
 @pytest.mark.parametrize(
     "entry",
-    [CREATED_ENTRY, FULL_ENTRY, NULLS_ENTRY, TEXT_ENTRY, STAMPED_ENTRY],
-    ids=["as_created", "every_column_set", "json_nulls", "json_text", "stamped_by_the_host_that_cached_it"],
+    [CREATED_ENTRY, FULL_ENTRY, NULLS_ENTRY, TEXT_ENTRY, STAMPED_ENTRY, DEFAULTS_ENTRY],
+    ids=[
+        "as_created",
+        "every_column_set",
+        "json_nulls",
+        "json_text",
+        "stamped_by_the_host_that_cached_it",
+        "upserted_with_defaults",
+    ],
 )
 @pytest.mark.asyncio
 async def test_python_caches_the_team_it_read_from_the_entry_in_the_same_bytes(entry: str) -> None:

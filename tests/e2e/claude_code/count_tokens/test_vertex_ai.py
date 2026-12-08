@@ -54,7 +54,6 @@ VERTEX_AI_MODELS = [
 ]
 
 
-@pytest.mark.skip(reason="stage red: Vertex returns not supported for token counting for Claude aliases")
 @pytest.mark.covers("llm.messages.vertex.count_tokens.nonstream.works")
 @meta(
     Subject(

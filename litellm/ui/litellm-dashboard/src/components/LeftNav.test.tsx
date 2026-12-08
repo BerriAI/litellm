@@ -318,6 +318,24 @@ describe("Sidebar (leftnav)", () => {
     expect(dark).toHaveAttribute("src", "https://cdn.example.com/logo.png");
   });
 
+  it.each([
+    { collapsed: true, lightFile: "litellm_monogram.svg", darkFile: "litellm_monogram_dark.svg" },
+    { collapsed: false, lightFile: "litellm_logo.png", darkFile: "litellm_logo_dark.png" },
+  ])(
+    "keeps the brand visible when the gateway image is unavailable (collapsed=$collapsed)",
+    ({ collapsed, lightFile, darkFile }) => {
+      renderWithProviders(<Sidebar {...defaultProps} collapsed={collapsed} />);
+      const { light, dark } = collapsedLogos();
+      fireEvent.error(light);
+      fireEvent.error(dark);
+      expect(light).toHaveAttribute("src", expect.stringContaining("/assets/logos/" + lightFile));
+      expect(dark).toHaveAttribute("src", expect.stringContaining("/assets/logos/" + darkFile));
+      fireEvent.error(light);
+      fireEvent.error(dark);
+      expect(screen.getByRole("link", { name: /litellm home/i })).toHaveTextContent(collapsed ? "L" : "LiteLLM");
+    },
+  );
+
   it("renders all top-level (non-nested) tabs for admin", () => {
     renderWithProviders(<Sidebar {...defaultProps} />);
 

@@ -7,6 +7,7 @@ from typing import Final, cast  # noqa: TID251  # Existing casts retained unchan
 
 from pydantic import TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
@@ -61,6 +62,8 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
+TURN_SETTINGS_END: Final = ";"
 
 
 def encrypted_reasoning_signature(encrypted_content: str) -> str:
@@ -77,10 +80,18 @@ def _carries_encrypted_reasoning(signature: object) -> bool:
     return isinstance(signature, str) and signature.startswith(ENCRYPTED_REASONING_SIGNATURE_PREFIX)
 
 
+def _without_turn_settings(payload: str) -> str:
+    """A signature may carry `litellm_turn_settings:<settings>;` ahead of the blob. The settings never contain `;`."""
+    if not payload.startswith(TURN_SETTINGS_MARKER):
+        return payload
+    _, separator, blob = payload.partition(TURN_SETTINGS_END)
+    return blob if separator else ""
+
+
 def encrypted_content_from_signature(signature: object) -> str | None:
     if not isinstance(signature, str) or not _carries_encrypted_reasoning(signature):
         return None
-    return signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX) or None
+    return _without_turn_settings(signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX)) or None
 
 
 def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
@@ -95,6 +106,46 @@ def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
 
 def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
     return encrypted_content_from_signature(_encrypted_reasoning_field(block))
+
+
+_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
+
+
+def _provider_error_code(body: object) -> str | None:
+    mapping: Final = as_str_mapping(body)
+    if mapping is None:
+        return None
+    nested: Final = as_str_mapping(mapping.get("error"))
+    source: Final = nested if nested is not None else mapping
+    code: Final = source.get("code")
+    return code if isinstance(code, str) else None
+
+
+def names_invalid_encrypted_content(code: object, body: object, text: str) -> bool:
+    return (
+        code == "invalid_encrypted_content"
+        or _provider_error_code(body) == "invalid_encrypted_content"
+        or "invalid_encrypted_content" in text
+    )
+
+
+def rejects_encrypted_reasoning(code: object, body: object, text: str) -> bool:
+    """The backend refused the request because it cannot decrypt replayed encrypted reasoning."""
+    return names_invalid_encrypted_content(code, body, text) or _UNVERIFIED_ENCRYPTED_CONTENT.search(text) is not None
+
+
+def warn_resending_without_rejected_reasoning(
+    *, provider: str, model: str, status_code: int, code: object, body: object, text: str
+) -> None:
+    verbose_logger.warning(
+        "Backend rejected replayed encrypted reasoning, retrying once without it. "
+        "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
+        "provider=%s model=%s status=%s code=%s",
+        provider,
+        model,
+        status_code,
+        "invalid_encrypted_content" if names_invalid_encrypted_content(code, body, text) else "could_not_be_verified",
+    )
 
 
 _REASONING_SUMMARY_SEPARATOR: Final = "\n\n"
@@ -122,9 +173,13 @@ def _reasoning_summary_part_text(part: object) -> str:
     return text_attr if isinstance(text_attr, str) else ""
 
 
-def _reasoning_item_summary_text(item: Mapping[str, object]) -> str:
-    parts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(item.get("summary")))
-    return _REASONING_SUMMARY_SEPARATOR.join(part for part in parts if part)
+def _reasoning_parts_text(parts: object) -> str:
+    texts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(parts))
+    return _REASONING_SUMMARY_SEPARATOR.join(text for text in texts if text)
+
+
+def _reasoning_item_text(item: Mapping[str, object]) -> str:
+    return _reasoning_parts_text(item.get("summary")) or _reasoning_parts_text(item.get("content"))
 
 
 def thinking_block_from_reasoning_item(
@@ -133,8 +188,9 @@ def thinking_block_from_reasoning_item(
     """The chat thinking block that carries one Responses `reasoning` item back to an Anthropic client.
 
     `encrypted_content` rides the same `litellm_encrypted_reasoning:` signature the Responses
-    adapter uses. A summary becomes thinking text. Bytes with no summary become `redacted_thinking`,
-    because an empty thinking string is not something the client can replay.
+    adapter uses. A summary becomes thinking text, and so does the raw `reasoning_text` content of an
+    item that has no summary. Bytes with neither become `redacted_thinking`, because an empty thinking
+    string is not something the client can replay.
     """
     mapping: Final = as_str_mapping(item)
     if mapping is None or mapping.get("type") not in (None, "reasoning"):
@@ -143,7 +199,7 @@ def thinking_block_from_reasoning_item(
     if not isinstance(encrypted_content, str) or not encrypted_content:
         return None
     signature: Final = encrypted_reasoning_signature(encrypted_content)
-    text: Final = _reasoning_item_summary_text(mapping)
+    text: Final = _reasoning_item_text(mapping)
     if not text:
         return ChatCompletionRedactedThinkingBlock(type="redacted_thinking", data=signature)
     return ChatCompletionThinkingBlock(type="thinking", thinking=text, signature=signature)

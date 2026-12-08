@@ -39,6 +39,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     openai_error_param,
     openai_error_type,
+    relayable_raised_headers,
 )
 from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
@@ -362,12 +363,12 @@ def _caller_auth_for_token(
     """What the token must carry to rebuild the caller: all of it, or only what differs from the stored key."""
     if stored_key is None:
         return user_api_key_dict.model_dump(mode="json", exclude_none=True, exclude=set(_NOT_CARRIED_IN_TOKEN))
-    stored: Final = stored_key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN))
-    return {
-        name: value
-        for name, value in user_api_key_dict.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN)).items()
-        if stored.get(name) != value
-    }
+    stored: Final = _carried_fields(stored_key)
+    return {name: value for name, value in _carried_fields(user_api_key_dict).items() if stored.get(name) != value}
+
+
+def _carried_fields(key: UserAPIKeyAuth) -> Mapping[str, object]:
+    return key.model_dump(mode="json", exclude=set(_NOT_CARRIED_IN_TOKEN))
 
 
 def _is_usable(stored_key: UserAPIKeyAuth) -> bool:
@@ -600,6 +601,7 @@ async def create_realtime_client_secret(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(
@@ -833,6 +835,7 @@ async def proxy_realtime_calls(
                 message=getattr(e, "message", str(e)),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(
@@ -968,6 +971,7 @@ async def create_realtime_transcription_session(
                 message=getattr(e, "detail", getattr(e, "message", str(e))),
                 type=openai_error_type(e, error_status_code(e, http_status.HTTP_400_BAD_REQUEST)),
                 param=openai_error_param(e),
+                headers=relayable_raised_headers(e),
                 code=error_status_code(e, http_status.HTTP_400_BAD_REQUEST),
             )
         raise ProxyException(

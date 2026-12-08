@@ -251,7 +251,7 @@ def _at(value: object, *path: str) -> object:
 def _custom_key(body: Mapping[str, object], provider: str) -> object:
     match provider:
         case "converse":
-            return _at(body, "additionalModelRequestFields", "extra_body", "custom_provider_key")
+            return _at(body, "additionalModelRequestFields", "custom_provider_key")
     return _at(body, "custom_provider_key")
 
 
@@ -357,6 +357,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "tpd": 7,
         "daily_reset_time": "00:00",
         "kubernetes_pod_discovery": True,
+        "check_provider_endpoint": True,
         "default_api_key_rpm_limit": 7,
         "default_api_key_tpm_limit": 7,
         "max_parallel_requests": 1,
@@ -524,6 +525,8 @@ BEDROCK_ROUTES: Final = MappingProxyType(
         "agent": _bedrock("agent/AGENTID/ALIASID"),
         "agentcore": _bedrock("agentcore/arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/wire"),
         **{f"invoke/{family}": _bedrock(f"invoke/{model}") for family, model in BEDROCK_INVOKE_MODELS.items()},
+        "invoke/qwen_openai_chat_body": _bedrock("invoke/qwen.qwen3-32b-v1:0"),
+        "invoke/mistral_openai_chat_body": _bedrock("invoke/mistral.mistral-large-3-675b-instruct"),
     }
 )
 BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts an async job instead of a chat call"})
@@ -537,10 +540,10 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "empiriolabs", "empower", "featherless_ai", "fireworks_ai", "friendliai", "galadriel", "gemini", "github",
     "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huawei_maas", "huggingface", "hyperbolic",
     "inception", "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
-    "llamafile", "lm_studio", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope", "moonshot",
-    "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama", "ollama_chat",
-    "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail", "perplexity",
-    "perplexity_orchestrator", "petals",
+    "llamafile", "lm_studio", "lyceum", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope",
+    "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama",
+    "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
+    "perplexity", "perplexity_orchestrator", "petals",
     "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
     "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",
     "text-completion-codestral", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
@@ -606,7 +609,7 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
             for provider in (
                 "azure_ai", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai", "empiriolabs",
                 "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
-                "llamafile", "lm_studio", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
+                "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
                 "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
                 "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
                 "xinference",

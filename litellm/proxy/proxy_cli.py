@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import urllib.parse as urlparse
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -803,6 +803,8 @@ class ProxyInitializationHelpers:
         max_requests_before_restart_jitter: int | None = None,
         max_request_header_size: int | None = None,
         private_listener: PrivateListener | None = None,
+        reset_pipelined_requests: bool = False,
+        log_pipelined_requests: bool = False,
     ):
         """
         Run litellm with `gunicorn`
@@ -879,7 +881,11 @@ class ProxyInitializationHelpers:
             "bind": f"{host}:{port}",
             "workers": num_workers,  # default is 1
             "worker_class": build_graceful_shutdown_uvicorn_worker(
-                graceful_shutdown_timeout, max_request_header_size, recycle_workers=bool(max_requests_before_restart)
+                graceful_shutdown_timeout,
+                max_request_header_size,
+                recycle_workers=bool(max_requests_before_restart),
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             ),
             "graceful_timeout": math.ceil(graceful_shutdown_timeout) + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
             "preload": True,  # Add the preload flag,
@@ -1034,17 +1040,9 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def _prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
-        if litellm_settings is None:
-            return False
-        configured: Final = tuple(
-            litellm_settings.get(key) for key in ("callbacks", "success_callback", "failure_callback")
-        )
-        return any(
-            setting == "prometheus"
-            if isinstance(setting, str)
-            else isinstance(setting, Sequence) and "prometheus" in setting
-            for setting in configured
-        )
+        from litellm.proxy.prometheus_cleanup import prometheus_callback_configured
+
+        return prometheus_callback_configured(litellm_settings)
 
     @staticmethod
     def maybe_setup_prometheus_multiproc_dir(
@@ -1057,26 +1055,29 @@ class ProxyInitializationHelpers:
         with prometheus configured as a callback in config.yaml, or the separate metrics server (always, since
         callbacks may also be enabled from the DB after startup).
         """
-        import tempfile
+        from litellm.proxy.prometheus_cleanup import configured_directory, prepare_shared_directory, wipe_directory
 
-        from litellm.proxy.prometheus_cleanup import wipe_directory
-
-        configured_dir: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR") or os.environ.get("prometheus_multiproc_dir")
+        configured_dir: Final = configured_directory(os.environ)
         if prometheus_metrics_port is None and (
             num_workers <= 1 or not ProxyInitializationHelpers._prometheus_callback_configured(litellm_settings)
         ):
             if configured_dir:
                 wipe_directory(configured_dir)
             return None
-
-        multiproc_dir: Final = configured_dir or os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
-        os.environ["PROMETHEUS_MULTIPROC_DIR"] = multiproc_dir
-
-        os.makedirs(multiproc_dir, exist_ok=True)
-        wipe_directory(multiproc_dir)
-        action: Final = "Using existing" if configured_dir else "Auto-created"
-        print_startup_message(f"LiteLLM: {action} PROMETHEUS_MULTIPROC_DIR={multiproc_dir}")
-        return multiproc_dir
+        directory: Final = prepare_shared_directory(os.environ)
+        if directory is not None:
+            return directory
+        if prometheus_metrics_port is not None:
+            raise click.ClickException(
+                "--prometheus_metrics_port needs a directory the workers and the metrics process share, and this "
+                "host has no usable temp directory. Set PROMETHEUS_MULTIPROC_DIR to a writable directory."
+            )
+        print_startup_warning(
+            "\033[1;33mLiteLLM: No usable temp directory for PROMETHEUS_MULTIPROC_DIR, so each worker reports only "
+            "its own Prometheus metrics. Set PROMETHEUS_MULTIPROC_DIR to a writable directory to aggregate them "
+            "across workers.\033[0m"
+        )
+        return None
 
     _maybe_setup_prometheus_multiproc_dir = maybe_setup_prometheus_multiproc_dir
 
@@ -1419,6 +1420,31 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     envvar="LIMIT_CONCURRENCY",
 )
 @click.option(
+    "--reset_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Reset the connection when a new request arrives on it before the previous response has finished. "
+        "A load balancer that reuses a connection after giving up on a request would otherwise receive the "
+        "previous request's response and hand it to the wrong client. With this on, that client gets a "
+        "connection error to retry instead. Applies to uvicorn and --run_gunicorn "
+        "(ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="RESET_PIPELINED_REQUESTS",
+)
+@click.option(
+    "--log_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Log a warning, without resetting the connection, when a new request arrives on it before the previous "
+        "response has finished. Use it to confirm the warnings line up with the load balancer's errors before "
+        "turning on --reset_pipelined_requests, which takes priority when both are set. Applies to uvicorn and "
+        "--run_gunicorn (ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="LOG_PIPELINED_REQUESTS",
+)
+@click.option(
     "--enforce_prisma_migration_check",
     is_flag=True,
     default=False,
@@ -1532,6 +1558,8 @@ def run_server(
     max_requests_before_restart: int | None,
     max_requests_before_restart_jitter: int | None,
     limit_concurrency: int | None,
+    reset_pipelined_requests: bool,
+    log_pipelined_requests: bool,
     enforce_prisma_migration_check: bool,
     use_v2_migration_resolver: bool,
     use_legacy_migration_resolver: bool,
@@ -1591,6 +1619,7 @@ def run_server(
     from litellm.proxy.rust_forward.mode import (
         Mode,
         environment_error,
+        prepared_prometheus_multiproc_dir,
         private_listener,
         rust_forward_mode,
         stop_with_supervisor,
@@ -2103,7 +2132,9 @@ def run_server(
             return
 
         # Auto-create PROMETHEUS_MULTIPROC_DIR for multi-worker setups
-        prometheus_multiproc_dir: Final = ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
+        prometheus_multiproc_dir: Final = prepared_prometheus_multiproc_dir(
+            forward_mode
+        ) or ProxyInitializationHelpers.maybe_setup_prometheus_multiproc_dir(
             num_workers=num_workers,
             litellm_settings=litellm_settings if config else None,
             prometheus_metrics_port=prometheus_metrics_port,
@@ -2123,6 +2154,16 @@ def run_server(
                 f"(pid {metrics_process.pid})\033[0m"
             )
 
+        from litellm.proxy.pipelined_request_guard import http_protocol, unsupported_server_warning
+
+        pipelined_requests_warning: Final = unsupported_server_warning(
+            reset_pipelined_requests=reset_pipelined_requests,
+            log_pipelined_requests=log_pipelined_requests,
+            run_hypercorn=run_hypercorn is True,
+            run_granian=run_granian is True,
+        )
+        if pipelined_requests_warning is not None:
+            print_startup_warning(f"\033[1;33m{pipelined_requests_warning}\033[0m\n")
         running_uvicorn: Final = run_gunicorn is False and run_hypercorn is False
         uvicorn_args: Final = ProxyInitializationHelpers.get_default_unvicorn_init_args(
             host=host,
@@ -2146,10 +2187,13 @@ def run_server(
             if single_worker_warning is not None:
                 print_startup_warning(f"\033[1;33m{single_worker_warning}\033[0m\n")
         if run_gunicorn is False and run_hypercorn is False and run_granian is False:
-            if max_requests_before_restart is not None:
-                from litellm.proxy.shutdown.recycling_http_protocol import RecyclingHTTPProtocol
-
-                uvicorn_args["http"] = RecyclingHTTPProtocol
+            protocol: Final = http_protocol(
+                recycle_workers=max_requests_before_restart is not None,
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
+            )
+            if protocol is not None:
+                uvicorn_args["http"] = protocol
             if limit_concurrency is not None:
                 uvicorn_args["limit_concurrency"] = limit_concurrency
             if max_requests_before_restart_jitter is not None:
@@ -2222,6 +2266,8 @@ def run_server(
                 max_requests_before_restart_jitter=max_requests_before_restart_jitter,
                 max_request_header_size=max_request_header_size,
                 private_listener=private_listener(forward_mode),
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             )
         elif run_hypercorn is True:
             ProxyInitializationHelpers.init_hypercorn_server(

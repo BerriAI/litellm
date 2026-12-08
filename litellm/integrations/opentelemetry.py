@@ -21,6 +21,7 @@ from litellm.integrations._types.open_inference import (
 from litellm.integrations._types.open_inference import (
     SpanAttributes as OpenInferenceSpanAttributes,
 )
+from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.langtrace import LANGTRACE_TRACE_PATH
 from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
@@ -38,6 +39,7 @@ from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, spread, subscript
+from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -65,6 +67,8 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from opentelemetry._logs import Logger as _OTelLogger
     from opentelemetry.metrics import Meter as _Meter
+    from opentelemetry.sdk.metrics.export import MetricExporter as _MetricExporter
+    from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader as _PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource as _Resource
     from opentelemetry.sdk.trace import SpanProcessor as _SpanProcessor
     from opentelemetry.sdk.trace import TracerProvider as _SDKTracerProvider
@@ -272,6 +276,16 @@ VALID_METRIC_ATTRIBUTE_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 
+def is_deep_metadata_attribute(name: object) -> bool:
+    """``metadata.<field>.<path>`` names one value inside a metadata field, resolved by
+    dot path the way ``custom_prometheus_metadata_labels`` resolves its labels."""
+    if not isinstance(name, str):
+        return False
+    root, _, rest = name.partition(".")
+    field_name, _, path = rest.partition(".")
+    return root == "metadata" and field_name in METRIC_METADATA_KEYS and bool(path)
+
+
 @dataclass(frozen=True)
 class OTELMetricAttributeFilter:
     include_list: list[str] | None = None
@@ -309,10 +323,19 @@ def resolve_metric_attribute_filter(
         raise ValueError(
             f"otel.attributes: {TOKEN_TYPE_ATTRIBUTE} is a structural token-usage discriminator and cannot be filtered"
         )
-    unknown: Final = sorted(name for name in requested if name not in VALID_METRIC_ATTRIBUTE_NAMES)
+    deep_excludes: Final = sorted(name for name in exclude or [] if is_deep_metadata_attribute(name))
+    if deep_excludes:
+        raise ValueError(
+            f"otel.attributes: {deep_excludes} name values inside a metadata field, which only "
+            "include_list supports. Exclude the whole metadata field instead."
+        )
+    unknown: Final = sorted(
+        name for name in requested if name not in VALID_METRIC_ATTRIBUTE_NAMES and not is_deep_metadata_attribute(name)
+    )
     if unknown:
         raise ValueError(
-            f"otel.attributes: unknown attribute name(s) {unknown}. Valid names: {sorted(VALID_METRIC_ATTRIBUTE_NAMES)}"
+            f"otel.attributes: unknown attribute name(s) {unknown}. Valid names: {sorted(VALID_METRIC_ATTRIBUTE_NAMES)}, "
+            "plus metadata.<field>.<path> in include_list for a value inside one of those metadata fields"
         )
     return (
         frozenset(include) if include else None,
@@ -403,7 +426,7 @@ def _provider_owns_exporter(exporter: "str | _SpanExporter") -> bool:
 class OpenTelemetryConfig:
     exporter: str | SpanExporter = "console"
     endpoint: str | None = None
-    headers: str | None = None
+    headers: str | None = field(default=None, repr=False)
     enable_metrics: bool = False
     enable_events: bool = False
     service_name: str | None = None
@@ -424,6 +447,7 @@ class OpenTelemetryConfig:
     # Prometheus-style include/exclude control over which attributes are stamped
     # on emitted metrics, to cap metric cardinality.
     attributes: OTELMetricAttributeFilter | None = None
+    always_create_request_span: bool = False
 
     def __post_init__(self) -> None:
         # If endpoint is specified but exporter is still the default "console",
@@ -525,6 +549,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # a bad config still fails at startup.
         self._metric_attr_include: frozenset[str] | None = None
         self._metric_attr_exclude: frozenset[str] | None = None
+        self._metric_attr_deep_paths: tuple[str, ...] = ()
         self._metric_attr_filter_resolved = False
         if config.attributes is not None:
             self._ensure_metric_attribute_filter()
@@ -1528,7 +1553,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_span is None
+            or self.config.always_create_request_span
+            or is_agent_tracing_active()
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
 
         if should_create_primary_span:
             # Create a new litellm_request span
@@ -1800,6 +1830,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             self._metric_attr_include,
             self._metric_attr_exclude,
         ) = resolve_metric_attribute_filter(attributes)
+        self._metric_attr_deep_paths = tuple(
+            sorted(name for name in self._metric_attr_include or () if is_deep_metadata_attribute(name))
+        )
         self._metric_attr_filter_resolved = True
 
     def _filter_metric_attributes(self, attrs: Mapping[str, str | None]) -> dict[str, str]:
@@ -1838,6 +1871,15 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 common_attrs[f"metadata.{key}"] = safe_dumps(value)
             else:
                 common_attrs[f"metadata.{key}"] = str(value)
+
+        self._ensure_metric_attribute_filter()
+        for name in self._metric_attr_deep_paths:
+            nested: object = get_nested_value(
+                cast(Mapping[str, object], md),  # cast-ok: StandardLoggingMetadata dict, other shapes resolve to None
+                name,
+            )
+            if nested is not None and not isinstance(nested, (dict, list)):
+                common_attrs[name] = str(nested)
 
         # get hidden params
         hidden_params: Final = getattr(std_log, "hidden_params", None) or (std_log or {}).get("hidden_params", {})
@@ -2328,7 +2370,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         # Decide whether to create a primary span
         # Always create if no parent span exists (backward compatibility)
         # OR if USE_OTEL_LITELLM_REQUEST_SPAN is explicitly enabled
-        should_create_primary_span: Final = parent_otel_span is None or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        should_create_primary_span: Final = (
+            parent_otel_span is None
+            or self.config.always_create_request_span
+            or is_agent_tracing_active()
+            or get_secret_bool("USE_OTEL_LITELLM_REQUEST_SPAN")
+        )
         failure_kwargs: Final = _JSON_OBJECT.validate_python(kwargs)
 
         span = None
@@ -3440,7 +3487,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             return ConsoleLogExporter()
 
-    def _get_metric_reader(self):
+    def _get_metric_reader(self) -> "_PeriodicExportingMetricReader":
         """
         Get the appropriate metric reader based on the configuration.
 
@@ -3448,10 +3495,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         OTLP receivers reject delta histograms and drop the whole batch, while
         backends that prefer delta still accept cumulative.
         """
-        from opentelemetry.sdk.metrics.export import (
-            ConsoleMetricExporter,
-            PeriodicExportingMetricReader,
-        )
+        from litellm.integrations.otel.plumbing.metric_reader import periodic_metric_reader
+
+        return periodic_metric_reader(self._get_metric_exporter())
+
+    def _get_metric_exporter(self) -> "_MetricExporter":
+        from opentelemetry.sdk.metrics.export import ConsoleMetricExporter
 
         verbose_logger.debug(
             "OpenTelemetry Logger, initializing metric reader\nself.OTEL_EXPORTER: %s\nself.OTEL_ENDPOINT: %s\nself.OTEL_HEADERS: %s",
@@ -3464,8 +3513,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         normalized_endpoint: Final = self._normalize_otel_endpoint(self.OTEL_ENDPOINT, "metrics")
 
         if self.OTEL_EXPORTER == "console":
-            exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return ConsoleMetricExporter()
 
         elif (
             self.OTEL_EXPORTER == "otlp_http"
@@ -3477,13 +3525,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             )
 
             tls: Final = resolve_otlp_http_tls("METRICS")
-            exporter = OTLPMetricExporter(
+            return OTLPMetricExporter(
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
                 certificate_file=tls.certificate_file,
                 session=tls.session,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
 
         elif self.OTEL_EXPORTER == "otlp_grpc" or self.OTEL_EXPORTER == "grpc":
             try:
@@ -3496,19 +3543,17 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "`opentelemetry-exporter-otlp` and `grpcio` (or `litellm[grpc]`)."
                 ) from exc
 
-            exporter = OTLPMetricExporter(
+            return OTLPMetricExporter(
                 endpoint=normalized_endpoint,
                 headers=_split_otel_headers,
             )
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
 
         else:
             verbose_logger.warning(
                 "OpenTelemetry: Unknown metric exporter '%s', defaulting to console. Supported: console, otlp_http, otlp_grpc",
                 self.OTEL_EXPORTER,
             )
-            exporter = ConsoleMetricExporter()
-            return PeriodicExportingMetricReader(exporter, export_interval_millis=5000)
+            return ConsoleMetricExporter()
 
     def _normalize_otel_endpoint(self, endpoint: str | None, signal_type: str) -> str | None:
         """

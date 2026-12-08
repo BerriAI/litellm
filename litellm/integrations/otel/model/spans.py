@@ -75,6 +75,7 @@ class SpanRole(str, Enum):
     GUARDRAIL = "guardrail"
     DB_CALL = "db_call"
     SERVICE = "service"
+    BACKGROUND_JOB = "background_job"
 
 
 class LiteLLMSpanKind(str, Enum):
@@ -106,6 +107,7 @@ SPAN_REGISTRY: Final[dict[SpanRole, SpanSpec]] = {
     SpanRole.GUARDRAIL: SpanSpec(SpanRole.GUARDRAIL, LiteLLMSpanKind.INTERNAL, parent=SpanRole.PROXY_REQUEST),
     SpanRole.DB_CALL: SpanSpec(SpanRole.DB_CALL, LiteLLMSpanKind.CLIENT, parent=SpanRole.PROXY_REQUEST),
     SpanRole.SERVICE: SpanSpec(SpanRole.SERVICE, LiteLLMSpanKind.INTERNAL, parent=SpanRole.PROXY_REQUEST),
+    SpanRole.BACKGROUND_JOB: SpanSpec(SpanRole.BACKGROUND_JOB, LiteLLMSpanKind.INTERNAL, parent=None),
 }
 
 
@@ -273,6 +275,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_AppCustomerOrgTable",
         "LiteLLM_AppCustomerMemberTable",
         "LiteLLM_CredentialsTable",
+        "LiteLLM_ProviderDailyBilledSpend",
         "LiteLLM_ProxyModelTable",
         "LiteLLM_AgentsTable",
         "LiteLLM_AgentIdentity",
@@ -301,6 +304,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_TagTable",
         "LiteLLM_Config",
         "LiteLLM_SpendLogs",
+        "LiteLLM_BudgetScope",
         "LiteLLM_BudgetWindowSpend",
         "LiteLLM_BackgroundInteractionSettlement",
         "LiteLLM_BackgroundResponseSettlement",
