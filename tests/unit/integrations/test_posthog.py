@@ -215,9 +215,6 @@ async def test_custom_metadata_support():
 @pytest.mark.asyncio
 async def test_custom_metadata_filters_internal_fields():
     """Test that LiteLLM internal fields are filtered out from custom metadata"""
-    from litellm.litellm_core_utils.session_limits import SESSION_BUDGET_SETTLEMENT_KEY, SessionBudgetSettlement
-    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-
     posthog_logger = PostHogLogger()
     standard_payload = create_standard_logging_payload()
 
@@ -228,9 +225,7 @@ async def test_custom_metadata_filters_internal_fields():
                 "custom_field": "should_appear",
                 "endpoint": "/chat/completions",  # internal field - should be filtered
                 "user_api_key_hash": "hash123",  # internal field - should be filtered
-                "user_api_key_auth": UserAPIKeyAuth(user_id="test-user"),
                 "user_api_key_scope_counters": (),
-                SESSION_BUDGET_SETTLEMENT_KEY: SessionBudgetSettlement("internal-counter"),
                 "headers": {"content-type": "application/json"},  # internal field - should be filtered
                 "model_info": {"id": "123"},  # internal field - should be filtered
             }
@@ -245,9 +240,7 @@ async def test_custom_metadata_filters_internal_fields():
     # Check that internal fields are filtered out
     assert "endpoint" not in event_payload["properties"]
     assert "user_api_key_hash" not in event_payload["properties"]
-    assert "user_api_key_auth" not in event_payload["properties"]
     assert "user_api_key_scope_counters" not in event_payload["properties"]
-    assert SESSION_BUDGET_SETTLEMENT_KEY not in event_payload["properties"]
     assert "headers" not in event_payload["properties"]
     assert "model_info" not in event_payload["properties"]
 

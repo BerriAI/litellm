@@ -540,26 +540,18 @@ async fn a_rotated_hash_in_its_grace_period_is_the_active_key() {
     insert_bare_key(postgres.pool()).await;
     execute(
         postgres.pool(),
-        r#"UPDATE "LiteLLM_VerificationToken" SET key_id = 'stable-key-id'
-           WHERE token = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"#,
-    )
-    .await;
-    execute(
-        postgres.pool(),
         r#"INSERT INTO "LiteLLM_DeprecatedVerificationToken" (id, token, active_token_id, revoke_at)
            VALUES ('rotation', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
                    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NOW() AT TIME ZONE 'UTC' + INTERVAL '1 hour')"#,
     )
     .await;
 
-    let active = key_database(&postgres)
+    let read = key_database(&postgres)
         .read(&hash(ROTATED), Side::Read)
         .await
-        .unwrap()
         .unwrap();
 
-    assert_eq!(active.token.as_deref(), Some(BARE));
-    assert_eq!(active.key_id.as_deref(), Some("stable-key-id"));
+    assert_eq!(read.and_then(|key| key.token).as_deref(), Some(BARE));
 }
 
 /// A key whose object permission holds its tool map as JSON text, which the model refuses.

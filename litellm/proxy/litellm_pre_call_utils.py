@@ -191,7 +191,7 @@ def _response_cache_fields(request: object, auth: UserAPIKeyAuth) -> Mapping[str
 
 _OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
-    {"cookie", "proxy-authorization", "sec-websocket-protocol", "x-amz-security-token"}
+    {"cookie", "proxy-authorization", "x-amz-security-token"}
 )
 _TRANSPORT_ONLY_CREDENTIAL_KEYS: Final = frozenset({"provider_specific_header", "headers", "api_key"})
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
@@ -1114,11 +1114,6 @@ def strip_client_guardrail_information(data: dict[str, object]) -> None:  # muta
             verbose_proxy_logger.debug(
                 "Stripped client-supplied guardrail information from request body: %s", metadata_key
             )
-
-
-def strip_client_failure_billing(data: dict[str, object]) -> None:  # mutable-ok: strips the request body in place
-    data.pop("standard_logging_object", None)
-    strip_client_guardrail_information(data)
 
 
 def _strip_router_reserved_metadata(
@@ -3168,7 +3163,6 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    strip_client_guardrail_information(data)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
@@ -3189,7 +3183,6 @@ async def add_litellm_data_to_request(
         for _metadata_field, _raw_metadata in _raw_metadata_by_field.items()
     }
     data.update(_normalized_metadata_by_field)
-    strip_client_guardrail_information(data)
     _client_sent_metadata_tags: Final = tuple(
         tag for tag in _metadata_string_tags(_normalized_metadata_by_field.values()) if not is_system_tag(tag)
     )
@@ -3399,6 +3392,7 @@ async def add_litellm_data_to_request(
         del data[PRICING_CURRENCY_FIELD]  # rebind-ok: data is an out-param
         for field, price in usd_prices.items():
             data[field] = price  # rebind-ok: data is an out-param
+    strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse

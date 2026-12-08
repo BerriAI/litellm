@@ -25,7 +25,6 @@ from litellm.integrations.posthog_mock_client import (
     should_use_posthog_mock,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.session_limits import SESSION_BUDGET_SETTLEMENT_KEY
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
@@ -278,9 +277,7 @@ class PostHogLogger(CustomBatchLogger):
             "user_api_key_end_user_id",
             "user_api_key_user_email",
             "user_api_key",
-            "user_api_key_auth",
             "user_api_key_scope_counters",
-            SESSION_BUDGET_SETTLEMENT_KEY,
             "user_api_end_user_max_budget",
             "litellm_api_version",
             "global_max_parallel_requests",

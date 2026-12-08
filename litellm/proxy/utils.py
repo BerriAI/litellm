@@ -6368,8 +6368,9 @@ class ProxyLogging:
 
     async def arelease_request_parallel_slot(self) -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
-        if isinstance(limiter, ParallelRequestLimiterHook):
-            await limiter.async_release_request_parallel_slot()
+        if not isinstance(limiter, ParallelRequestLimiterHook):
+            return
+        await limiter.async_release_request_parallel_slot()
 
     async def arelease_slot_before_logging(self, logging_obj: "LiteLLMLoggingObj") -> None:
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
@@ -6389,18 +6390,14 @@ class ProxyLogging:
         user_api_key_dict: UserAPIKeyAuth,
         close: ResponsesWebSocketClose = "settled_by_its_log",
         turns_logged: Callable[[], Awaitable[bool]] | None = None,
-        *,
-        require_legacy_admission: bool = False,
     ) -> None:
-        """Release what a WebSocket took at admission. Configured passthroughs use the legacy admission record."""
+        """Release what a Responses WebSocket took at admission. Only call this once that admission succeeded:
+        the legacy limiter keeps no record of its acquisitions and decrements unconditionally."""
         limiter: Final = self.get_proxy_hook("parallel_request_limiter")
         if isinstance(limiter, ParallelRequestLimiterHook):
             await limiter.async_release_responses_websocket_admission(user_api_key_dict, close, turns_logged)
         elif isinstance(limiter, _PROXY_MaxParallelRequestsHandler):
-            if require_legacy_admission:
-                await limiter.async_release_admitted_max_parallel_requests(user_api_key_dict)
-            else:
-                await limiter.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
+            await limiter.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
 
     def leave_responses_websocket_reservation_to_close(self) -> None:
         """Leave an admitted WebSocket's token reservation to ``arelease_responses_websocket_slot`` at its close."""

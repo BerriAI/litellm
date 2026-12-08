@@ -1,11 +1,7 @@
 import asyncio
 import hashlib
 import json
-import os
-from collections.abc import Awaitable, Callable
-from datetime import datetime
 from pathlib import Path
-from threading import Event
 from time import monotonic
 from typing import Final
 from urllib.parse import urlsplit
@@ -15,15 +11,12 @@ import httpx
 import pytest
 from integration._support.client import (
     Gateway,
-    delete_key_if_present,
     eventually,
     gateway_from_environment,
     string_value,
 )
-from integration._support.database import write_rows
 from integration._support.openai_wire import chat_reply
-from integration._support.process import graceful_stop_seconds, owned_proxy, private_state
-from integration._support.redis_process import owned_redis
+from integration._support.process import graceful_stop_seconds, owned_proxy
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue, TypeAdapter
 from websockets.asyncio.client import connect
@@ -289,7 +282,6 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
             assert accepted.qsize() == 2
 
             iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
-            other_iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
             iteration_headers: Final = {
                 "Authorization": f"Bearer {iteration_key}",
                 "x-litellm-trace-id": f"soniox-wire-{uuid4().hex}",
@@ -302,11 +294,7 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                     async with connect(endpoint, additional_headers=iteration_headers):
                         pytest.fail("A session past its iteration limit upgraded the socket")
                 assert exhausted_session.value.response.status_code == 429
-                other_headers: Final = {**iteration_headers, "Authorization": f"Bearer {other_iteration_key}"}
-                async with connect(endpoint, additional_headers=other_headers) as other_session:
-                    await other_session.send(setup)
-                    assert await other_session.recv() == FINISHED
-            assert accepted.qsize() == 4
+            assert accepted.qsize() == 3
 
             single_connection_key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
             single_connection_headers: Final = {"Authorization": f"Bearer {single_connection_key}"}
@@ -318,11 +306,11 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 await waiting.send('{"model":"stt-rt-v5","context":{"terms":["example"]}}')
                 await waiting.wait_closed()
                 assert waiting.close_code == 1008
-            assert accepted.qsize() == 4
+            assert accepted.qsize() == 3
             async with asyncio.timeout(15), connect(endpoint, additional_headers=single_connection_headers) as capped:
                 await capped.send(setup)
                 assert await capped.recv() == FINISHED
-            assert accepted.qsize() == 5
+            assert accepted.qsize() == 4
 
 
 async def check_shared_session_iterations(proxy: Gateway, endpoint: str, chat_model: str, setup: str) -> None:
@@ -346,8 +334,7 @@ async def check_shared_session_iterations(proxy: Gateway, endpoint: str, chat_mo
             assert refused.status_code == 429, refused.text
 
 
-@pytest.mark.parametrize("legacy_key", [False, True], ids=["assigned_key_id", "legacy_key_without_id"])
-async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path, legacy_key: bool) -> None:
+async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> None:
     async def soniox(upstream: ServerConnection) -> None:
         await upstream.recv()
         await upstream.recv()
@@ -382,21 +369,7 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path, lega
             )
             agent_id: Final = string_value(agent["agent_id"])
             scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/agents/{agent_id}")
-            key: Final = string_value(
-                proxy.post("/key/generate", {"models": [MODEL, chat_model], "agent_id": agent_id})["key"]
-            )
-            scenario.cleanups.callback(delete_key_if_present, proxy, key)
-            key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
-            if legacy_key:
-                write_rows(
-                    'UPDATE "LiteLLM_VerificationToken" SET key_id = NULL WHERE token = %s',
-                    (key_hash,),
-                    database_url=proxy.database_url,
-                )
-            identity_query: Final = 'SELECT key_id FROM "LiteLLM_VerificationToken" WHERE token = %s'
-            original_key_id: Final = proxy.rows(identity_query, (key_hash,))[0]["key_id"]
-            assert (original_key_id is None) is legacy_key
-            other: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
+            key: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
             first_trace: Final = uuid4().hex
             next_trace: Final = uuid4().hex
@@ -420,19 +393,6 @@ async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path, lega
                 await wait_for_recorded_session_spend(proxy, next_trace, session_budget)
                 refused: Final = await client.post("/v1/chat/completions", json=request, headers=socket_first)
                 assert refused.status_code == 429, refused.text
-                other_headers: Final = {**socket_first, "Authorization": f"Bearer {other}"}
-                independent: Final = await client.post("/v1/chat/completions", json=request, headers=other_headers)
-                assert independent.status_code == 200, independent.text
-                rotated: Final = string_value(proxy.post("/key/regenerate", {"key": key, "grace_period": "0s"})["key"])
-                scenario.cleanups.callback(scenario.delete_key, rotated)
-                rotated_key_id: Final = proxy.rows(identity_query, (hashlib.sha256(rotated.encode()).hexdigest(),))[0][
-                    "key_id"
-                ]
-                assert isinstance(rotated_key_id, str)
-                assert original_key_id in (None, rotated_key_id)
-                rotated_headers: Final = {**socket_first, "Authorization": f"Bearer {rotated}"}
-                after_rotation: Final = await client.post("/v1/chat/completions", json=request, headers=rotated_headers)
-                assert after_rotation.status_code == 429, after_rotation.text
 
 
 async def wait_for_recorded_session_spend(proxy: Gateway, trace: str, budget: float) -> None:
@@ -469,7 +429,7 @@ async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp
         assert refused.value.response.status_code == 403
 
 
-async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_path: Path) -> None:
+async def test_soniox_applies_deployment_and_frame_policy(tmp_path: Path) -> None:
     async def soniox(upstream: ServerConnection) -> None:
         setup: Final = await upstream.recv()
         assert isinstance(setup, str)
@@ -484,7 +444,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
     proxy_config.write_text(
         PROXY_CONFIG.read_text().replace(
             "general_settings:\n",
-            "general_settings:\n  global_max_parallel_requests: 1\n  max_request_size_mb: 1\n",
+            "general_settings:\n  max_request_size_mb: 1\n",
         )
     )
     async with serve(soniox, "127.0.0.1", 0, max_size=2 * 1024 * 1024) as peer:
@@ -493,7 +453,6 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             "SONIOX_API_KEY": PROVIDER_KEY,
             "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-            "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
         }
         with (
             gateway_from_environment() as base,
@@ -513,9 +472,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             )
             scenario.cleanups.callback(scenario.delete_model, blocked_model_id)
             first_key: Final = scenario.key(models=[MODEL])
-            second_key: Final = scenario.key(models=[MODEL])
             first_headers: Final = {"Authorization": f"Bearer {first_key}"}
-            second_headers: Final = {"Authorization": f"Bearer {second_key}"}
             with pytest.raises(InvalidStatus) as blocked:
                 async with connect(endpoint, additional_headers=first_headers):
                     pytest.fail("A blocked Soniox deployment accepted a new socket")
@@ -662,10 +619,6 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             async with asyncio.timeout(20):
                 for setup, close_code in (("invalid", 1008), (oversized, 1009), ('{"model":"stt-rt-v5"}', 1000)):
                     async with connect(endpoint, additional_headers=first_headers) as waiting:
-                        with pytest.raises(InvalidStatus) as refused:
-                            async with connect(endpoint, additional_headers=second_headers):
-                                pytest.fail("A second key upgraded at the global limit")
-                        assert refused.value.response.status_code == 429
                         await waiting.send(setup)
                         if close_code == 1000:
                             assert await waiting.recv() == FINISHED
@@ -691,9 +644,7 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                         "Virtual key expired before Soniox setup",
                     )
                 active_key: Final = scenario.key(models=[MODEL], duration="3s")
-                async with connect(
-                    endpoint, additional_headers={"Authorization": f"Bearer {active_key}"}
-                ) as active:
+                async with connect(endpoint, additional_headers={"Authorization": f"Bearer {active_key}"}) as active:
                     await active.send('{"model":"stt-rt-v5","client_reference_id":"key-expiry"}')
                     assert await active.recv() == TRANSCRIPT
                     await asyncio.wait_for(active.wait_closed(), timeout=5)
@@ -775,199 +726,21 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 assert await traced.recv() == FINISHED
 
 
-async def test_legacy_deepgram_socket_shares_the_key_parallel_limit_with_http(tmp_path: Path) -> None:
-    metadata: Final = '{"type":"Metadata","duration":0}'
-
-    async def deepgram(upstream: ServerConnection) -> None:
-        await upstream.send(metadata)
-        await upstream.wait_closed()
-
-    def chat(request: Request) -> Reply:
-        assert request.target == "/v1/chat/completions"
-        return chat_reply("chatcmpl-legacy-cap", "gpt-4o-mini", "hello", stream=False)
-
-    async with serve(deepgram, "127.0.0.1", 0) as peer:
-        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
-        with gateway_from_environment() as base, wire_server(chat) as chat_peer:
-            overrides: Final = {
-                "DEEPGRAM_API_KEY": "local-wire-fixture",
-                "DEEPGRAM_API_BASE": f"http://127.0.0.1:{port}/v1",
-                "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
-                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-            }
-            with owned_proxy(base, tmp_path, overrides) as proxy, proxy.scenario() as scenario:
-                model: Final = scenario.model(api_base=f"{chat_peer.url}/v1")
-                headers: Final = {"Authorization": f"Bearer {scenario.key(max_parallel_requests=1)}"}
-                endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/deepgram/v1/listen"
-                request: Final = {"model": model, "messages": [{"role": "user", "content": "hello"}]}
-                async with httpx.AsyncClient(base_url=str(proxy.client.base_url), headers=headers) as client:
-                    async with connect(endpoint, additional_headers=headers) as socket:
-                        assert await socket.recv() == metadata
-                        refused: Final = await client.post("/v1/chat/completions", json=request)
-                        assert refused.status_code == 429, refused.text
-                    async with asyncio.timeout(10):
-                        while True:
-                            recovered = await client.post("/v1/chat/completions", json=request)
-                            if recovered.status_code != 429:
-                                break
-                            await asyncio.sleep(0.05)
-                    assert recovered.status_code == 200, recovered.text
-
-
-def test_legacy_capped_http_still_serves_when_redis_times_out(gateway: Gateway, tmp_path: Path) -> None:
-    def chat(request: Request) -> Reply:
-        assert request.target == "/v1/chat/completions"
-        return chat_reply("chatcmpl-redis-timeout", "gpt-4o-mini", "hello", stream=False)
-
+async def test_soniox_refuses_key_concurrency_on_the_legacy_limiter(tmp_path: Path) -> None:
+    provider_env: Final = {
+        "SONIOX_API_KEY": PROVIDER_KEY,
+        "SONIOX_REALTIME_API_BASE": "ws://127.0.0.1:9/transcribe-websocket",
+        "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
+    }
     with (
-        private_state(tmp_path, os.environ) as isolated,
-        owned_redis(tmp_path) as redis,
-        wire_server(chat) as peer,
+        gateway_from_environment() as base,
+        owned_proxy(base, tmp_path, provider_env) as proxy,
+        proxy.scenario() as scenario,
     ):
-        overrides: Final = {
-            **isolated.environment,
-            "REDIS_HOST": redis.host,
-            "REDIS_PORT": str(redis.port),
-            "REDIS_SOCKET_TIMEOUT": "0.1",
-            "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
-        }
-        with owned_proxy(gateway, tmp_path, overrides) as proxy, proxy.scenario() as scenario:
-            model: Final = scenario.model(api_base=f"{peer.url}/v1")
-            key: Final = scenario.key(models=[model], max_parallel_requests=1)
-            request: Final = {"model": model, "messages": [{"role": "user", "content": "hello"}]}
-            with redis.paused():
-                during_timeout: Final = proxy.client.post(
-                    "/v1/chat/completions",
-                    json=request,
-                    headers={"Authorization": f"Bearer {key}"},
-                    timeout=45,
-                )
-            assert during_timeout.status_code == 200, during_timeout.text
-
-
-async def test_soniox_legacy_key_slot_counts_on_another_worker_after_minute_rollover(tmp_path: Path) -> None:
-    async def soniox(upstream: ServerConnection) -> None:
-        await upstream.recv()
-        await upstream.send(TRANSCRIPT)
-        await upstream.wait_closed()
-
-    chat_model: Final = "legacy-cap-chat"
-    chat_started: Final = Event()
-    finish_chat: Final = Event()
-
-    def chat(request: Request) -> Reply:
-        assert request.target.endswith("/chat/completions")
-        chat_started.set()
-        assert finish_chat.wait(timeout=12), "Timed out holding the upstream chat request"
-        return chat_reply("chatcmpl-legacy-cap", "gpt-4o-mini", "hello", stream=False)
-
-    with wire_server(chat) as chat_peer:
-        config: Final = tmp_path / "soniox-shared.yaml"
-        config.write_text(
-            PROXY_CONFIG.read_text().replace(
-                "model_list:\n",
-                f"model_list:\n  - model_name: {MODEL}\n    litellm_params:\n      model: {MODEL}\n"
-                f"  - model_name: {chat_model}\n    litellm_params:\n      model: openai/gpt-4o-mini\n"
-                f"      api_base: {chat_peer.url}/v1\n      api_key: scripted-chat\n",
-                1,
-            )
-        )
-        await _verify_soniox_legacy_shared_slot(tmp_path, config, soniox, chat_model, chat_started, finish_chat)
-
-
-async def _verify_soniox_legacy_shared_slot(
-    tmp_path: Path,
-    config: Path,
-    soniox: Callable[[ServerConnection], Awaitable[None]],
-    chat_model: str,
-    chat_started: Event,
-    finish_chat: Event,
-) -> None:
-    async with serve(soniox, "127.0.0.1", 0) as peer:
-        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
-        with gateway_from_environment() as base, private_state(tmp_path, os.environ) as shared:
-            overrides: Final = {
-                **shared.environment,
-                "SONIOX_API_KEY": PROVIDER_KEY,
-                "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
-                "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
-                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-            }
-            (tmp_path / "first").mkdir()
-            (tmp_path / "second").mkdir()
-            with (
-                owned_proxy(base, tmp_path / "first", overrides, config=config) as first,
-                owned_proxy(base, tmp_path / "second", overrides, config=config) as second,
-                first.scenario() as scenario,
-            ):
-                key: Final = scenario.key(models=[MODEL, chat_model], max_parallel_requests=1)
-                headers: Final = {"Authorization": f"Bearer {key}"}
-                first_endpoint: Final = f"ws://{urlsplit(str(first.client.base_url)).netloc}/soniox"
-                second_endpoint: Final = f"ws://{urlsplit(str(second.client.base_url)).netloc}/soniox"
-                chat_body: Final = {"model": chat_model, "messages": [{"role": "user", "content": "hello"}]}
-                async with (
-                    httpx.AsyncClient(base_url=str(first.client.base_url), headers=headers) as chat_client,
-                    connect(second_endpoint, additional_headers=headers) as initial,
-                ):
-                    await initial.send('{"model":"stt-rt-v5"}')
-                    assert await initial.recv() == TRANSCRIPT
-                    refused_chat: Final = await chat_client.post("/v1/chat/completions", json=chat_body)
-                    assert refused_chat.status_code == 429, refused_chat.text
-
-                async with httpx.AsyncClient(
-                    base_url=str(first.client.base_url), headers=headers, timeout=15
-                ) as chat_client:
-                    async with asyncio.timeout(10):
-                        while True:
-                            pending_chat = asyncio.create_task(chat_client.post("/v1/chat/completions", json=chat_body))
-                            while not (pending_chat.done() or chat_started.is_set()):
-                                await asyncio.sleep(0.05)
-                            if chat_started.is_set():
-                                break
-                            rejected: Final = pending_chat.result()
-                            assert rejected.status_code == 429, rejected.text
-                    try:
-                        with pytest.raises(InvalidStatus) as refused_socket:
-                            async with connect(second_endpoint, additional_headers=headers):
-                                pytest.fail("Soniox upgraded while a chat request held the key's only slot")
-                        assert refused_socket.value.response.status_code == 429
-                        async with httpx.AsyncClient(
-                            base_url=str(second.client.base_url), headers=headers
-                        ) as contender:
-                            refused_http: Final = await contender.post("/v1/chat/completions", json=chat_body)
-                            assert refused_http.status_code == 429, refused_http.text
-                    finally:
-                        finish_chat.set()
-                        success: Final = await pending_chat
-                    assert success.status_code == 200, success.text
-                async with asyncio.timeout(10):
-                    while True:
-                        try:
-                            active = await connect(first_endpoint, additional_headers=headers)
-                            break
-                        except InvalidStatus as draining:
-                            if draining.response.status_code != 429:
-                                raise
-                            await asyncio.sleep(0.05)
-                try:
-                    await active.send('{"model":"stt-rt-v5"}')
-                    assert await active.recv() == TRANSCRIPT
-                    admitted: Final = datetime.now()
-                    await asyncio.sleep(61 - admitted.second - admitted.microsecond / 1_000_000)
-                    with pytest.raises(InvalidStatus) as refused:
-                        async with connect(second_endpoint, additional_headers=headers):
-                            pytest.fail("A second proxy admitted the same key while its first socket was open")
-                    assert refused.value.response.status_code == 429
-                finally:
-                    await active.close()
-                async with asyncio.timeout(10):
-                    while True:
-                        try:
-                            async with connect(second_endpoint, additional_headers=headers) as recovered:
-                                await recovered.send('{"model":"stt-rt-v5"}')
-                                assert await recovered.recv() == TRANSCRIPT
-                                break
-                        except InvalidStatus as draining:
-                            if draining.response.status_code != 429:
-                                raise
-                            await asyncio.sleep(0.05)
+        scenario.model(name=MODEL, model=MODEL)
+        key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
+        endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+        with pytest.raises(InvalidStatus) as refused:
+            async with connect(endpoint, additional_headers={"Authorization": f"Bearer {key}"}):
+                pytest.fail("Soniox upgraded without an enforceable parallel request limit")
+        assert refused.value.response.status_code == 403

@@ -3458,7 +3458,7 @@ async def test_billable_failure_debits_the_admitted_scope(
     await ProxyDBLogger().async_post_call_failure_hook(
         request_data={"model": "soniox/stt-rt-v5", **failure},
         original_exception=RuntimeError("upstream stream failed"),
-        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,)),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,), request_route="/soniox"),
     )
 
     assert await read_scope_counter(scope) == scope.max_budget
@@ -4228,8 +4228,7 @@ async def _spend_row_written_by(run) -> tuple[SpendLogsPayload, dict, tuple[str,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("passthrough", (True, False), ids=("passthrough", "authenticated_completion"))
-async def test_spend_collector_keeps_scope_charges(socket_path: Path, passthrough: bool) -> None:
+async def test_spend_collector_keeps_soniox_scope_charges(socket_path: Path) -> None:
     from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter
 
     started: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -4243,12 +4242,9 @@ async def test_spend_collector_keeps_scope_charges(socket_path: Path, passthroug
     )
     kwargs: Final = _offload_kwargs()
     metadata: Final = kwargs["litellm_params"]["metadata"]
-    if passthrough:
-        kwargs["call_type"] = "pass_through_endpoint"
-        del metadata["user_api_key_auth"]
-        metadata["user_api_key_scope_counters"] = (scope,)
-    else:
-        metadata["user_api_key_auth"] = UserAPIKeyAuth(api_key="hash-1", budget_scope_counters=(scope,))
+    kwargs["call_type"] = "pass_through_endpoint"
+    del metadata["user_api_key_auth"]
+    metadata["user_api_key_scope_counters"] = (scope,)
 
     consumer: Final = SpendEventConsumer(run_spend_event)
     address: Final = UnixAddress(path=str(socket_path))
@@ -4559,10 +4555,10 @@ async def test_track_cost_callback_enqueue_emits_no_service_span():  # test-qual
     assert update_database.await_count == 1, "the spend enqueue itself must still run"
     assert success_hook.await_count == 0, [call.kwargs for call in success_hook.await_args_list]
 
+
 class _SharedCounter:
     def __init__(self) -> None:
         self.totals: dict[str, float] = {}
-
     async def async_increment(self, key: str, value: float, ttl: int | None = None) -> float:
         self.totals[key] = self.totals.get(key, 0) + value
         return self.totals[key]
@@ -4882,11 +4878,11 @@ async def test_async_post_call_failure_hook_settles_the_reservation_but_writes_n
     assert len(writer.rows) == rows_written
 
 
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
 )
+
 async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentication(
     marked: bool, rows_written: int
 ) -> None:
@@ -4906,11 +4902,11 @@ async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentic
     )
     assert len(writer.rows) == rows_written
 
+
 class _RecordedCharges:
     def __init__(self, outcomes: tuple[bool, ...]) -> None:
         self.outcomes = outcomes
         self.calls: tuple[tuple[object, float, dict[str, object] | None], ...] = ()
-
     async def __call__(
         self, *, kwargs: dict, response_cost: float, budget_reservation: dict[str, object] | None
     ) -> bool:

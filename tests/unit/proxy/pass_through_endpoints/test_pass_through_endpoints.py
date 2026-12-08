@@ -7813,6 +7813,7 @@ async def test_websocket_passthrough_forwards_non_ascii_first_frame():
         mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
         mock_proxy_logging.post_call_success_hook = AsyncMock()
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.get_proxy_hook.return_value = None
         mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
         mock_worker.ensure_initialized_and_enqueue = MagicMock(
             side_effect=lambda async_coroutine: async_coroutine.close()
@@ -8475,8 +8476,7 @@ async def test_websocket_passthrough_closes_the_client_before_its_release_waits_
     release_started: Final = asyncio.Event()
     release_may_finish: Final = asyncio.Event()
 
-    async def release_waiting_for_turn_logging(*args: object, require_legacy_admission: bool) -> None:
-        assert not require_legacy_admission
+    async def release_waiting_for_turn_logging(*args: object) -> None:
         release_started.set()
         await release_may_finish.wait()
 
@@ -10045,43 +10045,6 @@ class UpstreamFinishingTheTurnAfterTheClientLeft:
         if frame is None:
             raise ConnectionClosedOK(rcvd=Close(1000, ""), sent=Close(1000, ""), rcvd_then_sent=True)
         return frame
-
-
-@pytest.mark.asyncio
-async def test_websocket_passthrough_keeps_its_parallel_slot_until_the_upstream_turn_finishes() -> None:
-    from starlette.types import Message, Receive, Scope, Send
-
-    from litellm.proxy.middleware.redis_request_batch_middleware import (
-        RedisRequestBatchMiddleware,
-        legacy_parallel_slots,
-    )
-
-    client_left: Final = asyncio.Event()
-    client: Final = _walking_out_client(
-        [json.dumps({"type": "response.create", "model": "gpt-5.4"})], '"response.created"', None, client_left
-    )
-    upstream: Final = UpstreamFinishingTheTurnAfterTheClientLeft(
-        client_left, _responses_turn_started("gpt-5.4"), (_responses_turn_ended("gpt-5.4"),)
-    )
-    upstream_closed_at_release: Final[list[bool]] = []
-
-    async def release() -> None:
-        upstream_closed_at_release.append(bool(upstream.close.await_count))
-
-    async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        slots: Final = legacy_parallel_slots.get()
-        assert slots is not None
-        slots.push_async_callback(release)
-        client.receive = receive
-        relayed: Final = await _relay_turns(client, upstream, RecordingFrameModelGate(), walkout_turn_drain_seconds=5)
-        assert _logged_frame_types(relayed) == [["response.created", "response.completed"]]
-
-    async def send(message: Message) -> None:
-        pytest.fail(f"Unexpected ASGI message: {message}")
-
-    await RedisRequestBatchMiddleware(app)({"type": "websocket"}, client.receive, send)
-
-    assert upstream_closed_at_release == [True]
 
 
 @pytest.mark.asyncio
@@ -11750,7 +11713,6 @@ async def test_pass_through_request_leaves_cost_router_logger_working():
 
 @pytest.mark.parametrize("session_id", (None, "trace"))
 def test_passthrough_logging_keeps_budget_counters_without_the_auth_object(session_id: str | None) -> None:
-    from litellm.litellm_core_utils.session_limits import session_limit_cache_key, snapshot_session_budget_counter
     from litellm.proxy.spend_tracking.budget_scopes import ScopeCounter, scope_accounting_counters
 
     scope: Final = ScopeCounter(
@@ -11761,7 +11723,7 @@ def test_passthrough_logging_keeps_budget_counters_without_the_auth_object(sessi
         window_start=datetime.fromisoformat("2026-01-01T00:00:00+00:00"),
         reset_at=datetime.fromisoformat("2026-01-02T00:00:00+00:00"),
     )
-    auth: Final = UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,))
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,), request_route="/soniox")
     request: Final = MagicMock(spec=Request)
     request.method = "GET"
     request.url = httpx.URL("http://localhost/soniox")
@@ -11781,10 +11743,7 @@ def test_passthrough_logging_keeps_budget_counters_without_the_auth_object(sessi
     metadata: Final = kwargs["litellm_params"]["metadata"]
     assert "user_api_key_auth" not in metadata
     assert scope_accounting_counters(kwargs) == (scope.for_accounting(),)
-    expected_session_counter: Final = (
-        None if session_id is None else session_limit_cache_key("session_budget", session_id, "spend", auth)
-    )
-    assert snapshot_session_budget_counter(metadata) == expected_session_counter
+    assert metadata.get("session_id") == session_id
 
 
 @pytest.mark.parametrize("client_metadata_key", ["litellm_metadata", "metadata"])

@@ -659,7 +659,6 @@ class PassThroughEndpointLogging:
             dynamic_success_callbacks=None if wiring is None else wiring.success_callbacks,
             dynamic_failure_callbacks=None if wiring is None else wiring.failure_callbacks,
             logging_kwargs=None if wiring is None else wiring.logging_kwargs,
-            session_budget_counter=context.session_budget_counter,
         )
         if context.disabled_callbacks:
             logging_obj.standard_callback_dynamic_params["litellm_disabled_callbacks"] = list(

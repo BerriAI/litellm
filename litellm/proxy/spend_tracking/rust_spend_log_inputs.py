@@ -267,7 +267,11 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
         document=document,
         rows=rows,
         response=exception,
-        admitted_scope_counters=tuple(counter.for_accounting() for counter in auth.budget_scope_counters),
+        admitted_scope_counters=(
+            tuple(counter.for_accounting() for counter in auth.budget_scope_counters)
+            if auth.request_route == "/soniox"
+            else None
+        ),
     )
 
 

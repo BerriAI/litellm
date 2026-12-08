@@ -98,12 +98,6 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.realtime_errors import realtime_error_event
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.session_limits import (
-    SESSION_BUDGET_SETTLEMENT_KEY,
-    SessionBudgetSettlement,
-    session_limit_cache_key,
-    session_limit_metadata,
-)
 from litellm.litellm_core_utils.socket_logging import SocketLogging
 from litellm.llms.anthropic.common_utils import (
     anthropic_accepts_user_id,
@@ -173,8 +167,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
     wrap_passthrough_sse_bytes_with_keepalive_pings,
 )
 from litellm.proxy.hooks.max_budget_per_session_limiter import PROXY_MaxBudgetPerSessionHandler
-from litellm.proxy.hooks.parallel_request_limiter import legacy_websocket_slot_id
-from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
+from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -188,7 +181,6 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     resolve_customer_request_usage,
     strip_client_guardrail_information,
 )
-from litellm.proxy.middleware.redis_request_batch_middleware import retain_legacy_parallel_slots
 from litellm.proxy.middleware.request_size_limit_middleware import websocket_message_exceeds_limit
 from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     PASSTHROUGH_FALLBACK_STATE,
@@ -276,7 +268,6 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
             "claude_subscription_usage",
             "routing_decision",
             SESSION_ID_INHERITED_METADATA_KEY,
-            SESSION_BUDGET_SETTLEMENT_KEY,
         )
         and (key != "model_info" or isinstance(value, Mapping))
     )
@@ -881,18 +872,10 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         _metadata["user_api_key_team_metadata"] = strip_callback_config(user_api_key_dict.team_metadata)
         if customer_usage is not None:
             _metadata[CUSTOMER_USAGE_METADATA_KEY] = customer_usage.attribution.model_dump_json()
-        session_id: Final = session_limit_metadata(litellm_keys_in_body).get("session_id")
-        if session_id is not None:
-            _metadata["session_id"] = session_id
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
             _metadata["agent_id"] = user_api_key_dict.agent_id
-        logged_session_id: Final = _metadata.get("session_id")
-        if logged_session_id is not None:
-            _metadata[SESSION_BUDGET_SETTLEMENT_KEY] = SessionBudgetSettlement(
-                session_limit_cache_key("session_budget", str(logged_session_id), "spend", user_api_key_dict)
-            )
-        if user_api_key_dict.budget_scope_counters:
+        if user_api_key_dict.request_route == "/soniox" and user_api_key_dict.budget_scope_counters:
             _metadata["user_api_key_scope_counters"] = user_api_key_dict.budget_scope_counters
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
@@ -3944,16 +3927,12 @@ async def websocket_passthrough_request(
             "litellm_call_id": litellm_call_id,
             "model": model,
             "tags": get_tags_from_request_body(_json_object(kwargs.get("litellm_params"))),
-            "metadata": {
-                "global_max_parallel_requests": current_general_settings().get("global_max_parallel_requests"),
-                "session_id": session_id,
-            },
+            "metadata": {"session_id": session_id},
         }
         if prepare_session is not None and model is not None
         else {"litellm_call_id": litellm_call_id}
     )
     websocket_hook_data: Final = guardrail_request_data_with_streaming(MappingProxyType(hook_data), is_streaming=True)
-    slot_context: Final = legacy_websocket_slot_id.set(litellm_call_id if prepare_session is not None else None)
     try:
         await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
@@ -3970,8 +3949,6 @@ async def websocket_passthrough_request(
             await websocket.send_denial_response(denial)
             return
         raise
-    finally:
-        legacy_websocket_slot_id.reset(slot_context)
     configured_session: Final = None if prepare_session is None else await prepare_session()
     if prepare_session is not None and configured_session is None:
         return
@@ -3994,10 +3971,7 @@ async def websocket_passthrough_request(
                 logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
             )
         )
-        async with (
-            retain_legacy_parallel_slots(drains_after_disconnect=upstream_frame_kind is not None),
-            upstream_connection as upstream_ws,
-        ):
+        async with upstream_connection as upstream_ws:
             deadline: Final = None if configured_session is None else configured_session.deadline
             if configured_session is not None:
                 if deadline is not None and deadline <= asyncio.get_running_loop().time():
@@ -4358,15 +4332,20 @@ async def websocket_passthrough_request(
             if _client_socket_is_open(websocket):
                 await websocket.close()
         finally:
-            await proxy_logging_obj.arelease_responses_websocket_slot(
-                user_api_key_dict,
-                _passthrough_close(
-                    upstream_frame_kind,
-                    unfinished_turn.is_set() or _turn_owed(upstream_frame_kind, websocket_messages, ledger),
-                ),
-                socket_logging.finished,
-                require_legacy_admission=prepare_session is not None,
+            limiter: Final = (
+                proxy_logging_obj.get_proxy_hook("parallel_request_limiter") if configured_session is not None else None
             )
+            if limiter is not None and not isinstance(limiter, ParallelRequestLimiterHook):
+                await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+            else:
+                await proxy_logging_obj.arelease_responses_websocket_slot(
+                    user_api_key_dict,
+                    _passthrough_close(
+                        upstream_frame_kind,
+                        unfinished_turn.is_set() or _turn_owed(upstream_frame_kind, websocket_messages, ledger),
+                    ),
+                    socket_logging.finished,
+                )
 
 
 def _content_type_header(response: httpx.Response) -> str:

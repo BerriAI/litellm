@@ -892,7 +892,11 @@ class _ProxyDBLogger(CustomLogger):
         """One spend row (and one key/team/user spend deduction) per ``(response_cost, kwargs)`` pair, then the
         live spend counters raised by every charged row that cost something. A completed cost settles through the
         success path's write, which raises the counters against the kept reservation."""
-        scope_counters: Final = tuple(counter.for_accounting() for counter in user_api_key_dict.budget_scope_counters)
+        scope_counters: Final = (
+            tuple(counter.for_accounting() for counter in user_api_key_dict.budget_scope_counters)
+            if user_api_key_dict.request_route == "/soniox"
+            else None
+        )
         if completed_cost:
             for row_cost, row_kwargs in spend_rows:
                 from litellm.proxy.proxy_server import increment_spend_counters, proxy_logging_obj
@@ -942,7 +946,7 @@ class _ProxyDBLogger(CustomLogger):
             if any(cost > 0 for cost, _ in spend_rows)
             else ()
         )
-        accounting_counters: Final = (*customer_counters, *scope_counters)
+        accounting_counters: Final = (*customer_counters, *(scope_counters or ()))
         accounting_rows: Final = tuple((cost, dict(row)) for cost, row in spend_rows)
         charged: Final = [
             await self._spend_writer().update_database(

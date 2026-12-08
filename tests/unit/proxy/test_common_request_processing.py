@@ -871,28 +871,6 @@ class TestProxyBaseLLMRequestProcessing:
         assert data_passed["litellm_call_id"] == returned_data["litellm_call_id"]
 
     @pytest.mark.asyncio
-    async def test_reserved_billing_fields_are_stripped_before_model_validation(self) -> None:
-        from litellm.proxy.proxy_server import ProxyConfig as RuntimeProxyConfig
-
-        data: Final = {
-            "model": [],
-            "standard_logging_object": {},
-            "metadata": {"standard_logging_guardrail_information": [], "session_id": "session"},
-            "litellm_metadata": {"standard_logging_guardrail_information": []},
-        }
-        processing: Final = ProxyBaseLLMRequestProcessing(data=data)
-        with pytest.raises(ProxyException, match="must be a string"):
-            await processing.common_processing_pre_call_logic(
-                request=Request({"type": "http"}),
-                general_settings={},
-                user_api_key_dict=ProxyUserAPIKeyAuth(),
-                proxy_logging_obj=ProxyLogging(DualCache()),
-                proxy_config=RuntimeProxyConfig(),
-                route_type="acompletion",
-            )
-        assert data == {"model": [], "metadata": {"session_id": "session"}, "litellm_metadata": {}}
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("route_type", "refused"), [("call_mcp_tool", False), ("acompletion", True)], ids=["mcp-tool", "chat"]
     )

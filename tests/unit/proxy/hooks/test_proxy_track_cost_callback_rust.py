@@ -570,7 +570,7 @@ async def test_a_billed_failure_debits_the_admitted_scope_in_the_rust_ledger(pro
     )
 
     await bill_failure_in_rust(
-        UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,)),
+        UserAPIKeyAuth(api_key="hashed-key", budget_scope_counters=(scope,), request_route="/soniox"),
         ValueError("the stream broke"),
         {"model": "soniox/stt-rt-v5", **failure},
     )

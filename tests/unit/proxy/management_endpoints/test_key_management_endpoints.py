@@ -14136,7 +14136,6 @@ def _make_regenerate_user_api_key_dict():
 
 def _make_regenerate_existing_key():
     return LiteLLM_VerificationToken(
-        key_id="existing-key-id",
         token="abc123",
         user_id="user-1",
         models=["gpt-4"],

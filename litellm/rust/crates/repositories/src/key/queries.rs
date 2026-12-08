@@ -15,7 +15,6 @@ use crate::{RawJson, utc_timestamp};
 #[derive(Serialize)]
 pub struct KeyView {
     pub token: String,
-    pub key_id: Option<String>,
     pub key_name: Option<String>,
     pub key_alias: Option<String>,
     pub soft_budget_cooldown: bool,

@@ -79,7 +79,6 @@ fn key_entry(
 ) -> Result<KeyEntry, Error> {
     let KeyView {
         token,
-        key_id,
         key_name,
         key_alias,
         soft_budget_cooldown,
@@ -152,7 +151,7 @@ fn key_entry(
         project_alias,
     } = view;
     Ok(KeyEntry {
-        key_id: key_id.clone(),
+        key_id: None,
         token: Some(token.clone()),
         key_name: key_name.clone(),
         key_alias: key_alias.clone(),

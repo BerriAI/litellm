@@ -9,13 +9,13 @@ from typing import (
     TypeVar,
     cast,  # noqa: TID251  # Prisma proxies implement the generated client surface
 )
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._internal_context import with_service_target
 from litellm.constants import AUTH_OBJECTS_TARGET
-from litellm.models.verification_token import legacy_virtual_key_id
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import get_management_object_ttl
 from litellm.proxy.management_helpers.customer_budget_usage import app_budget_usage
@@ -405,9 +405,7 @@ class AppStore:
     async def ensure_key_id(self, record: _ResourceRecord) -> str | None:
         if record.key_id is not None:
             return record.key_id
-        if record.token is None:
-            return None
-        candidate: Final = legacy_virtual_key_id(record.token)
+        candidate: Final = str(uuid4())
         await self.keys.update_many(where={"token": record.token, "key_id": None}, data={"key_id": candidate})
         persisted: Final = await self.keys.find_unique(where={"token": record.token})
         return _ResourceRecord.model_validate(persisted.model_dump()).key_id if persisted is not None else None

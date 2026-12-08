@@ -221,7 +221,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     get_or_create_request_stash,
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
-from litellm.proxy.middleware.redis_request_batch_middleware import legacy_parallel_slots
 from litellm.proxy.native_compaction import with_proxy_compaction_executor
 from litellm.proxy.openai_files_endpoints.common_utils import (
     ManagedResourceAccessChecker,
@@ -408,7 +407,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
     sanitize_for_log,
-    strip_client_failure_billing,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
@@ -742,20 +740,7 @@ def _spawn_detached_stream_drain(drain: Coroutine[object, object, None]) -> bool
             CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
         )
         return False
-    # The disconnect ends the ASGI request while the upstream still occupies
-    # the slot. Transfer cleanup to the task that owns the upstream drain.
-    slots: Final = legacy_parallel_slots.get()
-    releases: Final = slots.pop_all() if slots is not None else None
-
-    async def drain_and_release() -> None:
-        try:
-            await drain
-        finally:
-            if releases is not None:
-                with anyio.CancelScope(shield=True):
-                    await releases.aclose()
-
-    task: Final = asyncio.create_task(drain_and_release())
+    task: Final = asyncio.create_task(drain)
     _DETACHED_STREAM_DRAINS.add(task)
     task.add_done_callback(_DETACHED_STREAM_DRAINS.discard)
     return True
@@ -3650,7 +3635,6 @@ class ProxyBaseLLMRequestProcessing:
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
 
-        strip_client_failure_billing(self.data)
         raw_request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
         requested_model: Final = raw_request_fields.get("model")
         if requested_model is not None and not isinstance(requested_model, str):
@@ -4290,8 +4274,6 @@ class ProxyBaseLLMRequestProcessing:
         idle. See ``open_sse_before_first_byte``; unwrapped unless an operator sets
         ``litellm_settings.sse_keepalive_ping_interval_seconds``.
         """
-        if not skip_pre_call_logic:
-            strip_client_failure_billing(self.data)
         answers_as_anthropic: Final = route_type == "anthropic_messages"
 
         async def _audit_late_failure(exc: Exception) -> HTTPException | None:

@@ -34,13 +34,7 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
-from litellm.litellm_core_utils.session_limits import (
-    SESSION_BUDGET_SETTLEMENT_KEY,
-    SessionBudgetSettlement,
-    session_limit_cache_key,
-    session_limit_metadata,
-)
+from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -153,13 +147,13 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         """
         max_budget = self._get_max_budget_per_session(user_api_key_dict)
 
-        session_id: Final = session_limit_metadata(data).get("session_id")
+        session_id: Final = self._get_session_id(data)
 
         if max_budget is None or session_id is None:
             return None
 
         max_budget = float(max_budget)
-        cache_key: Final = self._make_cache_key(str(session_id), user_api_key_dict)
+        cache_key: Final = self._make_cache_key(session_id)
         current_spend: Final = await self._get_current_spend(cache_key)
 
         verbose_proxy_logger.debug(
@@ -190,8 +184,8 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         After a successful LLM call, increment the session spend by the response cost.
         """
         try:
-            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
-            metadata: Final = session_limit_metadata(as_str_mapping(callback_fields.get("litellm_params")) or {})
+            litellm_params: Final = kwargs.get("litellm_params") or {}
+            metadata: Final = litellm_params.get("metadata") or {}
             session_id: Final = metadata.get("session_id")
             if session_id is None:
                 return
@@ -213,6 +207,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if max_budget is None:
                 return
 
+            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
             response_cost: Final = cost_left_after_failed_attempts(
                 callback_fields, finite_cost(charged_poll_cost(callback_fields)) or 0.0
             )
@@ -222,13 +217,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if defers_batch_cost(callback_fields, response_obj):
                 return
 
-            auth: Final = metadata.get("user_api_key_auth")
-            settlement: Final = metadata.get(SESSION_BUDGET_SETTLEMENT_KEY)
-            cache_key: Final = (
-                settlement.cache_key
-                if isinstance(settlement, SessionBudgetSettlement)
-                else self._make_cache_key(str(session_id), auth if isinstance(auth, UserAPIKeyAuth) else None)
-            )
+            cache_key: Final = self._make_cache_key(str(session_id))
             job: Final = job_to_charge_once(callback_fields, response_obj, response_cost)
             if job is None:
                 await self._increment_spend(cache_key, response_cost)
@@ -254,6 +243,20 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
     ) -> None:
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
+    def _get_session_id(self, data: dict) -> str | None:
+        """Extract session_id from request metadata."""
+        metadata: Final = data.get("metadata") or {}
+        session_id = metadata.get("session_id")
+        if session_id is not None:
+            return str(session_id)
+
+        litellm_metadata: Final = data.get("litellm_metadata") or {}
+        session_id = litellm_metadata.get("session_id")
+        if session_id is not None:
+            return str(session_id)
+
+        return None
+
     def _get_max_budget_per_session(self, user_api_key_dict: UserAPIKeyAuth) -> float | None:
         """Extract max_budget_per_session from agent litellm_params."""
         agent_id: Final = user_api_key_dict.agent_id
@@ -272,8 +275,8 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             return float(max_budget)
         return None
 
-    def _make_cache_key(self, session_id: str, auth: UserAPIKeyAuth | None = None) -> str:
-        return session_limit_cache_key("session_budget", session_id, "spend", auth)
+    def _make_cache_key(self, session_id: str) -> str:
+        return f"{{session_budget:{session_id}}}:spend"
 
     async def _charge_job_once(self, cache_key: str, job: ChargeOnceJob, response_cost: float) -> None:
         marker_key: Final = job_charged_once_marker_key(spend_key=cache_key, job=job)

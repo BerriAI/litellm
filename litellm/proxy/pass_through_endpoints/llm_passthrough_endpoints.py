@@ -4790,7 +4790,13 @@ async def soniox_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
-    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_config, proxy_logging_obj
+    from litellm.proxy.proxy_server import (
+        current_general_settings,
+        llm_router,
+        prisma_client,
+        proxy_config,
+        proxy_logging_obj,
+    )
     from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
@@ -4826,6 +4832,11 @@ async def soniox_websocket_route(
 
         # The v3 limiter prunes slots after one hour. Allow a minute for upstream close and cleanup.
         limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+        if current_general_settings().get("global_max_parallel_requests") is not None or (
+            user_api_key_dict.max_parallel_requests is not None and not isinstance(limiter, ParallelRequestLimiterHook)
+        ):
+            await websocket.close(code=1008, reason="Soniox realtime requires a supported parallel request limit")
+            return
         lease_deadline: Final = asyncio.get_running_loop().time() + PARALLEL_REQUEST_SLOT_TTL_SECONDS - 60
 
         async def prepare_session() -> SonioxPassthroughSession | None:
