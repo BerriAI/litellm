@@ -5572,10 +5572,7 @@ def get_optional_params_embeddings(
         model=model,
     )
 
-    if (
-        custom_llm_provider in _FLOAT_ONLY_EMBEDDING_PROVIDERS
-        and non_default_params.get("encoding_format") == "float"
-    ):
+    if custom_llm_provider in _FLOAT_ONLY_EMBEDDING_PROVIDERS and non_default_params.get("encoding_format") == "float":
         non_default_params.pop("encoding_format")
 
     provider_config: BaseEmbeddingConfig | None = None
