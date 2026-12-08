@@ -468,26 +468,30 @@ class _PendingToolCalls:
                 return claimed
         return None
 
+    def match_exact_id(self, response: _GenAIFunctionResponse) -> str | None:
+        client_id: Final = _client_id(response.get("id"))
+        if client_id is None:
+            return None
+        return self._pop(_default_tool_call_id(response.get("name")), client_id)
+
     def match_id(self, response: _GenAIFunctionResponse) -> str | None:
         client_id: Final = _client_id(response.get("id"))
         if client_id is None:
             return None
         default_id: Final = _default_tool_call_id(response.get("name"))
-        return (
-            self._pop(default_id, client_id)
-            or self._claim(portable_tool_call_id(client_id), default_id)
-            or self._first_call_by_explicit_id.get((default_id, client_id))
+        return self._claim(portable_tool_call_id(client_id), default_id) or self._first_call_by_explicit_id.get(
+            (default_id, client_id)
         )
 
-    def match_name(self, response: _GenAIFunctionResponse) -> str:
+    def match_name(self, response: _GenAIFunctionResponse) -> str | None:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        client_id: Final = portable_tool_call_id(_client_id(response.get("id")) or default_id)
+        client_id: Final = cap_tool_call_id_length(_client_id(response.get("id")) or default_id)
         fallback_id: Final = (
-            client_id
-            if self._default_id_by_call.get(client_id, default_id) == default_id
-            else portable_tool_call_id(default_id)
+            client_id if self._default_id_by_call.get(client_id, default_id) == default_id else default_id
         )
-        return self._pop(default_id, None) or fallback_id
+        return self._pop(default_id, None) or (
+            fallback_id if portable_tool_call_id(fallback_id) == fallback_id else None
+        )
 
 
 def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageValues]:
@@ -532,13 +536,19 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
             return message
         return ChatCompletionToolMessage(
             role="tool",
-            tool_call_id=id_match or pending.match_name(response),
+            tool_call_id=id_match
+            or pending.match_name(response)
+            or next_unique_id(_client_id(response.get("id")) or _default_tool_call_id(response.get("name"))),
             content=message["content"],
         )
 
     def reconcile_reply_turn(turn: tuple[_ContentEntry, ...]) -> Iterator[AllMessageValues]:
+        exact_matches: Final = tuple(
+            pending.match_exact_id(entry.response) if entry.response is not None else None for entry in turn
+        )
         id_matches: Final = tuple(
-            pending.match_id(entry.response) if entry.response is not None else None for entry in turn
+            exact_match or (pending.match_id(entry.response) if entry.response is not None else None)
+            for entry, exact_match in zip(turn, exact_matches, strict=True)
         )
         messages: Final = tuple(
             reconcile_reply_entry(entry, id_match) for entry, id_match in zip(turn, id_matches, strict=True)

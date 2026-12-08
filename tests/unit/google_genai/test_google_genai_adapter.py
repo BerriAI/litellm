@@ -2157,32 +2157,97 @@ def test_native_responses_with_client_generated_ids_pair_with_id_less_calls_by_n
     ]
 
 
-def test_native_unknown_response_id_takes_the_call_left_after_id_matches_across_the_reply_turn() -> None:
+def _city_results(messages: Sequence[AllMessageValues]) -> list[tuple[str | None, object]]:
+    city_by_call: Final = {
+        call["id"]: json.loads(call["function"]["arguments"])["city"] for call in _upstream_tool_calls(messages)
+    }
+    return [(city_by_call.get(msg["tool_call_id"]), msg["content"]) for msg in messages if msg["role"] == "tool"]
+
+
+@pytest.mark.parametrize(
+    ("london_id", "paris_id", "stale_id"),
+    [
+        pytest.param("toolu_london", "toolu_paris", "stale_id", id="stale_id_matches_no_call"),
+        pytest.param("toolu.london", "toolu.paris", "toolu:london", id="stale_id_cleans_to_another_calls_id"),
+    ],
+)
+def test_native_unknown_response_id_takes_the_call_left_after_id_matches_across_the_reply_turn(
+    london_id: str, paris_id: str, stale_id: str
+) -> None:
     contents: Final = [
         {
             "role": "model",
             "parts": [
-                {"functionCall": {"id": "toolu_london", "name": "lookup", "args": {"city": "London"}}},
-                {"functionCall": {"id": "toolu_paris", "name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": london_id, "name": "lookup", "args": {"city": "London"}}},
+                {"functionCall": {"id": paris_id, "name": "lookup", "args": {"city": "Paris"}}},
             ],
         },
         {
             "role": "user",
-            "parts": [{"functionResponse": {"id": "stale_id", "name": "lookup", "response": {"city": "Paris"}}}],
+            "parts": [{"functionResponse": {"id": stale_id, "name": "lookup", "response": {"city": "Paris"}}}],
         },
         {"role": "user", "parts": [{"text": "London came back too"}]},
         {
             "role": "user",
-            "parts": [{"functionResponse": {"id": "toolu_london", "name": "lookup", "response": {"city": "London"}}}],
+            "parts": [{"functionResponse": {"id": london_id, "name": "lookup", "response": {"city": "London"}}}],
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    assert _assistant_tool_call_ids(messages) == (("toolu_london", "toolu_paris"),)
-    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
-    assert tool_results == [
-        ("toolu_paris", '{"city": "Paris"}'),
-        ("toolu_london", '{"city": "London"}'),
+    assert _city_results(messages) == [("Paris", '{"city": "Paris"}'), ("London", '{"city": "London"}')]
+
+
+def test_native_extra_response_whose_id_cleans_to_an_answered_call_leaves_that_call_one_result() -> None:
+    contents: Final = [
+        {
+            "role": "model",
+            "parts": [{"functionCall": {"id": "toolu-london", "name": "lookup", "args": {"city": "London"}}}],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": "toolu.london", "name": "lookup", "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": "toolu-london", "name": "lookup", "response": {"city": "London"}}},
+            ],
+        },
     ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    assert sorted(_city_results(messages), key=str) == [("London", '{"city": "London"}'), (None, '{"city": "Paris"}')]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", call_id) for call_id in _tool_response_ids(messages))
+
+
+@pytest.mark.parametrize(
+    ("calls", "orphan"),
+    [
+        pytest.param((), {"id": "a.b", "name": "lookup"}, id="dotted_id"),
+        pytest.param((), {"name": "pkg.lookup"}, id="dotted_function_name"),
+        pytest.param(
+            ({"name": "pkg.lookup", "args": {"city": "London"}},),
+            {"name": "pkg:lookup"},
+            id="function_name_differs_from_a_call_only_by_rejected_characters",
+        ),
+        pytest.param(
+            (
+                {"id": "toolu_1", "name": "search", "args": {"city": "Paris"}},
+                {"name": "pkg.lookup", "args": {"city": "London"}},
+            ),
+            {"id": "toolu_1", "name": "pkg:lookup"},
+            id="id_of_another_functions_call",
+        ),
+    ],
+)
+def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_has(
+    calls: tuple[dict[str, object], ...], orphan: dict[str, object]
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"text": "working"}, *({"functionCall": call} for call in calls)]},
+        {"role": "user", "parts": [{"functionResponse": {**orphan, "response": {"city": "Paris"}}}]},
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    result_ids: Final = _tool_response_ids(messages)
+    assert len(result_ids) == 1
+    assert re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", result_ids[0])
+    assert result_ids[0] not in {call["id"] for call in _upstream_tool_calls(messages)}
 
 
 def test_native_non_string_ids_still_translate_and_pair_by_name() -> None:
@@ -2222,29 +2287,48 @@ def test_native_id_less_responses_pair_in_call_order_when_only_some_calls_have_i
     ]
 
 
-def test_native_responses_echoing_generated_ids_pair_by_id_in_any_order() -> None:
+@pytest.mark.parametrize(
+    ("name", "london_call_id", "paris_call_id", "london_response_id", "paris_response_id"),
+    [
+        pytest.param("lookup", None, None, "call_lookup", "call_lookup_2", id="generated_ids"),
+        pytest.param(
+            "pkg.lookup", None, None, "call_pkg.lookup", "call_pkg.lookup_2", id="generated_ids_of_a_dotted_function"
+        ),
+        pytest.param(
+            "lookup",
+            f"a.b{THOUGHT_SIGNATURE_SEPARATOR}s1",
+            f"c.d{THOUGHT_SIGNATURE_SEPARATOR}s2",
+            f"a-b{THOUGHT_SIGNATURE_SEPARATOR}s1",
+            f"c-d{THOUGHT_SIGNATURE_SEPARATOR}s2",
+            id="cleaned_signed_ids",
+        ),
+    ],
+)
+def test_native_responses_echoing_upstream_ids_pair_by_id_in_any_order(
+    name: str,
+    london_call_id: str | None,
+    paris_call_id: str | None,
+    london_response_id: str,
+    paris_response_id: str,
+) -> None:
     contents: Final = [
         {
             "role": "model",
             "parts": [
-                {"functionCall": {"name": "lookup", "args": {"city": "London"}}},
-                {"functionCall": {"name": "lookup", "args": {"city": "Paris"}}},
+                {"functionCall": {"id": london_call_id, "name": name, "args": {"city": "London"}}},
+                {"functionCall": {"id": paris_call_id, "name": name, "args": {"city": "Paris"}}},
             ],
         },
         {
             "role": "user",
             "parts": [
-                {"functionResponse": {"id": "call_lookup_2", "name": "lookup", "response": {"city": "Paris"}}},
-                {"functionResponse": {"id": "call_lookup", "name": "lookup", "response": {"city": "London"}}},
+                {"functionResponse": {"id": paris_response_id, "name": name, "response": {"city": "Paris"}}},
+                {"functionResponse": {"id": london_response_id, "name": name, "response": {"city": "London"}}},
             ],
         },
     ]
     messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
-    tool_results: Final = [(msg["tool_call_id"], msg["content"]) for msg in messages if msg["role"] == "tool"]
-    assert tool_results == [
-        ("call_lookup_2", '{"city": "Paris"}'),
-        ("call_lookup", '{"city": "London"}'),
-    ]
+    assert _city_results(messages) == [("Paris", '{"city": "Paris"}'), ("London", '{"city": "London"}')]
 
 
 def test_native_client_ids_over_64_chars_are_shortened_upstream_and_still_pair() -> None:
