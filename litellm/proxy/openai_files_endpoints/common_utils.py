@@ -2140,6 +2140,7 @@ async def recorded_unmanaged_batch_cost(
         prompt_tokens=cost_row.prompt_tokens,
         completion_tokens=cost_row.completion_tokens,
         total_tokens=cost_row.total_tokens,
+        usage_object=_COST_ROW_METADATA.validate_python(row_metadata.get("usage_object") or {}) or None,
     )
 
 

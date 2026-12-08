@@ -1520,6 +1520,30 @@ def _cost_row(
 
 
 @pytest.mark.asyncio
+async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_row_stored():
+    from litellm.proxy.openai_files_endpoints.common_utils import recorded_unmanaged_batch_cost
+
+    stored_usage: Final = {
+        "prompt_tokens": 20,
+        "completion_tokens": 18,
+        "total_tokens": 38,
+        "prompt_tokens_details": {"cached_tokens": 12},
+        "completion_tokens_details": {"reasoning_tokens": 7},
+    }
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
+        return_value=_cost_row(0.42, metadata={"usage_object": stored_usage})
+    )
+
+    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client)
+
+    assert recorded is not None
+    usage: Final = recorded.usage
+    assert (usage.prompt_tokens_details.cached_tokens, usage.completion_tokens_details.reasoning_tokens) == (12, 7)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (20, 18, 38)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("find_unique", "recorded_cost"),
     (

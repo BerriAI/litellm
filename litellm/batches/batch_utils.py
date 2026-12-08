@@ -52,6 +52,7 @@ class RecordedBatchCost(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    usage_object: Mapping[str, object] | None = None
 
     @property
     def models(self) -> Sequence[str]:
@@ -59,6 +60,8 @@ class RecordedBatchCost(BaseModel):
 
     @property
     def usage(self) -> Usage:
+        if self.usage_object:
+            return Usage.model_validate(self.usage_object)
         return Usage(
             prompt_tokens=self.prompt_tokens,
             completion_tokens=self.completion_tokens,
