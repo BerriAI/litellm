@@ -95,16 +95,11 @@ async def test_db_health_cache_expired_calls_health_check():
 
 
 @pytest.mark.asyncio
-async def test_db_health_non_connected_ignores_cache_ttl():
-    """
-    When cache status is not 'connected' (e.g. 'disconnected', 'unknown'),
-    always call health_check regardless of how fresh the cache is.
-    """
-    mock_prisma = MagicMock()
-    mock_prisma.health_check = AsyncMock()
+async def test_db_health_checks_when_no_result_is_cached() -> None:
+    mock_prisma: Final = _connected_prisma()
 
     _health_endpoints_module.db_health_cache = {
-        "status": "disconnected",
+        "status": "unknown",
         "last_updated": datetime.now(),
     }
 
