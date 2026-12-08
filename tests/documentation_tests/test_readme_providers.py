@@ -9,8 +9,7 @@ from litellm.types.utils import LlmProviders
 
 # Define paths
 readme_path = "./README.md"
-# Matches a provider table row whose first cell is a link or a plain name
-PROVIDER_ROW_NAME_PATTERN: Final = re.compile(r"\s*\|\s*(?:\[([^\]]+)\]\(|([^|\[]+?)\s*\|)")
+PROVIDER_ROW_NAME_PATTERN: Final = re.compile(r"\s*\|\s*(?:\[([^\]]+)\]\(|([^|\[\s][^|\[]*?)\s*\|)")
 
 # Providers that shouldn't be required in README
 # (specialized tools, observability, database providers that aren't LLM providers)
@@ -97,9 +96,9 @@ def get_readme_provider_names():
             # Extract provider names from table rows that start with |
             # Split by lines and process each line
             for line in table_content.split("\n"):
-                match = PROVIDER_ROW_NAME_PATTERN.match(line)
+                match: Final = PROVIDER_ROW_NAME_PATTERN.match(line)
                 if match:
-                    provider_name = match.group(1) or match.group(2)
+                    provider_name: Final = match.group(1) or match.group(2)
                     if provider_name != "Provider" and not provider_name.startswith("-"):
                         provider_names.append(provider_name)
         else:
