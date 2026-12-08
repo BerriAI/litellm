@@ -73,6 +73,13 @@ impl<'a> ReportedModel<'a> {
         }
     }
 
+    pub(crate) fn complete<A: NamesModel>(&self, answer: A) -> A {
+        match self.fell_back {
+            true => answer,
+            false => answer.naming(self.requested),
+        }
+    }
+
     /// `output` naming the model. A complete answer names it unless a fallback served it. A
     /// stream names it in the event `stamp` picks, whether or not a fallback served it.
     pub(crate) fn restamp<A: NamesModel, H, E: Send + 'static>(
@@ -81,8 +88,7 @@ impl<'a> ReportedModel<'a> {
         stamp: StampEvent,
     ) -> RouteOutput<A, H, E> {
         match output {
-            RouteOutput::Complete(body) if self.fell_back => RouteOutput::Complete(body),
-            RouteOutput::Complete(body) => RouteOutput::Complete(body.naming(self.requested)),
+            RouteOutput::Complete(body) => RouteOutput::Complete(self.complete(body)),
             RouteOutput::Stream { head, mut chunks } => {
                 chunks.push_stage(Stamping {
                     requested: self.requested.to_owned(),
