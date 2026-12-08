@@ -330,9 +330,23 @@ async def test_oss_classifier_honors_classifier_caller_system_prompt(
 @pytest.mark.parametrize("classifier", [{"provider": "jev"}, {"provider": "laya", "model": "english"}])
 @pytest.mark.parametrize(("mode", "forwards_system"), [("auto", False), ("omit", False), ("include", True)])
 @pytest.mark.parametrize("user_agent", ["claude-cli/2.1.233", "anthropic-sdk-python/0.80.0"])
-@pytest.mark.parametrize("system_location", ["request_kwargs", "proxy_body"])
+@pytest.mark.parametrize(
+    ("call_type", "system_location", "is_messages_api_system"),
+    [
+        ("anthropic_messages", "request_kwargs", True),
+        ("anthropic_messages", "proxy_body", False),
+        ("acompletion", "request_kwargs", False),
+        (None, "request_kwargs", False),
+    ],
+)
 async def test_oss_classifier_quotes_messages_api_top_level_system_only_under_include(
-    classifier: dict[str, str], mode: str, forwards_system: bool, user_agent: str, system_location: str
+    classifier: dict[str, str],
+    mode: str,
+    forwards_system: bool,
+    user_agent: str,
+    call_type: str | None,
+    system_location: str,
+    is_messages_api_system: bool,
 ) -> None:
     upstream: Final = respx.Router(assert_all_called=True)
     route: Final = upstream.post("https://typesafe.test/v1/systemone").respond(
@@ -368,6 +382,7 @@ async def test_oss_classifier_quotes_messages_api_top_level_system_only_under_in
         model="oss-top-level-system",
         messages=[{"role": "user", "content": "ok, go ahead"}],
         request_kwargs=request_kwargs,
+        call_type=call_type,
     )
     await GLOBAL_LOGGING_WORKER.flush()
     await handler.client.aclose()
@@ -376,7 +391,7 @@ async def test_oss_classifier_quotes_messages_api_top_level_system_only_under_in
     assert result.routing_decision["cause"] == "jev_classifier"
     state: Final = str(json.loads(route.calls.last.request.content)["state"])
     assert "ok, go ahead" in state
-    assert ("MESSAGES_API_SYSTEM_PROMPT" in state) is forwards_system
+    assert ("MESSAGES_API_SYSTEM_PROMPT" in state) is (forwards_system and is_messages_api_system)
 
 
 @pytest.mark.asyncio
@@ -415,6 +430,7 @@ async def test_oss_classifier_include_drops_claude_code_billing_header_from_top_
         model="oss-billing-header",
         messages=[{"role": "user", "content": "ok, go ahead"}],
         request_kwargs={"metadata": {"user_agent": "claude-cli/2.1.305"}, "system": top_level_system},
+        call_type="anthropic_messages",
     )
     await GLOBAL_LOGGING_WORKER.flush()
     await handler.client.aclose()

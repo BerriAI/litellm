@@ -10666,13 +10666,23 @@ class TestContextAwareClassifier:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode,forwards_system", [("auto", False), ("omit", False), ("include", True)])
-    @pytest.mark.parametrize("system_location", ["request_kwargs", "proxy_body"])
+    @pytest.mark.parametrize(
+        ("call_type", "system_location", "is_messages_api_system"),
+        [
+            ("anthropic_messages", "request_kwargs", True),
+            ("anthropic_messages", "proxy_body", False),
+            ("acompletion", "request_kwargs", False),
+            (None, "request_kwargs", False),
+        ],
+    )
     async def test_classifier_caller_system_prompt_mode_reads_messages_api_top_level_system(
         self,
         llm_classifier_config: dict[str, object],
         mode: str,
         forwards_system: bool,
+        call_type: str | None,
         system_location: str,
+        is_messages_api_system: bool,
     ) -> None:
         dependency: Final = MagicMock(acompletion=AsyncMock(return_value=_llm_response('{"tier": "COMPLEX"}')))
         router: Final = ComplexityRouter(
@@ -10691,13 +10701,15 @@ class TestContextAwareClassifier:
             ),
         }
 
-        result: Final = await router.async_pre_routing_hook("test-complexity-router", request_kwargs, messages)
+        result: Final = await router.async_pre_routing_hook(
+            "test-complexity-router", request_kwargs, messages, call_type=call_type
+        )
 
         assert result is not None and result.routing_decision["cause"] == "llm_classifier"
         assert result.messages == messages
         payload: Final = dependency.acompletion.call_args.kwargs["messages"][1]["content"]
         assert payload.endswith("Classify this message:\nNow prove it cannot livelock")
-        assert ("CLAUDE_CODE_SYSTEM_PROMPT" in payload) is forwards_system
+        assert ("CLAUDE_CODE_SYSTEM_PROMPT" in payload) is (forwards_system and is_messages_api_system)
 
     def test_classifier_caller_system_prompt_rejects_unknown_mode(self, llm_classifier_config: dict[str, object]):
         with pytest.raises(ValidationError):

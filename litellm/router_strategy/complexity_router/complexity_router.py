@@ -74,7 +74,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.redis.stores.router_session_pins import TierModelPin, TierSessionPin
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
 from litellm.router_strategy.adaptive_router.classifier import classify_prompt
-from litellm.router_strategy.complexity_router.context_compaction import compaction_pending
+from litellm.router_strategy.complexity_router.context_compaction import compaction_pending, surface_for_call
 from litellm.router_strategy.complexity_router.tier_predictor import (
     TierSuccessPredictor,
     resolve_tier_artifact,
@@ -577,29 +577,10 @@ def _estimated_conversation_tokens(messages: Sequence[Mapping[str, object]] | No
     return sum(sum(_conversation_text_lengths(message.get("content"))) // 4 for message in messages or ())
 
 
-class _MessagesApiSystemBody(BaseModel, frozen=True):
-    system: object = None
-
-
-class _MessagesApiProxyRequest(BaseModel, frozen=True):
-    body: _MessagesApiSystemBody | None = None
-
-
-class _MessagesApiSystemCarrier(BaseModel, frozen=True):
-    system: object = None
-    proxy_server_request: _MessagesApiProxyRequest | None = None
-
-
-def _top_level_system_prompt(request_kwargs: Mapping[str, object] | None) -> str | None:
-    if request_kwargs is None:
+def _top_level_system_prompt(request_kwargs: Mapping[str, object] | None, call_type: str | None) -> str | None:
+    if request_kwargs is None or call_type is None or surface_for_call(call_type) != "messages":
         return None
-    try:
-        carrier: Final = _MessagesApiSystemCarrier.model_validate(request_kwargs)
-    except ValidationError:
-        return None
-    body: Final = carrier.proxy_server_request.body if carrier.proxy_server_request else None
-    system: Final = carrier.system or (body.system if body else None)
-    return _message_text(system_without_claude_code_billing_header(system)) or None
+    return _message_text(system_without_claude_code_billing_header(request_kwargs.get("system"))) or None
 
 
 def _inline_image_part(part: Mapping[str, object]) -> ChatCompletionImageObject | None:
@@ -2092,6 +2073,7 @@ class ComplexityRouter(CustomLogger):
         request_kwargs: dict[str, object] | None = None,
         messages: Sequence[Mapping[str, object]] | None = None,
         raw_messages: list[dict[str, object]] | None = None,  # mutable-ok: same shape _run_routing_plugins receives
+        call_type: str | None = None,
     ) -> ClassificationOutcome:
         """
         Classify a prompt by complexity, using the LLM classifier when configured.
@@ -2108,20 +2090,22 @@ class ComplexityRouter(CustomLogger):
         if self.config.classifier_type == "custom":
             return await self._classify_with_plugin(prompt, system_prompt, request_kwargs, raw_messages)
         if self.config.classifier_type == "oss_classifier":
-            return await self._jev_classifier_outcome(prompt, system_prompt, request_kwargs, messages)
+            return await self._jev_classifier_outcome(prompt, system_prompt, request_kwargs, messages, call_type)
         if self.config.classifier_type in ("heuristic_first", "hybrid") and _encrypted_classifier_task(
             request_kwargs, self._reminder_markers_for_request(request_kwargs or EMPTY_MAPPING)
         ):
-            return await self._llm_classifier_outcome(prompt, system_prompt, request_kwargs, messages)
+            return await self._llm_classifier_outcome(
+                prompt, system_prompt, request_kwargs, messages, call_type=call_type
+            )
         if self.config.classifier_type == "heuristic_first" and self.config.classifier_llm_config is not None:
-            return await self._classify_heuristic_first(prompt, system_prompt, request_kwargs, messages)
+            return await self._classify_heuristic_first(prompt, system_prompt, request_kwargs, messages, call_type)
         if self.config.classifier_type == "hybrid" and self.config.classifier_llm_config is not None:
-            return await self._classify_hybrid(prompt, system_prompt, request_kwargs, messages)
+            return await self._classify_hybrid(prompt, system_prompt, request_kwargs, messages, call_type)
         if self.config.classifier_type == "capability" and self.config.classifier_llm_config is not None:
             return await self._capability_classifier_outcome(prompt, request_kwargs, messages)
         if self.config.classifier_type not in ("llm", "llm_v2") or self.config.classifier_llm_config is None:
             return self._classify_locally(prompt, system_prompt)
-        return await self._llm_classifier_outcome(prompt, system_prompt, request_kwargs, messages)
+        return await self._llm_classifier_outcome(prompt, system_prompt, request_kwargs, messages, call_type=call_type)
 
     def _classify_locally(self, prompt: str, system_prompt: str | None) -> ClassificationOutcome:
         if self._tier_success_predictor is not None:
@@ -2178,6 +2162,7 @@ class ComplexityRouter(CustomLogger):
         system_prompt: str | None,
         request_kwargs: dict[str, object] | None,  # mutable-ok: handed to _classify_with_llm as-is
         messages: Sequence[Mapping[str, object]] | None,
+        call_type: str | None = None,
     ) -> ClassificationOutcome:
         """Score locally, and only pay for the classifier call when the scorer did not confidently
         place the request at or below heuristic_first_max_tier.
@@ -2205,7 +2190,9 @@ class ComplexityRouter(CustomLogger):
         )
         if decided_cheaply:
             return scored._replace(cause="heuristic_first_short_circuit")
-        return await self._llm_classifier_outcome(prompt, system_prompt, request_kwargs, messages, scored=scored)
+        return await self._llm_classifier_outcome(
+            prompt, system_prompt, request_kwargs, messages, scored=scored, call_type=call_type
+        )
 
     async def _classify_hybrid(
         self,
@@ -2213,6 +2200,7 @@ class ComplexityRouter(CustomLogger):
         system_prompt: str | None,
         request_kwargs: dict[str, object] | None,  # mutable-ok: handed to _classify_with_llm as-is
         messages: Sequence[Mapping[str, object]] | None,
+        call_type: str | None = None,
     ) -> ClassificationOutcome:
         """Score locally, and only pay for the classifier when the score sits near a tier boundary.
 
@@ -2232,7 +2220,9 @@ class ComplexityRouter(CustomLogger):
         )
         if decided:
             return scored._replace(cause="hybrid_short_circuit")
-        return await self._llm_classifier_outcome(prompt, system_prompt, request_kwargs, messages, scored=scored)
+        return await self._llm_classifier_outcome(
+            prompt, system_prompt, request_kwargs, messages, scored=scored, call_type=call_type
+        )
 
     def _classifier_image_parts(
         self, messages: Sequence[Mapping[str, object]] | None
@@ -2343,6 +2333,7 @@ class ComplexityRouter(CustomLogger):
         request_kwargs: dict[str, object] | None,  # mutable-ok: handed to _classify_with_llm as-is
         messages: Sequence[Mapping[str, object]] | None,
         scored: ClassificationOutcome | None = None,
+        call_type: str | None = None,
     ) -> ClassificationOutcome:
         """Call the LLM classifier and turn its verdict, or its failure, into an outcome.
 
@@ -2362,14 +2353,18 @@ class ComplexityRouter(CustomLogger):
             )
         try:
             if self.config.classifier_type == "llm_v2":
-                v2_outcome: Final = await self._classify_with_llm_v2(prompt, system_prompt, request_kwargs, messages)
+                v2_outcome: Final = await self._classify_with_llm_v2(
+                    prompt, system_prompt, request_kwargs, messages, call_type
+                )
                 if breaker is not None and permit is not None:
                     if v2_outcome.cause == "llm_v2_fallback":
                         breaker.record_failure(permit, is_timeout=False)
                     else:
                         breaker.record_success(permit)
                 return v2_outcome
-            tier, classifier_cost = await self._classify_with_llm(prompt, system_prompt, request_kwargs, messages)
+            tier, classifier_cost = await self._classify_with_llm(
+                prompt, system_prompt, request_kwargs, messages, call_type
+            )
             if breaker is not None and permit is not None:
                 breaker.record_success(permit)
             return ClassificationOutcome(
@@ -2401,6 +2396,7 @@ class ComplexityRouter(CustomLogger):
         system_prompt: str | None,
         request_kwargs: Mapping[str, object] | None,
         messages: Sequence[Mapping[str, object]] | None,
+        call_type: str | None = None,
     ) -> ClassificationOutcome:
         config: Final = self.config.opensource_classifier_config
         client: Final = self._jev_client
@@ -2446,7 +2442,7 @@ class ComplexityRouter(CustomLogger):
         budgeted: Final = await offload_token_count(fit_jev_request)(
             build_request,
             prompt,
-            self._classifier_caller_constraints(system_prompt, request_kwargs, messages),
+            self._classifier_caller_constraints(system_prompt, request_kwargs, messages, call_type),
             jev_input_targets(self.ctx, config),
             _truncate,
         )
@@ -2704,16 +2700,13 @@ class ComplexityRouter(CustomLogger):
         system_prompt: str | None,
         request_kwargs: Mapping[str, object] | None,
         messages: Sequence[Mapping[str, object]] | None,
+        call_type: str | None,
     ) -> str | None:
         match self.config.classifier_caller_system_prompt:
             case "include":
                 caller_instructions: Final = _caller_instruction_text(messages or ()) or system_prompt
-                return (
-                    "\n\n".join(
-                        text for text in (_top_level_system_prompt(request_kwargs), caller_instructions) if text
-                    )
-                    or None
-                )
+                top_level_system: Final = _top_level_system_prompt(request_kwargs, call_type)
+                return "\n\n".join(text for text in (top_level_system, caller_instructions) if text) or None
             case "omit":
                 return None
             case "auto":
@@ -2770,6 +2763,7 @@ class ComplexityRouter(CustomLogger):
         system_prompt: str | None = None,
         request_kwargs: Mapping[str, object] | None = None,
         messages: Sequence[Mapping[str, object]] | None = None,
+        call_type: str | None = None,
     ) -> tuple[ComplexityTier | str, float | None]:
         """
         Call the configured classifier model with a system/user role split and prior-turn context.
@@ -2783,6 +2777,7 @@ class ComplexityRouter(CustomLogger):
             system_prompt: Caller task constraints, filtered by classifier_caller_system_prompt
             request_kwargs: Request metadata for spend attribution
             messages: Full message history for extracting prior turns and the trajectory signal
+            call_type: The router's handler name, which decides whether a top-level `system` is the Messages API's
         """
         llm_config: Final = self.config.classifier_llm_config
         classifier_system_prompt: Final = self._classifier_system_prompt
@@ -2794,7 +2789,7 @@ class ComplexityRouter(CustomLogger):
         encrypted_task: Final = _encrypted_classifier_task(request_kwargs, marker_pairs)
         user_payload: Final = self._classifier_context_payload(
             prompt,
-            self._classifier_caller_constraints(system_prompt, request_kwargs, messages),
+            self._classifier_caller_constraints(system_prompt, request_kwargs, messages, call_type),
             request_kwargs,
             messages,
             encrypted_task=encrypted_task is not None,
@@ -2904,6 +2899,7 @@ class ComplexityRouter(CustomLogger):
         system_prompt: str | None,
         request_kwargs: Mapping[str, object] | None,
         messages: Sequence[Mapping[str, object]] | None,
+        call_type: str | None = None,
     ) -> ClassificationOutcome:
         v2: Final = self.config.llm_v2_config
         if v2 is None or self._classifier_system_prompt is None:
@@ -2917,7 +2913,9 @@ class ComplexityRouter(CustomLogger):
             else tuple(reversed(tuple(_iter_human_asks_newest_first(messages or (), markers))))
         )
         task_context: Final[LLMV2TaskContext] = {
-            "caller_constraints": self._classifier_caller_constraints(system_prompt, request_kwargs, messages),
+            "caller_constraints": self._classifier_caller_constraints(
+                system_prompt, request_kwargs, messages, call_type
+            ),
             "task_and_follow_ups": asks or (prompt,),
         }
         task: Final = json.dumps(task_context)
@@ -4832,6 +4830,7 @@ class ComplexityRouter(CustomLogger):
             conversation_continuing=conversation_continuing,
             resolved_messages=resolved_messages,
             context_fit=context_fit,
+            call_type=call_type,
         )
         cache_adjusted_response: Final = await self._apply_prompt_cache_routing(
             routed_response, messages, request_kwargs, context_fit
@@ -4939,6 +4938,7 @@ class ComplexityRouter(CustomLogger):
         conversation_continuing: bool = True,
         resolved_messages: Sequence[Mapping[str, object]] | None = None,
         context_fit: _RequestContextFit | None = None,
+        call_type: str | None = None,
     ) -> PreRoutingHookResponse | None:
         """
         Classifies the request by complexity and returns the appropriate model.
@@ -4951,9 +4951,12 @@ class ComplexityRouter(CustomLogger):
             messages: The messages in the request.
             input: Optional input for Responses API or embeddings.
             specific_deployment: Whether a specific deployment was requested.
+            conversation_continuing: Whether this request continues a conversation that was already underway.
             resolved_messages: Messages the caller already resolved, to avoid converting
                 the request format a second time. Resolved here when absent, so a direct
                 caller does not have to.
+            context_fit: The request's context-window placement, when the hook measured it.
+            call_type: The router's handler name, which decides whether a top-level `system` is the Messages API's.
 
         Returns:
             PreRoutingHookResponse with the routed model, or None if no routing needed.
@@ -5094,7 +5097,9 @@ class ComplexityRouter(CustomLogger):
         outcome: Final = (
             ClassificationOutcome(tier=housekeeping_tier, score=None, signals=("housekeeping",), cause="housekeeping")
             if housekeeping_tier is not None
-            else await self.aclassify(ask, system_prompt, request_kwargs, resolved_messages, raw_messages=messages)
+            else await self.aclassify(
+                ask, system_prompt, request_kwargs, resolved_messages, raw_messages=messages, call_type=call_type
+            )
         )
         tier, score, signals = outcome.tier, outcome.score, outcome.signals
         classified_tier: Final = tier
