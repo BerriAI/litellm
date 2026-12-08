@@ -1,6 +1,7 @@
 # What is this?
 ## Common Utility file for Logging handler
 # Logging function -> log the exact model details + what's being sent | Non-Blocking
+import asyncio
 import copy
 import datetime
 import functools
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime as dt_object
@@ -45,6 +46,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     INTERNAL_CALLBACK_NAMES,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
+    LOGGING_WORKER_MAX_TIME_PER_COROUTINE,
     PROVIDER_REQUEST_ID_HEADERS,
     REDACTED_BY_LITELLM,
 )
@@ -53,6 +55,7 @@ from litellm.cost_calculator import (
     RealtimeAPITokenUsageProcessor,
     ResponsesWebSocketTokenUsageProcessor,
     billed_flat_cost,
+    foreign_deployment_model_info,
     get_usage_object,
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
@@ -183,6 +186,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     RawRequestTypedDict,
+    ScheduledSdkPricing,
     StandardBuiltInToolsParams,
     StandardCallbackDynamicParams,
     StandardLoggingAdditionalHeaders,
@@ -203,7 +207,7 @@ from litellm.types.utils import (
     Usage,
 )
 from litellm.types.videos.main import VideoObject
-from litellm.utils import get_base_model_from_metadata, print_verbose
+from litellm.utils import get_base_model_from_metadata, print_verbose, refresh_scheduled_pricing
 
 from ..integrations.argilla import ArgillaLogger
 from ..integrations.arize.arize_phoenix import ArizePhoenixLogger
@@ -492,6 +496,7 @@ def deployment_pricing_model_info(model_id: str | None, deployment_model: str | 
     """
     if model_id is None:
         return None
+    refresh_scheduled_pricing()
     registered: Final = litellm.model_cost.get(model_id)
     if not isinstance(registered, dict) or not any(registered.get(key) is not None for key in _DEPLOYMENT_PRICING_KEYS):
         return None
@@ -541,7 +546,7 @@ def resolve_vertex_location_for_cost(
     custom_llm_provider: str | None,
     litellm_params: Mapping[str, object] | None,
     optional_params: Mapping[str, object] | None,
-    model: str,
+    model: str | None,
 ) -> str | None:
     """
     The Vertex AI location a request was served from, resolved the same way
@@ -553,7 +558,7 @@ def resolve_vertex_location_for_cost(
     created before the router picks a deployment, so the deployment's location
     never lands in litellm_params.
     """
-    if custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
+    if model is None or custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
         return None
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
@@ -610,6 +615,19 @@ def _timestamp_seconds(moment: object) -> float | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class BilledRoundsSpend:
+    usage: Usage
+    cost: float
+    cost_breakdown: CostBreakdown | None
+
+
+@dataclass(frozen=True, slots=True)
+class BilledRoundsDispatch:
+    dispatch: Coroutine[object, object, None]
+    spend: BilledRoundsSpend
+
+
 def configured_callbacks(configured: object) -> tuple[str | Callable[..., object] | CustomLogger, ...] | None:
     if not isinstance(configured, list):
         return None
@@ -637,9 +655,11 @@ class Logging(LiteLLMLoggingBaseClass):
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
     a2a_agent_price_entry: ModelInfo | None = None
+    scheduled_sdk_price_entry: ModelInfo | None = None
     a2a_agent_id: str | None = None
     custom_cost_per_token: CostPerToken | None = None
     custom_cost_per_second: float | None = None
+    price_region: str | None = None
     stream_options = None
     litellm_request_debug: bool = False
     streamed_anthropic_message_id: str | None = None
@@ -860,7 +880,41 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_enqueued: bool = False
         self._sync_success_scheduled: bool = False
         self.on_detached_stream_failure: Callable[[Exception], Awaitable[None]] | None = None
+        self.on_stream_refused: Callable[[], Awaitable[None]] | None = None
+        self._stream_success_refused: bool = False
+        self._stream_success_claimed: bool = False
+        self._stream_success_log: asyncio.Task[None] | None = None
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
+
+    def refuse_stream_success(self) -> None:
+        """A post-call hook refused this stream, so its failure log is its only spend row and a success log the
+        stream bills later, at teardown, is dropped."""
+        self._stream_success_refused = True
+
+    @property
+    def stream_success_refused(self) -> bool:
+        return self._stream_success_refused
+
+    def claim_stream_success(self) -> bool:
+        """The stream's success log is about to run, so a later refusal keeps it instead of billing a second row.
+        Returns False when a post-call hook already refused the stream."""
+        if self._stream_success_refused:
+            return False
+        self._stream_success_claimed = True
+        return True
+
+    @property
+    def stream_success_claimed(self) -> bool:
+        return self._stream_success_claimed
+
+    def track_stream_success_log(self, success_log: asyncio.Task[None]) -> None:
+        self._stream_success_log = success_log
+
+    async def stream_success_logged(self) -> None:
+        """A failure log rewrites the payload an in-flight success log is still delivering, so it waits for that
+        log first, bounded like any logging coroutine."""
+        if self._stream_success_log is not None:
+            await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -1086,6 +1140,16 @@ class Logging(LiteLLMLoggingBaseClass):
             web_search_options=StandardBuiltInToolCostTracking.get_web_search_options(kwargs or {}),
             file_search=StandardBuiltInToolCostTracking.get_file_search_tool_call(kwargs or {}),
         )
+
+    def set_price_region(self, region: str | None) -> None:
+        self.price_region = region
+
+    def region_for_cost(self, custom_llm_provider: str | None) -> str | None:
+        mantle_region: Final = _resolve_mantle_region_for_cost(
+            custom_llm_provider=custom_llm_provider,
+            litellm_params=self.model_call_details.get("litellm_params"),
+        )
+        return mantle_region or (self.price_region if custom_llm_provider == "bedrock" else None)
 
     def get_router_model_id(self) -> str | None:
         """Extract the router deployment model_id from litellm_params.
@@ -2100,49 +2164,69 @@ class Logging(LiteLLMLoggingBaseClass):
         if self.a2a_agent_cost_per_query is not None:
             return self._a2a_agent_response_cost(self.a2a_agent_cost_per_query)
 
-        result_hidden_params: Final = getattr(priced_result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
-        if isinstance(priced_result, (BaseModel, HttpxBinaryResponseContent)) and hasattr(
-            priced_result, "_hidden_params"
-        ):
-            hidden_params: Final = result_hidden_params
-            if (
-                "response_cost" in hidden_params and hidden_params["response_cost"] is not None
-            ):  # use cost if already calculated
-                self._record_zero_cost_diagnostic(
-                    priced_result,
-                    hidden_params["response_cost"],
-                    litellm_model_name=litellm_model_name,
-                    router_model_id=router_model_id or hidden_params.get("model_id"),
-                )
-                return hidden_params["response_cost"]
-            elif router_model_id is None and "model_id" in hidden_params:  # use model_id if not already set
-                router_model_id = hidden_params["model_id"]
-
-        # Fallback: extract router_model_id from litellm_params when not available
-        # from the result object. ResponsesAPIResponse objects (used by /v1/responses
-        # streaming) don't carry _hidden_params["model_id"] like ModelResponse does.
-        if router_model_id is None:
-            router_model_id = self.get_router_model_id()
-
-        ## RESPONSE COST ##
-        custom_pricing: Final = self.a2a_agent_price_entry is not None or self.custom_pricing_for(priced_result)
-
-        prompt: Final = self._prompt_for_cost_calculation()
-
         model_value: Final = litellm_model_name or self.model
-        cost_cache_hit_value: Final = (
-            self.model_call_details.get("cache_hit", False) if cache_hit is None else cache_hit
-        )
-        cost_cache_hit: Final[bool | None] = cast(  # cast-ok: callback metadata is caller-provided
-            bool | None, cost_cache_hit_value
-        )
-        provider_value: Final = self.model_call_details.get("custom_llm_provider", None)
-        cost_custom_llm_provider: Final[str | None] = cast(  # cast-ok: callback metadata is caller-provided
+        provider_value: Final[object] = self.model_call_details.get("custom_llm_provider")
+        cost_custom_llm_provider: Final = cast(  # cast-ok: preserve callback metadata for downstream cost calculation
             str | None, provider_value
         )
-        base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
+        has_response_metadata: Final = isinstance(priced_result, (BaseModel, HttpxBinaryResponseContent)) and hasattr(
+            priced_result, "_hidden_params"
+        )
+        hidden_params: Final = getattr(priced_result, HIDDEN_PARAMS_ATTR, None) or MappingProxyType({})
+        stored_cost: Final[float | None] = hidden_params.get("response_cost") if has_response_metadata else None
+        response_router_model_id: Final = (
+            (router_model_id or hidden_params.get("model_id")) if has_response_metadata else router_model_id
+        )
+
+        attach_scheduled_pricing: Final = (
+            isinstance(priced_result, ModelResponse)
+            and self.scheduled_sdk_price_entry is not None
+            and priced_result.scheduled_sdk_pricing is None
+        )
 
         try:
+            needs_region: Final = stored_cost is None or attach_scheduled_pricing
+            litellm_params: Final = object_mapping(getattr(self, "litellm_params", None)) if needs_region else None
+            raw_data_residency: Final = litellm_params.get("data_residency") if litellm_params is not None else None
+            data_residency: Final = raw_data_residency if isinstance(raw_data_residency, str) else None
+            vertex_location: Final = (
+                resolve_vertex_location_for_cost(
+                    custom_llm_provider=provider_value if isinstance(provider_value, str) else None,
+                    litellm_params=litellm_params,
+                    optional_params=object_mapping(getattr(self, "optional_params", None)),
+                    model=model_value,
+                )
+                if needs_region
+                else None
+            )
+            if needs_region and isinstance(priced_result, ModelResponse) and self.scheduled_sdk_price_entry is not None:
+                priced_result.scheduled_sdk_pricing = ScheduledSdkPricing(
+                    model=model_value,
+                    prices=self.scheduled_sdk_price_entry,
+                    data_residency=data_residency,
+                    vertex_location=vertex_location,
+                )
+
+            if stored_cost is not None:
+                self._record_zero_cost_diagnostic(
+                    priced_result,
+                    stored_cost,
+                    litellm_model_name=litellm_model_name,
+                    router_model_id=response_router_model_id,
+                )
+                return stored_cost
+
+            # Responses API streams may only carry the deployment id in the request.
+            cost_router_model_id: Final = (
+                self.get_router_model_id() if response_router_model_id is None else response_router_model_id
+            )
+
+            custom_pricing: Final = self.a2a_agent_price_entry is not None or self.custom_pricing_for(priced_result)
+            base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
+            cost_cache_hit: Final = cast(  # cast-ok: callback metadata is caller-provided
+                bool | None, self.model_call_details.get("cache_hit", False) if cache_hit is None else cache_hit
+            )
+
             response_cost_calculator_kwargs: Final = {
                 "response_object": priced_result,
                 "model": model_value,
@@ -2152,28 +2236,16 @@ class Logging(LiteLLMLoggingBaseClass):
                 "call_type": self.call_type,
                 "optional_params": self.optional_params,
                 "custom_pricing": custom_pricing,
-                "requested_model_info_override": self.a2a_agent_price_entry,
+                "requested_model_info_override": self.a2a_agent_price_entry or self.scheduled_sdk_price_entry,
                 "custom_cost_per_token": self.custom_cost_per_token if custom_pricing else None,
                 "custom_cost_per_second": self.custom_cost_per_second if custom_pricing else None,
-                "prompt": prompt,
+                "prompt": self._prompt_for_cost_calculation(),
                 "standard_built_in_tools_params": self.standard_built_in_tools_params,
-                "router_model_id": router_model_id,
+                "router_model_id": cost_router_model_id,
                 "litellm_logging_obj": self,
-                "data_residency": (
-                    self.litellm_params.get("data_residency")
-                    if hasattr(self, "litellm_params") and self.litellm_params
-                    else None
-                ),
-                "vertex_location": resolve_vertex_location_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=(self.litellm_params if hasattr(self, "litellm_params") else None),
-                    optional_params=self.optional_params,
-                    model=model_value,
-                ),
-                "region_name": _resolve_mantle_region_for_cost(
-                    custom_llm_provider=cost_custom_llm_provider,
-                    litellm_params=self.model_call_details.get("litellm_params"),
-                ),
+                "data_residency": data_residency,
+                "vertex_location": vertex_location,
+                "region_name": self.region_for_cost(cost_custom_llm_provider),
             }
         except Exception as e:  # error creating kwargs for cost calculation
             debug_info = StandardLoggingModelCostFailureDebugInformation(
@@ -2182,7 +2254,7 @@ class Logging(LiteLLMLoggingBaseClass):
             )
             verbose_logger.debug("response_cost_failure_debug_information: %s", debug_info)
             self.model_call_details["response_cost_failure_debug_information"] = debug_info
-            return None
+            return stored_cost
 
         try:
             reported_cost: Final = self._provider_reported_cost
@@ -2207,7 +2279,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 priced_result,
                 total_response_cost,
                 litellm_model_name=litellm_model_name,
-                router_model_id=router_model_id,
+                router_model_id=cost_router_model_id,
             )
             return total_response_cost
         except Exception as e:  # error calculating cost
@@ -2228,7 +2300,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 None,
                 calculation_failed=True,
                 litellm_model_name=litellm_model_name,
-                router_model_id=router_model_id,
+                router_model_id=cost_router_model_id,
             )
 
         return None
@@ -2324,10 +2396,7 @@ class Logging(LiteLLMLoggingBaseClass):
             custom_pricing=self.custom_pricing_for(result),
             base_model=get_base_model_from_metadata(model_call_details=self.model_call_details),
             router_model_id=router_model_id or self.get_router_model_id(),
-            region_name=_resolve_mantle_region_for_cost(
-                custom_llm_provider=custom_llm_provider,
-                litellm_params=self.model_call_details.get("litellm_params"),
-            ),
+            region_name=self.region_for_cost(custom_llm_provider),
             litellm_logging_obj=self,
         )
         if pricing is None:
@@ -2523,6 +2592,10 @@ class Logging(LiteLLMLoggingBaseClass):
         """Stash what an interrupted stream already consumed so the failure log bills it instead of zero."""
         self.model_call_details["combined_usage_object"] = usage
         self.model_call_details["response_cost"] = response_cost
+
+    def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
+        self.record_partial_usage_for_failure(spend.usage, spend.cost)
+        self.cost_breakdown = spend.cost_breakdown
 
     def owe_failed_attempt_on_success(self, usage: Usage, response_cost: float) -> None:
         """A failed attempt the router falls back from stays owed by the attempt that serves the request."""
@@ -3974,23 +4047,7 @@ class Logging(LiteLLMLoggingBaseClass):
         for callback in callbacks:
             try:
                 if isinstance(callback, CustomGuardrail):
-                    from litellm.types.guardrails import GuardrailEventHooks
-
-                    if (
-                        callback.should_run_guardrail(
-                            data=self.model_call_details,
-                            event_type=GuardrailEventHooks.logging_only,
-                        )
-                        is not True
-                    ):
-                        continue
-
-                    self.shadow_eval_request_snapshot = None
-                    self.model_call_details, result = await callback.async_logging_hook(
-                        kwargs=self.model_call_details,
-                        result=result,
-                        call_type=self.call_type,
-                    )
+                    result = await self._run_guardrail_logging_hook(callback, result)
                 elif isinstance(callback, CustomLogger):
                     result = redact_message_input_output_from_custom_logger(
                         result=result, litellm_logging_obj=self, custom_logger=callback
@@ -4149,6 +4206,45 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
                 self._handle_callback_failure(callback=callback)
         await flush_post_call_redis_batches()
+
+    async def _run_guardrail_logging_hook(self, callback: CustomGuardrail, result: object) -> object:
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        if (
+            callback.should_run_guardrail(data=self.model_call_details, event_type=GuardrailEventHooks.logging_only)
+            is not True
+        ):
+            return result
+        self.shadow_eval_request_snapshot = None
+        self.model_call_details, hooked_result = await callback.async_logging_hook(
+            kwargs=self.model_call_details,
+            result=result,
+            call_type=self.call_type,
+        )
+        return hooked_result
+
+    async def mask_refused_stream_failure_log(self) -> None:
+        if should_redact_message_logging(self.model_call_details):
+            return
+        for callback in self._async_failure_callbacks():
+            if not isinstance(callback, CustomGuardrail):
+                continue
+            try:
+                await self._run_guardrail_logging_hook(callback, None)
+            except Exception:  # noqa: BLE001  # one failing hook must not skip the failure log
+                verbose_logger.error(
+                    "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
+                    traceback.format_exc(),
+                )
+                self._handle_callback_failure(callback=callback)
+
+    def _async_failure_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
+        return tuple(
+            self.get_combined_callback_list(
+                dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
+                global_callbacks=litellm._async_failure_callback,
+            )
+        )
 
     def _handle_callback_failure(self, callback: object):
         """
@@ -4490,10 +4586,7 @@ class Logging(LiteLLMLoggingBaseClass):
             end_time=end_time,
         )
 
-        callbacks: Final = self.get_combined_callback_list(
-            dynamic_success_callbacks=self.dynamic_async_failure_callbacks,
-            global_callbacks=litellm._async_failure_callback,
-        )
+        callbacks: Final = self._async_failure_callbacks()
 
         result: Final = None  # result sent to all loggers, init this to None incase it's not created
 
@@ -6672,6 +6765,8 @@ class StandardLoggingPayloadSetup:
         api_base: str | None = None,
         router_model_id: str | None = None,
         custom_model_info: ModelInfo | None = None,
+        call_type: str | None = None,
+        requested_model: str | None = None,
     ) -> StandardLoggingModelInformation:
         model_cost_name: Final = select_model_name_for_cost_calc(
             model=base_model if custom_pricing else None,
@@ -6686,12 +6781,16 @@ class StandardLoggingPayloadSetup:
                 base_model=base_model,
                 custom_pricing=custom_pricing,
                 router_model_id=router_model_id,
+                call_type=call_type,
             )
             if router_model_id is not None
             else model_cost_name
         )
-        if model_cost_name is not None and custom_model_info is not None:
-            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=custom_model_info)
+        priced_model_info: Final = custom_model_info or foreign_deployment_model_info(
+            router_model_id, custom_pricing, custom_llm_provider, call_type, requested_model
+        )
+        if model_cost_name is not None and priced_model_info is not None:
+            return StandardLoggingModelInformation(model_map_key=model_cost_name, model_map_value=priced_model_info)
         if model_cost_name is None:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
@@ -7378,7 +7477,9 @@ def get_standard_logging_object_payload(
             init_response_obj=init_response_obj,
             api_base=litellm_params.get("api_base"),
             router_model_id=logging_obj.get_router_model_id(),
-            custom_model_info=logging_obj.a2a_agent_price_entry,
+            custom_model_info=logging_obj.a2a_agent_price_entry or logging_obj.scheduled_sdk_price_entry,
+            call_type=call_type if isinstance(call_type, str) else None,
+            requested_model=logging_obj.model,
         )
 
         error_information, error_str = StandardLoggingPayloadSetup.get_error_information_for_logging_payload(

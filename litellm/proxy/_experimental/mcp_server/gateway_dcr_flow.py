@@ -753,7 +753,7 @@ def aggregate_authorize(
         else (),
         upstream_scopes=upstream_scopes,
     )
-    connect_url: Final = _append_query_params(f"{base_url}/ui/connect", (("connect_flow", handle),))
+    connect_url: Final = _append_query_params(f"{base_url}/ui/connect/", (("connect_flow", handle),))
     response: Final = RedirectResponse(connect_url, status_code=303)
     _set_flow_cookie(response, request, handle, flow)
     return response

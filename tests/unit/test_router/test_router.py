@@ -43,6 +43,7 @@ from litellm.llms.anthropic.pass_through.messages.agentic_streaming_iterator imp
     SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,
 )
 from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, ProxyException, UserAPIKeyAuth
 from litellm.router import (
@@ -59,9 +60,11 @@ from litellm.router import (
     _responses_stream_holds_event,
     _without_line_breaks,
     _carries_provider_output,
+    _search_tool_support,
     Span,
 )
 from litellm.router_strategy import simple_shuffle
+from litellm.router_utils.common_utils import provider_for_generic_call
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 from litellm.router_utils.cooldown_handlers import (
     _async_get_cooldown_deployments,
@@ -7461,10 +7464,92 @@ def test_add_deployment_model_to_endpoint_rewrites_the_model_group_only_as_whole
     router = litellm.Router(model_list=[{"model_name": model, "litellm_params": litellm_params}])
 
     result = router._add_deployment_model_to_endpoint_for_llm_passthrough_route(
-        kwargs={"endpoint": endpoint}, model=model, model_name=litellm_params["model"]
+        kwargs={"endpoint": endpoint},
+        model=model,
+        model_name=litellm_params["model"],
+        deployment_provider=provider_for_generic_call(litellm_params),
     )
 
     assert result["endpoint"] == expected
+
+
+@pytest.mark.parametrize(
+    ("deployment_model", "action", "upstream_path"),
+    [
+        (
+            "bedrock/converse/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        ("bedrock/invoke/us.anthropic.claude-sonnet-5-5", "invoke", "/model/us.anthropic.claude-sonnet-5-5/invoke"),
+        (
+            "bedrock/us-west-2/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        (
+            "bedrock/converse/us-west-2/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            "converse",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile%2Fabc123/converse",
+        ),
+        (
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:custom-model/amazon.nova-micro-v1:0:128k/abc123",
+            "converse",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model%2Famazon.nova-micro-v1:0:128k%2Fabc123/converse",
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc123",
+            "converse-stream",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment%2Fabc123/converse-stream",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bedrock_passthrough_sends_the_model_id_without_route_marker_or_region_path(
+    deployment_model, action, upstream_path
+):
+    sent: Final[list[httpx.Request]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "stopReason": "end_turn",
+            },
+        )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bedrock-group",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "example-secret",
+                    "aws_region_name": "us-east-1",
+                },
+            }
+        ]
+    )
+
+    await router.allm_passthrough_route(
+        model="bedrock-group",
+        endpoint=f"/model/bedrock-group/{action}",
+        method="POST",
+        json={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+        custom_llm_provider="bedrock",
+        client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(bedrock))),
+    )
+
+    assert [request.url.raw_path.decode() for request in sent] == [upstream_path]
 
 
 def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
@@ -7491,6 +7576,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="special-bedrock-model",
         model_name="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"]
@@ -7506,6 +7592,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="special-bedrock-model",
         model_name="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"]
@@ -7521,6 +7608,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="bedrock-model",
         model_name="bedrock/us.meta.llama3-8b-instruct-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"] == "/model/us.meta.llama3-8b-instruct-v1:0/converse"
@@ -7534,6 +7622,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="router-model",
         model_name="bedrock/us.meta.llama3-8b-instruct-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"] == "/model/us.meta.llama3-8b-instruct-v1:0/invoke"
@@ -11827,6 +11916,80 @@ def test_get_configured_service_tiers_reads_only_the_deployments_a_request_can_r
     assert router.get_configured_service_tiers("gpt-6-astra", team_id="team-1") == (["ultrafast"],)
     assert router.get_configured_service_tiers("gpt-6-astra", team_id="team-2") == (["ultrafast"], None)
     assert router.get_configured_service_tiers("gpt-6-astra") == (["ultrafast"],)
+
+
+@pytest.mark.parametrize(
+    "litellm_params, model_info, expected",
+    [
+        ({"model": "anthropic/claude-fable-5-1"}, None, True),
+        ({"model": "bedrock/invoke/us.anthropic.claude-fable-5-1"}, None, True),
+        ({"model": "openai/gpt-6-astra"}, None, None),
+        ({"model": "gemini/gemini-3.8-flash"}, None, None),
+        ({"model": "sonar-pro", "api_base": "https://api.perplexity.ai"}, None, None),
+        ({"model": "gemini/gemini-3.8-flash"}, {"supports_search_tool": True}, True),
+        ({"model": "anthropic/claude-fable-5-1"}, {"supports_search_tool": False}, False),
+    ],
+    ids=[
+        "anthropic-defaults-on",
+        "bedrock-invoke-anthropic-defaults-on",
+        "openai-passthrough-unset",
+        "other-bridged-provider-unset",
+        "provider-inferred-from-api-base-unset",
+        "model-info-opt-in-wins",
+        "model-info-opt-out-wins",
+    ],
+)
+def test_get_search_tool_support_defaults_from_the_provider_and_lets_model_info_override(
+    litellm_params: dict[str, str], model_info: dict[str, bool] | None, expected: bool | None
+):
+    deployment: Final = {"model_name": "codex-model", "litellm_params": litellm_params}
+    router: Final = litellm.Router(model_list=[{**deployment, "model_info": model_info} if model_info else deployment])
+
+    assert router.get_search_tool_support("codex-model") == (expected,)
+
+
+def test_get_search_tool_support_reports_each_routable_deployment_of_the_group():
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "mixed", "litellm_params": {"model": "anthropic/claude-fable-5-1"}},
+            {"model_name": "mixed", "litellm_params": {"model": "openai/gpt-6-astra"}},
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "anthropic/claude-fable-5-1", "api_base": "https://paused.example"},
+                "model_info": {"blocked": True, "supports_search_tool": False},
+            },
+        ]
+    )
+
+    assert router.get_search_tool_support("mixed") == (True, None)
+    assert router.get_search_tool_support("not-a-real-model") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
+@pytest.mark.parametrize("explicit_provider", [False, True])
+async def test_search_tool_catalog_lookup_needs_no_credentials(
+    provider: str, explicit_provider: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    (tmp_path / "chatgpt").mkdir()
+    (tmp_path / "chatgpt" / "auth.json").write_text(
+        json.dumps({"access_token": "expired-access", "refresh_token": "test-refresh", "expires_at": 1})
+    )
+    (tmp_path / "copilot").mkdir()
+    (tmp_path / "copilot" / "api-key.json").write_text(json.dumps({"token": "expired-key", "expires_at": 1}))
+    (tmp_path / "copilot" / "access-token").write_text("test-access")
+    respx_mock.route().respond(401, json={"error": "invalid_grant"})
+    params: Final = (
+        {"model": "catalog-model", "custom_llm_provider": provider}
+        if explicit_provider
+        else {"model": f"{provider}/catalog-model"}
+    )
+
+    assert _search_tool_support({"model_name": "catalog-model", "litellm_params": params}) is None
+    assert len(respx_mock.calls) == 0
 
 
 @pytest.mark.parametrize(
@@ -28607,7 +28770,7 @@ def test_pre_call_checks_filters_an_authenticating_provider_deployment_that_lack
 ):
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
-    (tmp_path / "api-key.json").write_text(json.dumps({"token": "tid=test", "expires_at": 4102444800}))
+    (tmp_path / "access-token").write_text("gho_test")
     model_list: Final = [
         {
             "model_name": "mixed-json-mode",
