@@ -34,9 +34,11 @@ from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
+    ExcludedServicesScope,
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
+    parse_excluded_services_scope,
 )
 from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
@@ -232,7 +234,9 @@ class OpenTelemetryV2(CustomLogger):
         self._tracer_provider: TracerProvider = (
             tracer_provider
             if tracer_provider is not None
-            else build_tracer_provider(self.config, tenant_overrides=True, console_default=console_default)
+            else build_tracer_provider(
+                _config_with_exclusion_policy(self.config), tenant_overrides=True, console_default=console_default
+            )
         )
         self.tracer: Tracer = get_tracer(self._tracer_provider, LITELLM_TRACER_NAME)
         self._metrics_recorder = self._init_metrics(meter_provider)
@@ -1070,21 +1074,26 @@ def publish_global_otel_v2_provider(
 
 
 def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
-    """The datastore services withheld from tenant destinations.
-
-    ``callback_settings.otel.excluded_services`` wins over the env var whichever
-    logger got published: with ``callbacks: [langfuse_otel, otel]`` the ``otel``
-    callback folds into the preset, whose config is env-only.
-    """
-    otel_settings: Final = (litellm.callback_settings or {}).get("otel")
-    configured: Final = _excluded_services_setting(otel_settings) if isinstance(otel_settings, dict) else None
-    if configured is None:
-        return logger.config.excluded_services
-    return excluded_db_systems_from(configured)
+    services, scope = _exclusion_policy(logger.config)
+    return frozenset() if scope == "operator" else services
 
 
-def _excluded_services_setting(otel_settings: Mapping[str, object]) -> object:
-    return otel_settings.get("excluded_services")
+def _exclusion_policy(config: OpenTelemetryV2Config) -> tuple[frozenset[str], ExcludedServicesScope]:
+    settings: Final = as_str_mapping((litellm.callback_settings or {}).get("otel")) or {}
+    configured_services: Final = settings.get("excluded_services")
+    return (
+        config.excluded_services if configured_services is None else excluded_db_systems_from(configured_services),
+        parse_excluded_services_scope(settings["excluded_services_scope"])
+        if "excluded_services_scope" in settings
+        else config.excluded_services_scope,
+    )
+
+
+def _config_with_exclusion_policy(config: OpenTelemetryV2Config) -> OpenTelemetryV2Config:
+    services, scope = _exclusion_policy(config)
+    if (services, scope) == (config.excluded_services, config.excluded_services_scope):
+        return config
+    return config.model_copy(update={"excluded_services": services, "excluded_services_scope": scope})
 
 
 def _registered_v2_logger() -> "OpenTelemetryV2 | None":

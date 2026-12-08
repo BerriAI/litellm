@@ -62,7 +62,6 @@ from litellm.integrations.otel.model.config import (
     capture_message_content_from_env,
     captures_span_content,
     is_unconfigured_placeholder,
-    operator_excluded_db_systems_from_env,
 )
 from litellm.integrations.otel.model.semconv import (
     DB,
@@ -1962,7 +1961,9 @@ def build_tracer_provider(
     vendor preset or the proxy's background global logger was never asked to print.
     """
     excluded_db_systems: Final[frozenset[str]] = (
-        operator_excluded_db_systems_from_env() if tenant_overrides and exporter is None else frozenset()
+        config.excluded_services
+        if tenant_overrides and exporter is None and config.excluded_services_scope in ("operator", "all")
+        else frozenset()
     )
     provider: Final = (
         _OperatorTracerProvider(config, excluded_db_systems)

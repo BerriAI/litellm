@@ -31,7 +31,6 @@ from litellm.integrations.otel.model.baggage import (  # noqa: E402
 )
 from litellm.integrations.otel.model.config import (  # noqa: E402
     excluded_db_systems_from,
-    operator_excluded_db_systems_from_env,
 )
 from litellm.integrations.otel.model.payloads import GuardrailSpanData  # noqa: E402
 from litellm.integrations.otel.model.spans import (  # noqa: E402
@@ -114,18 +113,22 @@ def test_excluded_services_from_env_csv(monkeypatch):
     assert OpenTelemetryV2Config().excluded_services == frozenset({"redis", "postgresql"})
 
 
-def test_operator_exclusions_read_only_the_namespaced_env_and_log_unknown_entries(
+def test_exclusion_scope_reads_only_the_namespaced_env_and_logs_invalid_values(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
-    monkeypatch.delenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", raising=False)
-    assert operator_excluded_db_systems_from_env() == frozenset()
+    monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
+    monkeypatch.setenv("excluded_services_scope", "all")
+    assert OpenTelemetryV2Config().excluded_services_scope == "tenant"
 
-    monkeypatch.setenv("LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES", " PostgreSQL , batch_write_to_db, auth ")
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", " Operator ")
+    assert OpenTelemetryV2Config().excluded_services_scope == "operator"
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant,operator")
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
-        assert operator_excluded_db_systems_from_env() == frozenset({"postgresql"})
-    assert "LITELLM_OTEL_OPERATOR_EXCLUDED_SERVICES: 'auth' is not a datastore service" in caplog.text
-    assert OpenTelemetryV2Config().excluded_services == frozenset({"redis"})
+        config = OpenTelemetryV2Config()
+    assert config.excluded_services_scope == "tenant"
+    assert "Invalid excluded_services_scope 'tenant,operator'; using tenant" in caplog.text
+    assert config.excluded_services == frozenset({"redis"})
 
 
 @pytest.mark.parametrize("name", ["EXCLUDED_SERVICES", "excluded_services", "Excluded_Services"])
