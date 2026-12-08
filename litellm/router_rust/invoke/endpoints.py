@@ -48,6 +48,7 @@ from litellm.router_rust.invoke.shaping import (
     stamp_retry_skip_deployment_id,
     update_kwargs_with_deployment,
 )
+from litellm.router_rust.steps.precall import EmbeddingText
 from litellm.router_strategy.complexity_router.context_compaction import (
     Surface,
     compact_to_fit,
@@ -282,7 +283,7 @@ class Plan:
         """``function_with_fallbacks`` runs these sync endpoints' whole walk on a private event loop."""
         return self.sync and self.kind in ("chat", "embedding", "image")
 
-    def pick_input(self, request: Mapping[str, object]) -> tuple[object, object]:
+    def pick_input(self, request: Mapping[str, object], *, for_context_window: bool = False) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
         selection stage reads: the pre-call checks run when either is set."""
         match self.kind:
@@ -291,7 +292,8 @@ class Plan:
             case "text":
                 return _user_message(request.get("prompt")), None
             case "embedding":
-                return None, request.get("input")
+                value: Final = request.get("input")
+                return None, EmbeddingText(value) if for_context_window and isinstance(value, str) else value
             case "rerank" | "moderation" | "search":
                 return None, None
             case "generic" | "generic_sync":
@@ -1729,6 +1731,7 @@ class RustEndpoints:
             request_timeout=self._request_timeout,
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
+            host=self._core.host,
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:

@@ -6819,7 +6819,7 @@ class BaseLLMHTTPHandler:
                     depth=depth,
                     max_loops=max_loops,
                     model=model,
-                    answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider),
+                    answered_at_cap=callback.answers_tool_calls_at_agentic_loop_cap(custom_llm_provider, api_surface),
                 )
             except AgenticLoopSafetyError as e:
                 if not self._can_replace_turn_with_terminal_response(stream, api_surface):
