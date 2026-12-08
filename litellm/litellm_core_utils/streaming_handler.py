@@ -284,12 +284,20 @@ def _chat_tool(tool: Mapping[str, object]) -> ChatCompletionToolParam | None:
         return None
 
 
+def _flat_tool_as_chat_tools(tool: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    try:
+        return chat_completion_tools_for(tool)
+    except (KeyError, AttributeError, TypeError, ValueError) as e:
+        verbose_logger.debug("Leaving a request tool out of the prompt count, its schema cannot be read: %s", e)
+        return ()
+
+
 def request_tools_for_prompt_count(logging_obj: object) -> tuple[ChatCompletionToolParam, ...]:
     optional_params: Final = object_mapping(getattr(logging_obj, "optional_params", None))
     request_tools: Final = None if optional_params is None else optional_params.get("tools")
     tools: Final = filter(None, map(object_mapping, object_items(request_tools)))
     chat_tools: Final = chain.from_iterable(
-        chat_completion_tools_for(tool) if is_flat_responses_tool(tool) else (tool,) for tool in tools
+        _flat_tool_as_chat_tools(tool) if is_flat_responses_tool(tool) else (tool,) for tool in tools
     )
     return tuple(chat_tool for chat_tool in map(_chat_tool, chat_tools) if chat_tool is not None)
 

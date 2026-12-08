@@ -9346,6 +9346,45 @@ class TestStreamingClientDisconnectBilling:
         assert billed_prompt > litellm.token_counter(model="gpt-4o-mini", messages=messages)
 
     @pytest.mark.asyncio
+    async def test_disconnect_bills_the_streamed_chunks_when_a_request_tool_schema_cannot_be_read(self, monkeypatch):
+        messages: Final = [{"role": "user", "content": "tell me a story"}]
+        readable_tool: Final = {
+            "type": "function",
+            "function": {
+                "name": "orchard_fact",
+                "parameters": {"type": "object", "properties": {"fruit": {"type": "string"}}},
+            },
+        }
+        recorder: Final = _RecordingSuccessLogger()
+        monkeypatch.setattr(litellm, "callbacks", [recorder])
+        response: Final = await litellm.acompletion(
+            model="gpt-4o-mini",
+            messages=messages,
+            tools=[{"type": "function", "name": "orchard_lookup", "parameters": "not a JSON schema"}, readable_tool],
+            mock_response="The codename is AZURE-FALCON-42 and the story is long.",
+            stream=True,
+            api_key="test-key",
+        )
+        stream_iter: Final = response.__aiter__()
+        await stream_iter.__anext__()
+        await stream_iter.__anext__()
+
+        await ProxyBaseLLMRequestProcessing._finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"litellm_logging_obj": response.logging_obj},
+            response=response,
+            stream_completed=False,
+            client_disconnected=True,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        billed: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert billed["completion_tokens"] > 0
+        assert billed["prompt_tokens"] == litellm.token_counter(
+            model="gpt-4o-mini", messages=messages, tools=[readable_tool]
+        )
+
+    @pytest.mark.asyncio
     async def test_disconnect_bills_partial_spend_for_anthropic_adapter_stream(self):
         """
         The proxy's cleanup gets the FallbackAwareAnthropicMessagesStream the

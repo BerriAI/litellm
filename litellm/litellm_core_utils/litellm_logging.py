@@ -2636,7 +2636,6 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def refuse_stream_success(self) -> None:
         self._stream_success_refused = True
-        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
 
     @property
     def stream_success_refused(self) -> bool:
@@ -4224,6 +4223,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # on some exceptions, model_call_details is not always initialized, this ensures that we still log those exceptions
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
+        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = self._stream_success_refused
 
         if (
             self.model_call_details.get("exception") is exception

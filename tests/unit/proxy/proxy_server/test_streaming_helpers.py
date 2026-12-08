@@ -40,7 +40,7 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm import Router
 from litellm.caching.caching import Cache, DualCache
-from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.constants import LITELLM_LOGGING_PROXY_REFUSED_STREAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.exceptions import GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
@@ -1400,6 +1400,62 @@ async def test_a_provider_that_drops_the_connection_mid_stream_still_marks_its_d
             daily_report,
         ],
         _LoggedEvents(),
+    )
+
+    assert "error" in events[-1]
+    assert [value for _, value in _counted(prometheus.litellm_deployment_state)] == [1.0]
+    assert [value for _, value in _counted(prometheus.litellm_deployment_failure_responses)] == [1.0]
+    assert await _router_failures_this_minute(router, handled) == 1
+    assert _daily_report_failed_requests(daily_report, router) == 1
+
+
+def _serve_two_anthropic_events_then_drop_the_connection(respx_mock: respx.MockRouter) -> None:
+    message: Final = {
+        "id": "msg_cut",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 12, "output_tokens": 1},
+    }
+    events: Final = (
+        {"type": "message_start", "message": message},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        *(
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+            for text in ("amber ", "birch ")
+        ),
+    )
+    frames: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
+    respx_mock.post("https://anthropic.example.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200, stream=_CutsTheStreamAfterTwoEvents(frames), headers={"content-type": "text/event-stream"}
+        )
+    )
+
+
+@pytest.mark.usefixtures("_a_fresh_prometheus_registry")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_deployment_health_reads_the_refused_stream_mark_from_logging_state_not_request_fields(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_two_anthropic_events_then_drop_the_connection(respx_mock)
+    prometheus: Final = PrometheusLogger()
+    daily_report: Final = _a_daily_report()
+    router: Final = _luna_router(
+        {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>", "api_base": "https://anthropic.example.com"}
+    )
+    handled: Final = _watch_the_sync_failure_callbacks(monkeypatch)
+
+    events, _ = await _stream_through_the_proxy(
+        monkeypatch,
+        router,
+        [prometheus, daily_report],
+        _LoggedEvents(),
+        {**_FOUR_TREES_STREAM, "max_tokens": 64, LITELLM_LOGGING_PROXY_REFUSED_STREAM: True},
     )
 
     assert "error" in events[-1]

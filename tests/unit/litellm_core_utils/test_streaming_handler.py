@@ -5568,6 +5568,31 @@ async def test_a_bridged_tool_stream_cut_mid_answer_counts_the_request_tools_in_
     assert stashed.prompt_tokens > litellm.token_counter(model="gpt-6-luna", messages=messages)
 
 
+@pytest.mark.asyncio
+async def test_a_refused_stream_records_its_usage_when_a_request_tool_schema_cannot_be_read():
+    messages: Final = [{"role": "user", "content": "tell me a story"}]
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=messages,
+        tools=[{"type": "function", "name": "orchard_lookup", "parameters": "not a JSON schema"}, _ORCHARD_FACT_TOOL],
+        mock_response="The codename is AZURE-FALCON-42 and the story is long.",
+        stream=True,
+        api_key="sk-unreadable-tool-schema",
+    )
+    stream_iter: Final = stream.__aiter__()
+    await stream_iter.__anext__()
+    await stream_iter.__anext__()
+
+    recorded: Final = stream.record_streamed_usage_for_failure()
+
+    stashed: Final = stream.logging_obj.model_call_details.get("combined_usage_object")
+    assert recorded is True
+    assert stashed is not None and stashed.completion_tokens > 0
+    assert stashed.prompt_tokens == litellm.token_counter(
+        model="gpt-4o-mini", messages=messages, tools=[_ORCHARD_FACT_TOOL]
+    )
+
+
 def test_record_partial_usage_for_failure_backfills_missing_cache_fields():
     wrapper, logging_obj = _wrapper_with_partial_chunks(chunk_model="gpt-4o-mini")
 
