@@ -698,8 +698,24 @@ mod tests {
         None
     )]
     #[case::a_provider_the_route_declines(
+        "    litellm_params:\n      model: ollama_chat/judge-1\n",
+        Some("model_list.litellm_params.model of provider ollama_chat")
+    )]
+    #[case::a_typesafe_deployment_with_a_key(
         "    litellm_params:\n      model: typesafe/judge-ts\n      api_key: provider-key\n",
-        Some("model_list.litellm_params.model of provider typesafe")
+        None
+    )]
+    #[case::an_azure_deployment_without_a_key(
+        "    litellm_params:\n      model: azure/judge\n      api_base: https://example.openai.azure.com\n",
+        Some("model_list.litellm_params.api_key unset")
+    )]
+    #[case::a_databricks_deployment_without_a_key(
+        "    litellm_params:\n      model: databricks/judge\n      api_base: https://example.cloud.databricks.com/serving-endpoints\n",
+        Some("model_list.litellm_params.api_key unset")
+    )]
+    #[case::a_strands_decider_deployment_without_a_key(
+        "    litellm_params:\n      model: strands_decider/judge\n      api_base: https://decider.example.com\n",
+        Some("model_list.litellm_params.api_key unset")
     )]
     #[case::a_model_no_provider_names(
         "    litellm_params:\n      model: judge-1\n",

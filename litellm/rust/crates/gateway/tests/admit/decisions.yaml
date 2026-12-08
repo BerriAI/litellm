@@ -21,13 +21,16 @@ config:
       litellm_params:
         model: typesafe/judge-ts
         api_key: provider-key
+    - model_name: ollama-judge
+      litellm_params:
+        model: ollama_chat/judge-1
     - model_name: judge-backed
       litellm_params:
         model: hosted_vllm/judge-1
         api_base: http://vllm:8000
   router_settings:
     fallbacks:
-      - judge-backed: [typesafe-judge]
+      - judge-backed: [ollama-judge]
   general_settings:
     master_key: gateway-key
 
@@ -62,13 +65,19 @@ requests:
     body: {model: luna, input: s, questions: [{type: predicate, instructions: "?"}], safety_identifier: end-user}
     expect: rust
 
-  - name: a provider the rust route declines
+  - name: a typesafe call
     path: /v1/decisions
     headers: {authorization: Bearer gateway-key}
     body: {model: typesafe-judge, input: s, questions: [{type: predicate, instructions: "?"}]}
+    expect: rust
+
+  - name: a provider the rust route declines
+    path: /v1/decisions
+    headers: {authorization: Bearer gateway-key}
+    body: {model: ollama-judge, input: s, questions: [{type: predicate, instructions: "?"}]}
     expect: python
     reason: model
-    over: model_list.litellm_params.model of provider typesafe
+    over: model_list.litellm_params.model of provider ollama_chat
 
   - name: a group that can fall back to a declined provider
     path: /v1/systemone
@@ -76,7 +85,7 @@ requests:
     body: {model: judge-backed, state: s, questions: {q: {type: noul, instructions: "?"}}}
     expect: python
     reason: model
-    over: "router_settings fallback to typesafe-judge: model_list.litellm_params.model of provider typesafe"
+    over: "router_settings fallback to ollama-judge: model_list.litellm_params.model of provider ollama_chat"
 
   - name: a multipart system one body
     path: /v1/systemone

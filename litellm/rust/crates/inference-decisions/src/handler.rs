@@ -1,8 +1,11 @@
 //! Port of `send`: the provider call and the response in the caller's format
 
 use litellm_llms::{
-    ErrorDetail, base_llm::decisions::error::DecisionsRefusal,
-    base_llm::decisions::transformation::ir_to_systemone_response,
+    ErrorDetail,
+    base_llm::decisions::error::DecisionsRefusal,
+    base_llm::decisions::transformation::{
+        DecisionsResponseError, SentRequest, ir_to_systemone_response,
+    },
     openai::decisions::transformation::ir_to_openai_response,
 };
 use litellm_llms_types::formats::decisions::{
@@ -45,9 +48,12 @@ pub(crate) async fn send(
                 reason: error.reason,
             })
         })?;
-    let headers = call.config.validate_environment(
-        &call.headers,
-        call.api_key.as_ref().map(SecretValue::expose),
+    let headers = call.config.sign_request(
+        call.config.validate_environment(
+            &call.headers,
+            call.api_key.as_ref().map(SecretValue::expose),
+        ),
+        &call.api_base,
     );
     let url = call.config.get_complete_url(&call.api_base, &call.model);
     let context = RequestContext {
@@ -97,11 +103,19 @@ pub(crate) async fn send(
         )
         .into());
     }
+    let sent = SentRequest {
+        model: &call.model,
+        url: &wire.url,
+    };
     let response = call
         .config
-        .transform_decisions_response(&response_headers, &bytes, &call.request)
-        .map_err(|error| {
-            Error::invalid_response(ErrorDetail::invalid("Decisions response", error)).after_send()
+        .transform_decisions_response(&sent, &response_headers, &bytes, &call.request)
+        .map_err(|error| match error {
+            DecisionsResponseError::Upstream { status, message } => {
+                litellm_http::Error::upstream(status, message).into()
+            }
+            error => Error::invalid_response(ErrorDetail::invalid("Decisions response", error))
+                .after_send(),
         })?;
     let provider_cost = call.config.provider_reported_cost(&response);
     let cost = cost(&call, &response, provider_cost, pricing);
@@ -130,16 +144,15 @@ fn cost(
     if reported.is_some() {
         return Cost::settle(&ResultSource::Provider, reported);
     }
-    let (Some(pricing), Some(identity), Some(usage)) = (pricing, &call.pricing, &response.usage)
-    else {
+    let (Some(pricing), Some(identity)) = (pricing, &call.pricing) else {
         return Cost::Deferred;
     };
     PricedDecision {
-        provider: call.provider_name(),
+        provider: call.provider,
         request_model: &call.model,
         response_model: response.model.as_deref(),
         identity,
-        usage,
+        usage: response.usage.as_ref(),
         format: call.format,
     }
     .cost(pricing, jiff::Timestamp::now())

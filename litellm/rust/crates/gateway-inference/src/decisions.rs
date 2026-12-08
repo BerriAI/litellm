@@ -5,6 +5,7 @@ use std::{marker::PhantomData, time::Duration};
 
 use axum::{
     Json,
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use litellm_inference::Error as InferenceError;
@@ -20,6 +21,7 @@ use litellm_llms_types::formats::chat_completions::{ChatCompletionsUsage, Prompt
 use litellm_llms_types::formats::decisions::{
     DecisionsIRUsage, OpenAIDecisionResponse, SystemOneResponse,
 };
+use litellm_llms_types::headers::{ProviderSpecificHeader, ProviderSpecificHeaders};
 use litellm_model_catalog::Catalog;
 use litellm_router_core::{Attempt, Deployment, Op};
 use serde_json::{Map, Value};
@@ -61,6 +63,9 @@ pub const SYSTEMONE_FIELDS: [&str; 7] = [
     "videos",
 ];
 
+/// The client headers the proxy forwards to TypeSafe alone
+const TYPESAFE_DANGER_ZONE_HEADER_PREFIX: &str = "typesafe-danger-zone-";
+
 /// What tells the two Decisions routes apart: the format a caller writes and what the proxy calls
 /// the route
 pub(crate) trait Format: Send + Sync + 'static {
@@ -99,7 +104,7 @@ pub(crate) async fn create<H: Host, F: Format>(
     Checked { call, body }: Checked<H, JsonObject>,
 ) -> Response {
     serve::run(&call, body.map(|JsonObject(body)| body), |body| {
-        DecisionsAttempt::<H, F>::new(&call.gateway, body)
+        DecisionsAttempt::<H, F>::new(&call.gateway, &call.headers, body)
     })
     .await
 }
@@ -108,6 +113,7 @@ struct DecisionsAttempt<'a, H, F> {
     gateway: &'a Gateway<H>,
     body: Map<String, Value>,
     call: DecisionsCall,
+    provider_specific_header: Option<ProviderSpecificHeaders>,
     format: PhantomData<fn() -> F>,
 }
 
@@ -144,11 +150,16 @@ impl DecisionsCall {
 }
 
 impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
-    fn new(gateway: &'a Gateway<H>, body: Map<String, Value>) -> Result<Self, Error> {
+    fn new(
+        gateway: &'a Gateway<H>,
+        headers: &HeaderMap,
+        body: Map<String, Value>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             gateway,
             call: DecisionsCall::read::<F>(body.clone())?,
             body,
+            provider_specific_header: typesafe_danger_zone_headers(headers),
             format: PhantomData,
         })
     }
@@ -187,6 +198,7 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
                     .as_ref()
                     .or_else(|| params.extra.get("extra_headers")),
             ),
+            provider_specific_header: self.provider_specific_header.clone(),
             timeout: routing::timeout(
                 deployment,
                 attempt.timeout,
@@ -208,6 +220,26 @@ impl<'a, H: Host, F: Format> DecisionsAttempt<'a, H, F> {
             pricing: pricing::identity(deployment, cost_map.catalog(), &|_| None),
         })
     }
+}
+
+/// The client's `typesafe-danger-zone-*` headers, scoped to TypeSafe as the proxy scopes them
+fn typesafe_danger_zone_headers(headers: &HeaderMap) -> Option<ProviderSpecificHeaders> {
+    let extra_headers: Map<String, Value> = headers
+        .iter()
+        .filter(|(name, _)| {
+            name.as_str()
+                .starts_with(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
+        })
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), Value::from(value.to_str().ok()?)))
+        })
+        .collect();
+    (!extra_headers.is_empty()).then(|| {
+        ProviderSpecificHeaders::One(ProviderSpecificHeader {
+            custom_llm_provider: "typesafe".to_owned(),
+            extra_headers,
+        })
+    })
 }
 
 fn invalid(detail: ErrorDetail) -> Error {
@@ -435,6 +467,28 @@ mod tests {
         #[case] sent: bool,
     ) {
         assert_eq!(sends_headers_as_python(&headers), sent);
+    }
+
+    #[rstest]
+    #[case::scoped_to_typesafe(
+        &[("typesafe-danger-zone-images", "true"), ("x-trace", "7")],
+        Some(json!({"custom_llm_provider": "typesafe", "extra_headers": {"typesafe-danger-zone-images": "true"}}))
+    )]
+    #[case::none_sent(&[("x-trace", "7")], None)]
+    fn only_typesafe_danger_zone_headers_are_forwarded_to_typesafe(
+        #[case] sent: &[(&str, &str)],
+        #[case] forwarded: Option<Value>,
+    ) {
+        let headers: HeaderMap = sent
+            .iter()
+            .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+            .collect();
+
+        assert_eq!(
+            typesafe_danger_zone_headers(&headers)
+                .map(|scoped| serde_json::to_value(scoped).unwrap()),
+            forwarded
+        );
     }
 
     fn catalog(rows: Value) -> Catalog {

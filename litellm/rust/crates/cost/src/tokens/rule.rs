@@ -54,6 +54,9 @@ const VERTEX_TOKEN_PRICED: [&str; 7] = [
 /// `generic_cost_per_token`
 const OWN_BRANCH: [&str; 2] = ["fireworks_ai", "perplexity"];
 
+/// `QUERY_PRICED_DECISIONS_PROVIDERS`: the providers a Decisions call bills per query rather than per token
+const QUERY_PRICED: [&str; 1] = ["parallel_ai"];
+
 const OVER_128K: Band = Band::OverPromptTokens(NonZeroU64::new(128_000).unwrap());
 
 impl Rule {
@@ -66,6 +69,15 @@ impl Rule {
         query: &TokensQuery,
     ) -> Result<Self, Kind> {
         let decisions = query.header.basis.channel == Channel::Decisions;
+        if decisions
+            && let Provider::Other(provider) = &candidate.provider
+            && QUERY_PRICED.contains(&provider.as_str())
+        {
+            return match prices_queries(row) {
+                true => Ok(Self::Decisions),
+                false => Err(Kind::Tokens),
+            };
+        }
         if decisions && prices_decisions(row) {
             return Ok(Self::Decisions);
         }
@@ -223,6 +235,28 @@ fn prices_decisions(row: &impl LoweredRow) -> bool {
                 .iter()
                 .any(|(price, _)| price.channel == Channel::Decisions)
         })
+}
+
+/// `decisions_request_price`: the row prices a query, over `_decisions` rates first, and either prices it for
+/// Decisions calls or bills no text tokens
+fn prices_queries(row: &impl LoweredRow) -> bool {
+    let flat = row.prices().flat();
+    let rate = |meter: Meter, channel: Channel| {
+        flat.get(&crate::price::Price {
+            meter,
+            channel,
+            when: Default::default(),
+        })
+    };
+    let decisions_rate = |meter: Meter| {
+        rate(meter.clone(), Channel::Decisions).or_else(|| rate(meter, Channel::Online))
+    };
+    let query = Meter::Input(InputUnit::Query { over_results: None });
+    let bills_tokens = [Meter::TEXT_INPUT, Meter::TEXT_OUTPUT]
+        .into_iter()
+        .any(|meter| decisions_rate(meter).is_some_and(|rate| rate.get() != 0.0));
+    decisions_rate(query.clone()).is_some()
+        && (rate(query, Channel::Decisions).is_some() || !bills_tokens)
 }
 
 /// `has_token_or_tiered_pricing`: a positive text token price or tiers
