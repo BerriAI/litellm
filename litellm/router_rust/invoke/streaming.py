@@ -31,7 +31,6 @@ import dataclasses
 import itertools
 import json
 import math
-import re
 import time
 import traceback
 import weakref
@@ -1495,17 +1494,18 @@ def _is_keepalive_frame(chunk: object) -> bool:
     return is_anthropic_ping_chunk(chunk) or _is_sse_comment_frame(chunk)
 
 
-_SSE_MESSAGE_START_FRAME: Final = re.compile(rb"\A(?:(?!event:)[^\r\n]+\r?\n)*event: ?message_start\r?\n")
-_SSE_EVENT_FIELD: Final = re.compile(rb"^event:", re.MULTILINE)
+_SSE_DEFAULT_EVENT_NAMES: Final = frozenset((b"", b"message"))
 
 
-def _sse_frame_opens_message_start(frame: bytes) -> bool:
-    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_frame_event
+def _sse_frame_type(frame: bytes) -> str | None:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_event_name, sse_frame_event
 
-    if _SSE_EVENT_FIELD.search(frame) is not None:
-        return _SSE_MESSAGE_START_FRAME.match(frame) is not None
-    event: Final = sse_frame_event(frame) if b"message_start" in frame else None
-    return event is not None and event.get("type") == "message_start"
+    names: Final = tuple(name for name in map(sse_event_name, frame.splitlines()) if name is not None)
+    if names and names[-1] not in _SSE_DEFAULT_EVENT_NAMES:
+        return names[-1].decode("utf-8", "replace")
+    event: Final = sse_frame_event(frame)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
 
 
 def _opens_message_start(chunk: object) -> bool:
@@ -1524,8 +1524,14 @@ def _opens_message_start(chunk: object) -> bool:
 
 def _opens_message_start_in_any_spelling(chunk: object) -> bool:
     if isinstance(chunk, (bytes, bytearray)):
-        return _sse_frame_opens_message_start(bytes(chunk))
+        return _sse_frame_type(bytes(chunk)) == "message_start"
     return _opens_message_start(chunk)
+
+
+def _is_keepalive_in_any_spelling(chunk: object) -> bool:
+    if isinstance(chunk, (bytes, bytearray)):
+        return _is_sse_comment_frame(chunk) or _sse_frame_type(bytes(chunk)) == "ping"
+    return _is_keepalive_frame(chunk)
 
 
 def _message_start_id(chunk: object) -> str | None:
@@ -1968,7 +1974,7 @@ async def _anthropic_yield_recovered(
         async for frame in frames:
             wrapper.follow_source_attribution()
             repeats_message_start = awaiting_repeat and _opens_message_start_in_any_spelling(frame)
-            awaiting_repeat = awaiting_repeat and _is_keepalive_frame(frame)
+            awaiting_repeat = awaiting_repeat and _is_keepalive_in_any_spelling(frame)
             if not repeats_message_start:
                 yield frame
     finally:
