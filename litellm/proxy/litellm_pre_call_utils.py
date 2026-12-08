@@ -100,7 +100,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import get_request_route, get_request_route_template
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.common_utils.ai_tool_identity import AI_TOOL_TAG_PREFIX, ai_tool_id, is_system_tag
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_config_validation import has_invalid_logging_callback_vars
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -3635,13 +3635,6 @@ async def add_litellm_data_to_request(
         "dict[str, object]", data[_metadata_variable_name]
     )
     _strip_system_tags(trusted_metadata)
-    tool: Final = ai_tool_id(user_agent)
-    current_tags: Final = trusted_metadata.get("tags")
-    if tool is not None:
-        trusted_metadata["tags"] = LiteLLMProxyRequestSetup.merge_tags(
-            request_tags=_OBJECT_LIST_ADAPTER.validate_python(current_tags) if isinstance(current_tags, list) else None,
-            tags_to_add=[f"{AI_TOOL_TAG_PREFIX}{tool}"],
-        )
 
     data.update(
         {
