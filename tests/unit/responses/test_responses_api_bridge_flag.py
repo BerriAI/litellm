@@ -536,8 +536,12 @@ class TestUseResponsesApiBridgeFlag:
         assert request_body["messages"] == [{"role": "user", "content": "Hello"}]
         assert response.output[0].content[0].text == "Answer"
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("max_tool_calls", 5), ("background_options", {"completion_window": "2h", "continuation_id": "nightly"})],
+    )
     def test_allowed_openai_params_sends_a_responses_field_through_the_bridge(
-        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+        self, field: str, value: object, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ):
         monkeypatch.setattr(litellm, "drop_params", False)
         upstream: Final = _databricks_chat_upstream(respx_mock)
@@ -545,15 +549,15 @@ class TestUseResponsesApiBridgeFlag:
         litellm.responses(
             model="databricks/my-custom-model",
             input="Hello",
-            max_tool_calls=5,
-            allowed_openai_params=["max_tool_calls"],
+            allowed_openai_params=[field],
             api_base="https://example.databricks.test/serving-endpoints",
             api_key="fake-databricks-api-key",
             num_retries=0,
+            **{field: value},
         )
 
         assert upstream.call_count == 1
-        assert json.loads(upstream.calls[0].request.read())["max_tool_calls"] == 5
+        assert json.loads(upstream.calls[0].request.read())[field] == value
 
     def test_bridge_still_honors_additional_drop_params_for_a_responses_field_it_cannot_translate(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -602,6 +606,35 @@ class TestUseResponsesApiBridgeFlag:
             "model": "my-custom-model",
             "messages": [{"role": "user", "content": "Hello"}],
         }
+
+    @pytest.mark.parametrize("background", [True, False, None])
+    @pytest.mark.parametrize("completion_window", ["soonest", "2h", "8h"])
+    def test_bridge_answers_a_request_with_background_options_like_one_without_them(
+        self,
+        background: bool | None,
+        completion_window: str,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        upstream: Final = _databricks_chat_upstream(respx_mock)
+
+        response: Final = litellm.responses(
+            model="databricks/my-custom-model",
+            input="Hello",
+            background_options={"completion_window": completion_window, "continuation_id": "nightly"},
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="fake-databricks-api-key",
+            num_retries=0,
+            **({} if background is None else {"background": background}),
+        )
+
+        assert upstream.call_count == 1
+        assert json.loads(upstream.calls[0].request.read()) == {
+            "model": "my-custom-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+        assert response.output[0].content[0].text == "Answer"
 
     @patch.object(import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses")
     @patch.object(import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config")
