@@ -766,29 +766,25 @@ def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_ou
 
 def _gemini_calls_sharing_a_native_id(stream: bool) -> httpx.Response:
     function_call: Final = {"name": "get_weather", "args": {"city": "Paris"}, "id": "kq1z0x7p"}
-    body: Final = {
-        "candidates": [
-            {
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {"functionCall": function_call, "thoughtSignature": LONG_SIGNATURE},
-                        {"functionCall": function_call},
-                    ],
-                },
-                "finishReason": "STOP",
-                "index": 0,
-            }
-        ],
-        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12},
+    call_parts: Final = [{"functionCall": function_call, "thoughtSignature": LONG_SIGNATURE}, {"functionCall": function_call}]
+    text_part: Final = {"text": "Checking Paris."}
+    usage: Final = {"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12}
+    calls_chunk: Final = {"candidates": [{"content": {"role": "model", "parts": call_parts}, "index": 0}]}
+    text_chunk: Final = {
+        "candidates": [{"content": {"role": "model", "parts": [text_part]}, "finishReason": "STOP", "index": 0}],
+        "usageMetadata": usage,
     }
     if stream:
-        return httpx.Response(200, text=f"data: {json.dumps(body)}\n\n", headers={"content-type": "text/event-stream"})
-    return httpx.Response(200, json=body)
+        sse: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in (calls_chunk, text_chunk))
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+    whole: Final = {"role": "model", "parts": [*call_parts, text_part]}
+    return httpx.Response(
+        200, json={"candidates": [{"content": whole, "finishReason": "STOP", "index": 0}], "usageMetadata": usage}
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_responses_calls_whose_ids_differ_only_by_signature_keep_distinct_call_ids(stream: bool):
+def test_responses_calls_whose_ids_differ_only_by_signature_keep_distinct_call_ids_in_stream_order(stream: bool):
     with respx.mock:
         respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_calls_sharing_a_native_id(stream))
         response: Final = litellm.responses(
@@ -800,7 +796,10 @@ def test_responses_calls_whose_ids_differ_only_by_signature_keep_distinct_call_i
         )
         events: Final = list(response) if isinstance(response, Iterator) else []
 
-    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    done_events: Final = sorted(
+        (event for event in events if event.type == "response.output_item.done"), key=lambda event: event.output_index
+    )
+    done_items: Final = [event.item for event in done_events]
     completed: Final = [event.response for event in events if event.type == "response.completed"]
     final_output: Final = completed[0].output if stream else response.output
     final_call_ids: Final = [item.call_id for item in final_output if item.type == "function_call"]
@@ -808,7 +807,8 @@ def test_responses_calls_whose_ids_differ_only_by_signature_keep_distinct_call_i
     assert len(set(final_call_ids)) == 2
     assert all(_is_bounded(call_id) for call_id in final_call_ids)
     if stream:
-        assert sorted(item.call_id for item in done_items if item.type == "function_call") == sorted(final_call_ids)
+        assert [item.type for item in done_items] == [item.type for item in final_output]
+        assert [item.call_id for item in done_items if item.type == "function_call"] == final_call_ids
 
 
 @pytest.mark.parametrize("requested_value", ["false", "False", 0])

@@ -430,8 +430,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             case "tool_search_output":
                 return self._tool_search_output_index_by_call_id.get(str(getattr(item, "call_id", None)))
             case _:
-                call_id: Final = getattr(item, "call_id", None) or str(getattr(item, "id", "")).removeprefix("ws_")
-                return self._tool_output_index_by_call_id.get(str(call_id))
+                item_id: Final = str(getattr(item, "id", "")).removeprefix("ws_")
+                tool_ids: Final = (str(getattr(item, "call_id", None) or item_id), item_id.partition("_")[2])
+                return next(
+                    (
+                        self._tool_output_index_by_call_id[tool_id]
+                        for tool_id in tool_ids
+                        if tool_id in self._tool_output_index_by_call_id
+                    ),
+                    None,
+                )
 
     def _streamed_output_position(self, item: object) -> tuple[bool, int]:
         index: Final = self._streamed_output_index(item)
