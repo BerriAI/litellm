@@ -122,6 +122,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.ai_tool_allowlist import COMPLETION_ADAPTER_MARKER
 from litellm.proxy.auth.auth_utils import (
     get_model_from_request,
     get_request_route,
@@ -2833,6 +2834,8 @@ def create_pass_through_route(
                 adapter_id=adapter_id,
                 user_api_key_dict=user_api_key_dict,
             )
+
+        setattr(endpoint_func, COMPLETION_ADAPTER_MARKER, True)
 
     except Exception:
         verbose_proxy_logger.debug("Defaulting to target being a url.")

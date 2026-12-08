@@ -13037,6 +13037,12 @@ async def test_a_deleted_db_pass_through_stops_serving_on_the_next_db_sync(tmp_p
 
 @pytest.mark.asyncio
 async def test_config_pass_through_reads_its_custom_key_header_when_the_db_holds_pass_throughs(tmp_path, monkeypatch):
+    from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+
+    async def missing_admin(user_id: str, **_kwargs: object) -> None:
+        raise UserNotFoundError(user_id=user_id)
+
+    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_user_object", missing_admin)
     proxy: Final = await _boot_db_backed_proxy(
         tmp_path,
         monkeypatch,

@@ -2198,6 +2198,15 @@ async def test_jwt_path_spares_only_video_retrieval_from_an_exhausted_user_model
     assert exc_info.value.type == ProxyErrorTypes.budget_exceeded
 
 
+@pytest.fixture
+def readable_user_policy(monkeypatch):
+    async def get_user(user_id, **_):
+        return LiteLLM_UserTable(user_id=user_id)
+
+    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_user_object", get_user)
+
+
+@pytest.mark.usefixtures("readable_user_policy")
 class TestJWTOAuth2Coexistence:
     """
     Test that JWT and OAuth2 auth can coexist on the same instance.
@@ -3681,7 +3690,7 @@ async def test_deferred_body_check_admits_query_credentials_only_on_a_user_defin
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_runs_for_standard_auth():
+async def test_centralized_common_checks_runs_for_standard_auth(readable_user_policy):
     """Regardless of which user_api_key_auth_builder path returned, the
     wrapper must run common_checks. This is the structural fix: no
     early-return path can skip authorization."""
@@ -3846,7 +3855,7 @@ async def test_centralized_common_checks_admin_name_identity_ignores_its_row_bud
         "/v1/messages",
     ],
 )
-async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(route):
+async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(route, readable_user_policy):
     """GH#30629: on LITELLM_METADATA_ROUTES the tag-budget read resolves to
     litellm_metadata, so the litellm_metadata pre-seed must run before
     apply_client_tag_policy_pre_auth merges x-litellm-tags. Otherwise header tags
@@ -5486,7 +5495,7 @@ async def test_centralized_checks_skip_end_user_lookup_without_a_token_budget(ru
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_runs_for_custom_auth_with_flag():
+async def test_centralized_common_checks_runs_for_custom_auth_with_flag(readable_user_policy):
     """Custom-auth deployments that opt in via custom_auth_run_common_checks
     get the centralized gate."""
     import litellm.proxy.proxy_server as _proxy_server_mod
@@ -5519,7 +5528,7 @@ async def test_centralized_common_checks_runs_for_custom_auth_with_flag():
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_runs_for_oauth2_fallback_token():
+async def test_centralized_common_checks_runs_for_oauth2_fallback_token(readable_user_policy):
     """VERIA-18 regression: an OAuth2 token that would previously early-
     return without common_checks is now subject to it. If common_checks
     raises, the gate propagates the failure."""
@@ -5881,7 +5890,7 @@ async def test_centralized_common_checks_propagates_end_user_budget_error():
 
 
 @pytest.mark.asyncio
-async def test_centralized_common_checks_reserves_request_end_user_budget():
+async def test_centralized_common_checks_reserves_request_end_user_budget(readable_user_policy):
     """Regression: reservation runs before user_api_key_auth() copies the
     request end-user onto the token, so centralized checks must pass the
     locally extracted end_user_id/end_user_object into reservation."""
@@ -6229,7 +6238,7 @@ async def test_centralized_common_checks_http_exception_without_team_id():
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
             mock_checks.assert_awaited_once()
             assert mock_checks.call_args.kwargs["team_object"] is None
@@ -6540,6 +6549,66 @@ async def test_centralized_common_checks_unreadable_team_cannot_skip_ai_tool_all
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_inference_distinguishes_unreadable_from_missing_user_policy(monkeypatch, missing):
+    from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+
+    for name, value in _proxy_attrs_for_centralized_checks().items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    awaitable = AsyncMock(
+        side_effect=UserNotFoundError(user_id="alice") if missing else RuntimeError("user store unavailable")
+    )
+    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_user_object", awaitable)
+    call = run_centralized_common_checks(
+        user_api_key_auth_obj=UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.PROXY_ADMIN),
+        request=Request(scope={"type": "http", "headers": []}),
+        request_data={},
+        route="/chat/completions",
+    )
+    if missing:
+        await call
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await call
+        assert (exc.value.status_code, exc.value.detail) == (
+            503,
+            "Unable to verify the user's AI tool allowlist.",
+        )
+
+
+@pytest.mark.asyncio
+async def test_registered_completion_adapter_enforces_key_ai_tool_policy(monkeypatch):
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_route
+
+    for name, value in _proxy_attrs_for_centralized_checks().items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    monkeypatch.setattr(litellm, "adapters", [])
+    route = "/example-completion-adapter"
+    endpoint = create_pass_through_route(endpoint=route, target=CustomLogger(), custom_headers={})
+    request = Request(
+        scope={
+            "type": "http",
+            "path": route,
+            "endpoint": endpoint,
+            "headers": [(b"user-agent", b"GitHubCopilotChat/0.33.0")],
+        }
+    )
+    with pytest.raises(HTTPException) as exc:
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(
+                user_role=LitellmUserRoles.PROXY_ADMIN, allowed_ai_tools=["claude-code"]
+            ),
+            request=request,
+            request_data={"model": "adapter-model"},
+            route=route,
+        )
+    assert (exc.value.status_code, exc.value.detail) == (
+        403,
+        "AI tool 'copilot' is not allowed by the key allowlist.",
+    )
+
+
+@pytest.mark.asyncio
 async def test_centralized_common_checks_ui_sentinel_team_vouches_despite_absent_row():
     """The Admin UI mints every session key against the ``UI_TEAM_ID`` sentinel,
     which by design never has a ``LiteLLM_TeamTable`` row, so ``get_team_object``
@@ -6810,7 +6879,7 @@ async def test_centralized_common_checks_user_http_exception_isolates_to_user_on
                 user_api_key_auth_obj=token,
                 request=request,
                 request_data={"user": "alice", "model": "gpt-4o"},
-                route="/chat/completions",
+                route="/key/info",
             )
 
         mock_checks.assert_awaited_once()
@@ -6834,7 +6903,9 @@ async def test_centralized_common_checks_user_http_exception_isolates_to_user_on
         (None, None, None),
     ],
 )
-async def test_centralized_common_checks_backfills_org_id_from_team(key_org_id, team_org_id, expected_org_id):
+async def test_centralized_common_checks_backfills_org_id_from_team(
+    key_org_id, team_org_id, expected_org_id, readable_user_policy
+):
     """LIT-4688 regression: a key minted without an organization_id but attached
     to an org-linked team must leave auth with org_id set from the team, so the
     spend writer (which reads user_api_key_dict.org_id, no team fallback)
@@ -7070,7 +7141,7 @@ async def test_centralized_common_checks_inherits_org_identity(
 
 
 @pytest.mark.asyncio
-async def test_cli_session_token_org_backfilled_from_team(monkeypatch):
+async def test_cli_session_token_org_backfilled_from_team(monkeypatch, readable_user_policy):
     """LIT-4688 root cause: CLI session tokens (from /sso/cli/poll) are minted
     with a real team_id but no org_id, and their auth path decrypts the blob
     without the combined_view team join, so their spend never reached the org.
@@ -7820,7 +7891,7 @@ def _mint_cli_session_token(monkeypatch, *, user_id="cli-admin"):
 
 
 @pytest.mark.asyncio
-async def test_cli_session_token_authenticates_without_experimental_flag(monkeypatch):
+async def test_cli_session_token_authenticates_without_experimental_flag(monkeypatch, readable_user_policy):
     """A lite login token (encrypted non-sk blob) must authenticate on the LLM
     hot path even when EXPERIMENTAL_UI_LOGIN is unset. Before the fix the decrypt
     branch was gated behind that flag, so this would 401 on default deployments."""
@@ -8169,7 +8240,9 @@ async def test_session_token_keeps_minted_grants_when_the_team_row_cannot_be_rea
 
 
 @pytest.mark.asyncio
-async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_license(monkeypatch, jwt_proxy):
+async def test_cli_session_token_authenticates_when_jwt_auth_enabled_without_license(
+    monkeypatch, jwt_proxy, readable_user_policy
+):
     """A lite login token is an encrypted (non-JWT) session blob. With
     enable_jwt_auth on and no enterprise license (premium_user False), the JWT
     premium gate used to fire for every request before the token was decoded, so
@@ -8415,7 +8488,9 @@ class TestJWTAuthUserEmail:
     @pytest.mark.asyncio
     async def test_jwt_auth_populates_user_email_on_proxy_admin(self, jwt_proxy):
         result = await self._run_jwt_auth(
-            jwt_proxy, {"sub": "jwt-admin-user", "email": "admin@example.com", "scope": "litellm_proxy_admin"}
+            jwt_proxy,
+            {"sub": "jwt-admin-user", "email": "admin@example.com", "scope": "litellm_proxy_admin"},
+            LiteLLM_UserTable(user_id="jwt-admin-user"),
         )
 
         assert result.user_role == LitellmUserRoles.PROXY_ADMIN

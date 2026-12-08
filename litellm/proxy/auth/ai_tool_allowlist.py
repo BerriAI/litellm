@@ -1,7 +1,13 @@
 from collections.abc import Sequence
 from typing import Final
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+
+COMPLETION_ADAPTER_MARKER: Final = "_litellm_completion_adapter"
+
+
+def is_completion_adapter_request(request: Request) -> bool:
+    return getattr(request.scope.get("endpoint"), COMPLETION_ADAPTER_MARKER, False) is True
 
 
 def enforce_allowed_ai_tools(

@@ -35,6 +35,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
+    LITELLM_PROXY_MASTER_KEY_ALIAS,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
@@ -53,7 +54,7 @@ from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_from_he
 from litellm.proxy.auth import core
 from litellm.proxy.auth import denial as auth_denial
 from litellm.proxy.auth.access_group_rules import access_group_ids_for_identity
-from litellm.proxy.auth.ai_tool_allowlist import enforce_allowed_ai_tools
+from litellm.proxy.auth.ai_tool_allowlist import enforce_allowed_ai_tools, is_completion_adapter_request
 from litellm.proxy.auth.app_auth import resolve_app_hierarchy
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     TeamNotFoundError,
@@ -2592,17 +2593,22 @@ async def _impersonate_or_raise(
             )
 
 
-async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT]) -> _FetchedT | None:
+async def _safe_fetch(
+    label: str, awaitable: Awaitable[_FetchedT], *, preserve_failure: bool = False
+) -> _FetchedT | None:
     """Run an awaitable and return its result. Re-raises authentication /
     authorization failures (HTTPException, ProxyException,
     BudgetExceededError) so they propagate to the caller.
     Other exceptions (e.g. transient DB errors fetching context) are
-    swallowed with a debug log and ``None`` is returned so
+    swallowed with a debug log unless ``preserve_failure`` is set. A
+    confirmed missing user returns ``None`` so
     ``common_checks`` can still run against whatever limits are recorded
     directly on the token.
     """
     try:
         return await awaitable
+    except UserNotFoundError:
+        return None
     except (HTTPException, ProxyException, litellm.BudgetExceededError) as e:
         verbose_proxy_logger.debug(
             "centralized auth: %s fetch failed (%s: %s)",
@@ -2612,6 +2618,8 @@ async def _safe_fetch(label: str, awaitable: Awaitable[_FetchedT]) -> _FetchedT 
         )
         raise
     except Exception as e:
+        if preserve_failure:
+            raise
         verbose_proxy_logger.debug(
             "centralized auth: %s fetch swallowed (%s: %s)",
             label,
@@ -2913,6 +2921,7 @@ async def run_centralized_common_checks(
         if end_user_id is not None and key_end_user_budget_id is not None:
             user_api_key_auth_obj.end_user_id = end_user_id
 
+    check_tool_policy: Final = RouteChecks.runs_inference_checks(route) or is_completion_adapter_request(request)
     fetch_coros: Final = []
     if user_api_key_auth_obj.team_id is not None and user_api_key_auth_obj.team_id != UI_TEAM_ID:
         fetch_coros.append(
@@ -2932,7 +2941,9 @@ async def run_centralized_common_checks(
     else:
         fetch_coros.append(_safe_fetch("team", _noop_none()))
 
-    if user_api_key_auth_obj.user_id is not None:
+    if user_api_key_auth_obj.user_id is not None and not (
+        prisma_client is None and user_api_key_auth_obj.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+    ):
         fetch_coros.append(
             _safe_fetch(
                 "user",
@@ -2944,6 +2955,7 @@ async def run_centralized_common_checks(
                     parent_otel_span=parent_otel_span,
                     proxy_logging_obj=proxy_logging_obj,
                 ),
+                preserve_failure=check_tool_policy,
             )
         )
     else:
@@ -3014,7 +3026,7 @@ async def run_centralized_common_checks(
 
     # ProxyException / BudgetExceededError are authorization failures —
     # propagate so the wrapper renders them. HTTPException is fallback
-    # material (404 from get_team_object is the only known producer).
+    # material for the remaining lookups.
     for r in (
         team_result,
         user_result,
@@ -3024,12 +3036,14 @@ async def run_centralized_common_checks(
     ):
         if isinstance(r, (ProxyException, litellm.BudgetExceededError)):
             raise r
+    if check_tool_policy and isinstance(user_result, BaseException):
+        raise HTTPException(status_code=503, detail="Unable to verify the user's AI tool allowlist.") from user_result
 
     # Use BaseException (not HTTPException) in the narrowing checks so
     # mypy can narrow ``Any | BaseException`` to the typed object in the
     # else branch. After the for-loop above, the only BaseException that
-    # can still appear here is HTTPException (other listed re-raises were
-    # propagated; non-listed exceptions were already swallowed to None).
+    # can still appear for the team is HTTPException (other listed re-raises
+    # were propagated; non-listed exceptions were swallowed to None).
     team_object: LiteLLM_TeamTableCachedObj | None
     if isinstance(team_result, BaseException):
         # Token-derived fallback only valid when a team_id is set;
@@ -3046,7 +3060,7 @@ async def run_centralized_common_checks(
         )
 
     user_object: LiteLLM_UserTable | None = user_result if isinstance(user_result, LiteLLM_UserTable) else None
-    if RouteChecks.runs_inference_checks(route):
+    if check_tool_policy:
         if user_api_key_auth_obj.team_id not in (None, UI_TEAM_ID) and (
             team_object is None or isinstance(team_object, LiteLLM_TeamRebuiltFromToken)
         ):
