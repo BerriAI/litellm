@@ -4184,29 +4184,23 @@ class _SpendRowsRecordedLate(_SpendRows):
         await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("spend_rows_type", [_SpendRows, _SpendRowsRecordedLate], ids=["recorded_at_once", "recorded_late"])
-async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_once(
-    monkeypatch: pytest.MonkeyPatch, spend_rows_type: type[_SpendRows]
-) -> None:
-    from litellm.caching.caching import DualCache
+class _RefusingAfterLastChunk(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            yield chunk
+        raise HTTPException(status_code=400, detail="refused after the last chunk")
+
+
+def _bridged_messages_stream(spend_rows: _SpendRows) -> tuple[Logging, AsyncIterator[bytes]]:
+    """A /v1/messages answer bridged from an OpenAI Responses stream, logged to ``spend_rows``."""
     from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import (
         AnthropicResponsesStreamWrapper,
     )
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-    from litellm.proxy.utils import ProxyLogging
     from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 
-    class RefusingAfterLastChunk(CustomLogger):
-        async def async_post_call_streaming_iterator_hook(
-            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
-        ) -> AsyncIterator[object]:
-            async for chunk in response:
-                yield chunk
-            raise HTTPException(status_code=400, detail="refused after the last chunk")
-
-    monkeypatch.setattr(litellm, "callbacks", [RefusingAfterLastChunk()])
-    spend_rows: Final = spend_rows_type()
     logging_obj: Final = Logging(
         model="gpt-5.4-mini",
         messages=[{"role": "user", "content": "Repeat my phone number"}],
@@ -4233,15 +4227,27 @@ async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_on
         request_data={"model": "gpt-5.4-mini", "input": "Repeat my phone number"},
         custom_llm_provider="openai",
     )
+    return logging_obj, AnthropicResponsesStreamWrapper(
+        responses_stream=responses_stream, model="gpt-5.4-mini", litellm_logging_obj=logging_obj
+    ).async_anthropic_sse_wrapper()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spend_rows_type", [_SpendRows, _SpendRowsRecordedLate], ids=["recorded_at_once", "recorded_late"])
+async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_once(
+    monkeypatch: pytest.MonkeyPatch, spend_rows_type: type[_SpendRows]
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_RefusingAfterLastChunk()])
+    spend_rows: Final = spend_rows_type()
+    logging_obj, bridged = _bridged_messages_stream(spend_rows)
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     user_api_key_dict: Final = UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages")
     request_data: Final = {"model": "litellm-qa-bridged", "litellm_logging_obj": logging_obj}
     guarded: Final = proxy_logging.async_post_call_streaming_iterator_hook(
-        response=AnthropicResponsesStreamWrapper(
-            responses_stream=responses_stream, model="gpt-5.4-mini", litellm_logging_obj=logging_obj
-        ).async_anthropic_sse_wrapper(),
-        user_api_key_dict=user_api_key_dict,
-        request_data=request_data,
+        response=bridged, user_api_key_dict=user_api_key_dict, request_data=request_data
     )
 
     with pytest.raises(HTTPException) as raised:
@@ -4252,6 +4258,53 @@ async def test_bridged_messages_stream_refused_after_its_last_chunk_is_billed_on
 
     assert [(status, cost > 0) for status, _, _, cost in spend_rows.rows] == [("success", True), ("failure", False)]
     assert spend_rows.rows[0][1:3] == (30, 20)
+
+
+@pytest.mark.asyncio
+async def test_bridged_messages_stream_refused_after_its_last_chunk_keeps_its_failure_row_when_the_client_disconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    masking_started: Final = asyncio.Event()
+    masking_released: Final = asyncio.Event()
+
+    class SlowLogMasking(CustomGuardrail):
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            masking_started.set()
+            await masking_released.wait()
+            return kwargs, result
+
+    masking: Final = SlowLogMasking(
+        guardrail_name="log-masking", event_hook=GuardrailEventHooks.logging_only, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_RefusingAfterLastChunk()])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [masking])
+    spend_rows: Final = _SpendRows()
+    logging_obj, bridged = _bridged_messages_stream(spend_rows)
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=bridged,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        request_data={"model": "litellm-qa-bridged", "litellm_logging_obj": logging_obj},
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    async def read_all() -> list[str]:
+        return [chunk async for chunk in relayed]
+
+    client: Final = asyncio.ensure_future(read_all())
+    await asyncio.wait_for(masking_started.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    masking_released.set()
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert [(status, cost > 0) for status, _, _, cost in spend_rows.rows] == [("success", True), ("failure", False)]
 
 
 async def _bridged_stream_refused_after(
