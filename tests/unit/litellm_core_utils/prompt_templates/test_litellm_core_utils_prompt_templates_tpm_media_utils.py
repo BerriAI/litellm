@@ -161,3 +161,34 @@ def test_embedding_estimate_counts_only_a_real_pdf_or_video_as_a_file(uri: str, 
 
     assert bool(media) is is_media
     assert projected == ("" if is_media else uri)
+
+
+def _one_second_wav() -> bytes:
+    import io
+    import wave
+
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(bytes(16000))
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "data_uri",
+    [
+        "data:audio/wav;base64," + base64.b64encode(_one_second_wav()).decode("ascii"),
+        "data:image/png;base64,iVBORw0KGgo=",
+    ],
+    ids=["wav", "png"],
+)
+def test_padding_around_a_file_data_uri_does_not_change_its_estimate(data_uri: str) -> None:
+    padded: Final = " " * 300 + data_uri + "\n"
+
+    _, padded_media = split_media_for_tpm([{"type": "input_file", "file_data": padded}])
+    _, media = split_media_for_tpm([{"type": "input_file", "file_data": data_uri}])
+
+    assert media
+    assert padded_media == media

@@ -34,12 +34,14 @@ def _data_uri_media_type(data: str) -> str:
 
 
 def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
+    from litellm.litellm_core_utils.prompt_templates.image_handling import unpadded_base64_data_uri
+
     nested: Final = part.get("type") == "file"
     fields: Final = as_str_mapping(part.get("file")) if nested else part
     if fields is None:
         return _TPMMediaProjection(part)
     raw_data: Final = fields.get("file_data")
-    data: Final = raw_data if isinstance(raw_data, str) else ""
+    data: Final = (unpadded_base64_data_uri(raw_data) or raw_data) if isinstance(raw_data, str) else ""
     declared: Final = next(
         (
             value

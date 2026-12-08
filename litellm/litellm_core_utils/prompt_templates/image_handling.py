@@ -312,6 +312,12 @@ def parse_data_uri_header(url: str) -> DataUriHeader | None:
     return DataUriHeader(media_type.lower(), is_base64, stripped_parameters, comma + 1)
 
 
+def unpadded_base64_data_uri(url: str) -> str | None:
+    """The data URI without surrounding whitespace when it has the strict base64 spelling, else None."""
+    header: Final = parse_data_uri_header(url)
+    return url.strip(_URL_SURROUNDING_CHARS) if header is not None and header.is_base64 else None
+
+
 def parse_data_uri(url: str) -> DataUri | None:
     """The data URI spellings providers accept, which are the ones token counting and log trimming also read."""
     header: Final = parse_data_uri_header(url)
