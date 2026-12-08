@@ -211,7 +211,9 @@ from litellm.proxy.common_utils.token_count_thinking import (
     CountedDeployment,
     CountedRequest,
     MessagesCount,
+    NativeMessages,
     ResponsesCount,
+    host_reasoning_effort,
     thinks,
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
@@ -477,6 +479,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     non_string_user_text_error,
     without_non_string_system_texts,
 )
+from litellm.llms.anthropic.messages.native.handler import native_messages_config
 from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
@@ -16882,12 +16885,26 @@ def _counted_thinking_request(
     request_litellm_params: Mapping[str, JsonValue],
     responses_request: Mapping[str, object] | None,
     native_responses: bool,
+    deployment: _TokenCountDeployment,
 ) -> CountedRequest:
     if responses_request is not None:
         return ResponsesCount(request=responses_request, native=native_responses)
     if messages_format == "anthropic":
-        return MessagesCount(options=count_options, params=request_litellm_params)
+        return MessagesCount(
+            options=count_options, params=request_litellm_params, native=_native_messages(deployment, request.model)
+        )
     return ChatCount(params=request.model_dump(include=set(THINKING_SWITCHES), exclude_none=True))
+
+
+def _native_messages(deployment: _TokenCountDeployment, request_model: str) -> NativeMessages | None:
+    resolved: Final = _deployment_llm_provider(deployment, request_model, None)
+    if resolved is None:
+        return None
+    model, provider = resolved
+    config: Final = native_messages_config(
+        model, provider, deployment.get("model_info"), _deployment_api_base(deployment)
+    )
+    return None if config is None else NativeMessages(config=config, custom_llm_provider=provider)
 
 
 def _counted_thinking_deployment(
@@ -16923,6 +16940,16 @@ def _thinks_when_counted(
     deployment: Callable[[], CountedDeployment],
 ) -> bool:
     return settings.counts_thinking and thinks(request(), deployment())
+
+
+def _counter_with_sent_effort(
+    counter: BaseTokenCounter,
+    settings: TokenCountSettings,
+    request: Callable[[], CountedRequest],
+    deployment: Callable[[], CountedDeployment],
+) -> BaseTokenCounter:
+    effort: Final = host_reasoning_effort(request(), deployment()) if settings.counts_thinking else None
+    return counter if effort is None else counter.with_reasoning_effort(effort)
 
 
 def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -17130,30 +17157,28 @@ async def _count_request_tokens(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
 
-    counted_thinking: Final = partial(
-        _thinks_when_counted,
-        settings,
-        partial(
-            _counted_thinking_request,
-            request,
-            messages_format,
-            forwarded_count_options,
-            request_litellm_params,
-            responses_request,
-            native_responses,
-        ),
-        partial(
-            _counted_thinking_deployment,
-            deployment_view,
-            deployment_defaults,
-            {**request_litellm_params, **(responses_request or {})},
-            request.model,
-            count_route.served,
-            responses_request,
-            count_policy,
-            settings,
-        ),
+    counted_request: Final = partial(
+        _counted_thinking_request,
+        request,
+        messages_format,
+        forwarded_count_options,
+        request_litellm_params,
+        responses_request,
+        native_responses,
+        deployment_view,
     )
+    counted_deployment: Final = partial(
+        _counted_thinking_deployment,
+        deployment_view,
+        deployment_defaults,
+        {**request_litellm_params, **(responses_request or {})},
+        request.model,
+        count_route.served,
+        responses_request,
+        count_policy,
+        settings,
+    )
+    counted_thinking: Final = partial(_thinks_when_counted, settings, counted_request, counted_deployment)
 
     ladder: Final = (
         None
@@ -17168,7 +17193,7 @@ async def _count_request_tokens(
             )
             or partial(
                 _try_provider_token_count,
-                provider_counter,
+                _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
                 messages=(
                     [dict(message) for message in chat_count.messages]

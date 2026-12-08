@@ -287,6 +287,12 @@ def _anthropic_system_as_chat_sends_it(system: object) -> str | None:
 
 
 class MistralTokenCounter(BaseTokenCounter):
+    def __init__(self, reasoning_effort: str | None = None) -> None:
+        self._reasoning_effort: Final = reasoning_effort
+
+    def with_reasoning_effort(self, reasoning_effort: str) -> "MistralTokenCounter":
+        return MistralTokenCounter(reasoning_effort)
+
     def should_use_token_counting_api(
         self,
         custom_llm_provider: str | None = None,
@@ -451,6 +457,7 @@ class MistralTokenCounter(BaseTokenCounter):
                 instructions=instructions,
                 text=counted_text,
                 tool_choice=tool_choice,
+                reasoning_effort=self._reasoning_effort,
             ),
             model_to_use,
             request_model,

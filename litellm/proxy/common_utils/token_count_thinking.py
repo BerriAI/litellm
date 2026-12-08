@@ -9,8 +9,10 @@ from typing_extensions import ReadOnly, TypeAliasType, TypedDict
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     LiteLLMResponsesTransformationHandler,
 )
+from litellm.constants import DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values, is_nested_path
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     reasoning_effort_needs_allowing,
@@ -18,10 +20,15 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     resolve_deployment_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level, requested_thinking
+from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+from litellm.llms.anthropic.messages.native.handler import with_deployment_output_effort
+from litellm.llms.anthropic.messages.native.utils import AnthropicMessagesRequestUtils
+from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
 from litellm.responses.bridge_check import responses_api_bridge_check, serves_only_responses
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicThinkingParam
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.token_count import TokenCountThinkingSwitch
 from litellm.types.utils import LlmProviders
 from litellm.utils import get_optional_params
@@ -29,6 +36,7 @@ from litellm.utils import get_optional_params
 THINKING_SWITCHES: Final = ("reasoning_effort", "thinking", "reasoning", "chat_template_kwargs", "extra_body")
 _ANTHROPIC_THINKING_OPTIONS: Final = ("thinking", "output_config")
 _CHAT_REASONING_PARAMS: Final = ("reasoning_effort", "thinking")
+_NATIVE_MESSAGES_MAX_TOKENS: Final = DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET + 1
 _OPTIONAL_PARAM_SWITCHES: Final = ("reasoning", "chat_template_kwargs", "extra_body")
 _NATIVE_RESPONSES_SWITCHES: Final = ("reasoning_effort", "reasoning", "extra_body")
 _FIELD_SWITCHES: Final = ("reasoning_effort", "thinking")
@@ -64,9 +72,16 @@ class ChatCount:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeMessages:
+    config: BaseAnthropicMessagesConfig
+    custom_llm_provider: str
+
+
+@dataclass(frozen=True, slots=True)
 class MessagesCount:
     options: Mapping[str, JsonValue]
     params: Mapping[str, object]
+    native: NativeMessages | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +170,8 @@ def _sent_chat_params(
         )
         else deployment.allowed_openai_params
     )
+    nested_drops: Final = tuple(path for path in deployment.additional_drop_params if is_nested_path(path))
+    flat_drops: Final = [path for path in deployment.additional_drop_params if not is_nested_path(path)]
     try:
         sent: Final = get_optional_params(
             model=model,
@@ -162,7 +179,7 @@ def _sent_chat_params(
             reasoning_effort=reasoning.effort.value,
             thinking=_chat_thinking(reasoning.thinking),
             drop_params=True,
-            additional_drop_params=list(deployment.additional_drop_params) or None,
+            additional_drop_params=flat_drops or None,
             allowed_openai_params=list(allowed) or None,
             base_model=deployment.base_model,
             model_info=deployment.model_info,
@@ -171,10 +188,11 @@ def _sent_chat_params(
         )
     except (BadRequestError, TypeError):
         return MappingProxyType({})
+    kept: Final = delete_nested_values(sent, nested_drops) if nested_drops else sent
     return (
-        FireworksAIConfig().map_extra_body_params(optional_params=sent, model=model)
+        FireworksAIConfig().map_extra_body_params(optional_params=kept, model=model)
         if provider == LlmProviders.FIREWORKS_AI.value
-        else _SENT_PARAMS.validate_python(sent)
+        else _SENT_PARAMS.validate_python(kept)
     )
 
 
@@ -224,6 +242,53 @@ def _messages_switches(request: MessagesCount, deployment: CountedDeployment) ->
     )
     sent: Final = _SENT_PARAMS.validate_python(translated)
     return {**switches, **{name: sent[name] for name in _CHAT_REASONING_PARAMS if sent.get(name) is not None}}
+
+
+def _native_messages_sent(
+    request: MessagesCount, deployment: CountedDeployment, native: NativeMessages
+) -> Mapping[str, object]:
+    effort: Final = _last_set((deployment.params, request.params), "reasoning_effort")
+    params: Final = {
+        **{name: request.options[name] for name in _ANTHROPIC_THINKING_OPTIONS if name in request.options},
+        **({} if effort is None else {"reasoning_effort": effort}),
+        "max_tokens": _NATIVE_MESSAGES_MAX_TOKENS,
+    }
+    try:
+        requested: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
+            params,
+            model=deployment.model,
+            drop_params=deployment.drop_params,
+            custom_llm_provider=native.custom_llm_provider,
+            additional_drop_params=deployment.additional_drop_params,
+        )
+        with_effort: Final = with_deployment_output_effort(
+            requested,
+            model=deployment.model,
+            custom_llm_provider=native.custom_llm_provider,
+            kwargs={"model_info": deployment.model_info, "metadata": {"model_group": deployment.model_group}},
+            drop_params=deployment.drop_params,
+        )
+        return native.config.transform_anthropic_messages_request(
+            model=deployment.model,
+            messages=[],
+            anthropic_messages_optional_request_params=dict(with_effort),
+            litellm_params=GenericLiteLLMParams(drop_params=deployment.drop_params),
+            headers={},
+        )
+    except (AnthropicError, BadRequestError):
+        return MappingProxyType({})
+
+
+def _native_messages_thinking(
+    request: MessagesCount, deployment: CountedDeployment, native: NativeMessages
+) -> bool | None:
+    return requested_thinking({"thinking": _native_messages_sent(request, deployment, native).get("thinking")})
+
+
+def _messages_thinking(request: MessagesCount, deployment: CountedDeployment) -> bool | None:
+    if request.native is None:
+        return _host_thinking(_messages_switches(request, deployment), deployment, may_bridge_to_responses=True)
+    return _native_messages_thinking(request, deployment, request.native)
 
 
 def _responses_switches(request: Mapping[str, object], deployment: CountedDeployment) -> Mapping[str, object]:
@@ -284,7 +349,7 @@ def _requested_thinking(request: CountedRequest, deployment: CountedDeployment) 
                 thinking_switches(deployment.params, params), deployment, may_bridge_to_responses=True
             )
         case MessagesCount():
-            return _host_thinking(_messages_switches(request, deployment), deployment, may_bridge_to_responses=True)
+            return _messages_thinking(request, deployment)
         case ResponsesCount(request=responses_request, native=True):
             return _native_responses_thinking(responses_request, deployment)
         case ResponsesCount(request=responses_request):
@@ -296,3 +361,25 @@ def _requested_thinking(request: CountedRequest, deployment: CountedDeployment) 
 def thinks(request: CountedRequest, deployment: CountedDeployment) -> bool:
     requested: Final = _requested_thinking(request, deployment)
     return deployment.thinks_by_default if requested is None else requested
+
+
+def _sent_effort(
+    switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
+) -> str | None:
+    return reasoning_effort_level(
+        _sent_chat_params(switches, deployment, may_bridge_to_responses=may_bridge_to_responses).get("reasoning_effort")
+    )
+
+
+def host_reasoning_effort(request: CountedRequest, deployment: CountedDeployment) -> str | None:
+    match request:
+        case ChatCount(params=params):
+            return _sent_effort(thinking_switches(deployment.params, params), deployment, may_bridge_to_responses=True)
+        case MessagesCount(native=None):
+            return _sent_effort(_messages_switches(request, deployment), deployment, may_bridge_to_responses=True)
+        case ResponsesCount(request=responses_request, native=False):
+            return _sent_effort(
+                _responses_switches(responses_request, deployment), deployment, may_bridge_to_responses=False
+            )
+        case MessagesCount() | ResponsesCount():
+            return None

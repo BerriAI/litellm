@@ -84,18 +84,14 @@ from litellm.llms.anthropic.messages.native.handler import (
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
+    native_messages_config,
+    with_deployment_output_effort,
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _sets_own_entra_credential as _own_entra_credential,  # pyright: ignore[reportPrivateUsage]  # the handler's own credential check
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _with_deployment_output_effort as _deployment_output_effort,  # pyright: ignore[reportPrivateUsage]  # the handler's own effort rounding
 )
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
@@ -418,7 +414,7 @@ def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, 
         )
     except litellm.BadRequestError:
         return params
-    return _deployment_output_effort(
+    return with_deployment_output_effort(
         params,
         model=model,
         custom_llm_provider=provider,

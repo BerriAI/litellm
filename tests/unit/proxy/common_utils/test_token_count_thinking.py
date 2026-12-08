@@ -1,3 +1,4 @@
+import time
 from collections.abc import Mapping
 from typing import Final
 
@@ -7,7 +8,18 @@ from litellm.proxy.common_utils.token_count_settings import (
     ALL_THINKING_SWITCHES,
     DEFAULT_RESPONSES_THINKING_SWITCHES,
 )
-from litellm.proxy.common_utils.token_count_thinking import ChatCount, CountedDeployment, ResponsesCount, thinks
+from litellm.llms.anthropic.messages.native.handler import native_messages_config
+from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+from litellm.proxy.common_utils.token_count_thinking import (
+    ChatCount,
+    CountedDeployment,
+    CountedRequest,
+    MessagesCount,
+    NativeMessages,
+    ResponsesCount,
+    host_reasoning_effort,
+    thinks,
+)
 from litellm.types.token_count import TokenCountThinkingSwitch
 
 
@@ -154,3 +166,120 @@ def test_a_native_responses_count_reads_only_the_fields_the_host_reads_on_its_re
     )
 
     assert thinks(ResponsesCount(request=request_body, native=True), deployment) is expected
+
+
+_UNMATCHED_NESTED_DROPS: Final = tuple(f"extra_body.unused_{index}" for index in range(2_000))
+
+
+@pytest.mark.parametrize(
+    ("additional_drop_params", "expected"),
+    [
+        (_UNMATCHED_NESTED_DROPS, False),
+        ((*_UNMATCHED_NESTED_DROPS, "extra_body.chat_template_kwargs"), True),
+    ],
+)
+def test_a_chat_count_applies_thousands_of_nested_drop_paths_to_a_large_body_quickly(
+    additional_drop_params: tuple[str, ...], expected: bool
+) -> None:
+    deployment: Final = CountedDeployment(
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        custom_llm_provider="together_ai",
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=additional_drop_params,
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+    request: Final = ChatCount(
+        params={
+            "extra_body": {
+                "chat_template_kwargs": {"thinking": False},
+                "history": [{"turn": index} for index in range(10_000)],
+            }
+        }
+    )
+
+    thinks(ChatCount(params={}), deployment)
+    started: Final = time.perf_counter()
+    counted_as_thinking: Final = thinks(request, deployment)
+    elapsed_seconds: Final = time.perf_counter() - started
+
+    assert counted_as_thinking is expected
+    assert elapsed_seconds < 5
+
+
+def _counted_deployment(model: str, custom_llm_provider: str, *, thinks_by_default: bool) -> CountedDeployment:
+    return CountedDeployment(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=(),
+        allowed_openai_params=(),
+        thinks_by_default=thinks_by_default,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+
+
+_NATIVE_CLAUDE: Final = NativeMessages(config=AnthropicMessagesConfig(), custom_llm_provider="anthropic")
+
+
+@pytest.mark.parametrize(
+    ("options", "params", "thinks_by_default", "expected"),
+    [
+        ({"thinking": {"type": "enabled", "budget_tokens": 2048}}, {}, False, True),
+        ({"thinking": {"type": "disabled"}}, {}, True, False),
+        ({}, {"reasoning_effort": "extreme"}, True, True),
+        ({}, {"reasoning_effort": "extreme"}, False, False),
+    ],
+)
+def test_a_native_messages_count_reads_thinking_from_the_body_the_host_receives_and_its_default_when_it_would_reject(
+    options: Mapping[str, object], params: Mapping[str, object], thinks_by_default: bool, expected: bool
+) -> None:
+    deployment: Final = _counted_deployment("claude-sonnet-4-6", "anthropic", thinks_by_default=thinks_by_default)
+
+    assert thinks(MessagesCount(options=options, params=params, native=_NATIVE_CLAUDE), deployment) is expected
+
+
+_ENABLED_THINKING: Final = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+
+
+@pytest.mark.parametrize(
+    ("request_", "expected"),
+    [
+        (ChatCount(params={"reasoning_effort": "high"}), "high"),
+        (MessagesCount(options=_ENABLED_THINKING, params={}, native=None), "low"),
+        (ResponsesCount(request={"reasoning": {"effort": "high"}}, native=False), "high"),
+        (ResponsesCount(request={"reasoning": {"effort": "high"}}, native=True), None),
+    ],
+)
+def test_a_count_sends_the_reasoning_effort_of_the_chat_request_the_host_gets(
+    request_: CountedRequest, expected: str | None
+) -> None:
+    deployment: Final = _counted_deployment("deepseek-v4-1-flash-1017", "mistral", thinks_by_default=True)
+
+    assert host_reasoning_effort(request_, deployment) == expected
+
+
+def test_a_count_sends_no_chat_reasoning_effort_for_a_messages_request_the_host_takes_natively() -> None:
+    config: Final = native_messages_config("deepseek-v4-flash", "deepseek", None, None)
+    assert config is not None
+    request: Final = MessagesCount(
+        options=_ENABLED_THINKING,
+        params={"reasoning_effort": "high"},
+        native=NativeMessages(config=config, custom_llm_provider="deepseek"),
+    )
+
+    deployment: Final = _counted_deployment("deepseek-v4-flash", "deepseek", thinks_by_default=True)
+
+    assert host_reasoning_effort(request, deployment) is None
+

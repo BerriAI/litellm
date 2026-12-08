@@ -4825,7 +4825,8 @@ async def _responses_route_thinking_count(
 # thinking off, and DeepInfra bills it only when the request turns thinking on. Fireworks ignores the reasoning object
 # and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05). InferenceAPIs serves /v1/messages
 # natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07). Sail and aiand serve
-# /v1/responses natively and turned thinking off there for chat_template_kwargs in extra_body (2026-12-07)
+# /v1/responses natively and turned thinking off there for chat_template_kwargs in extra_body (2026-12-07). They serve
+# /v1/messages natively too, where reasoning_effort none and chat_template_kwargs left them thinking (2026-12-07)
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4902,6 +4903,10 @@ async def _responses_route_thinking_count(
         (_messages_route_thinking_count, "fireworks-template-off", _THINKING_ENABLED, (), 37),
         (_messages_route_thinking_count, "inferenceapis", {}, (), 11),
         (_messages_route_thinking_count, "inferenceapis", {}, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "sail", {"reasoning_effort": "none"}, (_GET_WEATHER,), 304),
+        (_messages_route_thinking_count, "sail", _THINKING_DISABLED, (), 11),
+        (_messages_route_thinking_count, "aiand", _TEMPLATE_THINKING_OFF, (), 37),
+        (_messages_route_thinking_count, "aiand", {"reasoning_effort": "none"}, (), 37),
         (_responses_route_thinking_count, "baseten", {}, (), 38),
         (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
         (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "high"}}, (), 38),
@@ -7101,6 +7106,75 @@ async def test_mistral_count_system_matches_the_generation_http_payload(
         )
         + [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}],
     }
+
+
+_MISTRAL_THINKING_ROW: Final = "mistral/deepseek-v4-1-flash-1017"
+_MISTRAL_CHAT_REPLY: Final = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "deepseek-v4-1-flash-1017",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Sunny"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 57, "completion_tokens": 1, "total_tokens": 58},
+}
+
+
+async def _mistral_messages_generation(switches: Mapping[str, JsonValue]) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=_MISTRAL_THINKING_ROW,
+        api_key="test-key",
+        messages=[{"role": "user", "content": _PARIS_QUESTION}],
+        max_tokens=4096,
+        **switches,
+    )
+
+
+async def _mistral_responses_generation(switches: Mapping[str, JsonValue]) -> None:
+    await litellm.aresponses(model=_MISTRAL_THINKING_ROW, api_key="test-key", input=_PARIS_QUESTION, **switches)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "generate", "switches", "sent_effort"),
+    [
+        (_messages_route_thinking_count, _mistral_messages_generation, {}, None),
+        (_messages_route_thinking_count, _mistral_messages_generation, _THINKING_ENABLED, "low"),
+        (_messages_route_thinking_count, _mistral_messages_generation, _THINKING_DISABLED, "none"),
+        (_messages_route_thinking_count, _mistral_messages_generation, {"output_config": {"effort": "low"}}, "low"),
+        (_responses_route_thinking_count, _mistral_responses_generation, {}, None),
+        (_responses_route_thinking_count, _mistral_responses_generation, {"reasoning": {"effort": "high"}}, "high"),
+        (_responses_route_thinking_count, _mistral_responses_generation, {"reasoning": {"effort": "none"}}, "none"),
+    ],
+)
+async def test_a_mistral_count_asks_with_the_reasoning_effort_the_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    generate: Callable[[Mapping[str, JsonValue]], Coroutine[None, None, None]],
+    switches: Mapping[str, JsonValue],
+    sent_effort: str | None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "mistral-thinking", "litellm_params": {"model": _MISTRAL_THINKING_ROW, "api_key": "test-key"}}
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        counted: Final = respx.post("https://api.mistral.ai/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 57})
+        )
+        generated: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_MISTRAL_CHAT_REPLY)
+        )
+        assert await route_count("mistral-thinking", switches, ()) == 57
+        await generate(switches)
+
+    assert json.loads(generated.calls.last.request.content).get("reasoning_effort") == sent_effort
+    assert json.loads(counted.calls.last.request.content).get("reasoning") == (
+        None if sent_effort is None else {"effort": sent_effort}
+    )
 
 
 @pytest.mark.asyncio
