@@ -834,7 +834,7 @@ class RouteChecks:
         return auth_route_matches_denied(route, denied_route)
 
     @staticmethod
-    def forwarded_pass_through_routes(route: str, *, endpoint_path_for_itself: bool = False) -> tuple[str, ...]:
+    def forwarded_pass_through_routes(route: str) -> tuple[str, ...]:
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             InitPassThroughEndpointHelpers,
         )
@@ -843,9 +843,7 @@ class RouteChecks:
             dict.fromkeys(
                 chain.from_iterable(
                     RouteChecks._proxy_credential_forwarded_routes(forwarded)
-                    for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(
-                        route, endpoint_path_for_itself=endpoint_path_for_itself
-                    )
+                    for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
                 )
             )
         )
@@ -915,11 +913,14 @@ class RouteChecks:
         """
         Explicit paths and trailing-wildcard prefixes grant auth=true pass-through. Blanket grants never do:
         a named route group like ``openai_routes`` is only ever compared as a path, and an entry that names
-        no path segment (``*``, ``/*``) is skipped.
+        no path segment (``*``, ``/*``) is skipped. An endpoint that forwards subpaths forwards a request to
+        its own path as that path plus ``/``, which a grant of the request route itself also covers.
         """
+        granted_request_route: Final = auth_jwt_team_routes_grant(route, team_allowed_routes)
         return all(
             auth_jwt_team_routes_grant(forwarded, team_allowed_routes)
-            for forwarded in RouteChecks.forwarded_pass_through_routes(route, endpoint_path_for_itself=True)
+            or (granted_request_route and forwarded == f"{route}/")
+            for forwarded in RouteChecks.forwarded_pass_through_routes(route)
         )
 
     @staticmethod

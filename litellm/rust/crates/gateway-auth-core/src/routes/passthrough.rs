@@ -93,9 +93,11 @@ impl PassthroughRequest<'_> {
             team: team.allowed.as_ref(),
         };
         let granted = |route: &String| {
-            self.jwt_team_allowed_routes
-                .is_some_and(|routes| routes.grants_pass_through(route))
-                || team_grants.grants(route)
+            self.jwt_team_allowed_routes.is_some_and(|routes| {
+                routes.grants_pass_through(route)
+                    || (self.forwards_as_its_own_root(route)
+                        && routes.grants_pass_through(self.route))
+            }) || team_grants.grants(route)
         };
         if denied_route.is_none()
             && !self.forwarded_routes.0.is_empty()
@@ -106,6 +108,12 @@ impl PassthroughRequest<'_> {
         PassthroughAccess::Denied {
             denied_route: denied_route.map(str::to_owned),
         }
+    }
+
+    /// An endpoint that forwards subpaths forwards a request to its own path as that path plus
+    /// `/`, which a JWT team grant of the request route itself also covers.
+    fn forwards_as_its_own_root(&self, forwarded: &str) -> bool {
+        forwarded.strip_suffix('/') == Some(self.route)
     }
 }
 
@@ -286,6 +294,24 @@ mod tests {
         &["/openai/*"],
         &[],
         PassthroughAccess::Denied { denied_route: None }
+    )]
+    #[case::jwt_team_exact_route_covers_the_endpoint_forwarding_its_own_path(
+        grants(None, &[]),
+        &["/openai/x"],
+        &["/openai/x", "/openai/x/"],
+        PassthroughAccess::Allowed
+    )]
+    #[case::jwt_team_exact_route_does_not_cover_a_subpath(
+        grants(None, &[]),
+        &["/openai/x"],
+        &["/openai/x/y"],
+        PassthroughAccess::Denied { denied_route: None }
+    )]
+    #[case::deny_under_the_endpoint_beats_the_jwt_team_exact_route(
+        grants(None, &["/openai/x/*"]),
+        &["/openai/x"],
+        &["/openai/x", "/openai/x/"],
+        PassthroughAccess::Denied { denied_route: Some("/openai/x/*".to_owned()) }
     )]
     fn team_access_is_granted_on_the_forwarded_routes(
         #[case] team: PassthroughGrants,

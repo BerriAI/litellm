@@ -4756,12 +4756,10 @@ class InitPassThroughEndpointHelpers:
         return False
 
     @staticmethod
-    def forwarded_routes(route: str, *, endpoint_path_for_itself: bool = False) -> tuple[str, ...]:
+    def forwarded_routes(route: str) -> tuple[str, ...]:
         """
         ``route`` as each registered endpoint it falls under would forward it. An exact endpoint, or no
-        endpoint at all, sees ``route`` itself. A request to exactly a subpath endpoint's path forwards as
-        that path plus ``/``, so that a ``path/*`` entry covers it. ``endpoint_path_for_itself`` names it
-        by the bare path instead, which is what an exact grant of that path has to match.
+        endpoint at all, sees ``route`` itself.
         """
         comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(route)
         registered: Final = tuple(
@@ -4775,16 +4773,12 @@ class InitPassThroughEndpointHelpers:
             if route_type == "subpath" and (comparison_route == path or comparison_route.startswith(path + "/"))
         )
         forwarded: Final = tuple(
-            path
-            if endpoint_path_for_itself and route == path
-            else HttpPassThroughEndpointHelpers.forwarded_route(
-                endpoint_path=path, subpath=comparison_route[len(path) :]
-            )
+            HttpPassThroughEndpointHelpers.forwarded_route(endpoint_path=path, subpath=comparison_route[len(path) :])
             for path in subpath_endpoint_paths
         )
         if subpath_endpoint_paths and ("exact", comparison_route) not in registered:
             return forwarded
-        return tuple(dict.fromkeys((comparison_route, *forwarded)))
+        return (comparison_route, *forwarded)
 
     @staticmethod
     def get_registered_pass_through_route(route: str, method: str | None = None) -> _RegisteredPassThroughRoute | None:
