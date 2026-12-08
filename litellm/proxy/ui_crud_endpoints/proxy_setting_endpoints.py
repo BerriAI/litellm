@@ -36,6 +36,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
@@ -2254,6 +2255,7 @@ async def update_ui_settings(
 
     sanitized: Final = {k: v for k, v in ui_settings.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=sanitized, ttl=UI_SETTINGS_CACHE_TTL)
+    await publish_cache_invalidation(cache_key=UI_SETTINGS_CACHE_KEY)
 
     asyncio.create_task(
         create_config_audit_log(

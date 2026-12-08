@@ -4858,6 +4858,43 @@ class TestMoyaiUrlSetting:
         assert persisted["moyai_url"] is None
 
 
+@pytest.mark.parametrize("writer", ("settings_patch", "quick_connect"))
+@pytest.mark.asyncio
+async def test_saving_the_moyai_url_drops_the_settings_another_worker_cached(
+    monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    """A worker that did not handle the save must not keep honoring the address it cached before it."""
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.moyai_endpoints import _persist_moyai_url
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_CACHE_KEY, update_ui_settings
+    from litellm.redis.stores.cache_invalidation import PythonCaches
+    from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
+
+    peer: Final = DualCache()
+    peer.in_memory_cache.set_cache(UI_SETTINGS_CACHE_KEY, {"moyai_url": "https://old.example.com"})
+    invalidation, _ = channel(Worker(UserApiKeyCache(), PythonCaches(evicted=(peer.in_memory_cache,))))
+    monkeypatch.setattr(proxy_server.proxy_config, "cache_invalidation", invalidation)
+    handling: Final = DualCache()
+    monkeypatch.setattr(proxy_server, "ui_settings_cache", handling)
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+
+    if writer == "quick_connect":
+        await _persist_moyai_url(prisma, "https://new.example.com")
+    else:
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        await update_ui_settings({"moyai_url": "https://new.example.com"}, actor)
+
+    assert peer.in_memory_cache.get_cache(UI_SETTINGS_CACHE_KEY) is None
+    assert (await handling.async_get_cache(key=UI_SETTINGS_CACHE_KEY))["moyai_url"] == "https://new.example.com"
+
+
 @pytest.mark.parametrize("setting,initial_value,submitted,default", (
     ("usage_default_time_range", None, "today", "month_to_date"),
     ("usage_default_time_range", None, "last_7_days", "month_to_date"),
