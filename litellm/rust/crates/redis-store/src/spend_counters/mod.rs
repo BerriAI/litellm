@@ -532,6 +532,10 @@ impl SpendCounters {
     /// - another one before [`SKEW_MARGIN`] ahead of the kept reset time: an edit of the schedule,
     ///   whose time is kept with the copy
     /// - another one from then on: a reset, so the copy and its floor are dropped
+    ///
+    /// With Redis, memory only answers when Redis cannot, so a counter with no entry here has no
+    /// copy to protect, and `reset_at` is answered as kept without writing an entry that could evict
+    /// other counters' copies and floors.
     pub fn follow_period(
         &self,
         counter: &SpendCounter,
@@ -540,7 +544,9 @@ impl SpendCounters {
         let key = counter.key();
         let memory = self.cache.memory();
         let _guard = memory.guard();
-        let held = memory.get(&key)?.unwrap_or_default();
+        let Some(held) = self.held_for_period(&key)? else {
+            return Ok(Followed::Kept(reset_at));
+        };
         let (local, followed) = match self.step(held.period, reset_at) {
             Step::Keep(kept) => (held, Followed::Kept(kept)),
             Step::Adopt => (
@@ -566,8 +572,19 @@ impl SpendCounters {
     /// Whether [`Self::follow_period`] would drop `counter`'s copy for `reset_at` now, so a caller
     /// can take the counter's seed lock first.
     pub fn rolls_over(&self, counter: &SpendCounter, reset_at: IsoDateTime) -> Result<bool, Error> {
-        let held = self.cache.memory().get(&counter.key())?.unwrap_or_default();
-        Ok(matches!(self.step(held.period, reset_at), Step::Roll))
+        Ok(self
+            .held_for_period(&counter.key())?
+            .is_some_and(|held| matches!(self.step(held.period, reset_at), Step::Roll)))
+    }
+
+    /// What memory holds at `key` for following a budget period, `None` when there is nothing to
+    /// follow: no entry while Redis holds the counter.
+    fn held_for_period(&self, key: &str) -> Result<Option<Local>, Error> {
+        let held = self.cache.memory().get(key)?;
+        Ok(match held {
+            None if self.has_redis() => None,
+            held => Some(held.unwrap_or_default()),
+        })
     }
 
     fn step(&self, kept: Option<IsoDateTime>, named: IsoDateTime) -> Step {

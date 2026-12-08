@@ -1097,9 +1097,9 @@ mod tests {
         }
     }
 
-    /// Fills the store's 200 memory entries with other counters' copies.
-    fn fill_memory(store: &SpendCounters) {
-        (0..200).for_each(|token| {
+    /// Fills `entries` of the store's 200 memory entries with other counters' copies.
+    fn fill_memory(store: &SpendCounters, entries: usize) {
+        (0..entries).for_each(|token| {
             let filler = SpendCounter::Key {
                 token: format!("filler-{token}"),
                 window: None,
@@ -1115,7 +1115,7 @@ mod tests {
     async fn refusals_alternating_over_a_full_memory_read_each_rows_period_once_per_window() {
         let (clock, _) = clock();
         let store = Arc::new(SpendCounters::with_clock(None, clock));
-        fill_memory(&store);
+        fill_memory(&store, 200);
         let rows = Rows::holding(&key(), Some(12.5));
         rows.roll(&key(), 12.5, day(0));
         rows.roll(&other_key(), 12.5, day(0));
@@ -1170,6 +1170,31 @@ mod tests {
         let read = reader.current(&key(), 0.5, Some(10.0), Some(day(1))).await;
 
         assert_eq!(read, 11.0);
+    }
+
+    /// With Redis, memory answers only when Redis cannot, so a read naming the budget period of a
+    /// counter this process holds no copy of writes nothing there. Such reads leave another
+    /// counter's floor in a full memory, and that counter does not read its row again within its
+    /// window.
+    #[rstest]
+    #[tokio::test]
+    async fn with_redis_reads_naming_a_period_leave_a_full_memorys_floors(
+        #[future] server: RedisServer,
+    ) {
+        let server = server.await;
+        let other_pod = store(&server);
+        held(&other_pod, &team(), 2.0).await;
+        held(&other_pod, &key(), 1.0).await;
+        let store = store(&server);
+        fill_memory(&store, 199);
+        let rows = Rows::holding(&team(), Some(1.5));
+        let reader = SpendReader::new(store, rows.clone());
+        reader.current(&team(), 3.0, Some(10.0), None).await;
+        reader.current(&key(), 0.0, Some(10.0), Some(day(1))).await;
+
+        let read = reader.current(&team(), 3.0, Some(10.0), None).await;
+
+        assert_eq!((read, rows.reads()), (2.0, 1));
     }
 
     #[rstest]
