@@ -44,7 +44,7 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
-from litellm.proxy.auth.microsoft_sso_credentials import microsoft_sso_credential
+from litellm.proxy.auth.microsoft_sso_credentials import microsoft_sso_sign_in_ready
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     extract_nested_form_metadata,
@@ -2320,12 +2320,8 @@ def _is_google_ready() -> bool:
 
 
 def _is_microsoft_ready() -> bool:
-    credential: Final = microsoft_sso_credential()
     return (
-        bool(os.getenv("MICROSOFT_CLIENT_ID"))
-        and not isinstance(credential, str)
-        and (credential.assertion_provider is not None or bool(credential.secret))
-        and bool(os.getenv("MICROSOFT_TENANT"))
+        bool(os.getenv("MICROSOFT_CLIENT_ID")) and microsoft_sso_sign_in_ready() and bool(os.getenv("MICROSOFT_TENANT"))
     )
 
 

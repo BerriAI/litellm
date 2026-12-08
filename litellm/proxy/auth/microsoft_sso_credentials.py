@@ -50,6 +50,22 @@ def microsoft_sso_credential() -> MicrosoftSSOCredential | str:
             return "MICROSOFT_CLIENT_AUTH_METHOD"
 
 
+def _projected_token_is_usable() -> bool:
+    try:
+        return bool(Path(os.getenv("AZURE_FEDERATED_TOKEN_FILE", "")).read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return False
+
+
+def microsoft_sso_sign_in_ready() -> bool:
+    credential: Final = microsoft_sso_credential()
+    if isinstance(credential, str):
+        return False
+    if credential.assertion_provider is None:
+        return bool(credential.secret)
+    return os.getenv("MICROSOFT_CLIENT_AUTH_METHOD") != "projected_token" or _projected_token_is_usable()
+
+
 def require_microsoft_sso_credential() -> MicrosoftSSOCredential:
     credential: Final = microsoft_sso_credential()
     if isinstance(credential, MicrosoftSSOCredential):

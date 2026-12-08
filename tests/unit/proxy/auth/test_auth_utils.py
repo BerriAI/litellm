@@ -5530,6 +5530,22 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", secret)
         assert is_sso_provider_fully_configured() is ready
 
+    @pytest.mark.parametrize(
+        ("token", "ready"), [(b"workload.jwt\n", True), (b"", False), (b" \n", False), (b"\xff", False)]
+    )
+    def test_unusable_projected_token_keeps_password_login_available(
+        self, token: bytes, ready: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+
+        projected: Final = tmp_path / "projected"
+        projected.write_bytes(token)
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "sso-app")
+        monkeypatch.setenv("MICROSOFT_TENANT", "tenant")
+        monkeypatch.setenv("MICROSOFT_CLIENT_AUTH_METHOD", "projected_token")
+        monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(projected))
+        assert is_sso_provider_fully_configured() is ready
+
     @pytest.mark.parametrize("method", ["projected_token", "managed_identity", "unknown"])
     def test_federation_needs_the_selected_source_before_disabling_password_login(
         self, method: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
