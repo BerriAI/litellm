@@ -31,6 +31,13 @@ _provider_errors: Final[weakref.WeakSet[httpx.HTTPStatusError]] = weakref.WeakSe
 _ASGI_HEADER_ENCODING: Final = "latin-1"
 
 
+def _caller_header_text(value: str) -> str:
+    try:
+        return value.encode(_ASGI_HEADER_ENCODING).decode("utf-8")
+    except UnicodeError:
+        return value
+
+
 def raise_for_provider_status(response: httpx.Response) -> None:
     """``response.raise_for_status()`` for the provider's response to a passthrough request, recording the raised
     error as the provider's own."""
@@ -578,7 +585,7 @@ def llm_passthrough_route(
         files=files,
         json=json if (signed_json_body is None and content is None) else None,
         params=params,
-        headers=httpx.Headers(headers, encoding=_ASGI_HEADER_ENCODING),
+        headers=httpx.Headers({name: _caller_header_text(value) for name, value in headers.items()}, encoding="utf-8"),
         cookies=cookies,
     )
 

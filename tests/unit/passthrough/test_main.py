@@ -228,7 +228,6 @@ async def test_allm_passthrough_route_hosted_vllm_on_the_vllm_api_base_sends_its
     assert route.calls[0].request.headers["authorization"] == expected_authorization
 
 
-
 _BEDROCK_INVOKE_REPLY: Final = {
     "id": "msg_bedrock",
     "type": "message",
@@ -250,17 +249,20 @@ _BEDROCK_CONVERSE_REPLY: Final = {
     [
         (
             "invoke",
-            {"anthropic_version": "bedrock-2023-05-31", "max_tokens": 8, "messages": [{"role": "user", "content": "Hi"}]},
+            {
+                "anthropic_version": "bedrock-2023-05-31",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "Hi"}],
+            },
             _BEDROCK_INVOKE_REPLY,
         ),
         ("converse", {"messages": [{"role": "user", "content": [{"text": "Hi"}]}]}, _BEDROCK_CONVERSE_REPLY),
     ],
 )
 @pytest.mark.asyncio
-async def test_allm_passthrough_route_bedrock_sends_a_non_ascii_x_pass_header_as_the_callers_bytes(
+async def test_allm_passthrough_route_bedrock_sends_non_ascii_x_pass_headers_as_utf8_text(
     action: str, body: dict[str, object], reply: dict[str, object]
 ) -> None:
-    caller_bytes: Final = "café ☕".encode()
     sent: Final[list[httpx.Request]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -272,7 +274,11 @@ async def test_allm_passthrough_route_bedrock_sends_a_non_ascii_x_pass_header_as
         endpoint=f"/model/us.anthropic.claude-haiku-5-5/{action}",
         model="bedrock/us.anthropic.claude-haiku-5-5",
         json=body,
-        request_headers={"x-pass-X-Request-Label": caller_bytes.decode("latin-1")},
+        request_headers={
+            "x-pass-X-Utf8-Label": "café ☕".encode().decode("latin-1"),
+            "x-pass-X-Latin1-Label": b"Jos\xe9".decode("latin-1"),
+            "x-pass-X-Sdk-Label": "naïve ☕",
+        },
         client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
         aws_access_key_id="AKIAPASSTHROUGHKEY",
         aws_secret_access_key="passthrough-secret",
@@ -280,4 +286,6 @@ async def test_allm_passthrough_route_bedrock_sends_a_non_ascii_x_pass_header_as
     )
 
     assert response.status_code == 200
-    assert (b"x-request-label", caller_bytes) in sent[0].headers.raw
+    expected: Final = {"x-utf8-label": "café ☕", "x-latin1-label": "José", "x-sdk-label": "naïve ☕"}
+    assert {name: sent[0].headers[name] for name in expected} == expected
+    assert {(name.encode(), text.encode()) for name, text in expected.items()} <= set(sent[0].headers.raw)
