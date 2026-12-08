@@ -5398,6 +5398,49 @@ class TestNativeWebSocketGuardrailMasking:
         assert turn.request_body == stored
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_a_masked_turn_leaves_out_a_prompt_field_the_deployment_s_extra_body_replaced(self, nested: bool):
+        import time
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.types.utils import CallTypes
+
+        payload: Final = {"input": "email alice@example.com", "instructions": "reply to alice@example.com"}
+        frame: Final = {"type": "response.create", "response": payload} if nested else {"type": "response.create", **payload}
+        connection_logging: Final = Logging(
+            model="gpt-5.4",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=time.time(),
+            litellm_call_id="connection-call",
+            function_id="connection-call",
+        )
+        connection_logging.litellm_params = {
+            "proxy_server_request": {"url": "ws://proxy/v1/responses", "body": {"first_message": "warmup"}}
+        }
+        backend_ws: Final = MagicMock()
+        backend_ws.send = AsyncMock()
+        handler: Final = _make_streaming(
+            backend_ws=backend_ws,
+            logging_obj=connection_logging,
+            request_data={},
+            guardrail_callbacks=[_FakeWSGuardrail()],
+            authorized_model="gpt-5.4",
+            request_defaults=ResponsesWebSocketRequestDefaults(
+                fill_missing=MappingProxyType({}), overrides=MappingProxyType({"instructions": "answer in French"})
+            ),
+        )
+
+        await handler._forward_guarded_frame(json.dumps(frame))
+
+        (turn,) = handler._open_turns
+        assert turn.logging_obj.litellm_params["proxy_server_request"]["body"] == {"input": "email <EMAIL_ADDRESS_1>"}
+        sent: Final = json.loads(backend_ws.send.await_args.args[0])
+        assert (sent["response"] if nested else sent)["instructions"] == "answer in French"
+
+    @pytest.mark.asyncio
     async def test_a_masked_turn_stores_the_client_s_wrapped_ids_and_forwards_the_decoded_ones(self):
         import time
         from unittest.mock import AsyncMock, MagicMock

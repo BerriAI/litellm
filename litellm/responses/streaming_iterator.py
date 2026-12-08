@@ -8,7 +8,7 @@ import json
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
@@ -2903,14 +2903,22 @@ def _turn_request_body(frame: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in body.items() if key not in _UNSTORED_FRAME_KEYS}
 
 
-def _stored_turn_request_body(client_frame: str, masked_frame: Mapping[str, object] | None) -> Mapping[str, object]:
+def _stored_turn_request_body(
+    client_frame: str, masked_frame: Mapping[str, object] | None, deployment_overrides: Collection[str]
+) -> Mapping[str, object]:
     """The client's request, with the PII-masked text the provider is sent in place of its own when Presidio masked
-    the frame. The masked frame still carries the client's own item ids, since they are restored after masking."""
+    the frame. The masked frame still carries the client's own item ids, since they are restored after masking. A
+    masked field the deployment's ``extra_body`` replaced is left out, since the provider got the deployment's text
+    and the client's own was never masked."""
     client: Final = responses_ws_turn_request_body(client_frame)
     if masked_frame is None:
         return client
     masked: Final = _turn_request_body(masked_frame)
-    return {**client, **{key: masked[key] for key in _MASKED_FRAME_FIELDS if key in client and key in masked}}
+    return {
+        key: masked.get(key, value) if key in _MASKED_FRAME_FIELDS else value
+        for key, value in client.items()
+        if key not in _MASKED_FRAME_FIELDS or key not in deployment_overrides
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -3164,7 +3172,9 @@ class ResponsesWebSocketStreaming:
         prepared: Final = await self._mask_response_create(guarded.frame)
         self._record_client_frame(
             prepared.forwarded,
-            _stored_turn_request_body(guarded.frame, prepared.masked),
+            _stored_turn_request_body(
+                guarded.frame, prepared.masked, () if self.request_defaults is None else self.request_defaults.overrides
+            ),
             guarded.guardrail_information,
             guarded.record_failed_turn,
             admitted.reservation,

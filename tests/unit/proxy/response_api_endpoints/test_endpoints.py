@@ -3530,7 +3530,7 @@ class TestResponsesWSFirstFrameModelAuth:
                 "litellm_logging_obj": socket_logging_obj,
                 "turn_off_message_logging": "true",
             },
-            UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses"),
+            UserAPIKeyAuth(api_key="socket-key", request_route="/v1/responses"),
             proxy_logging_obj,
             MagicMock(),
         )
@@ -4879,20 +4879,22 @@ class TestResponsesWSFirstFrameModelAuth:
         turn_failure = litellm.BadRequestError(message="bad beta turn", model="gpt-4o-mini", llm_provider="openai")
         later_turn_failure = litellm.BadRequestError(message="bad gamma turn", model="gpt-4o-mini", llm_provider="openai")
         other_failure = litellm.APIConnectionError(message="socket dropped", model="gpt-4o-mini", llm_provider="openai")
-        turn_outlived_by = 0.2
+        turn_window: Final[dict[str, datetime.datetime]] = {}  # mutable-ok: the relay records when its turn ran
         spend_writer = create_autospec(DBSpendUpdateWriter, instance=True)
         spend_logger = ProxyDBLogger(spend_writer=lambda: spend_writer)
-        user_api_key_dict = UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses")
+        user_api_key_dict = UserAPIKeyAuth(api_key="socket-key", request_route="/v1/responses")
         record = {"guardrail_name": "presidio", "guardrail_status": "success"}
 
         def route_request(data, **kwargs):
             async def relay():
+                turn_window["sent"] = datetime.datetime.now()
                 guarded = await data["responses_ws_frame_guard"](
                     json.dumps({"type": "response.create", "input": "beta"})
                 )
                 guarded.record_failed_turn(turn_failure, {"input": "beta"})
                 guarded.record_failed_turn(later_turn_failure, {"input": "gamma"})
-                await asyncio.sleep(turn_outlived_by)
+                turn_window["failed"] = datetime.datetime.now()
+                await asyncio.sleep(0.01)
                 return turn_failure if closed_by_the_failed_turn else other_failure
 
             return relay()
@@ -4939,7 +4941,6 @@ class TestResponsesWSFirstFrameModelAuth:
                 proxy_logging_obj,
             ),
         ):
-            endpoint_called_at = datetime.datetime.now()
             await responses_websocket_endpoint(websocket=ws, model=None, user_api_key_dict=user_api_key_dict)
             await drain_logging_tasks(timeout=1)
             (write,) = [write.kwargs for write in spend_writer.update_database.await_args_list]
@@ -4963,9 +4964,7 @@ class TestResponsesWSFirstFrameModelAuth:
         if not closed_by_the_failed_turn:
             assert write["start_time"] == socket_opened_at
             return
-        assert endpoint_called_at <= write["start_time"] < endpoint_called_at + datetime.timedelta(
-            seconds=turn_outlived_by
-        )
+        assert turn_window["sent"] <= write["start_time"] <= turn_window["failed"]
 
     @staticmethod
     async def _close_time_failure_of_socket(
@@ -5031,7 +5030,7 @@ class TestResponsesWSFirstFrameModelAuth:
             await responses_websocket_endpoint(
                 websocket=ws,
                 model=None,
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-socket", request_route="/v1/responses"),
+                user_api_key_dict=UserAPIKeyAuth(api_key="socket-key", request_route="/v1/responses"),
             )
             await drain_logging_tasks(timeout=1)
             rows = tuple(_spend_log_row(write.kwargs) for write in spend_writer.update_database.await_args_list)
