@@ -3127,9 +3127,9 @@ def _client_socket_is_open(websocket: WebSocket) -> bool:
     )
 
 
-def _upstream_close_to_relay(task_results: Iterable[object]) -> Close | None:
+def _upstream_close_to_relay(task_results: Iterable[object], *, relay_normal_close: bool = False) -> Close | None:
     """
-    The upstream close worth telling the client about: anything other than a plain, reasonless normal close.
+    Skip a reasonless normal close unless the protocol needs to preserve it even on a provider error.
 
     Codes outside ``SENDABLE_CLOSE_CODES`` and the private range never travel on the wire (1006 for a socket that
     died without a close frame, 1005 for one that sent no code), so relaying them would build an invalid frame
@@ -3137,7 +3137,7 @@ def _upstream_close_to_relay(task_results: Iterable[object]) -> Close | None:
     upstream_close: Final = next((result for result in task_results if isinstance(result, Close)), None)
     if upstream_close is None:
         return None
-    if upstream_close.code == 1000 and upstream_close.reason == "":
+    if not relay_normal_close and upstream_close.code == 1000 and upstream_close.reason == "":
         return None
     if upstream_close.code not in SENDABLE_CLOSE_CODES and not 3000 <= upstream_close.code < 5000:
         return None
@@ -4113,7 +4113,9 @@ async def websocket_passthrough_request(
                 if exception is not None:
                     raise exception
 
-            upstream_close: Final = _upstream_close_to_relay(task.result() for task in done)
+            upstream_close: Final = _upstream_close_to_relay(
+                (task.result() for task in done), relay_normal_close=configured_session is not None
+            )
             if upstream_close is not None and _client_socket_is_open(websocket):
                 await websocket.close(
                     code=upstream_close.code,
