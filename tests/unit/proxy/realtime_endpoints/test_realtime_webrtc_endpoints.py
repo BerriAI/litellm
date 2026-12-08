@@ -2166,6 +2166,57 @@ def test_a_token_minted_by_a_stored_key_carries_the_key_and_only_what_the_reques
     assert _caller_auth_for_token(caller)["rpm_limit"] == 10, "a caller with no stored key is carried whole"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minted_by", ["no stored key", "stored key", "stored key holding the owner limits"])
+@pytest.mark.parametrize("owner_cap", [0, 1, 3])
+async def test_a_realtime_token_restores_the_owner_limits_the_caller_was_authenticated_with(
+    monkeypatch: pytest.MonkeyPatch, minted_by: str, owner_cap: int
+) -> None:
+    from litellm.proxy.realtime_endpoints.endpoints import (
+        _caller_auth_for_token,
+        _caller_auth_from_token,
+        _decode_realtime_token_payload,
+    )
+
+    bare_key: Final = UserAPIKeyAuth(token="caller-key-hash", user_id="owner-1", max_parallel_requests=7)
+    caller: Final = bare_key.model_copy(
+        update={"user_max_parallel_requests": owner_cap, "user_rpm_limit": 9, "user_tpm_limit": 100}
+    )
+    stored: Final = caller if minted_by == "stored key holding the owner limits" else bare_key
+    _stored_keys(monkeypatch, {"caller-key-hash": stored})
+
+    token: Final = _encode_realtime_token_payload(
+        ephemeral_key="fake_upstream_epk",
+        model_id="gpt-realtime",
+        user_id="owner-1",
+        team_id=None,
+        expires_at=None,
+        caller_auth=_caller_auth_for_token(caller, None if minted_by == "no stored key" else stored),
+        key=None if minted_by == "no stored key" else "caller-key-hash",
+    )
+    restored: Final = await _caller_auth_from_token(_decode_realtime_token_payload(token), "owner-1", None)
+
+    assert restored is not None
+    assert (
+        restored.user_id,
+        restored.user_max_parallel_requests,
+        restored.user_rpm_limit,
+        restored.user_tpm_limit,
+        restored.max_parallel_requests,
+    ) == ("owner-1", owner_cap, 9, 100, 7)
+    assert "user_max_parallel_requests" not in restored.model_dump(), "the owner cap stays out of the stored key"
+
+
+def test_a_realtime_token_carries_no_owner_cap_for_a_caller_without_one() -> None:
+    from litellm.proxy.realtime_endpoints.endpoints import _caller_auth_for_token
+
+    stored: Final = UserAPIKeyAuth(token="caller-key-hash", user_id="owner-1")
+    caller: Final = stored.model_copy(update={"user_rpm_limit": 9})
+
+    assert _caller_auth_for_token(caller, stored) == {"user_rpm_limit": 9}
+    assert "user_max_parallel_requests" not in _caller_auth_for_token(caller)
+
+
 class _UnreachableDatabase:
     def __getattr__(self, name: str) -> object:
         raise ConnectionError(f"the database is down, so {name} cannot be read")
