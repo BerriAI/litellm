@@ -127,14 +127,7 @@ impl SpendReader {
     /// `reset_at`, seeded from the spend the same row read found. `None` leaves the refusal: the row
     /// was read for this counter within [`FLOOR_TTL`], the read failed, or the period is the same.
     async fn roll_over(&self, counter: &SpendCounter, reset_at: IsoDateTime) -> Option<f64> {
-        if !self
-            .store
-            .claim_period_read(counter)
-            .inspect_err(
-                |error| tracing::debug!(%error, "claiming a spend counter's period read failed"),
-            )
-            .ok()?
-        {
+        if !self.store.claim_period_read(counter) {
             return None;
         }
         let row = self.rows.find_period(counter).await?;
@@ -794,6 +787,49 @@ mod tests {
         reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
 
         assert_eq!((within, rows.period_reads()), (1, 2));
+    }
+
+    fn other_key() -> SpendCounter {
+        SpendCounter::Key {
+            token: "other".to_owned(),
+            window: None,
+        }
+    }
+
+    /// Fills the store's 200 memory entries with other counters' copies.
+    fn fill_memory(store: &SpendCounters) {
+        (0..200).for_each(|token| {
+            let filler = SpendCounter::Key {
+                token: format!("filler-{token}"),
+                window: None,
+            };
+            store.set_local(&filler, Number::Float(1.0), None).unwrap();
+        });
+    }
+
+    /// Spend copies written into a full memory evict its entries soonest to expire, and none of them
+    /// may let a refusing counter read its row twice within one window.
+    #[rstest]
+    #[tokio::test]
+    async fn refusals_alternating_over_a_full_memory_read_each_rows_period_once_per_window() {
+        let (clock, _) = clock();
+        let store = Arc::new(SpendCounters::with_clock(None, clock));
+        fill_memory(&store);
+        let rows = Rows::holding(&key(), Some(12.5));
+        rows.roll(&key(), 12.5, day(1));
+        rows.roll(&other_key(), 12.5, day(1));
+        let reader = SpendReader::new(store, rows.clone());
+
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        reader
+            .current(&other_key(), 12.5, Some(10.0), Some(day(1)))
+            .await;
+        reader.current(&key(), 12.5, Some(10.0), Some(day(1))).await;
+        reader
+            .current(&other_key(), 12.5, Some(10.0), Some(day(1)))
+            .await;
+
+        assert_eq!(rows.period_reads(), 2);
     }
 
     /// With Redis the reset job deletes the shared counter itself, so a later period leaves what

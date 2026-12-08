@@ -2,9 +2,10 @@ mod keys;
 mod types;
 
 use std::{
+    collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -76,6 +77,7 @@ pub struct SpendCounters {
     /// `SpendCounterReseed._get_lock`'s per counter locks, striped: a seed in this process holds
     /// its counter's lock from the cold read to the write, and a memory-only increment waits for it.
     seed_locks: Box<[Mutex<()>]>,
+    period_reads: PeriodReads,
 }
 
 impl SpendCounters {
@@ -88,10 +90,14 @@ impl SpendCounters {
             cache: DualCache::new(
                 Arc::new(RemoteSlot::new(remote)),
                 MemorySettings::default(),
-                now,
+                now.clone(),
             ),
             committed_ttl_millis: AtomicU64::new(0),
             seed_locks: (0..SEED_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+            period_reads: PeriodReads {
+                now,
+                claims: std::sync::Mutex::default(),
+            },
         }
     }
 
@@ -504,15 +510,8 @@ impl SpendCounters {
     /// Whether this process may read `counter`'s row for its budget period now: `true` at most once
     /// per [`FLOOR_TTL`], as a floor is read, so a counter that keeps refusing reads its row once
     /// per window however many calls it refuses.
-    pub fn claim_period_read(&self, counter: &SpendCounter) -> Result<bool, Error> {
-        let key = counter.period_read_key();
-        let memory = self.cache.memory();
-        let _guard = memory.guard();
-        if memory.get(&key)?.is_some() {
-            return Ok(false);
-        }
-        memory.set(&key, Local::default(), Some(FLOOR_TTL))?;
-        Ok(true)
+    pub fn claim_period_read(&self, counter: &SpendCounter) -> bool {
+        self.period_reads.claim(counter)
     }
 
     pub fn get_local(&self, counter: &SpendCounter) -> Result<Option<Number>, Error> {
@@ -609,6 +608,41 @@ impl SpendCounters {
         if let Err(error) = self.delete(counters).await {
             tracing::debug!(%error, "dropping spend counters from Redis failed");
         }
+    }
+}
+
+/// The counters whose row this process read for its budget period within the last [`FLOOR_TTL`],
+/// kept apart from the counters' memory so that no spend copy written into a full memory can evict
+/// a claim. It holds one entry per row read in the window, so it grows only as the reads it limits.
+struct PeriodReads {
+    now: Clock,
+    claims: std::sync::Mutex<PeriodClaims>,
+}
+
+#[derive(Default)]
+struct PeriodClaims {
+    held: HashSet<SpendCounter>,
+    by_age: VecDeque<(Duration, SpendCounter)>,
+}
+
+impl PeriodReads {
+    fn claim(&self, counter: &SpendCounter) -> bool {
+        let now = (self.now)();
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        while claims
+            .by_age
+            .front()
+            .is_some_and(|(claimed_at, _)| *claimed_at + FLOOR_TTL <= now)
+        {
+            if let Some((_, expired)) = claims.by_age.pop_front() {
+                claims.held.remove(&expired);
+            }
+        }
+        if !claims.held.insert(counter.clone()) {
+            return false;
+        }
+        claims.by_age.push_back((now, counter.clone()));
+        true
     }
 }
 
