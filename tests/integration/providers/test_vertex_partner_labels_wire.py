@@ -68,7 +68,14 @@ def _deployment(scenario: Scenario, api_base: str) -> str:
     )
 
 
-def _chat(gateway: Gateway, wire: Wire, scenario: Scenario, stream: bool, **extra: JsonValue) -> Request:
+def _chat(
+    gateway: Gateway,
+    wire: Wire,
+    scenario: Scenario,
+    stream: bool,
+    headers: dict[str, str] | None = None,
+    **extra: JsonValue,
+) -> Request:
     model: Final = _deployment(scenario, wire.url)
     response: Final = gateway.request(
         "POST",
@@ -80,6 +87,7 @@ def _chat(gateway: Gateway, wire: Wire, scenario: Scenario, stream: bool, **extr
             "stream": stream,
             **extra,
         },
+        headers=headers,
     )
     assert response.status_code == 200, response.text
     assert _REPLY_TEXT in response.text, response.text
@@ -144,3 +152,15 @@ def test_regression_vertex_claude_caller_metadata_is_rewritten_to_labels_vertex_
         sent: Final = _chat(gateway, wire, scenario, False, metadata={"Team": "AI Platform", "trace": "t" * 80})
 
     assert _decoded_labels(sent) == {"team": "ai_platform", "trace": "t" * 63}, sent.headers
+
+
+def test_regression_vertex_claude_trace_and_agent_ids_stay_out_of_metadata_labels(gateway: Gateway) -> None:
+    headers: Final = {
+        "x-litellm-session-id": "session-from-header",
+        "x-litellm-agent-id": "agent-from-header",
+        "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    }
+    with gateway.scenario() as scenario, wire_server(_peer) as wire:
+        sent: Final = _chat(gateway, wire, scenario, False, headers=headers, metadata={"team": "triage"})
+
+    assert _decoded_labels(sent) == {"team": "triage"}, sent.headers

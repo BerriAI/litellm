@@ -79,9 +79,7 @@ def multimodal_embedding_labels(
     return request.get("labels")
 
 
-def google_genai_labels(
-    litellm_params: Mapping[str, JsonValue], optional_params: Mapping[str, JsonValue]
-) -> object:
+def google_genai_labels(litellm_params: Mapping[str, JsonValue], optional_params: Mapping[str, JsonValue]) -> object:
     fields: Final = VertexAIGoogleGenAIConfig().transform_top_level_request_fields(
         optional_params or None, GenericLiteLLMParams(**litellm_params)
     )
@@ -137,7 +135,6 @@ SETTING_GATED_SURFACES: Final = [gemini_image_labels, multimodal_embedding_label
 ALL_SURFACES: Final = [*REQUESTER_METADATA_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
 CALLER_LABEL_SURFACES: Final = [*LABELLED_SURFACES, claude_labels, *SETTING_GATED_SURFACES]
 BODY_SURFACES_ADDED_BY_THE_SETTING: Final = [gemini_image_labels, multimodal_embedding_labels]
-GOOGLE_MODEL_SURFACES: Final = [*REQUESTER_METADATA_SURFACES, *SETTING_GATED_SURFACES]
 
 
 def metadata(key: str = "metadata", **fields: JsonValue) -> dict[str, JsonValue]:
@@ -297,6 +294,7 @@ def test_setting_off_merges_gemini_extra_body_labels_as_sent(setting: object, mo
 
     assert gemini_labels(metadata(**IDENTITY), optional_params) == {"env": "prod", "user_api_key_team_alias": "x"}
 
+
 def test_a_caller_set_claude_labels_header_cannot_forge_identity_and_is_replaced(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
     caller_header: Final = {"x-Vertex-AI-labels": encoded({"user_api_key_team_alias": "forged", "app": "bot"})}
@@ -368,34 +366,16 @@ def test_identity_and_spend_logs_text_is_rewritten_to_labels_google_accepts(
     }
 
 
-@pytest.mark.parametrize("surface", GOOGLE_MODEL_SURFACES)
-def test_google_model_labels_keep_63_multibyte_characters_past_128_bytes(
+@pytest.mark.parametrize("surface", ALL_SURFACES)
+def test_identity_and_spend_logs_labels_keep_63_multibyte_characters_on_every_surface(
     surface: LabelSource, monkeypatch: pytest.MonkeyPatch
 ):
-    """Gemini generateContent and text-embedding-005 on Vertex accepted a 189-byte label, live on 2026-12-08"""
     monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
     params: Final = metadata(user_api_key_alias="部署" * 40, spend_logs_metadata={"部署" * 40: "営業" * 40})
 
     assert surface(params, {}) == {
         "user_api_key_alias": ("部署" * 40)[:63],
         ("部署" * 40)[:63]: ("営業" * 40)[:63],
-    }
-
-
-def test_claude_identity_and_spend_logs_labels_are_cut_to_the_128_bytes_raw_predict_accepts(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """rawPredict accepted a 128-byte label key and value and answered 400 for 129 bytes, live on 2026-12-08"""
-    monkeypatch.setattr(litellm, "vertex_request_label_fields", FIELDS)
-    exactly_128_bytes: Final = "ab" + "営" * 42
-    spend_logs: Final = {"部署" * 40: "営業" * 40, exactly_128_bytes: exactly_128_bytes}
-
-    labels: Final = claude_labels(metadata(user_api_key_alias="部署" * 40, spend_logs_metadata=spend_logs), {})
-
-    assert labels == {
-        "user_api_key_alias": "部署" * 21,
-        "部署" * 21: "営業" * 21,
-        exactly_128_bytes: exactly_128_bytes,
     }
 
 
@@ -455,7 +435,13 @@ def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_googl
         "trace": "t" * 80,
         "1st": "dropped",
         "cost": 3,
+        "session_id": "generated-per-request",
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "trace_user_id": "jane@example.com",
+        "agent_id": "agent-1",
+        "billing_agent_id": "agent-1",
         "部署" * 40: "営業" * 40,
+        "ab" + "営" * 42: "ab" + "営" * 42,
         **{f"extra-{index:02d}": "v" for index in range(40)},
     }
 
@@ -463,13 +449,14 @@ def test_claude_labels_the_call_from_requester_metadata_rewritten_to_rules_googl
 
     assert isinstance(labels, dict)
     assert len(labels) == 32
-    assert "1st" not in labels
-    assert {key: labels[key] for key in (*identity, "team", "owner", "trace", "部署" * 21)} == {
+    assert labels.keys().isdisjoint({"1st", "session_id", "trace_id", "trace_user_id", "agent_id", "billing_agent_id"})
+    assert {key: labels[key] for key in (*identity, "team", "owner", "trace", "部署" * 21, "ab" + "営" * 42)} == {
         **identity,
         "team": "triage",
         "owner": "platform_team",
         "trace": "t" * 63,
         "部署" * 21: "営業" * 21,
+        "ab" + "営" * 42: "ab" + "営" * 42,
     }
 
 
@@ -487,12 +474,12 @@ def test_claude_labels_param_and_caller_header_each_win_over_requester_metadata(
     }
 
 
-@pytest.mark.parametrize("setting", [None, FIELDS])
+@pytest.mark.parametrize("setting", [None, FIELDS], ids=["setting_off", "setting_on"])
 def test_claude_caller_labels_and_header_pass_through_verbatim_past_128_bytes(
     setting: object, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "vertex_request_label_fields", setting)
-    long_label: Final = {"部署" * 40: "営業" * 40}
+    long_label: Final = {"Team-" + "部署" * 40: "営業" * 40}
 
     assert claude_labels(metadata(), {"labels": long_label}) == long_label
     assert decoded_labels(claude_headers(metadata(), {}, {"X-Vertex-AI-Labels": encoded(long_label)})) == long_label

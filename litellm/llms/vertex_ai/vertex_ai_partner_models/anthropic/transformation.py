@@ -16,8 +16,8 @@ from litellm.llms.vertex_ai.request_labels import (
     VERTEX_LABELS_HEADER,
     is_vertex_labels_header,
     string_labels,
-    vertex_partner_labels,
     vertex_partner_labels_header,
+    vertex_partner_metadata_labels,
     vertex_request_label_fields,
 )
 from litellm.types.llms.openai import AllMessageValues
@@ -122,7 +122,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         params: Final = _NON_DEFAULT_PARAMS.validate_python(optional_params)
         outbound_headers: Final = _NON_DEFAULT_PARAMS.validate_python(headers)
         typed_litellm_params: Final = _NON_DEFAULT_PARAMS.validate_python(litellm_params)
-        caller_labels: Final = dict(string_labels(params.get("labels"))) or vertex_partner_labels(
+        caller_labels: Final = dict(string_labels(params.get("labels"))) or vertex_partner_metadata_labels(
             vertex_request_labels_from_litellm_params(typed_litellm_params) or {}
         )
         allowed_fields: Final = vertex_request_label_fields()
