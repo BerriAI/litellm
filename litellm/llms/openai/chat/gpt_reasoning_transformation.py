@@ -3,7 +3,7 @@
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
-from typing import ClassVar, Final, NamedTuple
+from typing import ClassVar, Final, NamedTuple, TypeAlias
 
 import litellm
 from litellm._logging import WarningLogger, verbose_logger
@@ -164,7 +164,7 @@ class ModelMapKey(NamedTuple):
     custom_llm_provider: str
 
 
-DeclaredGPTReasoningRequestShape = Callable[[ModelMapKey], bool | None]
+DeclaredGPTReasoningRequestShape: TypeAlias = Callable[[ModelMapKey], bool | None]
 
 
 @VersionCached
