@@ -167,12 +167,10 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def _is_image_part(part: PartType, sent_as_image: bool) -> bool:
+def _is_image_part(part: PartType) -> bool:
     media: Final = part.get("inline_data") or part.get("file_data")
-    if media is None:
-        return False
-    mime_type: Final = media.get("mime_type")
-    return mime_type.startswith("image/") if mime_type else sent_as_image
+    mime_type: Final = media.get("mime_type") if media is not None else None
+    return mime_type is not None and mime_type.startswith("image/")
 
 
 def size_gemini_image_part(
@@ -180,11 +178,9 @@ def size_gemini_image_part(
     detail: str | None,
     model: str | None,
     custom_llm_provider: str | None,
-    *,
-    sent_as_image: bool,
 ) -> PartType:
     resolution: Final = _convert_detail_to_media_resolution_enum("ultra_high" if detail == "original" else detail)
-    if resolution is None or not _is_image_part(part, sent_as_image):
+    if resolution is None or not _is_image_part(part):
         return part
     return _apply_gemini_metadata(part, model, resolution, None, custom_llm_provider)
 
@@ -753,7 +749,7 @@ def encode_gemini_media_source(
         max_download_bytes=source.max_download_bytes,
     )
     return {
-        **size_gemini_image_part(part, source.detail, model, custom_llm_provider, sent_as_image=source.sent_as_image),
+        **size_gemini_image_part(part, source.detail, model, custom_llm_provider),
         **encode_gemini_file_inspection_metadata(
             document_metadata=source.document_metadata,
             spreadsheet_metadata=source.spreadsheet_metadata,
@@ -986,7 +982,6 @@ def _assistant_image_source(
         url=url,
         format=format_hint if isinstance(format_hint, str) else None,
         detail=detail if isinstance(detail, str) else None,
-        sent_as_image=True,
     )
 
 
