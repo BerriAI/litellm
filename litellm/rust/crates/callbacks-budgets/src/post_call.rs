@@ -1,6 +1,8 @@
-//! The budget work a spend log does when a call is not charged: releasing the reservation
-//! admission held.
+//! The budget work done on a reservation a call was not charged against: settling it at what the
+//! call cost, or releasing it.
 //!
+//! [`reconcile`] ports `reconcile_budget_reservation`, which settles every held entry at the
+//! cost given. A call cancelled after it went to its provider is settled at its input cost.
 //! [`release`] ports `release_budget_reservation` (`reconcile_budget_reservation` to nothing spent,
 //! with `settle_native_reservation`): the reserved counters are read, [`crate::settle`] decides
 //! each entry's adjustment and applies the consistent ones, a counter it found cold is reseeded
@@ -55,6 +57,18 @@ pub async fn release(
     reservation: &mut BudgetReservation,
     window_resets: &[Option<String>],
 ) -> Result<(), EngineError> {
+    reconcile(budgets, host, reservation, window_resets, 0.0).await
+}
+
+/// `reconcile_budget_reservation`: settle every held entry at `actual` and finalize. A finalized
+/// reservation is left alone.
+pub async fn reconcile(
+    budgets: &Budgets,
+    host: &Host,
+    reservation: &mut BudgetReservation,
+    window_resets: &[Option<String>],
+    actual: f64,
+) -> Result<(), EngineError> {
     if reservation.finalized == Some(true) {
         return Ok(());
     }
@@ -67,7 +81,7 @@ pub async fn release(
             reservation,
             window_resets,
             observed: &observed,
-            actual: 0.0,
+            actual,
             apply_consistent: true,
         },
         &Moment::now(),
@@ -92,12 +106,16 @@ pub async fn release(
 /// `invalidate_budget_reservation_counters`: drop every reserved counter so the next read
 /// reseeds it.
 pub async fn invalidate(store: &SpendCounters, reservation: &BudgetReservation) {
-    let counters: Vec<SpendCounter> = reserved_counter_keys(reservation)
+    store.invalidate(&reserved_counters(reservation)).await;
+}
+
+/// `get_reserved_counter_keys`: the counters a reservation holds, each parsed from its key.
+pub fn reserved_counters(reservation: &BudgetReservation) -> Vec<SpendCounter> {
+    reserved_counter_keys(reservation)
         .into_iter()
         .flatten()
         .filter_map(|key| SpendCounter::parse(&key).ok())
-        .collect();
-    store.invalidate(&counters).await;
+        .collect()
 }
 
 /// [`release`], falling back to invalidating the reserved counters and finalizing the

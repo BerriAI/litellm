@@ -34,9 +34,8 @@ const CACHE_OFF: &str = "Cache OFF";
 ///   read, so admit cannot see it, but it only reaches background Responses jobs, which this
 ///   route never serves.
 /// - `end_user_max_budget` and `window_resets`: none. `host/auth` and `admit` send to Python any
-///   caller Python reserves a budget for, any `budget_limits` window, any access group and any end
-///   user whose row holds a budget, so no served caller has a budget window or an end user that
-///   holds a budget.
+///   `budget_limits` window, any access group and any end user whose row holds a budget, so no
+///   served caller has a budget window or an end user that holds a budget.
 /// - `batch_accounting`: false. `/v1/messages` is the only route served, and it runs no batch.
 /// - `response` and `kwargs_response_cost`: none. The gateway builds no logging payload yet, and
 ///   the cost comes from `Field::Cost`, which the served attempt's settled cost fills.

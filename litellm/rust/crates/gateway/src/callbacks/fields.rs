@@ -16,7 +16,7 @@ use litellm_gateway_auth_core::{
 };
 use litellm_gateway_inference::{
     CallType,
-    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, unix},
+    record::{AttemptRecord, CallState, Charged, Ended, HeadSent, SharedReservation, unix},
 };
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
@@ -54,6 +54,8 @@ pub enum Unwritable {
     Model(Value),
     #[error("{0:?} is part of the request body, which the route already has")]
     Routed(Field),
+    #[error("a budget reservation that does not decode: {0}")]
+    UndecodableReservation(String),
     #[error(transparent)]
     HeadSent(#[from] HeadSent),
 }
@@ -428,6 +430,7 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::Model => entries.model().map(Value::from),
         Field::RequestBody => entries.body().cloned().map(Value::Object),
         Field::RateLimitStatuses => entries.rate_limit_statuses.clone(),
+        Field::BudgetReservation => record(entries.budget_reservation.as_ref()?.snapshot()),
         Field::ResponseHeaders => Some(Value::Object(entries.response_headers().clone())),
         Field::Outcome => record(outcome(entries.ended()?)),
         Field::Error => entries
@@ -566,11 +569,22 @@ pub fn write(entries: &mut CallState, op: PatchOp) -> Result<(), Unwritable> {
             value,
         } => entries.rate_limit_statuses = Some(value),
         PatchOp::Set {
+            field: Field::BudgetReservation,
+            value,
+        } => {
+            let reservation = serde_json::from_value(value)
+                .map_err(|error| Unwritable::UndecodableReservation(error.to_string()))?;
+            match &entries.budget_reservation {
+                Some(shared) => shared.replace(reservation),
+                None => entries.budget_reservation = Some(SharedReservation::new(reservation)),
+            }
+        }
+        PatchOp::Set {
             field: field @ (Field::OptionalParams | Field::ResponseHeaders),
             ..
         } => return Err(Unwritable::Set(field)),
         PatchOp::Merge {
-            field: field @ (Field::Model | Field::RateLimitStatuses),
+            field: field @ (Field::Model | Field::RateLimitStatuses | Field::BudgetReservation),
             ..
         } => return Err(Unwritable::Merge(field)),
         PatchOp::Set { field, .. } | PatchOp::Merge { field, .. } => {

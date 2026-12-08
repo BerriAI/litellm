@@ -90,9 +90,8 @@ pub struct RustAuthHost {
     store: Option<Arc<AuthStore>>,
     /// The hash Python caches the master key's identity under, which is no key row.
     master: Option<KeyHash>,
-    /// Whether a key's own budget is served: `BudgetCheck` reads its spend, which it does only
-    /// with a database, and `general_settings.disable_budget_reservation` is on, so no call holds
-    /// against it.
+    /// Whether a key's own budget is served: `BudgetCheck` reads its spend and
+    /// `BudgetReservations` holds against it, which they do only with a database.
     own_budget: bool,
     /// HTTP and document-cache IO for JWT verification (JWKS, OIDC discovery). `None` on a host
     /// that authenticates no request, as the credential store is.
@@ -291,7 +290,7 @@ pub fn auth_over(
     let host = RustAuthHost {
         store,
         master: master_key(config).map(|key| Token::new(key.clone()).hash()),
-        own_budget: budgets_checked && config.general_settings.disable_budget_reservation,
+        own_budget: budgets_checked,
         jwt_io,
         router,
         links_any_user: links_any_user(environment),
@@ -735,10 +734,8 @@ impl AuthHost for RustAuthHost {
         Ok(())
     }
 
-    /// A key's own budget is enforced by `BudgetCheck` at read time, so it is served while the
-    /// check is registered and the budget reservation is disabled.
-    // TODO(#54354): serve it with the reservation on too once the gateway reserves against a budget
-    // before the call, as Python does with it on
+    /// A key's own budget is enforced by `BudgetCheck` at read time and reserved against before
+    /// the call, so it is served while the check is registered.
     async fn check_key_budgets(
         &self,
         key: &Key,
@@ -1119,9 +1116,6 @@ mod tests {
     #[case::a_model_limit_that_is_no_whole_number(json!({"metadata": {"model_tpm_limit": {"claude": "100"}}}))]
     #[case::model_limits_that_are_no_map(json!({"metadata": {"model_rpm_limit": 5}}))]
     #[case::a_priority_that_is_no_text(json!({"metadata": {"priority": 5}}))]
-    #[case::max_budget(json!({"max_budget": 5.0}))]
-    #[case::budget_duration(json!({"budget_duration": "30d"}))]
-    #[case::budget_reset_at(json!({"budget_reset_at": "1970-01-01T00:00:09"}))]
     #[case::budget_limits(json!({"budget_limits": [{"a": 1}]}))]
     #[case::budget_fallbacks(json!({"budget_fallbacks": {"a": ["b"]}}))]
     #[case::budget_id(json!({"budget_id": "budget"}))]
@@ -1162,9 +1156,9 @@ mod tests {
         false
     )]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_keys_own_budget_is_served_only_while_the_reservation_is_disabled(
+    async fn a_keys_own_budget_is_served_with_or_without_the_reservation(
         #[case] columns: Columns,
-        #[case] served_without_reservation: bool,
+        #[case] served: bool,
         #[values(true, false)] reservation_disabled: bool,
     ) {
         let held = holding(columns).await;
@@ -1188,10 +1182,7 @@ mod tests {
             Err(Rejected::NeedsPython) => None,
             Err(other) => panic!("{other:?}"),
         };
-        assert_eq!(
-            budget,
-            (served_without_reservation && reservation_disabled).then_some(Some(5.0))
-        );
+        assert_eq!(budget, served.then_some(Some(5.0)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1773,7 +1764,6 @@ mod tests {
 
     #[rstest]
     #[case::with_a_soft_budget_cooldown(json!({"soft_budget_cooldown": true}))]
-    #[case::with_a_budget(json!({"max_budget": 5.0}))]
     #[case::blocked(json!({"blocked": true}))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_python_answers_is_cached_for_python_by_the_read_that_declined(

@@ -183,6 +183,14 @@ fn message(sent: Recognized<SentMessage>) -> (Value, usize) {
     (json!({"role": role, "content": content}), media)
 }
 
+/// Whether the `system` block is counted as a leading message. The pre-call checks count it, and
+/// the budget hold leaves it out, as Python's `count_input_tokens_for_model` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SystemBlock {
+    Counted,
+    Excluded,
+}
+
 /// What of a prompt is counted, in the shape the counter reads.
 pub(crate) struct Countable {
     messages: Vec<Value>,
@@ -192,7 +200,7 @@ pub(crate) struct Countable {
 
 impl Countable {
     /// `None` for a body with no list of messages.
-    pub(crate) fn of(prompt: &Prompt<'_>) -> Option<Self> {
+    pub(crate) fn of(prompt: &Prompt<'_>, system_block: SystemBlock) -> Option<Self> {
         let Prompt::Messages(body) = prompt;
         let fields = body.iter().map(|(name, value)| (name.as_str(), value));
         let Sent {
@@ -200,7 +208,9 @@ impl Countable {
             system,
             tools,
         } = Sent::deserialize(MapDeserializer::<_, serde_json::Error>::new(fields)).ok()?;
-        let system = system_message(system).map(|system| (system, 0));
+        let system = system_message(system)
+            .filter(|_| system_block == SystemBlock::Counted)
+            .map(|system| (system, 0));
         let (messages, media): (Vec<Value>, Vec<usize>) = system
             .into_iter()
             .chain(messages.into_iter().map(message))
@@ -216,9 +226,14 @@ impl Countable {
         })
     }
 
-    /// The estimate. It tokenizes the whole prompt, so it blocks for as long as that takes.
+    /// The estimate on [`ENCODING`]. It tokenizes the whole prompt, so it blocks for as long as
+    /// that takes.
     pub(crate) fn tokens(&self) -> Option<i64> {
-        let counter = TokenCounter::from_tiktoken(ENCODING).ok()?;
+        self.tokens_on(&TokenCounter::from_tiktoken(ENCODING).ok()?)
+    }
+
+    /// The estimate on `counter`.
+    pub(crate) fn tokens_on(&self, counter: &TokenCounter) -> Option<i64> {
         let read = |tools: Option<&Value>| {
             let fields = json!({"messages": self.messages, "tools": tools});
             let request = CountableRequest::deserialize(fields).ok()?;
@@ -240,7 +255,11 @@ mod tests {
     use super::*;
 
     fn estimate(body: Value) -> Option<i64> {
-        Countable::of(&Prompt::Messages(body.as_object().unwrap()))?.tokens()
+        Countable::of(
+            &Prompt::Messages(body.as_object().unwrap()),
+            SystemBlock::Counted,
+        )?
+        .tokens()
     }
 
     fn message_with(content: Value) -> Value {

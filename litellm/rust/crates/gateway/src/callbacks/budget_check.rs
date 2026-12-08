@@ -39,8 +39,6 @@ use crate::host::{FreeModels, RustRows};
 pub(crate) const NAME: &str = "budget_check";
 /// `ProxyErrorTypes.budget_exceeded`.
 const BUDGET_EXCEEDED: &str = "budget_exceeded";
-/// `litellm.budget_exceeded_status_code`. A config that sets it goes to Python.
-const BUDGET_EXCEEDED_STATUS: u16 = 422;
 
 /// Refuses a Rust call whose caller is over one of its budgets.
 pub struct BudgetCheck {
@@ -202,19 +200,19 @@ fn held_budgets(identity: &Authenticated<RustRows>) -> Budgeted {
 }
 
 /// Python's `BudgetExceededError` for an over-budget caller, as an abort.
-fn over_budget(fields: Map<String, Value>) -> Abort {
+pub(crate) fn over_budget(fields: Map<String, Value>) -> Abort {
     let message = fields
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
     Abort {
-        code: Some(BUDGET_EXCEEDED_STATUS.to_string()),
+        code: Some(budgets::BUDGET_EXCEEDED_STATUS.to_string()),
         error: Some(AbortError {
             kind: BUDGET_EXCEEDED.to_owned(),
             fields,
         }),
-        ..Abort::new(BUDGET_EXCEEDED_STATUS, message)
+        ..Abort::new(budgets::BUDGET_EXCEEDED_STATUS, message)
     }
 }
 
