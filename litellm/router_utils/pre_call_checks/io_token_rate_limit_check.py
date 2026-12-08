@@ -322,10 +322,19 @@ def stamp_tpm_counts_cached_tokens(
                 bucket.pop(TPM_COUNTS_CACHED_TOKENS_KEY, None)  # pyright: ignore[reportUnknownMemberType]  # the request's untyped metadata dict
 
 
+def _prompt_tokens_holding_cache_reads(usage: object) -> object:
+    prompt_tokens: Final = _usage_field(usage, "prompt_tokens")
+    if prompt_tokens is not None or _usage_field(usage, "input_tokens_details") is None:
+        return prompt_tokens
+    return _usage_field(usage, "input_tokens")
+
+
 def cache_read_tokens(kwargs: Mapping[str, object], response_obj: object) -> int:
     logged: Final = _usage_field(_usage_field(kwargs.get("standard_logging_object"), "metadata"), "usage_object")
-    usage: Final = logged if logged is not None else _extract_response_usage(response_obj)
-    return _cached_prompt_tokens(_openai_shaped_usage(usage))
+    usage: Final = _openai_shaped_usage(logged if logged is not None else _extract_response_usage(response_obj))
+    cached: Final = _cached_prompt_tokens(usage)
+    prompt_tokens: Final = _prompt_tokens_holding_cache_reads(usage)
+    return 0 if isinstance(prompt_tokens, int | float) and cached > prompt_tokens else cached
 
 
 def _leaves_cache_reads_out(kwargs: Mapping[str, object]) -> bool:

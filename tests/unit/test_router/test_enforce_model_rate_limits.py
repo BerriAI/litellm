@@ -1210,6 +1210,22 @@ async def test_a_cache_read_count_no_response_can_have_takes_nothing_off_the_tpm
 
 
 @pytest.mark.asyncio
+async def test_cache_reads_above_the_prompt_tokens_take_nothing_off_the_tpm_of_a_deployment_that_excludes_them():
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    more_cache_reads_than_prompt: Final = {
+        "prompt_tokens": 40,
+        "completion_tokens": 10,
+        "total_tokens": _CACHED_RESPONSE_TOKENS,
+        "prompt_tokens_details": {"cached_tokens": _CACHED_RESPONSE_TOKENS},
+    }
+
+    await check.async_log_success_event(_cached_success_kwargs(False, more_cache_reads_than_prompt), None, None, None)
+
+    assert _minute_and_day_tokens(usage) == (_CACHED_RESPONSE_TOKENS, _CACHED_RESPONSE_TOKENS)
+
+
+@pytest.mark.asyncio
 async def test_cache_reads_of_an_anthropic_messages_response_stay_out_of_the_tpm_of_a_deployment_that_excludes_them():
     usage: Final = _memory_usage()
     check: Final = _check(usage, clock=Clock(DAY_ONE))
