@@ -1,7 +1,9 @@
 """Export gateway model calls to the connected Lens service."""
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import ClassVar, Final
 from uuid import uuid4
@@ -9,6 +11,8 @@ from uuid import uuid4
 import httpx
 
 import litellm
+from litellm._logging import verbose_proxy_logger
+from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import CollectionDecision, GatewayReceipt, LensSubject, Writer
 from litellm.integrations.lens.policy import lens_policy_for_call, managed_decisions
@@ -49,27 +53,14 @@ async def _authorize(subject: LensSubject) -> CollectionDecision | None:
     return (await managed_decisions((subject,), automatic=True)).get(subject)
 
 
-def _attributes(
-    event: LLMCallEvent, call: LLMCallSpanData, subject: LensSubject, organization_id: str | None
-) -> Mapping[str, str | int]:
+def _attributes(event: LLMCallEvent, call: LLMCallSpanData) -> Mapping[str, str | int]:
     # Lens reconstructs preceding turns for requests with a session ID.
     start: Final = (
         next((i for i in reversed(range(len(call.messages_in))) if call.messages_in[i].get("role") == "user"), 0)
         if call.session_id
         else 0
     )
-    identity: Final[Mapping[str, str | None]] = (
-        {}
-        if litellm.redact_user_api_key_info is True
-        else {
-            "litellm.api_key.hash": subject.key_id,
-            "litellm.team.id": subject.team_id,
-            "litellm.metadata.user_api_key_user_id": subject.user_id,
-            "litellm.metadata.user_api_key_org_id": organization_id,
-        }
-    )
     attributes: Final = {
-        **identity,
         "gen_ai.operation.name": call.operation.value,
         "gen_ai.request.model": call.request_model,
         "gen_ai.response.model": call.response_model,
@@ -83,6 +74,39 @@ def _attributes(
         "session.id": event.session_id,
     }
     return {key: val for key, val in attributes.items() if val is not None and val != ""}
+
+
+_CONTENT_ATTRIBUTES: Final = frozenset(("gen_ai.input.messages", "gen_ai.output.messages"))
+
+
+def _within_budget(attributes: Mapping[str, str | int]) -> bool:
+    return sum(len(v) * 4 for v in attributes.values() if isinstance(v, str)) <= 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingSpan:
+    subject: LensSubject
+    attributes: Mapping[str, str | int]
+    start_ns: int
+    end_ns: int
+    failed: bool
+    redact_identity: bool
+
+    def export_attributes(self, decision: CollectionDecision, capture_content: bool) -> Mapping[str, str | int]:
+        identity: Final = {
+            "litellm.api_key.hash": self.subject.key_id,
+            "litellm.team.id": self.subject.team_id,
+            "litellm.metadata.user_api_key_user_id": self.subject.user_id,
+            "litellm.metadata.user_api_key_org_id": decision.organization_id,
+        }
+        return {
+            **{k: v for k, v in self.attributes.items() if capture_content or k not in _CONTENT_ATTRIBUTES},
+            **(
+                {}
+                if self.redact_identity or litellm.redact_user_api_key_info
+                else {k: v for k, v in identity.items() if v}
+            ),
+        }
 
 
 class GatewayLensLogger(CustomLogger):
@@ -100,8 +124,34 @@ class GatewayLensLogger(CustomLogger):
         self.writer: Final = writer
         self.settings: Final = settings
         self.authorize: Final = authorize
+        self.slots: Final = asyncio.Semaphore(4)
+        self.pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: owns bounded delivery tasks through shutdown
+        self.closed = False
+        self.dropped = 0
 
-    async def _export(
+    def _drop(self) -> None:
+        if self.dropped == 0:
+            verbose_proxy_logger.warning("Lens could not deliver a gateway trace")
+        self.dropped += 1
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self.pending.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self._drop()
+
+    async def flush(self) -> None:
+        if self.pending:
+            await asyncio.gather(*tuple(self.pending), return_exceptions=True)
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self.pending:
+            _, pending = await asyncio.wait(tuple(self.pending), timeout=5)
+            for task in pending:
+                task.cancel()
+            await self.flush()
+
+    def _enqueue(
         self,
         kwargs: Mapping[str, object],
         start_time: datetime | float | None,
@@ -116,22 +166,52 @@ class GatewayLensLogger(CustomLogger):
             return
         if not admission.enabled or not admission.configured:
             return
+        if self.closed or len(self.pending) >= 32:
+            self._drop()
+            return
         event: Final = LLMCallEvent.from_dict(kwargs)
         if event.payload is None:
             return
-        decision: Final = await self.authorize(subject)
-        if decision is None or not decision.enabled:
-            return
         default_content: Final = default_gateway_message_content(self.settings)
         content_at_start: Final = default_content if admission.message_content is None else admission.message_content
-        content_now: Final = default_content if decision.message_content is None else decision.message_content
         locked: Final = gateway_content_locked(self.settings) or is_no_log_call(kwargs)
         call: Final = LLMCallSpanData.from_standard_logging_payload(
             event.payload,
-            capture_content=content_at_start and content_now and not locked,
+            capture_content=content_at_start and not locked,
             session_id=event.session_id,
             operation=event.operation,
         )
+        attributes: Final = _attributes(event, call)
+        bounded: Final = (
+            attributes
+            if _within_budget(attributes)
+            else {k: v for k, v in attributes.items() if k not in _CONTENT_ATTRIBUTES}
+        )
+        if not _within_budget(bounded):
+            self._drop()
+            return
+        span: Final = _PendingSpan(
+            subject,
+            bounded,
+            _timestamp_ns(start_time),
+            _timestamp_ns(end_time),
+            failed,
+            litellm.redact_user_api_key_info is True,
+        )
+        task: Final = asyncio.create_task(self._deliver(span))
+        self.pending.add(task)
+        task.add_done_callback(self._finished)
+
+    async def _deliver(self, span: _PendingSpan) -> None:
+        async with self.slots:
+            decision: Final = await self.authorize(span.subject)
+            if decision is None:
+                self._drop()
+                return
+            if decision.enabled:
+                await self._send(span, decision)
+
+    async def _send(self, pending: _PendingSpan, decision: CollectionDecision) -> None:
         from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
         from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
         from opentelemetry.sdk.resources import Resource
@@ -140,16 +220,20 @@ class GatewayLensLogger(CustomLogger):
 
         trace_id: Final = uuid4()
         span_id: Final = int.from_bytes(uuid4().bytes[:8], "big")
-        start_ns: Final = _timestamp_ns(start_time)
+        capture: Final = (
+            default_gateway_message_content(self.settings)
+            if decision.message_content is None
+            else decision.message_content
+        ) and not gateway_content_locked(self.settings)
         span: Final = ReadableSpan(
             name="litellm_request",
             context=SpanContext(trace_id.int, span_id, False, TraceFlags(TraceFlags.SAMPLED)),
             resource=Resource({"service.name": SERVICE_NAME}),
             kind=SpanKind.CLIENT,
-            start_time=start_ns,
-            end_time=_timestamp_ns(end_time),
-            attributes=_attributes(event, call, subject, decision.organization_id),
-            status=Status(StatusCode.ERROR if failed else StatusCode.OK),
+            start_time=pending.start_ns,
+            end_time=pending.end_ns,
+            attributes=pending.export_attributes(decision, capture),
+            status=Status(StatusCode.ERROR if pending.failed else StatusCode.OK),
         )
         response: Final = await self.client.post(
             "/v1/traces",
@@ -159,7 +243,10 @@ class GatewayLensLogger(CustomLogger):
         )
         response.raise_for_status()
         if ExportTraceServiceResponse.FromString(response.content).partial_success.rejected_spans == 0:
-            await GatewayReceipt(span_id=f"{span_id:016x}", start_ms=start_ns // 1_000_000).save(self.writer)
+            receipt: Final = GatewayReceipt(span_id=f"{span_id:016x}", start_ms=pending.start_ns // 1_000_000)
+            await asyncio.wait_for(receipt.save(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
+        else:
+            self._drop()
 
     async def async_log_success_event(
         self,
@@ -168,7 +255,7 @@ class GatewayLensLogger(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
-        await self._export(kwargs, start_time, end_time, failed=False)
+        self._enqueue(kwargs, start_time, end_time, failed=False)
 
     async def async_log_failure_event(
         self,
@@ -177,4 +264,4 @@ class GatewayLensLogger(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
-        await self._export(kwargs, start_time, end_time, failed=True)
+        self._enqueue(kwargs, start_time, end_time, failed=True)

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, Mock
@@ -118,6 +119,7 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
             for model in ("first-model", "second-model"):
                 await logger.async_log_success_event(payload(model, allowed), None, now, now)
         await logger.async_log_success_event(payload("denied-model", denied), None, now, now)
+        await logger.flush()
         assert recorder.call_count == 2 and writer.query_raw.await_count == 2
         requests: Final = tuple(c.args[0] for c in recorder.call_args_list)
         assert all("X-Other-Collector" not in req.headers for req in requests)
@@ -159,6 +161,7 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
         )
         assert dispatch.should_run_callback(logger, private["litellm_params"], "async_success_handler")
         await logger.async_log_success_event(private, None, now, now)
+        await logger.flush()
         private_span: Final = ExportTraceServiceRequest.FromString(recorder.call_args.args[0].content)
         private_attrs: Final = {
             a.key: a.value for a in private_span.resource_spans[0].scope_spans[0].spans[0].attributes
@@ -169,11 +172,47 @@ async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_d
         monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
         monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT")
         await logger.async_log_success_event(payload("redacted", allowed), None, now, now)
+        await logger.flush()
         redacted: Final = ExportTraceServiceRequest.FromString(recorder.call_args.args[0].content)
         redacted_keys: Final = {a.key for a in redacted.resource_spans[0].scope_spans[0].spans[0].attributes}
         assert not redacted_keys.intersection(identity_keys | {"gen_ai.input.messages", "gen_ai.output.messages"})
         assert "gen_ai.usage.input_tokens" in redacted_keys
         recorder.return_value = httpx.Response(503)
-        with pytest.raises(httpx.HTTPStatusError):
-            await logger.async_log_success_event(payload("unavailable", allowed), None, now, now)
+        await logger.async_log_success_event(payload("unavailable", allowed), None, now, now)
+        await logger.aclose()
+        assert logger.dropped == 1
         assert writer.query_raw.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_delivery_releases_the_callback_and_rechecks_exclusions_before_sending() -> None:
+    reading: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    admitted: Final = CollectionDecision(enabled=True, source="gateway")
+    subject: Final = LensSubject(user_id="owner")
+
+    async def authorize(_subject: LensSubject) -> CollectionDecision:
+        reading.set()
+        await release.wait()
+        return CollectionDecision(enabled=False, source="excluded")
+
+    data: Final = {
+        "call_type": "acompletion",
+        "litellm_params": {LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, admitted)},
+        "standard_logging_object": {"model": "example-model", "call_type": "acompletion", "prompt_tokens": 1},
+    }
+    received: Final = Mock(return_value=httpx.Response(200))
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(received)) as client:
+        logger: Final = GatewayLensLogger(client, AsyncMock(), {}, authorize)
+        first: Final = asyncio.create_task(logger.async_log_success_event(data, None, None, None))
+        try:
+            await reading.wait()
+            assert first.done()
+            for _ in range(40):
+                await logger.async_log_success_event(data, None, None, None)
+            assert 0 < logger.dropped < 40
+        finally:
+            release.set()
+            await first
+            await logger.aclose()
+        received.assert_not_called()

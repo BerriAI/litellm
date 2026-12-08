@@ -10,6 +10,7 @@ from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
 from litellm.integrations.lens.policy import (
     LENS_LOGGING_POLICY_PARAM,
     LensLoggingPolicy,
+    admit_gateway_request,
     blocked_lens_owners,
     lens_export_allowed,
     lens_logging_enabled,
@@ -283,3 +284,36 @@ async def test_busy_upload_policy_reads_leave_capacity_for_inference(monkeypatch
     monkeypatch.setattr("litellm.integrations.lens.policy.PROXY_DB_LOOKUP_DEADLINE_SECONDS", float("inf"))
     await finished.wait()
     assert await lens_export_allowed(uploads[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_carrier", (False, True), ids=("passthrough", "standard"))
+async def test_verified_auth_and_its_logging_copy_share_each_requests_decision(
+    monkeypatch: pytest.MonkeyPatch, has_carrier: bool
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    auth: Final = UserAPIKeyAuth(user_id="owner")
+    carrier: Final = LiteLLMProxyRequestSetup.auth_for_request_metadata(auth)
+    data: Final = {"metadata": {"user_api_key_auth": carrier}} if has_carrier else {}
+    row: Final = {
+        "idx": 0,
+        "mode": "everyone",
+        "key_setting": None,
+        "user_setting": None,
+        "team_setting": None,
+        "org_setting": None,
+        "excluded": False,
+    }
+    results: Final = iter(((dict(row, opted_out=False),), (dict(row, opted_out=True),)))
+
+    async def read(_query: str, _subjects: str) -> object:
+        return next(results)
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    for allowed in (True, False):
+        await admit_gateway_request(data, auth)
+        assert auth.lens_admission and auth.lens_admission.enabled is allowed
+        if has_carrier:
+            assert carrier.lens_admission == auth.lens_admission

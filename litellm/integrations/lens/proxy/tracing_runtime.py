@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Final
 
 import httpx
@@ -59,13 +59,14 @@ async def manage_tracing(
         )
         from litellm.proxy import proxy_server
 
-        with ExitStack() as resources:
+        async with AsyncExitStack() as resources:
             if proxy_server.prisma_client is not None:
                 proxy_server.app.state.lens_collection_managed = True
                 resources.callback(delattr, proxy_server.app.state, "lens_collection_managed")
                 logger: Final = GatewayLensLogger(
                     client, proxy_server.prisma_client.writer_db, gateway_logger_settings()
                 )
+                resources.push_async_callback(logger.aclose)
                 register_exporter(logger)
                 resources.callback(litellm.logging_callback_manager.remove_callback_from_all_lists, logger)
             async with _export_requests(LensExporter(client)):

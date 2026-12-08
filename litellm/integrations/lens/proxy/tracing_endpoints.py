@@ -140,7 +140,10 @@ async def _forward_to_lens(
     content_type: Final = request.headers.get("content-type")
     if tracing is None:
         return _otlp_error(content_type, 501, "Agent tracing is not enabled on this gateway.")
-    if not await lens_export_allowed(lens_policy_for_auth(auth)):
+    allowed: Final = await lens_export_allowed(lens_policy_for_auth(auth))
+    if allowed is None:
+        return _otlp_error(content_type, 503, "Collection policy is unavailable. Please retry.", retry=True)
+    if not allowed:
         empty_body, media_type = encode_otlp_response(content_type)
         return Response(content=empty_body, media_type=media_type)
     owner: Final = {

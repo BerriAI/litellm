@@ -84,6 +84,7 @@
     "settings": "Lens settings",
     "collectionTab": "Trace collection",
     "privacyTab": "Privacy",
+    "setupDefaultHelp": "Keys and teams already excluded from Lens stay off. You can review them below.",
     "defaultHelp": "Choose whose gateway requests appear in Lens.",
     "modeHelp": {
       "selected": "Collect only the scopes you turn on.",

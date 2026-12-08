@@ -174,11 +174,16 @@ class CollectionEntity(BaseModel):
 _ENTITIES: Final = TypeAdapter(tuple[CollectionEntity, ...])
 
 
-def _select_entity(entity: Entity) -> str:
+def _select_entity(entity: Entity, include_legacy_exclusions: bool) -> str:
     table, key, label = entity.value
     user: Final = "user_id" if entity in (Entity.key, Entity.user) else "NULL::text"
     team: Final = "team_id" if entity in (Entity.key, Entity.team) else "NULL::text"
-    setting: Final = _boolean("e") if entity in (Entity.key, Entity.team) else "e.lens_collection_rule"
+    managed: Final = _boolean("e") if entity in (Entity.key, Entity.team) else "e.lens_collection_rule"
+    setting: Final = (
+        f"COALESCE({managed}, CASE WHEN e.metadata->'lens_enabled'='false'::jsonb THEN false END)"
+        if include_legacy_exclusions and entity in (Entity.key, Entity.team)
+        else managed
+    )
     return f"""SELECT '{entity.name}' AS kind, {key} AS id, {label} AS name, {setting} AS setting,
             {user} AS user_id, {team} AS team_id, organization_id AS org_id FROM {table} e"""
 
@@ -193,10 +198,11 @@ async def find_entities(
     kind: Scope | None = None,
     entity_id: str | None = None,
     owner_id: str | None = None,
+    include_legacy_exclusions: bool = False,
 ) -> tuple[CollectionEntity, ...]:
     entities: Final = (Entity[kind],) if kind else tuple(Entity)
     if entity_id is not None:
-        source: Final = " UNION ALL ".join(_select_entity(entity) for entity in entities)
+        source: Final = " UNION ALL ".join(_select_entity(entity, include_legacy_exclusions) for entity in entities)
         return _ENTITIES.validate_python(
             await writer.query_raw(
                 f"SELECT * FROM ({source}) e WHERE id=$1 AND ($2::text IS NULL OR user_id=$2)", entity_id, owner_id
@@ -207,7 +213,7 @@ async def find_entities(
 
     def scans(entity: Entity) -> str:
         return " UNION ALL ".join(
-            f"""(SELECT * FROM ({_select_entity(entity)}) e WHERE (CASE WHEN setting IS NULL THEN 0 ELSE 1 END)={present}
+            f"""(SELECT * FROM ({_select_entity(entity, include_legacy_exclusions)}) e WHERE (CASE WHEN setting IS NULL THEN 0 ELSE 1 END)={present}
                  AND lower(name) COLLATE "C" LIKE lower($1) AND ($4::text IS NULL OR user_id=$4)
                  ORDER BY {order} LIMIT ($2::int + $3::int))"""
             for present in parts
@@ -226,23 +232,39 @@ async def find_entities(
     )
 
 
+async def activate_collection(writer: Writer, mode: CollectionMode) -> None:
+    def preserve(table: Entity) -> str:
+        return f"""UPDATE {table.value[0]} SET metadata=jsonb_set(metadata,'{{lens_collection_enabled}}','false')
+                   WHERE EXISTS (SELECT 1 FROM activated) AND metadata->'lens_enabled'='false'::jsonb
+                   AND NOT (metadata ? 'lens_collection_enabled')"""
+
+    await writer.query_raw(
+        f"""WITH activated AS (
+                INSERT INTO "LiteLLM_Config" AS c (param_name,param_value)
+                VALUES ($1,jsonb_build_object('mode',$2::text))
+                ON CONFLICT (param_name) DO UPDATE SET param_value=c.param_value || EXCLUDED.param_value
+                WHERE c.param_value->>'mode' IS NULL RETURNING 1
+            ), preserved_keys AS ({preserve(Entity.key)}), preserved_teams AS ({preserve(Entity.team)})
+            SELECT 1 FROM activated""",
+        CONFIG_NAME,
+        mode,
+    )
+
+
 async def write_rule(writer: Writer, kind: Scope, entity_id: str, enabled: bool | None) -> bool:
     table, key, _ = Entity[kind].value
     assignment: Final = (
-        """metadata=CASE WHEN $2::boolean IS NULL THEN COALESCE(metadata,'{}'::jsonb)-'lens_collection_enabled'
+        """metadata=CASE WHEN $2::boolean IS NULL AND metadata->'lens_enabled'='false'::jsonb
+                 AND NOT EXISTS (SELECT 1 FROM "LiteLLM_Config" WHERE param_name='lens_gateway_collection'
+                                  AND param_value->>'mode' IS NOT NULL)
+                 THEN metadata-'lens_collection_enabled'-'lens_enabled'
+               WHEN $2::boolean IS NULL THEN COALESCE(metadata,'{}'::jsonb)-'lens_collection_enabled'
                ELSE jsonb_set(COALESCE(metadata,'{}'::jsonb),'{lens_collection_enabled}',to_jsonb($2::boolean)) END"""
         if kind in ("key", "team")
         else "lens_collection_rule=$2::boolean"
     )
     updated: Final = await writer.query_raw(
-        f"""WITH updated AS (UPDATE {table} SET {assignment}
-            WHERE {key}=$1 RETURNING TRUE AS updated),
-            initialize AS (
-              INSERT INTO "LiteLLM_Config" (param_name,param_value)
-              SELECT 'lens_gateway_collection','{{"mode":"selected"}}'::jsonb FROM updated WHERE $2::boolean IS NOT NULL
-              ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value || "LiteLLM_Config".param_value
-              WHERE NOT ("LiteLLM_Config".param_value ? 'mode')
-            ) SELECT updated FROM updated""",
+        f"UPDATE {table} SET {assignment} WHERE {key}=$1 RETURNING TRUE AS updated",
         entity_id,
         enabled,
     )

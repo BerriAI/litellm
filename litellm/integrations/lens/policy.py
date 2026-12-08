@@ -257,14 +257,17 @@ async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
         )
 
 
-async def admit_gateway_request(data: Mapping[str, object]) -> None:
-    if managed_collection_active():
-        auth: Final = _authenticated_key(data.get("metadata")) or _authenticated_key(data.get("litellm_metadata"))
-        if auth is not None and auth.lens_admission is None:
-            await record_lens_admission(auth)
+async def admit_gateway_request(data: Mapping[str, object], auth: UserAPIKeyAuth) -> None:
+    if not managed_collection_active():
+        return
+    carrier: Final = _authenticated_key(data.get("metadata")) or _authenticated_key(data.get("litellm_metadata"))
+    await record_lens_admission(auth)
+    decision: Final = auth.lens_admission
+    if carrier is not None and carrier is not auth and decision is not None:
+        carrier.record_lens_admission(decision)
 
 
-async def lens_export_allowed(policy: LensLoggingPolicy, *, legacy_callback: bool = False) -> bool:
+async def lens_export_allowed(policy: LensLoggingPolicy, *, legacy_callback: bool = False) -> bool | None:
     if policy.admission is not None and not policy.admission.allows_export(legacy_callback=legacy_callback):
         return False
     if managed_collection_active():
@@ -276,7 +279,7 @@ async def lens_export_allowed(policy: LensLoggingPolicy, *, legacy_callback: boo
             if legacy_callback
             else await _UPLOAD_READS.lookup(subject, PROXY_DB_LOOKUP_DEADLINE_SECONDS)
         )
-        return decision is not None and decision.allows_export(legacy_callback=legacy_callback)
+        return decision.allows_export(legacy_callback=legacy_callback) if decision is not None else None
     if not policy.enabled or not policy.owner_id:
         return policy.enabled
     blocked: Final = await blocked_lens_owners(frozenset((policy.owner_id,)))

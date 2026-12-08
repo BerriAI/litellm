@@ -182,7 +182,9 @@ function AdminSettings({ userId, accessToken }: { userId: string; accessToken: s
                 <h2 id="gateway-default" className="text-lg font-semibold">
                   {t("lensCollection.default")}
                 </h2>
-                <p className="mt-1 text-sm text-muted-foreground">{t("lensCollection.defaultHelp")}</p>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {settings.mode == null ? t("lensCollection.setupDefaultHelp") : t("lensCollection.defaultHelp")}
+                </p>
                 <RadioGroup
                   aria-labelledby="gateway-default"
                   value={settings.mode ?? ""}

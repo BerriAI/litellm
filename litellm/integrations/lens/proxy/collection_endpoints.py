@@ -12,6 +12,7 @@ from litellm.integrations.lens.collection import (
     GatewayReceipt,
     LensSubject,
     Scope,
+    activate_collection,
     collection_decisions,
     find_entities,
     update_collection,
@@ -96,7 +97,9 @@ async def read_collection() -> GatewayCollection:
 
 @router.put("", dependencies=[Depends(_admin)])
 async def set_collection(change: ModeChange) -> GatewayCollection:
-    return _status(await update_collection(_db().writer_db, CollectionSettings(mode=change.mode)))
+    async with _db().writer_db.tx() as tx:
+        await activate_collection(tx, change.mode)
+        return _status(await update_collection(tx, CollectionSettings(mode=change.mode)))
 
 
 class ContentChange(BaseModel):
@@ -135,6 +138,7 @@ async def collection_rules(
         kind=kind,
         entity_id=entity_id,
         owner_id=owner,
+        include_legacy_exclusions=admin and (await read_collection()).mode is None,
     )
     if not entities:
         return ()
@@ -159,8 +163,11 @@ async def collection_rules(
 @router.put("/rules/{kind}/{entity_id}", dependencies=[Depends(_admin)])
 async def set_collection_rule(kind: Scope, entity_id: str, change: RuleChange) -> CollectionEntity:
     writer: Final = _db().writer_db
-    if not await write_rule(writer, kind, entity_id, change.enabled):
-        raise HTTPException(404, "This collection scope no longer exists.")
+    async with writer.tx() as tx:
+        if change.enabled is not None:
+            await activate_collection(tx, "selected")
+        if not await write_rule(tx, kind, entity_id, change.enabled):
+            raise HTTPException(404, "This collection scope no longer exists.")
     entities: Final = await find_entities(
         writer, "", rules_only=False, offset=0, limit=1, kind=kind, entity_id=entity_id
     )

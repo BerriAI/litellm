@@ -60,7 +60,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     is_valid_sha256_hash,
     request_model_access_groups_from_litellm_params,
 )
-from litellm.litellm_core_utils.logging_utils import is_no_log_call as is_no_log_call
+from litellm.litellm_core_utils.logging_utils import is_no_log_call
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes

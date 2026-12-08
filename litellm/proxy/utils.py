@@ -4030,7 +4030,7 @@ class ProxyLogging:
         if not guardrails_only and result is not None:
             from litellm.integrations.lens.policy import admit_gateway_request
 
-            await admit_gateway_request(result)
+            await admit_gateway_request(result, user_api_key_dict)
         return result
 
     async def _dispatch_pre_call(self, run: "_PreCallRun") -> dict[str, object] | None:  # mutable-ok: request dict

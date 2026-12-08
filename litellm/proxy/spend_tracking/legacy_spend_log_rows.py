@@ -52,6 +52,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.logging_utils import is_no_log_call
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.ptu_pricing import azure_spillover
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
@@ -922,7 +923,7 @@ def logging_payload(
         kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
     )
 
-    no_log: Final = spend_tracking_utils.is_no_log_call(kwargs)
+    no_log: Final = is_no_log_call(kwargs)
     # clean up litellm metadata
     clean_metadata = _get_spend_logs_metadata(
         persisted_metadata,

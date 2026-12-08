@@ -84,6 +84,7 @@
     "settings": "Lens 设置",
     "collectionTab": "跟踪收集",
     "privacyTab": "隐私",
+    "setupDefaultHelp": "已从 Lens 排除的密钥和团队会保持关闭。你可以在下方查看。",
     "defaultHelp": "选择哪些网关请求会显示在 Lens 中。",
     "modeHelp": {
       "selected": "仅收集已启用范围的请求。",

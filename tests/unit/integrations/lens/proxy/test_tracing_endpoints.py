@@ -5,11 +5,11 @@ Tests for the agent tracing endpoints (litellm/integrations/lens/proxy/tracing_e
 import asyncio
 import gzip
 import json
-from queue import Queue
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
+from queue import Queue
 from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
@@ -21,7 +21,6 @@ import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, Span
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -369,6 +368,23 @@ def test_agent_otlp_forwarding_respects_key_and_team_policy(
     )
     assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
     assert received.empty()
+
+
+@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
+def test_unavailable_managed_upload_policy_returns_a_retryable_response(
+    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    response: Final = _forward_agent_spans(
+        client,
+        httpx.MockTransport(lambda _: pytest.fail("forwarded without authorization")),
+        {"content-type": "application/json"},
+        path,
+    )
+    assert response.status_code == 503 and int(response.headers["Retry-After"]) > 0
 
 
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
