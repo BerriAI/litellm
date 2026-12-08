@@ -1336,6 +1336,52 @@ async def test_a_refused_chat_stream_keeps_its_raw_provider_request_out_of_the_f
     assert _CUSTOM_AUTH_VALUE not in json.dumps(raw_request_snapshots, default=str)
 
 
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_logs_the_raw_request_of_no_provider_call_to_its_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    _serve_the_full_reply_as_chat_events(respx_mock)
+    failure_inputs: Final = _FailureCallbackInputs()
+    logged: Final = _LoggedEvents()
+    no_provider_call: Final = Logging(
+        model="gpt-6-luna",
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="no-provider-call",
+        function_id="no-provider-call",
+    )
+    no_provider_call.update_environment_variables(
+        litellm_params={"metadata": {"user_api_key_alias": "no-provider-call"}}, optional_params={}
+    )
+    no_provider_call.pre_call(input="", api_key="")
+
+    response, database = await _open_a_proxy_stream(
+        monkeypatch,
+        _luna_router(_CHAT_API_DEPLOYMENT),
+        [_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")), failure_inputs],
+        logged,
+    )
+    with pytest.raises(HTTPException, match="cedar is not allowed"):
+        _ = [part async for part in response.body_iterator]
+    _ = await _logged_spend_rows(logged, database)
+
+    (refusal,) = failure_inputs.inputs
+    logged_metadata: Final = cast(Mapping[str, object], refusal["litellm_params"])["metadata"]
+    expected_metadata: Final = cast(Mapping[str, object], no_provider_call.model_call_details["litellm_params"])[
+        "metadata"
+    ]
+    assert (refusal["raw_request_typed_dict"], cast(Mapping[str, object], logged_metadata)["raw_request"]) == (
+        no_provider_call.model_call_details["raw_request_typed_dict"],
+        cast(Mapping[str, object], expected_metadata)["raw_request"],
+    )
+
+
 class _RefusedStreamMarks(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

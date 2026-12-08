@@ -2709,13 +2709,31 @@ class Logging(LiteLLMLoggingBaseClass):
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""
         self.model_call_details["additional_args"] = {}
-        self.model_call_details.pop("raw_request_typed_dict", None)
+        if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
+            self._log_raw_request_of_no_provider_call()
+
+    def _log_raw_request_of_no_provider_call(self) -> None:
+        """The raw request ``pre_call`` logs when it has no provider request to show, so a failure log that withholds
+        the provider call keeps both raw request keys without the request or its headers."""
+        self.model_call_details["raw_request_typed_dict"] = RawRequestTypedDict(
+            raw_request_api_base="", raw_request_body={}, raw_request_headers={}, error=None
+        )
         logged_params: Final[object] = self.model_call_details.get("litellm_params")
         if not is_str_keyed_dict(logged_params):
             return
         logged_metadata: Final[object] = logged_params.get("metadata")
-        if is_str_keyed_dict(logged_metadata) and "raw_request" in logged_metadata:
-            logged_params["metadata"] = {key: value for key, value in logged_metadata.items() if key != "raw_request"}
+        if not is_str_keyed_dict(logged_metadata):
+            return
+        raw_request: Final = (
+            REDACTED_BY_LITELLM
+            if should_redact_message_logging(self.model_call_details)
+            else redact_string(
+                self._get_request_curl_command(  # pyright: ignore[reportUnknownMemberType]  # additional_args is a bare dict
+                    api_base="", headers={}, additional_args={}, data={}
+                )
+            )
+        )
+        logged_params["metadata"] = {**logged_metadata, "raw_request": raw_request}
 
     async def dispatch_failure_handlers(
         self,
