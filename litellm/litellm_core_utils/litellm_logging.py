@@ -2803,8 +2803,11 @@ class Logging(LiteLLMLoggingBaseClass):
 
         if isinstance(result, Generation3D):
             from litellm.cost.generation_3d import generation_3d_cost
+            from litellm.types.generation_3d import GENERATION_3D_OUTPUT_RATE
 
-            return generation_3d_cost(result, str(self.call_type))
+            return generation_3d_cost(
+                result, str(self.call_type), self.model_call_details.get(GENERATION_3D_OUTPUT_RATE)
+            )
 
         if is_unbilled_non_inference_call(
             self.call_type, StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params), result

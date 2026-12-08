@@ -11,6 +11,7 @@ Status3D: TypeAlias = Literal["queued", "in_progress", "completed", "failed", "c
 
 _ID_PREFIX: Final = "3dgen_"
 GENERATION_3D_SETTLEMENT_ID: Final = "generation_3d_settlement_id"
+GENERATION_3D_OUTPUT_RATE: Final = "generation_3d_output_rate"
 GENERATION_3D_COST_SUFFIX: Final = "_3d_generation_cost"
 
 

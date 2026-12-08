@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::consts::{
     ACCOUNTING_FIELDS, ACCOUNTING_METADATA_FIELDS, BATCH_COST_REQUEST_ID_SUFFIX,
-    GUARDRAIL_ACCOUNTING_FIELDS, GUARDRAIL_METADATA_FIELDS, VIDEO_COST_REQUEST_ID_SUFFIX,
-    VIDEO_STATUS_CALL_TYPES,
+    GENERATION_3D_COST_SUFFIX, GUARDRAIL_ACCOUNTING_FIELDS, GUARDRAIL_METADATA_FIELDS,
+    VIDEO_COST_REQUEST_ID_SUFFIX, VIDEO_STATUS_CALL_TYPES,
 };
 use crate::py::{
     Dict, SafeJsonOptions, as_str, big_to_f64, entries, get, get_or_none, lookup,
@@ -219,6 +219,9 @@ impl SpendLogRow {
         }
         match self.call_type.as_str() {
             "aretrieve_batch" => self.request_id.ends_with(BATCH_COST_REQUEST_ID_SUFFIX),
+            "aget_3d_generation" | "aget_3d_generation_content" => {
+                self.request_id.ends_with(GENERATION_3D_COST_SUFFIX)
+            }
             kind if VIDEO_STATUS_CALL_TYPES.contains(&kind) => {
                 self.request_id.ends_with(VIDEO_COST_REQUEST_ID_SUFFIX)
             }
@@ -385,5 +388,55 @@ impl SpendLogRow {
             accounting_delivery_id: (!self.settles_once()).then(|| ledger.delivery_id.clone()),
             accounting_payload,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::{LedgerInput, SpendLogRow, SpendLogStatus};
+    use crate::{RowConfig, RowInput, SpendLogRowBuilder, test_support};
+
+    #[rstest]
+    #[case::poll("aget_3d_generation", true, true)]
+    #[case::download("aget_3d_generation_content", true, true)]
+    #[case::failed_download("aget_3d_generation_content", false, false)]
+    #[case::unrelated("acompletion", true, false)]
+    fn generation_cost_receipt_replaces_the_delivery_id(
+        #[case] call_type: &str,
+        #[case] success: bool,
+        #[case] settles: bool,
+    ) {
+        let builder = SpendLogRowBuilder::new(RowConfig::default(), test_support::token_redactor());
+        let input = RowInput::from_json(
+            r#"{
+                "now":1,"fallback_session_id":"session",
+                "start_time":{"utc":"2026-01-01T00:00:00+00:00","raw":"2026-01-01T00:00:00+00:00"},
+                "end_time":{"utc":"2026-01-01T00:00:01+00:00","raw":"2026-01-01T00:00:01+00:00"},
+                "kwargs":{"model":"seed3d"},"metadata":{},"usage":{}
+            }"#,
+        )
+        .expect("row input");
+        let row = SpendLogRow {
+            request_id: "same-task_3d_generation_cost".into(),
+            call_type: call_type.into(),
+            status: if success {
+                SpendLogStatus::Success
+            } else {
+                SpendLogStatus::Failure
+            },
+            ..builder.build_row(&input).expect("row")
+        };
+        let columns = row
+            .ledger_columns(&LedgerInput {
+                delivery_id: "per-request".into(),
+                ..LedgerInput::default()
+            })
+            .expect("ledger columns");
+        assert_eq!(
+            columns.accounting_delivery_id.as_deref(),
+            (!settles).then_some("per-request")
+        );
     }
 }

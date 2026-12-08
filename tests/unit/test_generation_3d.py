@@ -1,20 +1,30 @@
 import json
+from asyncio import FIRST_COMPLETED, Event, create_task, wait
+from datetime import datetime, timezone
 from io import BytesIO
+from secrets import token_urlsafe
 from typing import Final, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.cost.generation_3d import generation_3d_cost
-from litellm.exceptions import APIError, BadRequestError
+from litellm.exceptions import APIError, BadRequestError, RateLimitError
 from litellm.generation_3d import aget_3d_generation_content
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.batch_utils import ChargeOnceJob, charged_3d_generation_id, job_to_charge_once
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.volcengine import generation_3d
+from litellm.proxy import proxy_server
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.generation_3d_endpoints import dispatch_3d
+from litellm.proxy.route_llm_request import request_logging_obj
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
+from litellm.router import Router
 from litellm.types.generation_3d import (
     GENERATION_3D_SETTLEMENT_ID,
     Detail3D,
@@ -27,6 +37,7 @@ from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 _MODEL: Final = "doubao-seed3d-2-0-260328"
 _IMAGE: Final = "https://example.com/product.png"
+_TASKS_URL: Final = "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks"
 
 
 @pytest.mark.asyncio
@@ -252,3 +263,104 @@ async def test_create_guardrail_scans_and_can_rewrite_the_image(prompt: str | No
     handler: Final = get_guardrail_translation_mapping(CallTypes.acreate_3d_generation)()
     data: Final[dict[str, object]] = {"model": _MODEL, "image": _IMAGE, "prompt": prompt}
     assert await handler.process_input_messages(data, RewriteImage()) == {**data, "image": safe_image}
+
+
+def _deployment_router(**model_info: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "seed3d",
+                "litellm_params": {
+                    "model": f"volcengine/{_MODEL}",
+                    "api_key": "<API_KEY>",
+                    "max_parallel_requests": 1,
+                },
+                "model_info": {"id": "deployment", **model_info},
+            }
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("rate", [0.003, 0.0, None], ids=["priced", "free", "unpriced"])
+async def test_settlement_keeps_submission_access_groups_and_deployment_price(
+    monkeypatch: pytest.MonkeyPatch, rate: float | None
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    monkeypatch.setattr(litellm, "model_cost", {})
+    router: Final = _deployment_router(output_cost_per_token=rate)
+    created_auth: Final = UserAPIKeyAuth(token="owner", matched_model_access_groups=["submission-group"])
+    polled_auth: Final = UserAPIKeyAuth(token="owner", matched_model_access_groups=["different-group"])
+    respx.post(_TASKS_URL).respond(json={"id": "task-1"})
+    respx.get(f"{_TASKS_URL}/task-1").respond(
+        json={
+            "id": "task-1",
+            "status": "succeeded",
+            "created_at": 100,
+            "usage": {"completion_tokens": 10, "total_tokens": 10},
+        }
+    )
+    request: Final = {"model": "seed3d", "image": _IMAGE}
+    create_logging: Final = request_logging_obj(request, "acreate_3d_generation")
+    create_logging.defer_async_logging = True
+    created: Final = await dispatch_3d(
+        "acreate_3d_generation", {**request, "litellm_logging_obj": create_logging}, router, created_auth
+    )
+    assert isinstance(created, Generation3D)
+
+    poll: Final = {"model": "seed3d", "generation_id": created.id}
+    logging: Final = request_logging_obj(poll, "aget_3d_generation")
+    logging.defer_async_logging = True
+    result: Final = await dispatch_3d(
+        "aget_3d_generation", {**poll, "litellm_logging_obj": logging}, router, polled_auth
+    )
+    cost: Final = logging.prepare_response_cost(result, datetime.now(timezone.utc))
+    if rate is None:
+        assert cost is None
+    else:
+        assert cost is not None
+        assert cost.payload["request_model_access_groups"] == ("submission-group",)
+        assert cost.payload["model_id"] == "deployment"
+        assert cost.amount == 10 * rate
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_create_holds_the_deployment_slot_until_the_upstream_request_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", token_urlsafe())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    router: Final = _deployment_router()
+    auth: Final = UserAPIKeyAuth(token="owner")
+    started: Final = Event()
+    release: Final = Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"id": "task-1"})
+
+    endpoint: Final = respx.post(_TASKS_URL).mock(side_effect=upstream)
+    request: Final = {"model": "seed3d", "image": _IMAGE}
+    logging: Final = request_logging_obj(request, "acreate_3d_generation")
+    logging.defer_async_logging = True
+    first: Final = create_task(
+        dispatch_3d("acreate_3d_generation", {**request, "litellm_logging_obj": logging}, router, auth)
+    )
+    upstream_started: Final = create_task(started.wait())
+    try:
+        await wait((first, upstream_started), return_when=FIRST_COMPLETED)
+        assert started.is_set()
+        with pytest.raises(RateLimitError, match="max_parallel_requests"):
+            await dispatch_3d("acreate_3d_generation", request, router, auth)
+    finally:
+        _ = upstream_started.cancel()
+        release.set()
+        result: Final = await first
+    assert isinstance(result, Generation3D)
+    assert endpoint.call_count == 1

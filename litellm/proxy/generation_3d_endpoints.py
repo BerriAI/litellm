@@ -15,13 +15,17 @@ from litellm.generation_3d import (
     aget_3d_generation,
     download_3d_generation,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
+    GENERATION_3D_OUTPUT_RATE,
     GENERATION_3D_SETTLEMENT_ID,
     Detail3D,
     Generation3D,
@@ -42,6 +46,22 @@ ProxyKey: TypeAlias = Annotated[
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
 _AUDIENCE: Final = "litellm.3d.generation"
+_SPEND_ATTRIBUTION_FIELDS: Final = frozenset(
+    {
+        "user_api_key_user_id",
+        "user_api_key_team_id",
+        "user_api_key_org_id",
+        "user_api_key_project_id",
+        "user_api_key_end_user_id",
+        "user_api_key_customer_member_id",
+        "user_api_key_customer_team_id",
+        "user_api_key_customer_org_id",
+        "user_api_key_customer_budget_scopes",
+        "user_api_key_customer_hierarchy",
+        "user_api_key_app_id",
+        "user_api_key_app_group_id",
+    }
+)
 _MEDIA_TYPES: Final = MappingProxyType(
     {
         "glb": "model/gltf-binary",
@@ -71,6 +91,20 @@ class _JobToken(BaseModel):
     owner: str
     deployment: str
     model: str
+    attribution: Mapping[str, object] | None = None
+    output_rate: float | None = None
+
+
+def _spend_attribution(auth: UserAPIKeyAuth) -> Mapping[str, object]:
+    identity: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    return MappingProxyType(
+        {
+            **{field: value for field, value in identity.items() if field in _SPEND_ATTRIBUTION_FIELDS},
+            MODEL_ACCESS_GROUP_METADATA_KEY: tuple(auth.matched_model_access_groups or ()),
+            "agent_id": auth.invoked_agent_id or auth.agent_id,
+            **LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(auth),
+        }
+    )
 
 
 def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
@@ -120,7 +154,10 @@ async def _run_3d(
             {key: data[key] for key in Create3DRequest.model_fields if key in data}
         )
         await authorize_model_for_key(params.model, llm_router, auth)
-        deployment: Final = Deployment.model_validate(await llm_router.select(params.model, dict(data)))
+        selected: Final = as_str_mapping(await llm_router.select(params.model, dict(data)))
+        if selected is None:
+            raise HTTPException(status_code=404, detail="3D generation model not found")
+        deployment: Final = Deployment.model_validate(selected)
         deployment_id: Final = deployment.model_info.id
         if not deployment_id:
             raise HTTPException(status_code=503, detail="The 3D generation deployment has no ID")
@@ -141,19 +178,29 @@ async def _run_3d(
             raise HTTPException(
                 status_code=400, detail="extra_body cannot override unified fields or provider credentials"
             )
-        response: Final = await acreate_3d_generation(
-            settings.model,
-            image=params.image,
-            prompt=params.prompt,
-            output_format=params.output_format,
-            detail=params.detail,
-            api_key=_secret(settings.api_key),
-            api_base=_secret(settings.api_base),
-            timeout=60,
-            client=None,
-            **(params.extra_body or {}),
+        with llm_router.health().deployment_slot(selected, data):
+            response: Final = await acreate_3d_generation(
+                settings.model,
+                image=params.image,
+                prompt=params.prompt,
+                output_format=params.output_format,
+                detail=params.detail,
+                api_key=_secret(settings.api_key),
+                api_base=_secret(settings.api_base),
+                timeout=60,
+                client=None,
+                **(params.extra_body or {}),
+            )
+        job_token: Final = _JobToken(
+            id=response.id,
+            owner=owner,
+            deployment=deployment_id,
+            model=params.model,
+            attribution=_spend_attribution(auth),
+            output_rate=deployment.model_info.output_cost_per_token
+            if deployment.model_info.output_cost_per_token is not None
+            else settings.output_cost_per_token,
         )
-        job_token: Final = _JobToken(id=response.id, owner=owner, deployment=deployment_id, model=params.model)
         signed: Final = jwt.encode({**job_token.model_dump(), "aud": _AUDIENCE}, secret, algorithm="HS256")
         return response.model_copy(update={"id": signed})
     generation_id: Final = data.get("generation_id")
@@ -203,10 +250,27 @@ async def dispatch_3d(
     def log_result(result: Generation3D, job: _JobToken | None = None) -> None:
         logging: Final = request_logging_obj(data, route)
         provider, _, _ = result.model.partition("/")
-        logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy logger takes untyped dicts
-            litellm_params={}, optional_params={}, model=result.model, custom_llm_provider=provider
+        attribution: Final[Mapping[str, object]] = (
+            {**job.attribution, "user_api_key_auth": None} if job is not None and job.attribution is not None else {}
+        )
+        deployment_metadata: Final[Mapping[str, object]] = (
+            {"model_info": {"id": job.deployment}, "model_group": job.model} if job is not None else {}
+        )
+        request: Final = {
+            **data,
+            **{
+                bucket: {**(as_str_mapping(data.get(bucket)) or {}), **deployment_metadata, **attribution}
+                for bucket in ("metadata", "litellm_metadata")
+                if bucket in data or (bucket == "metadata" and "litellm_metadata" not in data)
+            },
+        }
+        logging.update_from_kwargs(
+            request,
+            model=result.model,
+            custom_llm_provider=provider,
         )
         if job is not None and result.status == "completed":
+            logging.model_call_details[GENERATION_3D_OUTPUT_RATE] = job.output_rate
             upstream: Final = Generation3DId.decode(job.id)
             item: Final = f"{job.deployment}:{upstream.upstream_id}"
             logging.model_call_details[GENERATION_3D_SETTLEMENT_ID] = sha256(item.encode()).hexdigest()

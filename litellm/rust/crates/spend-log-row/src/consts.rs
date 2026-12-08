@@ -138,6 +138,7 @@ pub(crate) const BATCH_COST_REQUEST_ID_SUFFIX: &str = "_batch_cost";
 
 /// `VIDEO_COST_REQUEST_ID_SUFFIX` from `types/videos/utils.py`.
 pub(crate) const VIDEO_COST_REQUEST_ID_SUFFIX: &str = "_video_cost";
+pub(crate) const GENERATION_3D_COST_SUFFIX: &str = "_3d_generation_cost";
 
 /// `VIDEO_STATUS_CALL_TYPES` from `types/videos/utils.py`.
 pub const VIDEO_STATUS_CALL_TYPES: [&str; 2] = ["video_status", "avideo_status"];

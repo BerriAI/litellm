@@ -5039,6 +5039,31 @@ async def test_update_database_charges_a_batch_only_from_the_retrieve_that_wrote
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("first", "second"),
+    [("aget_3d_generation", "aget_3d_generation_content"), ("aget_3d_generation_content", "aget_3d_generation")],
+)
+@pytest.mark.parametrize("prior_spend", [0.0, 0.25])
+async def test_3d_poll_and_download_cannot_both_charge_one_receipt(first: str, second: str, prior_spend: float):
+    writer = DBSpendUpdateWriter()
+    writer._batch_database_updates = AsyncMock()
+    prisma = _spend_logs_prisma(0, SimpleNamespace(call_type=first, status="success", spend=prior_spend))
+    receipt = "same-task_3d_generation_cost"
+    payload = {**_batch_cost_payload(), "request_id": receipt, "call_type": second}
+
+    assert await _update_database_with(writer, prisma, payload) is (prior_spend == 0.0)
+    if prior_spend == 0.0:
+        assert prisma.db.litellm_spendlogs.update_many.await_args.kwargs["where"] == {
+            "request_id": receipt,
+            "call_type": {"in": ["aget_3d_generation", "aget_3d_generation_content"]},
+            "status": "success",
+            "spend": 0.0,
+        }
+    else:
+        prisma.db.litellm_spendlogs.update_many.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("taken_over", "charged"),
     [(1, True), (0, False)],
     ids=["this_retrieve_takes_it_over", "another_one_got_there_first"],
