@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import traceback
+import types
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import Final, List, TypeAlias
@@ -5261,78 +5263,68 @@ def test_sanitize_messages_drops_tool_results_the_latest_assistant_turn_did_not_
     assert tuple(sanitized) == (*messages[:6], done)
 
 
-def _sanitize_seconds(answers: int) -> float:
-    tool_calls: Final = [
-        {"id": f"call_{index}", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
-        for index in range(answers)
-    ]
-    messages: Final = (
-        {"role": "user", "content": "Weather everywhere?"},
-        {"role": "assistant", "content": None, "tool_calls": tool_calls},
-        *({"role": "tool", "tool_call_id": f"call_{index}", "content": "18C"} for index in range(answers)),
-        {"role": "user", "content": "And now?"},
-    )
-
-    def once() -> float:
-        started: Final = time.perf_counter()
-        sanitized: Final = sanitize_messages_for_tool_calling(list(messages))
-        elapsed: Final = time.perf_counter() - started
-        assert tuple(sanitized) == messages
-        return elapsed
-
-    return min(once() for _ in range(3))
-
-
-def test_sanitize_messages_cost_grows_linearly_with_the_number_of_answered_tool_calls(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    monkeypatch.setattr(litellm, "modify_params", True)
-
-    growth: Final = _sanitize_seconds(4000) / _sanitize_seconds(1000)
-
-    assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the tool answers"
-
-
-class _ComparisonCountingId(str):
-    comparisons: int = 0
-
+class _ToolCallIdWithTracedComparisons(str):
     def __eq__(self, other: object) -> bool:
-        self.comparisons += 1
         return str.__eq__(self, other)
 
+    def __ne__(self, other: object) -> bool:
+        return str.__ne__(self, other)
+
     def __hash__(self) -> int:
-        self.comparisons += 1
         return str.__hash__(self)
 
-    def __deepcopy__(self, memo: dict[int, object]) -> "_ComparisonCountingId":
+
+class _TraceEventCounter:
+    events: int = 0
+
+    def __call__(self, frame: types.FrameType, event: str, arg: object) -> "_TraceEventCounter":
+        self.events += 1
         return self
 
 
-def _most_comparisons_of_one_tool_call_id(unanswered: int) -> int:
-    tool_call_ids: Final = tuple(_ComparisonCountingId(f"call_{index}") for index in range(unanswered))
-    sanitize_messages_for_tool_calling(
-        [
-            {"role": "user", "content": "Weather everywhere?"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [
-                    {"id": tool_call_id, "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
-                    for tool_call_id in tool_call_ids
-                ],
-            },
-            {"role": "user", "content": "And now?"},
-        ]
+def _traced_events_to_sanitize(tool_calls: int, answered: bool) -> int:
+    counter: Final = _TraceEventCounter()
+    answers: Final = (
+        tuple(
+            {"role": "tool", "tool_call_id": _ToolCallIdWithTracedComparisons(f"call_{index}"), "content": "18C"}
+            for index in range(tool_calls)
+        )
+        if answered
+        else ()
     )
-    return max(tool_call_id.comparisons for tool_call_id in tool_call_ids)
+    messages: Final = [
+        {"role": "user", "content": "Weather everywhere?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": _ToolCallIdWithTracedComparisons(f"call_{index}"),
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+                for index in range(tool_calls)
+            ],
+        },
+        *answers,
+        {"role": "user", "content": "And now?"},
+    ]
+    previous_trace: Final = sys.gettrace()
+    sys.settrace(counter)
+    try:
+        sanitize_messages_for_tool_calling(messages)
+    finally:
+        sys.settrace(previous_trace)
+    return counter.events
 
 
-def test_sanitize_messages_compares_each_tool_call_id_a_fixed_number_of_times_however_many_go_unanswered(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("answered", [False, True], ids=["unanswered", "answered"])
+def test_sanitize_messages_work_grows_linearly_with_the_number_of_tool_calls(
+    monkeypatch: pytest.MonkeyPatch, answered: bool
 ):
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    assert _most_comparisons_of_one_tool_call_id(400) == _most_comparisons_of_one_tool_call_id(4)
+    assert _traced_events_to_sanitize(400, answered) < 5 * _traced_events_to_sanitize(100, answered)
 
 
 def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_call_name(
