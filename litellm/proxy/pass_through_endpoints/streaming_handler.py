@@ -98,7 +98,7 @@ def _interactions_provider(
     )
 
 
-def _fal_ai_response_body(raw_bytes: Sequence[bytes]) -> dict[str, object] | None:
+def _fal_ai_response_body(raw_bytes: Sequence[bytes]) -> Mapping[str, object] | None:
     try:
         return _REQUEST_FIELDS.validate_json(b"".join(raw_bytes))
     except ValidationError:
@@ -794,7 +794,7 @@ class PassThroughStreamingHandler:
                 kwargs=kwargs,
             )
             standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
-            kwargs = fal_ai_handler_result["kwargs"]  # rebind-ok: elif-chain
+            kwargs = _REQUEST_FIELDS.validate_python(fal_ai_handler_result["kwargs"])  # rebind-ok: elif-chain
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(
