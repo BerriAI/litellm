@@ -313,9 +313,7 @@ def model_info_with_tpm_counts_cached_tokens(
     deployment_params: Mapping[str, object],
     model_info: Mapping[str, object],
 ) -> Mapping[str, object]:
-    configured: Final = {
-        key: value for key, value in model_info.items() if key != TPM_COUNTS_CACHED_TOKENS_KEY
-    }  # mutable-ok: the attempt's own model_info, which the request kwargs carry as a dict
+    configured: Final = {key: value for key, value in model_info.items() if key != TPM_COUNTS_CACHED_TOKENS_KEY}
     if deployment_params.get(TPM_COUNTS_CACHED_TOKENS_KEY) is False:
         return {**configured, TPM_COUNTS_CACHED_TOKENS_KEY: False}
     return configured
