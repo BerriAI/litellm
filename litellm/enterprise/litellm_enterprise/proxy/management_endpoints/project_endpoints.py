@@ -255,7 +255,7 @@ async def _team_access_group_model_names(
         or not any(
             model != SpecialModelNames.all_team_models.value
             and model not in team_models
-            and not model_matches_any_wildcard_pattern_in_list(model, team_models)
+            and not _concrete_model_matches_wildcard(model, team_models)
             for model in (project_models or ())
         )
     ):
@@ -264,6 +264,12 @@ async def _team_access_group_model_names(
         team.access_group_ids
     )
     return tuple(chain.from_iterable(group.access_model_names or () for group in groups.values()))
+
+
+def _concrete_model_matches_wildcard(model: str, allowed_models: Sequence[str]) -> bool:
+    return not any(char in r".\^$*+?{}[]|()" for char in model) and model_matches_any_wildcard_pattern_in_list(
+        model, allowed_models
+    )
 
 
 def _check_team_project_limits(
@@ -318,8 +324,8 @@ def _check_team_project_limits(
                     m != SpecialModelNames.all_team_models.value
                     and m not in team_models
                     and m not in access_group_models
-                    and not model_matches_any_wildcard_pattern_in_list(m, team_models)
-                    and not model_matches_any_wildcard_pattern_in_list(m, access_group_models)
+                    and not _concrete_model_matches_wildcard(m, team_models)
+                    and not _concrete_model_matches_wildcard(m, access_group_models)
                 ):
                     raise HTTPException(
                         status_code=400,

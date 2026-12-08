@@ -22302,6 +22302,7 @@ async def test_check_project_key_limits_accepts_inherited_model_sentinels(reques
         data=request_cls(key="sk-lit-5823", models=[sentinel]),
         prisma_client=MagicMock(),
         user_api_key_cache=user_api_key_cache,
+        key_team_id="team-lit-5823",
     )
 
 
@@ -22325,6 +22326,7 @@ async def test_check_project_key_limits_still_rejects_real_model_outside_project
             data=request_cls(key="sk-lit-5823", models=key_models),
             prisma_client=MagicMock(),
             user_api_key_cache=user_api_key_cache,
+            key_team_id="team-lit-5823",
         )
 
     assert exc_info.value.status_code == 400

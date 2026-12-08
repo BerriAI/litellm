@@ -1222,6 +1222,13 @@ def test_project_save_matches_team_model_wildcards(gateway: Gateway, operation: 
         if project is None:
             scenario.cleanups.callback(scenario.delete_project, string_value(body["project_id"]))
         assert body["models"] == [allowed]
+        for entry, status in ((pattern, 200), (f"{prefix}/.*", 400), (f"{prefix}/[ab]", 400)):
+            candidate: Final = gateway.request("POST", f"/project/{operation}", {**fields, "models": [entry]})
+            if candidate.status_code == 200 and project is None:
+                scenario.cleanups.callback(
+                    scenario.delete_project, string_value(JSON_OBJECT.validate_json(candidate.content)["project_id"])
+                )
+            assert candidate.status_code == status, candidate.text
 
 
 @pytest.mark.parametrize("operation", ["generate", "update"])
@@ -1395,6 +1402,26 @@ def test_key_generate_rejects_foreign_team_project(ownership_gateway: Gateway) -
             )
             == []
         )
+
+
+def test_key_generate_rejects_foreign_inherited_project_before_model_validation(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        allowed: Final = scenario.model()
+        outside: Final = scenario.model()
+        caller_team: Final = scenario.team(models=[allowed, outside])
+        owner_team: Final = scenario.team(models=[allowed])
+        project_id: Final = scenario.project(owner_team, models=["all-team-models"])
+        for model in (allowed, outside):
+            response: Final = gateway.request(
+                "POST", "/key/generate", {"team_id": caller_team, "project_id": project_id, "models": [model]}
+            )
+            _discard_unexpected_key(gateway, response)
+            assert response.status_code == 400, response.text
+            error: Final = object_value(JSON_OBJECT.validate_json(response.content)["error"])
+            assert (
+                f"Project {project_id} belongs to team {owner_team}, but the key belongs to {caller_team}. "
+                "A key can only be attached to a project owned by its own team."
+            ) in string_value(error["message"])
 
 
 def test_key_generate_rejects_missing_team_for_owned_project(ownership_gateway: Gateway) -> None:

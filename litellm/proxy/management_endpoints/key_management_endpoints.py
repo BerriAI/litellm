@@ -1707,6 +1707,14 @@ def customer_key_actor(value: object) -> UserAPIKeyAuth | None:
     return value if isinstance(value, UserAPIKeyAuth) else None
 
 
+def _uses_key_generation_default(data: GenerateKeyRequest, field: str, caller: UserAPIKeyAuth) -> bool:
+    return (
+        field not in data.model_fields_set
+        or (field != "budget_duration" and caller.user_role != LitellmUserRoles.PROXY_ADMIN)
+        or field not in {"budget_duration", "user_id", "team_id"}
+    )
+
+
 async def _common_key_generation_helper(
     data: GenerateKeyRequest,
     user_api_key_dict: UserAPIKeyAuth,
@@ -1810,12 +1818,7 @@ async def _common_key_generation_helper(
             key, value = elem
             if (
                 value is None
-                and (key != "budget_duration" or key not in data.model_fields_set)
-                and (
-                    key not in {"user_id", "team_id"}
-                    or key not in data.model_fields_set
-                    or user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
-                )
+                and _uses_key_generation_default(data, key, user_api_key_dict)
                 and key
                 in [
                     "max_budget",
@@ -2405,6 +2408,8 @@ async def _check_project_key_limits(
     data: GenerateKeyRequest | UpdateKeyRequest,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
+    *,
+    key_team_id: str | None,
 ) -> None:
     """
     Validate that key's models and budget respect its project's limits.
@@ -2433,15 +2438,16 @@ async def _check_project_key_limits(
             for m in (as_object_list(data.models) or ())
             if m not in project_obj.models and m not in _INHERITED_MODEL_SENTINELS
         ]
+        project_team_id: Final = (
+            await _check_key_project_team(project_id, key_team_id, prisma_client)
+            if remaining_models and SpecialModelNames.all_team_models.value in project_obj.models
+            else None
+        )
         team: Final = (
             await get_team_object(
-                team_id=project_obj.team_id,
-                prisma_client=prisma_client,
-                user_api_key_cache=user_api_key_cache,
+                team_id=project_team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
             )
-            if remaining_models
-            and project_obj.team_id is not None
-            and SpecialModelNames.all_team_models.value in project_obj.models
+            if project_team_id is not None
             else None
         )
         for m in remaining_models:
@@ -2522,6 +2528,7 @@ async def _validate_project_assignment(
         ),
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
+        key_team_id=team,
     )
 
 
@@ -2937,11 +2944,20 @@ async def generate_key_fn(
 
         # Validate key against project limits if project_id is set
         if data.project_id is not None:
+            default_params: Final = _as_object_dict(
+                litellm.default_key_generate_params or {}  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]  # public settings use a bare Dict
+            )
+            default_team_id: Final = (
+                default_params.get("team_id")
+                if data.team_id is None and _uses_key_generation_default(data, "team_id", user_api_key_dict)
+                else None
+            )
             await _check_project_key_limits(
                 project_id=data.project_id,
                 data=data,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
+                key_team_id=default_team_id if isinstance(default_team_id, str) else data.team_id,
             )
 
         return await _common_key_generation_helper(
@@ -4431,6 +4447,7 @@ async def _validate_update_key_data(
             data=data,
             prisma_client=checked_prisma_client,
             user_api_key_cache=user_api_key_cache,
+            key_team_id=data.team_id if "team_id" in data.model_fields_set else existing_key_row.team_id,
         )
 
     # When the caller asks to change the key's organization_id, require that
