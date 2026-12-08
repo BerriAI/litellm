@@ -40,7 +40,6 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     gemini_media_source,
     gemini_tool_media_needs_download,
     get_thought_signature_from_tool,
-    nest_function_response_media,
     require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
@@ -1304,22 +1303,14 @@ def _function_response_groups(parts: Sequence[PartType]) -> tuple[tuple[PartType
     return tuple(tuple(parts[start:end]) for start, end in zip(starts, (*starts[1:], len(parts))))
 
 
-def _renested(group: Sequence[PartType], *, include_file_inspection: bool) -> tuple[PartType, ...]:
-    response: Final = group[0].get("function_response")
-    if response is None or len(group) == 1:
-        return tuple(group)
-    return (nest_function_response_media(response, group[1:], include_file_inspection=include_file_inspection),)
-
-
-def _tool_result_turns(
-    parts: list[PartType], *, splits_media: bool, include_file_inspection: bool
-) -> tuple[ContentType, ...]:
+def _tool_result_turns(parts: list[PartType], *, splits_media: bool) -> tuple[ContentType, ...]:
     if not splits_media:
         return (ContentType(role="user", parts=parts),)
     groups: Final = _function_response_groups(parts)
     if len(groups) > 1 and any(len(group) != 2 for group in groups):
-        renested: Final = (_renested(group, include_file_inspection=include_file_inspection) for group in groups)
-        return (ContentType(role="user", parts=list(chain.from_iterable(renested))),)
+        # Keep each result followed by its media. Nesting the media would make
+        # these Vertex models ignore its per-part resolution.
+        return (ContentType(role="user", parts=parts),)
     responses: Final = [part for part in parts if "function_response" in part]
     media: Final = [part for part in parts if "function_response" not in part]
     return tuple(ContentType(role="user", parts=turn) for turn in (responses, media) if turn)
@@ -1571,13 +1562,7 @@ def gemini_convert_messages_with_history(
                     tool_call_responses.append(_part)
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.extend(
-                        _tool_result_turns(
-                            tool_call_responses,
-                            splits_media=gives_tool_media_own_turn,
-                            include_file_inspection=custom_llm_provider == "gemini",
-                        )
-                    )
+                    contents.extend(_tool_result_turns(tool_call_responses, splits_media=gives_tool_media_own_turn))
                     tool_call_responses = []
 
             if msg_i == init_msg_i:  # prevent infinite loops
@@ -1585,13 +1570,7 @@ def gemini_convert_messages_with_history(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.extend(
-                _tool_result_turns(
-                    tool_call_responses,
-                    splits_media=gives_tool_media_own_turn,
-                    include_file_inspection=custom_llm_provider == "gemini",
-                )
-            )
+            contents.extend(_tool_result_turns(tool_call_responses, splits_media=gives_tool_media_own_turn))
 
         if len(contents) == 0:
             verbose_logger.warning("""

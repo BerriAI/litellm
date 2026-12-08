@@ -1900,20 +1900,6 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
     return inline | file | resolution | clip | selection
 
 
-def nest_function_response_media(
-    function_response: VertexFunctionResponse,
-    media_parts: Sequence[VertexPartType],
-    *,
-    include_file_inspection: bool,
-) -> VertexPartType:
-    nested: Final = [
-        _function_response_part(part, include_file_inspection=include_file_inspection)
-        for part in media_parts
-        if "inline_data" in part or "file_data" in part
-    ]
-    return {"function_response": {**function_response, "parts": nested}}
-
-
 def convert_to_gemini_tool_call_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     last_message_with_tool_calls: dict | None,
@@ -2048,11 +2034,12 @@ def convert_to_gemini_tool_call_result(
             not nests_media_resolution and any("media_resolution" in part for part in media_parts)
         ):
             return [_part, *media_parts]
-        return [
-            nest_function_response_media(
-                _function_response, media_parts, include_file_inspection=custom_llm_provider == "gemini"
-            )
+        _function_response["parts"] = [
+            _function_response_part(part, include_file_inspection=custom_llm_provider == "gemini")
+            for part in media_parts
+            if "inline_data" in part or "file_data" in part
         ]
+        return [_part]
 
     return _part
 

@@ -305,12 +305,12 @@ def _ultra_high_image(call_id: str) -> PartType:
 
 
 @pytest.mark.parametrize(
-    ("image_counts", "nested"),
-    [((2, 1), True), ((1, 0), True), ((1, 1), False), ((2,), False)],
-    ids=["uneven", "one-without-images", "one-each", "single-call"],
+    ("image_counts", "interleaved"),
+    [((2, 1), True), ((1, 0), True), ((0, 1), True), ((2, 2), True), ((1, 1), False), ((2,), False)],
+    ids=["uneven", "second-without-images", "first-without-images", "two-each", "one-each", "single-call"],
 )
-def test_vertex_tool_result_images_leave_the_tool_response_only_when_their_order_still_names_their_call(
-    monkeypatch: pytest.MonkeyPatch, image_counts: tuple[int, ...], nested: bool
+def test_vertex_tool_result_images_preserve_resolution_and_call_order(
+    monkeypatch: pytest.MonkeyPatch, image_counts: tuple[int, ...], interleaved: bool
 ) -> None:
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
@@ -343,12 +343,13 @@ def test_vertex_tool_result_images_leave_the_tool_response_only_when_their_order
             {
                 "role": "user",
                 "parts": [
-                    {"function_response": response | ({"parts": call_images} if call_images else {})}
+                    part
                     for response, call_images in zip(responses, images)
+                    for part in ({"function_response": response}, *call_images)
                 ],
             }
         ]
-        if nested
+        if interleaved
         else [
             {"role": "user", "parts": [{"function_response": response} for response in responses]},
             {"role": "user", "parts": list(chain.from_iterable(images))},
