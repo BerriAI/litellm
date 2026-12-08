@@ -229,7 +229,9 @@ class _PolicyReads:
 
         if prisma_client is None:
             return None
-        tenant: Final = subject.billing_team_id or subject.org_id or subject.team_id or subject.user_id or subject.key_id
+        tenant: Final = (
+            subject.billing_team_id or subject.org_id or subject.team_id or subject.user_id or subject.key_id
+        )
         with self.lock:
             if len(self.pending) >= self.limit:
                 return None
