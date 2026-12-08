@@ -1517,7 +1517,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         span_states: Sequence[tuple[_RedactionSpan, ...]],
     ) -> bool:
         if pattern_entry["action"] == ContentFilterAction.MASK:
-            return any(span.pattern_index == index for span in span_states[-1])
+            return span_states[index + 1] != span_states[index]
         text_after_earlier_masks: Final = _redacted_text(span_states[index], self.pattern_redaction_format).render(text)
         return bool(self._find_pattern_spans(text_after_earlier_masks, pattern_entry))
 

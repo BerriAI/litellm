@@ -330,6 +330,36 @@ class TestContentFilterGuardrail:
         assert entry["masked_entity_count"] == {"custom_regex": 1}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pattern_names", "text", "expected_count"),
+        [
+            (("email", "url"), "Open https://ops@example.com/inbox now", {"email": 1, "url": 1}),
+            (("ipv4", "url"), "Open http://10.0.0.12/login now", {"ipv4": 1, "url": 1}),
+            (("url", "email"), "Open https://ops@example.com/inbox now", {"url": 1}),
+            (("url", "ipv4"), "Open http://10.0.0.12/login now", {"url": 1}),
+        ],
+    )
+    async def test_apply_guardrail_counts_a_mask_match_nested_in_a_later_patterns_match(
+        self, pattern_names: tuple[str, str], text: str, expected_count: dict[str, int]
+    ):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-nested-mask-count",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name=name, action=ContentFilterAction.MASK)
+                for name in pattern_names
+            ],
+        )
+        request_data: Final = {"metadata": {}}
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]},
+            request_data=request_data,
+            input_type="request",
+        )
+        entry: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+        assert guardrailed_inputs.get("texts") == ["Open [URL_REDACTED] now"]
+        assert entry["masked_entity_count"] == expected_count
+
+    @pytest.mark.asyncio
     async def test_apply_guardrail_blocked_word_mask(self):
         """
         Test apply_guardrail with blocked word MASK action
