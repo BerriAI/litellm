@@ -1,5 +1,8 @@
+import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
@@ -9,13 +12,13 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import Cache, LiteLLMCacheType
-from litellm.constants import MINIMUM_PROMPT_CACHE_TOKEN_COUNT
+from litellm.constants import MINIMUM_PROMPT_CACHE_TOKEN_COUNT, NON_LLM_CONNECTION_TIMEOUT
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_inline_remote_media,
-    inline_media_bytes,
+    content_bytes,
     inline_remote_media,
     with_inlined_media_placeholders,
 )
@@ -104,6 +107,44 @@ class _CacheCannotDownloadWebMediaError(Exception):
     pass
 
 
+MAX_FAILED_CACHE_DOWNLOADS: Final = 1_000
+
+
+class FailedCacheDownloads:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._clock: Final = clock
+        self._lock: Final = threading.Lock()
+        self._retry_at: Mapping[str, float] = MappingProxyType({})
+
+    def remember(self, cache_key: str, seconds: float) -> None:
+        now: Final = self._clock()
+        with self._lock:
+            unexpired: Final = tuple(
+                (key, retry_at) for key, retry_at in self._retry_at.items() if retry_at > now and key != cache_key
+            )
+            self._retry_at = MappingProxyType(
+                dict((*unexpired[1 - MAX_FAILED_CACHE_DOWNLOADS :], (cache_key, now + seconds)))
+            )
+
+    def recalls(self, cache_key: str) -> bool:
+        return self._retry_at.get(cache_key, 0.0) > self._clock()
+
+
+failed_cache_downloads: Final = FailedCacheDownloads()
+
+
+def _auth_headers(token: str | Mapping[str, str] | None) -> Mapping[str, str]:
+    if token is None:
+        return {}
+    return {"Authorization": f"Bearer {token}"} if isinstance(token, str) else token
+
+
+def _cache_request_headers(
+    token: str | Mapping[str, str] | None, extra_headers: Mapping[str, str] | None
+) -> dict[str, str]:  # mutable-ok: passed through to the HTTP client, which takes a dict
+    return {"Content-Type": "application/json", **_auth_headers(token), **(extra_headers or {})}
+
+
 def _record_cache_creation_tokens(logging_obj: Logging, created: _CreatedCachedContent) -> None:
     tokens: Final = (created.get("usageMetadata") or {}).get("totalTokenCount") or 0
     logging_obj.vertex_ai_cache_creation_input_tokens = max(tokens, 0)  # rebind-ok: set provider count
@@ -186,11 +227,23 @@ def _cached_turns_link_web_media(
 
 
 # https://docs.cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-create
-_VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES: Final = 10_000_000
+_VERTEX_CACHED_CONTENT_MAX_BYTES: Final = 10_000_000
+_VERTEX_DEFAULT_CACHE_TTL_SECONDS: Final = 3600.0
 
 
-def _inline_bytes_left(system_messages: Sequence[AllMessageValues], turns: Sequence[AllMessageValues]) -> int:
-    return _VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES - inline_media_bytes((*system_messages, *turns))
+def _cache_bytes_left(
+    system_messages: Sequence[AllMessageValues], turns: Sequence[AllMessageValues], tools: object
+) -> int:
+    return _VERTEX_CACHED_CONTENT_MAX_BYTES - content_bytes((*system_messages, *turns)) - content_bytes(tools)
+
+
+def _download_seconds(timeout: float | httpx.Timeout | None) -> float:
+    request_seconds: Final = timeout.read if isinstance(timeout, httpx.Timeout) else timeout
+    return NON_LLM_CONNECTION_TIMEOUT if request_seconds is None else min(request_seconds, NON_LLM_CONNECTION_TIMEOUT)
+
+
+def _fallback_seconds(ttl: str | None) -> float:
+    return _VERTEX_DEFAULT_CACHE_TTL_SECONDS if ttl is None else float(ttl.removesuffix("s"))
 
 
 def _inline_cached_turns(
@@ -198,6 +251,8 @@ def _inline_cached_turns(
     model: str,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
     cache_inlines: Callable[[RemoteMedia], bool],
+    tools: object,
+    timeout: float | httpx.Timeout | None,
 ) -> tuple[AllMessageValues, ...]:
     turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
     turns: Final = inline_remote_media(
@@ -205,7 +260,10 @@ def _inline_cached_turns(
     )
     try:
         cache_turns: Final = inline_remote_media(
-            turns, should_inline=cache_inlines, max_total_bytes=_inline_bytes_left(cached_messages[:turns_start], turns)
+            turns,
+            should_inline=cache_inlines,
+            max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+            timeout=_download_seconds(timeout),
         )
     except litellm.ImageFetchError as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
@@ -217,6 +275,8 @@ async def _async_inline_cached_turns(
     model: str,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
     cache_inlines: Callable[[RemoteMedia], bool],
+    tools: object,
+    timeout: float | httpx.Timeout | None,
 ) -> tuple[AllMessageValues, ...]:
     turns_start: Final = _conversation_turns_start(cached_messages, model, custom_llm_provider)
     turns: Final = await async_inline_remote_media(
@@ -224,7 +284,10 @@ async def _async_inline_cached_turns(
     )
     try:
         cache_turns: Final = await async_inline_remote_media(
-            turns, should_inline=cache_inlines, max_total_bytes=_inline_bytes_left(cached_messages[:turns_start], turns)
+            turns,
+            should_inline=cache_inlines,
+            max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+            timeout=_download_seconds(timeout),
         )
     except litellm.ImageFetchError as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
@@ -249,8 +312,9 @@ class ContextCachingEndpoints(VertexBase):
     v0: covers Google AI Studio
     """
 
-    def __init__(self) -> None:
+    def __init__(self, failed_downloads: FailedCacheDownloads = failed_cache_downloads) -> None:
         super().__init__()
+        self._failed_downloads: Final = failed_downloads
 
     def _get_token_and_url_context_caching(
         self,
@@ -493,7 +557,7 @@ class ContextCachingEndpoints(VertexBase):
         drop_params: bool = False,
         litellm_params: Mapping[str, object] | None = None,
         downloads_web_media_gemini_fetches: bool = True,
-    ) -> tuple[list[AllMessageValues], dict, str | None]:
+    ) -> tuple[list[AllMessageValues], dict[str, object], str | None]:
         """
         Receives
         - messages: List of dict - messages in the openai format
@@ -573,15 +637,7 @@ class ContextCachingEndpoints(VertexBase):
             model=model,
         )
 
-        headers: Final = {
-            "Content-Type": "application/json",
-        }
-        if isinstance(token, dict):
-            headers.update(token)
-        elif token is not None:
-            headers["Authorization"] = f"Bearer {token}"
-        if extra_headers is not None:
-            headers.update(extra_headers)
+        headers: Final = _cache_request_headers(token, extra_headers)
 
         if client is None or not isinstance(client, HTTPHandler):
             _params: Final = {}
@@ -593,11 +649,34 @@ class ContextCachingEndpoints(VertexBase):
         else:
             client = client
 
+        without_web_media_downloads: Final = partial(
+            self.check_and_create_cache,
+            messages=messages,
+            optional_params=optional_params,
+            api_key=api_key,
+            api_base=api_base,
+            model=model,
+            client=client,
+            timeout=timeout,
+            logging_obj=logging_obj,
+            custom_llm_provider=custom_llm_provider,
+            vertex_project=vertex_project,
+            vertex_location=vertex_location,
+            vertex_auth_header=vertex_auth_header,
+            extra_headers=extra_headers,
+            drop_params=drop_params,
+            litellm_params=litellm_params,
+            downloads_web_media_gemini_fetches=False,
+        )
+
         ## CHECK IF CACHED ALREADY
         ttl: Final = cached_block_ttl(messages)
+        requested_tools: Final[object] = optional_params.get("tools")
         generated_cache_key: Final = _cache_key(
-            cached_messages, ttl, optional_params.get("tools"), optional_params.get("tool_choice"), model
+            cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
+        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(generated_cache_key):
+            return without_web_media_downloads()
         google_cache_name: Final = self.check_cache(
             cache_key=generated_cache_key,
             client=client,
@@ -615,30 +694,21 @@ class ContextCachingEndpoints(VertexBase):
             inlined_turns: Final = (
                 ()
                 if google_cache_name
-                else _inline_cached_turns(cached_messages, model, custom_llm_provider, cache_inlines)
+                else _inline_cached_turns(
+                    cached_messages,
+                    model,
+                    custom_llm_provider,
+                    cache_inlines,
+                    requested_tools,
+                    timeout,
+                )
             )
         except _CacheCannotDownloadWebMediaError as error:
             verbose_logger.debug(
                 "Vertex AI context caching: %s So the cache stops before the web media Gemini fetches itself.", error
             )
-            return self.check_and_create_cache(
-                messages=messages,
-                optional_params=optional_params,
-                api_key=api_key,
-                api_base=api_base,
-                model=model,
-                client=client,
-                timeout=timeout,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
-                vertex_project=vertex_project,
-                vertex_location=vertex_location,
-                vertex_auth_header=vertex_auth_header,
-                extra_headers=extra_headers,
-                drop_params=drop_params,
-                litellm_params=litellm_params,
-                downloads_web_media_gemini_fetches=False,
-            )
+            self._failed_downloads.remember(generated_cache_key, _fallback_seconds(ttl))
+            return without_web_media_downloads()
         tools: Final = optional_params.pop("tools", None)
         tool_choice: Final = optional_params.pop("tool_choice", None)
         if google_cache_name:
@@ -712,7 +782,7 @@ class ContextCachingEndpoints(VertexBase):
         drop_params: bool = False,
         litellm_params: Mapping[str, object] | None = None,
         downloads_web_media_gemini_fetches: bool = True,
-    ) -> tuple[list[AllMessageValues], dict, str | None]:
+    ) -> tuple[list[AllMessageValues], dict[str, object], str | None]:
         """
         Receives
         - messages: List of dict - messages in the openai format
@@ -792,26 +862,41 @@ class ContextCachingEndpoints(VertexBase):
             model=model,
         )
 
-        headers: Final = {
-            "Content-Type": "application/json",
-        }
-        if isinstance(token, dict):
-            headers.update(token)
-        elif token is not None:
-            headers["Authorization"] = f"Bearer {token}"
-        if extra_headers is not None:
-            headers.update(extra_headers)
+        headers: Final = _cache_request_headers(token, extra_headers)
 
         if client is None or not isinstance(client, AsyncHTTPHandler):
             client = get_async_httpx_client(params={"timeout": timeout}, llm_provider=litellm.LlmProviders.VERTEX_AI)
         else:
             client = client
 
+        without_web_media_downloads: Final = partial(
+            self.async_check_and_create_cache,
+            messages=messages,
+            optional_params=optional_params,
+            api_key=api_key,
+            api_base=api_base,
+            model=model,
+            client=client,
+            timeout=timeout,
+            logging_obj=logging_obj,
+            custom_llm_provider=custom_llm_provider,
+            vertex_project=vertex_project,
+            vertex_location=vertex_location,
+            vertex_auth_header=vertex_auth_header,
+            extra_headers=extra_headers,
+            drop_params=drop_params,
+            litellm_params=litellm_params,
+            downloads_web_media_gemini_fetches=False,
+        )
+
         ## CHECK IF CACHED ALREADY
         ttl: Final = cached_block_ttl(messages)
+        requested_tools: Final[object] = optional_params.get("tools")
         generated_cache_key: Final = _cache_key(
-            cached_messages, ttl, optional_params.get("tools"), optional_params.get("tool_choice"), model
+            cached_messages, ttl, requested_tools, optional_params.get("tool_choice"), model
         )
+        if downloads_web_media_gemini_fetches and self._failed_downloads.recalls(generated_cache_key):
+            return await without_web_media_downloads()
         google_cache_name: Final = await self.async_check_cache(
             cache_key=generated_cache_key,
             client=client,
@@ -829,30 +914,21 @@ class ContextCachingEndpoints(VertexBase):
             cache_turns: Final = (
                 ()
                 if google_cache_name
-                else await _async_inline_cached_turns(cached_messages, model, custom_llm_provider, cache_inlines)
+                else await _async_inline_cached_turns(
+                    cached_messages,
+                    model,
+                    custom_llm_provider,
+                    cache_inlines,
+                    requested_tools,
+                    timeout,
+                )
             )
         except _CacheCannotDownloadWebMediaError as error:
             verbose_logger.debug(
                 "Vertex AI context caching: %s So the cache stops before the web media Gemini fetches itself.", error
             )
-            return await self.async_check_and_create_cache(
-                messages=messages,
-                optional_params=optional_params,
-                api_key=api_key,
-                api_base=api_base,
-                model=model,
-                client=client,
-                timeout=timeout,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
-                vertex_project=vertex_project,
-                vertex_location=vertex_location,
-                vertex_auth_header=vertex_auth_header,
-                extra_headers=extra_headers,
-                drop_params=drop_params,
-                litellm_params=litellm_params,
-                downloads_web_media_gemini_fetches=False,
-            )
+            self._failed_downloads.remember(generated_cache_key, _fallback_seconds(ttl))
+            return await without_web_media_downloads()
         tools: Final = optional_params.pop("tools", None)
         tool_choice: Final = optional_params.pop("tool_choice", None)
         if google_cache_name:

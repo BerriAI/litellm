@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import copy
+import sys
 import time
 import uuid
+from functools import reduce
 from typing import Final
 
 import pytest
@@ -15,8 +17,8 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_convert_url_to_base64,
     async_inline_remote_media,
+    content_bytes,
     convert_url_to_base64,
-    inline_media_bytes,
     inline_remote_media,
 )
 from litellm.litellm_core_utils.url_utils import SSRFError
@@ -403,7 +405,7 @@ def test_inline_remote_media_inlines_every_remote_part_shape(monkeypatch):
     pdf_url = f"http://docs.example/{uuid.uuid4()}.pdf"
     fetched = []
 
-    def fake_convert(url):
+    def fake_convert(url, timeout=None):
         fetched.append(url)
         return f"data:image/png;base64,{url}"
 
@@ -700,28 +702,29 @@ async def test_async_inline_remote_media_raises_image_fetch_error_when_the_fetch
         await async_inline_remote_media([{"role": "user", "content": [{"type": "image_url", "image_url": url}]}])
 
 
-def test_inline_media_bytes_counts_the_decoded_bytes_of_every_inline_part_and_none_of_the_links():
-    def data_url(decoded: bytes) -> str:
-        return f"data:image/png;base64,{base64.b64encode(decoded).decode()}"
-
-    messages = [
-        {"role": "system", "content": "house rules"},
+def test_content_bytes_counts_text_as_utf8_and_inline_media_as_its_decoded_bytes():
+    inline_png: Final = f"data:image/png;base64,{base64.b64encode(b'bb').decode()}"
+    messages: Final = [
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": "data:image/png;base64,AAAA"},
-                {"type": "image_url", "image_url": data_url(b"a")},
-                {"type": "image_url", "image_url": {"url": data_url(b"bb")}},
-                {"type": "file", "file": {"file_data": data_url(b"ccc"), "format": "application/pdf"}},
+                {"type": "text", "text": "héllo"},
+                {"type": "image_url", "image_url": {"url": inline_png}},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "ZGRkZA=="}},
-                {"type": "image_url", "image_url": {"url": "https://img.example/w_64,h_64/remote.png"}},
-                {"type": "file", "file": {"file_id": "https://files.example/remote.pdf"}},
-                {"type": "image", "source": {"type": "url", "url": "https://img.example/remote.png"}},
             ],
         },
     ]
 
-    assert inline_media_bytes(messages) == 1 + 2 + 3 + 4
+    assert content_bytes(messages) == (
+        len("user") + len("text") + len("héllo".encode()) + len("image_url") + 2 + len("image") + 4
+    )
+    assert content_bytes([{"function": {"name": "get_weather", "strict": True}}]) == len("get_weather")
+
+
+def test_content_bytes_measures_a_value_nested_past_the_recursion_limit_without_failing():
+    nested: Final = reduce(lambda inner, _: [inner], range(sys.getrecursionlimit() + 1), "deep")
+
+    assert content_bytes(["text", nested]) == len("text")
 
 
 PNG_BODY: Final = b"\x89PNG\r\n\x1a\n" + b"0" * 64

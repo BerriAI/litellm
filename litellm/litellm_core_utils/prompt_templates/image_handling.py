@@ -17,7 +17,7 @@ from httpx import USE_CLIENT_DEFAULT, Response
 import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
 from litellm.litellm_core_utils.prompt_templates.common_utils import infer_content_type_from_url_and_content
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, safe_get
 from litellm.types.llms.openai import AllMessageValues
@@ -488,38 +488,42 @@ def file_id_urls_before_an_unreadable_part(
     return tuple(dict.fromkeys(url for part in readable_parts if (url := _file_id_url(part, url_starts)) is not None))
 
 
-def _inline_part_bytes(part: object) -> int:
-    fields: Final = _as_mapping(part) or _NO_FIELDS
-    image_url: Final = fields.get("image_url")
-    image_url_fields: Final = _as_mapping(image_url)
-    file: Final = _as_mapping(fields.get("file")) or _NO_FIELDS
-    source: Final = _as_mapping(fields.get("source")) or _NO_FIELDS
-    source_data: Final = source.get("data") if source.get("type") == "base64" else None
-    return (
-        _data_url_bytes(image_url_fields.get("url") if image_url_fields is not None else image_url)
-        + _data_url_bytes(file.get("file_data"))
-        + (_base64_bytes(source_data) if isinstance(source_data, str) else 0)
-    )
+def content_bytes(content: object, depth: int = 0) -> int:
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return 0
+    match content:
+        case str() if content.startswith("data:"):
+            return _data_url_bytes(content)
+        case str():
+            return len(content.encode())
+        case {"type": "base64", "data": str(data)}:
+            return _base64_bytes(data)
+        case Mapping():
+            return sum(content_bytes(value, depth + 1) for value in content.values())  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # values are measured one by one
+        case list() | tuple():
+            return sum(content_bytes(item, depth + 1) for item in content)  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # items are measured one by one
+        case _:
+            return 0
 
 
-def inline_media_bytes(messages: Iterable[AllMessageValues]) -> int:
-    return sum(_inline_part_bytes(part) for part in _message_parts(messages))
-
-
-def _data_urls_within(remote_urls: tuple[str, ...], budget: int) -> tuple[str, ...]:
+def _data_urls_within(
+    remote_urls: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
+) -> tuple[str, ...]:
     state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
     for url in remote_urls:
         available, data_urls = state
-        data_url = convert_url_to_base64(url, max_bytes=available)
+        data_url = convert_url_to_base64(url, timeout, max_bytes=available)
         state = (available - _data_url_bytes(data_url), (*data_urls, data_url))
     return state[1]
 
 
-async def _async_data_urls_within(remote_urls: tuple[str, ...], budget: int) -> tuple[str, ...]:
+async def _async_data_urls_within(
+    remote_urls: tuple[str, ...], budget: int, timeout: float | httpx.Timeout | None
+) -> tuple[str, ...]:
     state: tuple[int, tuple[str, ...]] = (max(budget, 0), ())  # rebind-ok: sequential budget without recursion
     for url in remote_urls:
         available, data_urls = state
-        data_url = await async_convert_url_to_base64(url, max_bytes=available)
+        data_url = await async_convert_url_to_base64(url, timeout, max_bytes=available)
         state = (available - _data_url_bytes(data_url), (*data_urls, data_url))
     return state[1]
 
@@ -528,14 +532,15 @@ def inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
     max_total_bytes: int | None = None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
     remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
     if not remote_urls:
         return messages
     data_urls: Final = (
-        tuple(convert_url_to_base64(url) for url in remote_urls)
+        tuple(convert_url_to_base64(url, timeout=timeout) for url in remote_urls)
         if max_total_bytes is None
-        else _data_urls_within(remote_urls, max_total_bytes)
+        else _data_urls_within(remote_urls, max_total_bytes, timeout)
     )
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]
@@ -575,14 +580,15 @@ async def async_inline_remote_media(
     messages: list[AllMessageValues],  # mutable-ok: every transform_request takes list[AllMessageValues]
     should_inline: Callable[[RemoteMedia], bool] = inline_every_remote_url,
     max_total_bytes: int | None = None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> list[AllMessageValues]:  # mutable-ok: every transform_request takes list[AllMessageValues]
     remote_urls: Final = _remote_urls_to_inline(messages, should_inline)
     if not remote_urls:
         return messages
     data_urls: Final = (
-        await async_convert_urls_to_base64(remote_urls)
+        await async_convert_urls_to_base64(remote_urls, timeout)
         if max_total_bytes is None
-        else await _async_data_urls_within(remote_urls, max_total_bytes)
+        else await _async_data_urls_within(remote_urls, max_total_bytes, timeout)
     )
     inlined: Final = MappingProxyType(dict(zip(remote_urls, data_urls, strict=True)))
     return [_inline_message(message, inlined, should_inline) for message in messages]

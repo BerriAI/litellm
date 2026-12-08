@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, cast
@@ -14,14 +15,18 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 import litellm
+from litellm.constants import NON_LLM_CONNECTION_TIMEOUT
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.prompt_templates.image_handling import content_bytes
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
 from litellm.llms.vertex_ai.context_caching.transformation import transform_openai_messages_to_gemini_context_caching
 from litellm.llms.vertex_ai.context_caching.vertex_ai_context_caching import (
-    _VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES,
+    _VERTEX_CACHED_CONTENT_MAX_BYTES,
+    MAX_FAILED_CACHE_DOWNLOADS,
     ContextCachingEndpoints,
+    FailedCacheDownloads,
 )
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -3113,29 +3118,33 @@ async def _vertex_cache_check(
     model: str,
     use_async: bool,
     litellm_params: Mapping[str, object] | None = None,
+    timeout: float | None = 30.0,
+    endpoints: ContextCachingEndpoints | None = None,
+    vertex_auth_header: str | None = "test-token",
+    extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[tuple[list[AllMessageValues], dict, str | None], list[httpx.Request]]:
     calls: Final[list[httpx.Request]] = []
     transport: Final = httpx.MockTransport(_recording_gemini_route(calls))
+    cache_endpoints: Final = endpoints if endpoints is not None else ContextCachingEndpoints(FailedCacheDownloads())
     request: Final = {
         "messages": messages,
         "optional_params": optional_params,
         "api_key": "",
         "api_base": None,
         "model": model,
-        "timeout": 30.0,
+        "timeout": timeout,
         "logging_obj": MagicMock(),
         "custom_llm_provider": "vertex_ai",
         "vertex_project": "test-project",
         "vertex_location": "us-central1",
-        "vertex_auth_header": "test-token",
+        "vertex_auth_header": vertex_auth_header,
+        "extra_headers": extra_headers,
         "litellm_params": litellm_params,
     }
     result: Final = (
-        await ContextCachingEndpoints().async_check_and_create_cache(
-            client=AsyncHTTPHandler(transport=transport), **request
-        )
+        await cache_endpoints.async_check_and_create_cache(client=AsyncHTTPHandler(transport=transport), **request)
         if use_async
-        else ContextCachingEndpoints().check_and_create_cache(
+        else cache_endpoints.check_and_create_cache(
             client=HTTPHandler(client=httpx.Client(transport=transport)), **request
         )
     )
@@ -3484,22 +3493,41 @@ def _inline_image_turn(decoded_bytes: int) -> tuple[AllMessageValues, ...]:
     )
 
 
+def _document_turn(text_bytes: int) -> tuple[AllMessageValues, ...]:
+    return (
+        {"role": "user", "content": ("handbook section " * (text_bytes // 17 + 1))[:text_bytes]},
+        {"role": "assistant", "content": "Read it."},
+    )
+
+
+@pytest.mark.parametrize("filler_turn", [_inline_image_turn, _document_turn], ids=["inline-image", "document"])
 @pytest.mark.parametrize(
     ("headroom", "video_cached"),
     [(len(_SERVED_IMAGE), True), (len(_SERVED_IMAGE) - 1, False)],
     ids=["video-fits", "video-one-byte-over"],
 )
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_the_inline_media_the_caller_sent(
-    local_model_cost_map: None, served_images: list[str], headroom: int, video_cached: bool, use_async: bool
+async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_everything_else_the_cache_holds(
+    local_model_cost_map: None,
+    served_images: list[str],
+    filler_turn: Callable[[int], tuple[AllMessageValues, ...]],
+    headroom: int,
+    video_cached: bool,
+    use_async: bool,
 ) -> None:
     video_url: Final = f"https://videos.example.com/night-mode-{headroom}-{use_async}.mp4"
     system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
-    turns: Final = _conversation_cached_through_notes(
-        *_inline_image_turn(_VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES - headroom), *_video_link_opening(video_url)
-    )
 
-    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+    def turns_with(filler_bytes: int) -> list[AllMessageValues]:
+        return _conversation_cached_through_notes(*filler_turn(filler_bytes), *_video_link_opening(video_url))
+
+    tools: Final = [{"function_declarations": [{"name": "get_weather", "parameters": {"type": "object"}}]}]
+    unfilled_cache_bytes: Final = content_bytes([system, *turns_with(0)[:-2]]) + content_bytes(tools)
+    turns: Final = turns_with(_VERTEX_CACHED_CONTENT_MAX_BYTES - unfilled_cache_bytes - headroom)
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check(
+        [system, *turns], {"tools": tools}, "gemini-2.5-flash", use_async
+    )
 
     created: Final = [call.content for call in calls if call.method == "POST"]
     assert served_images == [video_url]
@@ -3507,6 +3535,102 @@ async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_th
     assert uncached == (turns[-2:] if video_cached else turns)
     assert len(created) == 1
     assert (base64.b64encode(_SERVED_IMAGE) in created[0]) == video_cached
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_the_proxy_cannot_fetch_is_not_fetched_again_until_the_cache_ttl_passes(
+    local_model_cost_map: None, missing_images: list[str], use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/private-next-turns-{use_async}.mp4"
+    clock: Final = MagicMock(return_value=time.time())
+    endpoints: Final = ContextCachingEndpoints(failed_downloads=FailedCacheDownloads(clock=clock))
+    notes_kept_5_minutes: Final[AllMessageValues] = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Background notes. " * 3000, "cache_control": {"type": "ephemeral", "ttl": "300s"}}
+        ],
+    }
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    conversation: Final = [
+        system,
+        *_video_link_opening(video_url),
+        notes_kept_5_minutes,
+        {"role": "assistant", "content": "Noted."},
+    ]
+
+    async def ask(question: str, seconds_later: float) -> list[httpx.Request]:
+        clock.return_value = clock.return_value + seconds_later
+        _, calls = await _vertex_cache_check(
+            [*conversation, {"role": "user", "content": question}], {}, "gemini-2.5-flash", use_async, endpoints=endpoints
+        )
+        return calls
+
+    await ask("What happens first?", 0)
+    next_turn_calls: Final = await ask("And then?", 299)
+    assert missing_images == [video_url]
+    assert [call.method for call in next_turn_calls if call.url.path.endswith("/cachedContents")] == ["GET", "POST"]
+
+    await ask("How does it end?", 1)
+    assert missing_images == [video_url, video_url]
+
+
+def test_a_failed_cache_download_is_recalled_until_its_seconds_pass() -> None:
+    clock: Final = MagicMock(return_value=1_000.0)
+    failed: Final = FailedCacheDownloads(clock=clock)
+    failed.remember("key", 300)
+
+    assert failed.recalls("key")
+    assert not failed.recalls("other-key")
+    clock.return_value = 1_299.0
+    assert failed.recalls("key")
+    clock.return_value = 1_300.0
+    assert not failed.recalls("key")
+
+
+def test_failed_cache_downloads_forget_the_oldest_key_once_full() -> None:
+    failed: Final = FailedCacheDownloads(clock=MagicMock(return_value=1_000.0))
+    for index in range(MAX_FAILED_CACHE_DOWNLOADS + 1):
+        failed.remember(f"key-{index}", 300)
+
+    assert not failed.recalls("key-0")
+    assert failed.recalls("key-1")
+    assert failed.recalls(f"key-{MAX_FAILED_CACHE_DOWNLOADS}")
+
+
+@pytest.mark.parametrize(("request_timeout", "download_seconds"), [(None, NON_LLM_CONNECTION_TIMEOUT), (2.0, 2.0)])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_host_that_never_answers_holds_the_cache_check_no_longer_than_the_download_timeout(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    request_timeout: float | None,
+    download_seconds: float,
+    use_async: bool,
+) -> None:
+    read_timeouts: Final[list[float]] = []
+
+    def never_answer(request: httpx.Request) -> httpx.Response:
+        read_timeouts.append(request.extensions["timeout"]["read"])
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    transport: Final = httpx.MockTransport(never_answer)
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=transport, timeout=6000))
+    )
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport, timeout=6000))
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    turns: Final = _conversation_cached_through_notes(
+        *_video_link_opening(f"https://videos.example.com/stalled-{request_timeout}-{use_async}.mp4")
+    )
+
+    (uncached, _, cache_name), _ = await _vertex_cache_check(
+        [system, *turns], {}, "gemini-2.5-flash", use_async, timeout=request_timeout
+    )
+
+    assert cache_name == "cachedContents/created"
+    assert uncached == turns
+    assert read_timeouts
+    assert max(read_timeouts) <= download_seconds
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
@@ -4081,3 +4205,26 @@ async def test_a_model_the_catalog_marks_as_implicit_caching_only_never_asks_goo
         assert ("Background notes. " * 3000 in json.dumps(_last_generated_contents(calls))) is not creates_cache
 
     assert any(call.url.path.endswith("/cachedContents") for call in calls) is creates_cache
+
+
+@pytest.mark.parametrize(("vertex_auth_header", "authorization"), [("test-token", "Bearer test-token"), (None, None)])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_vertex_cache_calls_carry_the_callers_headers_and_a_bearer_only_when_the_request_has_a_vertex_token(
+    local_model_cost_map: None, vertex_auth_header: str | None, authorization: str | None, use_async: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+
+    (_, _, cache_name), calls = await _vertex_cache_check(
+        [system, *_conversation_cached_through_notes()],
+        {},
+        "gemini-2.5-flash",
+        use_async,
+        vertex_auth_header=vertex_auth_header,
+        extra_headers={"x-goog-user-project": "billing-project"},
+    )
+
+    assert cache_name == "cachedContents/created"
+    assert [(call.headers.get("Authorization"), call.headers.get("x-goog-user-project")) for call in calls] == [
+        (authorization, "billing-project"),
+        (authorization, "billing-project"),
+    ]

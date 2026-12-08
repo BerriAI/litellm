@@ -6,6 +6,7 @@ IGNORE_FUNCTIONS = [
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
     "_format_type",
     "check_and_create_cache",  # retries once with downloads_web_media_gemini_fetches=False, which downloads nothing new.
+    "content_bytes",  # bounded at DEFAULT_MAX_RECURSE_DEPTH, deeper values count as zero bytes.
     "remove_additional_properties",
     "remove_strict_from_schema",
     "filter_schema_fields",
