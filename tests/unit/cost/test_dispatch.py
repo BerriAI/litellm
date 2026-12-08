@@ -15261,3 +15261,70 @@ def test_agent_or_tool_call_is_priced_once_a_second_read_normalizes_the_provider
     )
 
     assert cost == pytest.approx(expected)
+
+
+_AGENT_OR_TOOL_CALLS: Final = (
+    ("asend_message", {"litellm_params": {"cost_per_query": 0.07}}, 0.07),
+    (
+        "call_mcp_tool",
+        {"mcp_tool_call_metadata": {"name": "search_web", "mcp_server_cost_info": _MCP_COST_INFO}},
+        0.05,
+    ),
+)
+
+
+@pytest.mark.parametrize(("call_type", "model_call_details", "_fee"), _AGENT_OR_TOOL_CALLS)
+def test_agent_or_tool_call_without_a_response_is_not_priced_when_its_messages_cannot_be_counted(
+    call_type: str, model_call_details: dict[str, object], _fee: float
+) -> None:
+    with pytest.raises(TypeError, match="Invalid message type"):
+        completion_cost(
+            model="gpt-4o-mini",
+            call_type=call_type,
+            messages=[1, 2],
+            litellm_logging_obj=_agent_or_tool_logging(call_type, **model_call_details),
+        )
+
+
+def test_tool_call_is_not_priced_when_its_usage_only_reads_on_a_candidate_without_a_model() -> None:
+    with pytest.raises(ValueError, match="Model is None"):
+        completion_cost(
+            completion_response=_ResponseWithProviderUsage(usage=_ProviderUsageWithUnreadableDetails()),
+            base_model="gpt-4o",
+            call_type="call_mcp_tool",
+            litellm_logging_obj=_agent_or_tool_logging("call_mcp_tool", **_AGENT_OR_TOOL_CALLS[1][1]),
+        )
+
+
+class _UsageReadOnlyThroughGet:
+    def get(self, key: str, default: object = None) -> object:
+        return {"prompt_tokens": 10, "completion_tokens": 5}.get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return key in ("prompt_tokens", "completion_tokens")
+
+
+@pytest.mark.parametrize(("call_type", "model_call_details", "fee"), _AGENT_OR_TOOL_CALLS)
+def test_agent_or_tool_call_is_priced_when_its_usage_is_read_only_through_get(
+    call_type: str, model_call_details: dict[str, object], fee: float
+) -> None:
+    cost: Final = completion_cost(
+        completion_response={"model": "gpt-4o-mini", "usage": _UsageReadOnlyThroughGet()},
+        model="gpt-4o-mini",
+        call_type=call_type,
+        litellm_logging_obj=_agent_or_tool_logging(call_type, **model_call_details),
+    )
+
+    assert cost == pytest.approx(fee)
+
+
+def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost_map: None) -> None:
+    rates: Final = litellm.model_cost["gpt-4o-mini"]
+
+    cost: Final = completion_cost(
+        completion_response={"model": "gpt-4o-mini", "usage": _UsageReadOnlyThroughGet()},
+        model="gpt-4o-mini",
+        call_type="completion",
+    )
+
+    assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
