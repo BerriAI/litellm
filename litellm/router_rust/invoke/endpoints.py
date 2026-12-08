@@ -331,6 +331,7 @@ class Plan:
 
 @dataclasses.dataclass(slots=True)
 class _GenericMirrorState:
+    disable_fallbacks: bool = False
     scheduled: bool = False
 
     def mark_scheduled(self) -> None:
@@ -340,7 +341,10 @@ class _GenericMirrorState:
 def with_generic_mirror_state(plan: Plan, request: Mapping[str, object]) -> Mapping[str, object]:
     if plan.kind != "generic" or plan.host_op not in SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES:
         return request
-    return {**request, _GENERIC_MIRROR_STATE_KEY: _GenericMirrorState()}
+    return {
+        **request,
+        _GENERIC_MIRROR_STATE_KEY: _GenericMirrorState(disable_fallbacks=request.get("disable_fallbacks") is True),
+    }
 
 
 def _generic(endpoint: str, host_op: str | None = None, *, sync: bool = False, single_attempt: bool = True) -> Plan:
@@ -1224,7 +1228,7 @@ def _generic_attempt(
     from litellm.exceptions import MalformedRequestFieldError
 
     mirrored: Final = plan.host_op in SILENT_MODEL_MIRROR_ALLOWED_CALL_TYPES and in_mirrored_call()
-    if mirrored and _configures_mcp(data, core.shaping.default_litellm_params):
+    if mirrored and _configures_mcp(kwargs, data, core.shaping.default_litellm_params):
         raise MalformedRequestFieldError(
             message="silent model deployment cannot run MCP tools", model=requested, llm_provider=""
         )
@@ -1665,7 +1669,11 @@ def _start_generic_silent_experiments(
         return
     state.mark_scheduled()
     for target, snapshot in snapshots:
-        _ = loop.create_task(_run_generic_silent(core, plan, target, snapshot))
+        _ = loop.create_task(
+            _run_generic_silent(
+                core, plan, target, {**snapshot, **({"disable_fallbacks": True} if state.disable_fallbacks else {})}
+            )
+        )
 
 
 _SilentModel: TypeAlias = str | list[str]
