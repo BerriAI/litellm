@@ -6509,14 +6509,26 @@ class Logging(LiteLLMLoggingBaseClass):
             openMeterLogger if isinstance(callback, str) and callback == "openmeter" else callback
             for callback in (*sync_success, *async_success)
         )
-        # Filter before deduplication so malformed success selectors cannot break failure logging.
-        billed_failure_callbacks: Final = {
-            id(logger): logger
+        billed_failure_callbacks: Final = (
+            logger
             for logger in billing_loggers
             if isinstance(logger, CustomLogger) and logger.billed_stream_failure_delivery is not None
-        }
-        existing_ids: Final = frozenset(id(callback) for callback in callbacks)
-        return (*callbacks, *(logger for key, logger in billed_failure_callbacks.items() if key not in existing_ids))
+        )
+        selected: Final[list[str | Callable[..., object] | CustomLogger]] = []
+        seen_meters: Final[set[object]] = set()
+        for callback in (*callbacks, *billed_failure_callbacks):
+            if isinstance(callback, CustomLogger) and callback.billed_stream_failure_delivery is not None:
+                logger_type = type(callback)
+                shares_destination = logger_type in (LagoLogger, OpenMeterLogger) or (
+                    callback.billed_stream_failure_delivery == "inline"
+                    and logger_type is _get_cached_prometheus_logger()
+                )
+                key = logger_type if shares_destination else id(callback)
+                if key in seen_meters:
+                    continue
+                seen_meters.add(key)
+            selected.append(callback)
+        return tuple(selected)
 
     def get_combined_callback_list(
         self,
