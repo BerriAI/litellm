@@ -26,6 +26,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import ModifyResponseException
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1155,6 +1156,85 @@ async def test_during_call_hook_still_scans_tool_result_turn_carrying_text():
     assert "now summarize that" in sent
     # tool_result text is not extracted by this path (https://github.com/BerriAI/litellm/issues/33086)
     assert "18C and sunny" not in sent
+
+
+_LOADED_TOOL_REFERENCES: Final = (
+    {"type": "tool_reference", "tool_name": "fig_lookup"},
+    {"type": "tool_reference", "tool_name": "persimmon_lookup"},
+)
+
+
+def _chat_request_loading_tools() -> dict[str, object]:
+    return {
+        "model": "gpt-5",
+        "tools": [{"type": "function", "function": {"name": "fig_lookup", "parameters": {"type": "object"}}}],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "tool_search", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": list(_LOADED_TOOL_REFERENCES)},
+            {"role": "user", "content": "my SSN is 123-45-6789"},
+        ],
+    }
+
+
+def _messages_request_loading_tools() -> dict[str, object]:
+    return {
+        "model": "claude-sonnet-5-5",
+        "tools": [{"name": "fig_lookup", "input_schema": {"type": "object"}, "defer_loading": True}],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "tool_search", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": list(_LOADED_TOOL_REFERENCES)}
+                ],
+            },
+            {"role": "assistant", "content": "Both tools are loaded."},
+            {"role": "user", "content": "my SSN is 123-45-6789"},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "request_body"),
+    [
+        (OpenAIChatCompletionsHandler(), _chat_request_loading_tools()),
+        (AnthropicMessagesHandler(), _messages_request_loading_tools()),
+    ],
+    ids=["chat", "messages"],
+)
+async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
+    handler: OpenAIChatCompletionsHandler | AnthropicMessagesHandler, request_body: dict[str, object]
+) -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-mask-latest-user",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        experimental_use_latest_role_message_only=True,
+    )
+
+    async def _mask_each_scanned_message(**kwargs: object) -> dict[str, object]:
+        scanned: Final = kwargs["messages"]
+        assert isinstance(scanned, list)
+        return {"action": "GUARDRAIL_INTERVENED", "output": [{"text": "my SSN is {SSN}"} for _ in scanned]}
+
+    with patch.object(
+        guardrail, "make_bedrock_api_request", new_callable=AsyncMock, side_effect=_mask_each_scanned_message
+    ):
+        result: Final = await handler.process_input_messages(data=request_body, guardrail_to_apply=guardrail)
+
+    sent: Final = json.dumps(result["messages"])
+    assert "123-45-6789" not in sent
+    assert sent.count('"tool_reference"') == len(_LOADED_TOOL_REFERENCES)
 
 
 @pytest.mark.asyncio

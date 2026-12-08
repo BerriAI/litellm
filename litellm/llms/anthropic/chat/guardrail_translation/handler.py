@@ -73,6 +73,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
+    declared_tool_names,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -84,6 +85,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_fingerprint,
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
+    undeclared_tool_reference_text,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
@@ -626,12 +628,12 @@ def _tools_after_guardrail(
 
 
 def _scanned_tool_result_block(
-    block: Mapping[str, object], msg_idx: int, content_idx: int, block_idx: int
+    block: Mapping[str, object], msg_idx: int, content_idx: int, block_idx: int, declared_tools: frozenset[str]
 ) -> ScannedText | None:
     text: Final = block.get("text")
     if isinstance(text, str):
         return ScannedText(text, ToolResultBlockTextTarget(msg_idx, content_idx, block_idx))
-    reference: Final = tool_reference_text(block)
+    reference: Final = undeclared_tool_reference_text(block, declared_tools)
     return (
         None
         if reference is None
@@ -1275,10 +1277,12 @@ class AnthropicMessagesHandler(BaseTranslation):
             if hoisted_system_message is None or scan_only_tool_results
             else self._extract_top_level_system_text(hoisted_system_message)
         )
+        declared_tools: Final = declared_tool_names(data)
         extracted: Final = tuple(
             self._extract_input_text_and_images(
                 message=message,
                 msg_idx=msg_idx,
+                declared_tools=declared_tools,
                 skip_system_message=skip_system,
                 skip_tool_message=skip_tool,
                 scan_only_tool_results=scan_only_tool_results,
@@ -1649,6 +1653,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         cls,
         message: Mapping[str, object],
         msg_idx: int,
+        declared_tools: frozenset[str],
         skip_system_message: bool = False,
         skip_tool_message: bool = False,
         scan_only_tool_results: bool = False,
@@ -1680,6 +1685,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 content_item=content_item,
                 msg_idx=msg_idx,
                 content_idx=content_idx,
+                declared_tools=declared_tools,
                 skip_tool_message=skip_tool_message,
                 scan_only_tool_results=scan_only_tool_results,
             )
@@ -1713,13 +1719,16 @@ class AnthropicMessagesHandler(BaseTranslation):
         content_item: _ContentBlock,
         msg_idx: int,
         content_idx: int,
+        declared_tools: frozenset[str],
         skip_tool_message: bool,
         scan_only_tool_results: bool = False,
     ) -> ExtractedInput:
         if content_item.get("type") in _TOOL_RESULT_BLOCK_TYPES:
             if skip_tool_message:
                 return EMPTY_EXTRACTED_INPUT
-            return cls._extract_tool_result(content_item=content_item, msg_idx=msg_idx, content_idx=content_idx)
+            return cls._extract_tool_result(
+                content_item=content_item, msg_idx=msg_idx, content_idx=content_idx, declared_tools=declared_tools
+            )
 
         if scan_only_tool_results:
             return EMPTY_EXTRACTED_INPUT
@@ -1738,6 +1747,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         content_item: SupportsGet,
         msg_idx: int,
         content_idx: int,
+        declared_tools: frozenset[str],
     ) -> ExtractedInput:
         tool_result_content: Final = content_item.get("content")
 
@@ -1755,7 +1765,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
         blocks: Final = tuple((block_idx, block) for block_idx, block in mapped_blocks if block is not None)
         scanned: Final = (
-            _scanned_tool_result_block(block, msg_idx, content_idx, block_idx) for block_idx, block in blocks
+            _scanned_tool_result_block(block, msg_idx, content_idx, block_idx, declared_tools)
+            for block_idx, block in blocks
         )
         return ExtractedInput(
             scanned=tuple(item for item in scanned if item is not None),

@@ -1399,12 +1399,13 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
 
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        assert sum(bedrock._count_message_texts(m) for m in structured) == len(texts)
+        assert sum(bedrock._count_message_texts(m, frozenset()) for m in structured) == len(texts)
         latest_user_index = bedrock._find_latest_message_index(structured, target_role="user")
         scanned_slice = bedrock._locate_message_texts_slice(
             structured_messages=structured,
             target_index=latest_user_index,
             texts=texts,
+            declared_tools=frozenset(),
         )
         assert scanned_slice == (3, 1)
         assert bedrock._merge_masked_texts(
@@ -1453,7 +1454,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
         assert texts == ["safe text", "prohibited correction"]
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        assert sum(bedrock._count_message_texts(m) for m in structured) == len(texts)
+        assert sum(bedrock._count_message_texts(m, frozenset()) for m in structured) == len(texts)
         assert data["messages"][1]["content"][2]["text"] == "[MASKED]"
 
     @pytest.mark.asyncio
@@ -1487,7 +1488,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
         structured = guardrail.inputs["structured_messages"]
 
         bedrock = BedrockGuardrail(guardrailIdentifier="gi", guardrailVersion="1")
-        total = sum(bedrock._count_message_texts(m) for m in structured)
+        total = sum(bedrock._count_message_texts(m, frozenset()) for m in structured)
         assert total == len(texts)
 
         latest_user_index = bedrock._find_latest_message_index(structured, target_role="user")
@@ -1496,6 +1497,7 @@ class TestAnthropicMessagesHandlerInputProcessing:
             structured_messages=structured,
             target_index=latest_user_index,
             texts=texts,
+            declared_tools=frozenset(),
         )
         assert scanned_slice == (3, 1)
 
@@ -1984,11 +1986,12 @@ class TestAnthropicMessagesHandlerInputProcessing:
             structured = guardrail.inputs["structured_messages"]
             target_index = bedrock._find_latest_message_index(structured, target_role="user")
             return (
-                sum(bedrock._count_message_texts(m) for m in structured) - len(texts),
+                sum(bedrock._count_message_texts(m, frozenset()) for m in structured) - len(texts),
                 bedrock._locate_message_texts_slice(
                     structured_messages=structured,
                     target_index=target_index,
                     texts=texts,
+                    declared_tools=frozenset(),
                 ),
             )
 
@@ -4619,3 +4622,19 @@ class TestContentFilterReadsLoadedToolNames:
             _tool_search_result({"type": "text", "text": ANY}, fig_reference),
         ]
         assert "persimmon" not in json.dumps(data["messages"])
+
+    @pytest.mark.parametrize("action", [ContentFilterAction.BLOCK, ContentFilterAction.MASK])
+    async def test_a_matched_name_of_a_defined_tool_keeps_its_reference(self, action: ContentFilterAction) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="filter-persimmon", blocked_words=[BlockedWord(keyword="persimmon", action=action)]
+        )
+        persimmon_reference: Final = {"type": "tool_reference", "tool_name": "persimmon_lookup"}
+        data: Final = {
+            "model": "claude-sonnet-5-5",
+            "tools": [{"name": "persimmon_lookup", "input_schema": {"type": "object"}, "defer_loading": True}],
+            "messages": [_tool_search_call(), _tool_search_result(persimmon_reference)],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"] == [_tool_search_call(), _tool_search_result(persimmon_reference)]

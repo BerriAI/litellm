@@ -15,6 +15,7 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
@@ -487,6 +488,22 @@ def anthropic_mcp_server_name(server: object) -> str | None:
     fields: Final = _dict_or_none(server)
     name: Final = fields.get("name") if fields is not None else None
     return name if isinstance(name, str) and name else None
+
+
+def declared_tool_names(data: object) -> frozenset[str]:
+    """Names of the tools a chat or /v1/messages request defines, in ``tools[]`` or inline."""
+    tools: Final = chain(list_field(data, "tools"), anthropic_inline_tool_definitions(data))
+    return frozenset(chain.from_iterable(map(anthropic_tool_names, tools)))
+
+
+def undeclared_tool_reference_text(part: object, declared_tools: frozenset[str]) -> str | None:
+    """The ``Loaded tool <name>.`` line a guardrail reads for a tool_reference. A reference to a tool the
+    request defines is skipped like that tool's definition, so it reaches the provider unchanged."""
+    match part:
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name not in declared_tools:
+            return tool_reference_text(part)
+        case _:
+            return None
 
 
 def anthropic_tool_name(tool: object) -> str | None:

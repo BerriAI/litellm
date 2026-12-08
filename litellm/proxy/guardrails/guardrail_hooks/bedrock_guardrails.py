@@ -51,12 +51,14 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
+    declared_tool_names,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
     message_speech_styles,
     message_with_speech_styles_as_texts,
     scoped_structured_message_indices,
+    undeclared_tool_reference_text,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
 from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
@@ -806,25 +808,37 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         return None
 
     @staticmethod
-    def _count_message_texts(message: AllMessageValues, speech_styles_in_texts: bool = False) -> int:
+    def _count_message_texts(
+        message: AllMessageValues, declared_tools: frozenset[str], speech_styles_in_texts: bool = False
+    ) -> int:
         """Count the text segments the guardrail translation layer extracts from a message."""
         content: Final = message.get("content")
         if isinstance(content, str):
             return 1
         if isinstance(content, list):
             styles: Final = len(message_speech_styles(message)) if speech_styles_in_texts else 0
-            return styles + sum(1 for item in content if isinstance(item, dict) and item.get("text") is not None)
+            return styles + sum(
+                1
+                for item in content
+                if isinstance(item, dict)
+                and (item.get("text") is not None or undeclared_tool_reference_text(item, declared_tools) is not None)
+            )
         return 0
 
-    def _speech_styles_in_texts(self, structured_messages: Sequence[AllMessageValues], texts: Sequence[str]) -> bool:
+    def _speech_styles_in_texts(
+        self, structured_messages: Sequence[AllMessageValues], texts: Sequence[str], declared_tools: frozenset[str]
+    ) -> bool:
         """The chat translation layer adds each speech style ahead of its message's texts, other layers do not."""
-        return sum(self._count_message_texts(message, True) for message in structured_messages) == len(texts)
+        return sum(self._count_message_texts(message, declared_tools, True) for message in structured_messages) == len(
+            texts
+        )
 
     def _locate_message_texts_slice(
         self,
         structured_messages: Sequence[AllMessageValues],
         target_index: int,
         texts: Sequence[str],
+        declared_tools: frozenset[str],
         speech_styles_in_texts: bool = False,
     ) -> tuple[int, int] | None:
         """
@@ -838,7 +852,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         total = 0
         target_count = 0
         for index, message in enumerate(structured_messages):
-            count = self._count_message_texts(message, speech_styles_in_texts)
+            count = self._count_message_texts(message, declared_tools, speech_styles_in_texts)
             if index < target_index:
                 offset += count
             elif index == target_index:
@@ -910,8 +924,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
         selected_message: Final = structured_messages[latest_user_index]
-        speech_styles_in_texts: Final = self._speech_styles_in_texts(structured_messages, texts)
-        if self._count_message_texts(selected_message, speech_styles_in_texts) == 0:
+        declared_tools: Final = declared_tool_names(request_data)
+        speech_styles_in_texts: Final = self._speech_styles_in_texts(structured_messages, texts, declared_tools)
+        if self._count_message_texts(selected_message, declared_tools, speech_styles_in_texts) == 0:
             verbose_proxy_logger.debug(
                 "Bedrock Guardrail: latest user message has no text content, skipping INPUT scan"
             )
@@ -925,6 +940,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 structured_messages=structured_messages,
                 target_index=latest_user_index,
                 texts=texts,
+                declared_tools=declared_tools,
                 speech_styles_in_texts=speech_styles_in_texts,
             ),
             scanned_role_subset=True,
