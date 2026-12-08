@@ -2031,8 +2031,11 @@ def test_wildcard_over_an_org_the_catalog_lacks_lists_no_catalog_id(provider: st
     assert listed_under_unknown_org == []
 
 
+@pytest.mark.parametrize("endpoint_field", ["api_base", "base_url"])
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini", "fireworks_ai", "deepseek"])
-def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildcard_ids(provider: str) -> None:
+def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildcard_ids(
+    provider: str, endpoint_field: str
+) -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
 
@@ -2040,7 +2043,9 @@ def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildc
         bare_listing: Final = get_known_models_from_wildcard(f"{provider}/*", LiteLLM_Params(model=f"{provider}/*"))
         behind_a_gateway: Final = get_known_models_from_wildcard(
             f"{provider}/*",
-            LiteLLM_Params(model=f"{provider}/gateway-namespace/*", api_base="https://gateway.example.test/v1"),
+            LiteLLM_Params(
+                model=f"{provider}/gateway-namespace/*", **{endpoint_field: "https://gateway.example.test/v1"}
+            ),
         )
         straight_to_the_provider: Final = get_known_models_from_wildcard(
             f"{provider}/*", LiteLLM_Params(model=f"{provider}/gateway-namespace/*")
