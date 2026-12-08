@@ -600,16 +600,20 @@ class PassThroughEndpointLogging:
             return
         await self.settle_polled_fal_ai_job(creator, polled)
 
+    async def sweep_fal_ai_jobs(self, api_base: str, poll_headers: PollHeaders) -> tuple["asyncio.Task[None]", ...]:
+        return await sweep_background_response_polls(
+            creators=self.background_response_creators,
+            poller=self.fal_ai_job_poller,
+            settle=self.settle_polled_fal_ai_job,
+            api_base=api_base,
+            poll_headers=poll_headers,
+            resumes=is_fal_ai_job,
+            resumes_interactions=False,
+        )
+
     async def sweep_fal_ai_jobs_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
         await sweep_periodically(
-            lambda: sweep_background_response_polls(
-                creators=self.background_response_creators,
-                poller=self.fal_ai_job_poller,
-                settle=self.settle_polled_fal_ai_job,
-                api_base=api_base,
-                poll_headers=poll_headers,
-                resumes_interactions=False,
-            ),
+            lambda: self.sweep_fal_ai_jobs(api_base, poll_headers),
             BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS,
         )
 
@@ -743,6 +747,7 @@ class PassThroughEndpointLogging:
             settle=self.settle_polled_background_response,
             api_base=api_base,
             poll_headers=poll_headers,
+            resumes=lambda creator: not is_fal_ai_job(creator),
         )
 
     async def sweep_background_response_polls_periodically(self, api_base: str, poll_headers: PollHeaders) -> None:
