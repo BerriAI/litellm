@@ -10,7 +10,7 @@ use litellm_llms_types::formats::decisions::{
 };
 
 use crate::base_llm::decisions::transformation::{
-    BaseDecisionsConfig, DecisionsResponseError, UnsupportedDecisionsRequest,
+    BaseDecisionsConfig, DecisionsResponseError, SentRequest, UnsupportedDecisionsRequest,
     ir_to_systemone_request, read_decisions_response,
 };
 use crate::openai::decisions::transformation::{
@@ -85,7 +85,12 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
         MISSING_API_BASE.to_owned()
     }
 
-    fn supports_box_questions(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
+    fn supports_box_questions(
+        &self,
+        deployment_flag: Option<bool>,
+        _in_catalog: bool,
+        _headers: &[(String, String)],
+    ) -> bool {
         allowed_unless_turned_off(deployment_flag)
     }
 
@@ -134,6 +139,7 @@ impl BaseDecisionsConfig for LiteLlmProxyDecisionsConfig {
 
     fn transform_decisions_response(
         &self,
+        _sent: &SentRequest<'_>,
         headers: &HeaderMap,
         body: &[u8],
         request: &DecisionsIRRequest,
@@ -175,11 +181,16 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
         MISSING_API_BASE.to_owned()
     }
 
-    fn supports_assets(&self) -> bool {
+    fn supports_assets(&self, _headers: &[(String, String)]) -> bool {
         true
     }
 
-    fn supports_box_questions(&self, deployment_flag: Option<bool>, _in_catalog: bool) -> bool {
+    fn supports_box_questions(
+        &self,
+        deployment_flag: Option<bool>,
+        _in_catalog: bool,
+        _headers: &[(String, String)],
+    ) -> bool {
         allowed_unless_turned_off(deployment_flag)
     }
 
@@ -215,6 +226,7 @@ impl BaseDecisionsConfig for LiteLlmProxySystemOneConfig {
 
     fn transform_decisions_response(
         &self,
+        _sent: &SentRequest<'_>,
         headers: &HeaderMap,
         body: &[u8],
         request: &DecisionsIRRequest,
@@ -324,6 +336,7 @@ mod tests {
 
         let response = LITELLM_PROXY_SYSTEMONE_CONFIG
             .transform_decisions_response(
+                &SentRequest::default(),
                 &headers,
                 br#"{"answers": {"spam": {"type": "noul", "noul": 0.1}}}"#,
                 &request,
@@ -340,6 +353,7 @@ mod tests {
     fn the_openai_hop_keeps_the_proxys_extra_fields(request: DecisionsIRRequest) {
         let response = LITELLM_PROXY_DECISIONS_CONFIG
             .transform_decisions_response(
+                &SentRequest::default(),
                 &HeaderMap::new(),
                 br#"{"model": "m", "answers": [{"type": "predicate", "name": "spam", "probability": 0.1}], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}, "citations": ["a"]}"#,
                 &request,

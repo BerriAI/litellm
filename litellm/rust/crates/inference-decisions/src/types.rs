@@ -9,6 +9,7 @@ use litellm_llms_types::formats::decisions::{
     DecisionsIRUsage, OpenAIDecisionRequest, OpenAIDecisionResponse, SystemOneRequest,
     SystemOneResponse,
 };
+use litellm_llms_types::headers::ProviderSpecificHeaders;
 
 /// The request as the caller sent it, in one of the two formats
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +48,9 @@ pub struct DecisionsRequest {
     pub api_key: Option<SecretValue>,
     #[redact(with = "[REDACTED]")]
     pub extra_headers: Vec<(String, String)>,
+    /// Headers the proxy forwards from the client, each scoped to the providers it is for
+    #[redact(with = "[REDACTED]")]
+    pub provider_specific_header: Option<ProviderSpecificHeaders>,
     pub timeout: Option<Duration>,
     /// The caller's own `drop_params`, which a LiteLLM proxy hop passes on
     pub caller_drop_params: bool,
@@ -96,6 +100,7 @@ mod tests {
             api_base: None,
             api_key: Some(SecretValue::new("credential-value")),
             extra_headers: vec![("x-upstream-auth".to_owned(), "header-credential".to_owned())],
+            provider_specific_header: None,
             timeout: None,
             caller_drop_params: false,
             drop_params: false,
