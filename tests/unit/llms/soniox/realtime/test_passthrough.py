@@ -2,7 +2,20 @@ from typing import Final
 
 import pytest
 
-from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+import litellm
+from litellm.llms.soniox.realtime.passthrough import (
+    SONIOX_REALTIME_REGISTRY_KEY,
+    SonioxPassthroughSession,
+    soniox_realtime_second_rate,
+)
+
+
+def test_soniox_stream_rate_ignores_runtime_registrations(monkeypatch: pytest.MonkeyPatch) -> None:
+    published_rate: Final = soniox_realtime_second_rate()
+    assert published_rate is not None and published_rate > 0
+    monkeypatch.setitem(litellm.model_cost, SONIOX_REALTIME_REGISTRY_KEY, {"input_cost_per_second": 0.0})
+
+    assert soniox_realtime_second_rate() == published_rate
 
 
 @pytest.mark.parametrize("frame", ["{}", '{"total_audio_proc_ms":0}', '{"total_audio_proc_ms":2500}'])

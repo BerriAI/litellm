@@ -20,6 +20,7 @@ import re
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial, reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
@@ -67,6 +68,7 @@ from litellm.exceptions import (
     ServiceUnavailableError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
+from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
@@ -4600,12 +4602,13 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
 
 
-def _soniox_has_enabled_deployment(llm_router: Router | None) -> bool:
+def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None) -> bool:
     """The proxy-wide Soniox credential requires a proxy-wide deployment."""
     if llm_router is None:
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all")
-    for deployment in deployments:
+    available: Final = filter_reserved_deployments(deployments, team_id, datetime.now(timezone.utc))
+    for deployment in available.deployments:
         model_info = as_str_mapping(deployment.get("model_info")) or {}
         if (
             deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
@@ -4675,7 +4678,7 @@ async def soniox_websocket_route(
             )
             is not None
             or _soniox_has_unsupported_content_controls()
-            or not _soniox_has_enabled_deployment(llm_router)
+            or not _soniox_has_enabled_deployment(llm_router, user_api_key_dict.team_id)
         ):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured policy")
             return

@@ -1,12 +1,13 @@
 import json
 from collections.abc import Callable
+from math import isfinite
 from time import monotonic
 from typing import Final
 
 from pydantic import JsonValue, SecretStr, TypeAdapter
 
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.types.passthrough_endpoints.pass_through_endpoints import WebSocketSessionUsage
-from litellm.utils import ModelInfoLookupMiss, lookup_model_info_for_registration
 
 SONIOX_REALTIME_MODEL: Final = "stt-rt-v5"
 SONIOX_REALTIME_REGISTRY_KEY: Final = f"soniox/{SONIOX_REALTIME_MODEL}"
@@ -14,10 +15,11 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 
 def soniox_realtime_second_rate() -> float | None:
-    info: Final = lookup_model_info_for_registration(SONIOX_REALTIME_REGISTRY_KEY, "soniox")
-    if isinstance(info, ModelInfoLookupMiss) or info["key"] != SONIOX_REALTIME_REGISTRY_KEY:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    rate: Final = catalog.get(SONIOX_REALTIME_REGISTRY_KEY, {}).get("input_cost_per_second")
+    if not isinstance(rate, (int, float)) or isinstance(rate, bool):
         return None
-    return info.get("input_cost_per_second")
+    return float(rate) if rate > 0 and isfinite(rate) else None
 
 
 class SonioxPassthroughSession:

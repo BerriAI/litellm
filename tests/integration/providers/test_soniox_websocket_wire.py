@@ -329,6 +329,26 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                 async with connect(endpoint, additional_headers={"Authorization": f"Bearer {team_key}"}):
                     pytest.fail("A team deployment enabled the proxy-wide Soniox credential")
             assert team_only.value.response.status_code == 403
+            window_model_id: Final = uuid4().hex
+            proxy.post(
+                "/model/new",
+                {
+                    "model_name": MODEL,
+                    "litellm_params": {"model": MODEL},
+                    "model_info": {
+                        "id": window_model_id,
+                        "access_windows": [
+                            {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": [owner]},
+                            {"start": "12:00", "end": "00:00", "timezone": "UTC", "team_ids": [owner]},
+                        ],
+                    },
+                },
+            )
+            scenario.cleanups.callback(scenario.delete_model, window_model_id)
+            with pytest.raises(InvalidStatus) as reserved:
+                async with connect(endpoint, additional_headers=first_headers):
+                    pytest.fail("A key outside the reserving team opened a Soniox socket")
+            assert reserved.value.response.status_code == 403
             scenario.model(name=MODEL, model=MODEL)
             oversized: Final = json.dumps(
                 {"model": "stt-rt-v5", "client_reference_id": "é" * 600_000}, ensure_ascii=False

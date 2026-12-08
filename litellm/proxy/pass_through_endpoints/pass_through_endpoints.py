@@ -3730,13 +3730,19 @@ async def websocket_passthrough_request(
         def __str__(self):
             return f"DummyRequest(url={self.url}, method={self.method})"
 
+    configured_key_header: Final = current_general_settings().get("litellm_key_header_name")
+    native_excluded_headers: Final = (
+        _CALLER_TAG_HEADERS | {configured_key_header.lower()}
+        if isinstance(configured_key_header, str)
+        else _CALLER_TAG_HEADERS
+    )
     dummy_request: Final = DummyRequest(
         url=target,
         method="WEBSOCKET",
         headers={
             name: value
             for name, value in websocket.headers.items()
-            if prepare_session is None or name not in _CALLER_TAG_HEADERS
+            if prepare_session is None or name.lower() not in native_excluded_headers
         }
         if hasattr(websocket, "headers")
         else {},

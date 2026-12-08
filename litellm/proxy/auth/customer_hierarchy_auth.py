@@ -973,14 +973,7 @@ async def resolve_bound_customer_team_or_member(
 
     member_id: Final = member if isinstance(member, str) else provided.customer_member_id
     team_id: Final = team if isinstance(team, str) else provided.customer_team_id
-    hierarchy: Final[CustomerHierarchyAuth | None]
-    if member_id is not None:
-        loaded: Final = await get_customer_hierarchy(member_id, prisma_client, user_api_key_cache)
-        hierarchy = select_customer_team(loaded, team_id) if loaded is not None and team_id is not None else loaded
-    elif team_id is not None:
-        hierarchy = await _get_bound_customer_team_hierarchy(team_id, prisma_client)
-    else:
-        hierarchy = None
+    hierarchy: Final = await _load_bound_customer_hierarchy(member_id, team_id, prisma_client, user_api_key_cache)
     if hierarchy is None or provided.customer_org_alias not in (None, hierarchy.customer_org_alias):
         raise _forbidden("This API key requires a matching customer identity", member_header)
     return await check_customer_hierarchy_access(
@@ -991,6 +984,18 @@ async def resolve_bound_customer_team_or_member(
         key_metadata,
         member_header=member_header,
     )
+
+
+async def _load_bound_customer_hierarchy(
+    member_id: str | None,
+    team_id: str | None,
+    prisma_client: "PrismaClient",
+    user_api_key_cache: UserApiKeyCache,
+) -> CustomerHierarchyAuth | None:
+    if member_id is None:
+        return await _get_bound_customer_team_hierarchy(team_id, prisma_client) if team_id is not None else None
+    hierarchy: Final = await get_customer_hierarchy(member_id, prisma_client, user_api_key_cache)
+    return select_customer_team(hierarchy, team_id) if hierarchy is not None and team_id is not None else hierarchy
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)

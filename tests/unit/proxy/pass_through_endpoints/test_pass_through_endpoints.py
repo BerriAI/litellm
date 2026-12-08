@@ -8365,7 +8365,8 @@ async def test_websocket_passthrough_closes_the_client_before_its_release_waits_
     release_started: Final = asyncio.Event()
     release_may_finish: Final = asyncio.Event()
 
-    async def release_waiting_for_turn_logging(*args: object) -> None:
+    async def release_waiting_for_turn_logging(*args: object, require_legacy_admission: bool) -> None:
+        assert not require_legacy_admission
         release_started.set()
         await release_may_finish.wait()
 
