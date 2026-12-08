@@ -38,6 +38,13 @@ def test_get_llm_provider_hyperbolic_api_base_prefers_explicit_api_key(monkeypat
     assert (provider, api_key) == ("hyperbolic", "caller-key")
 
 
+@pytest.mark.parametrize("api_base", ["http://api.hyperbolic.ai/inference/v1", "HTTP://api.hyperbolic.xyz/v1"])
+def test_get_llm_provider_rejects_plaintext_hyperbolic_api_base(monkeypatch, api_base):
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
+    with pytest.raises(litellm.exceptions.BadRequestError, match="Hyperbolic api_base must use https"):
+        get_llm_provider(model="deepseek-v3", api_base=api_base)
+
+
 def test_hyperbolic_completion_call():
     """Test basic completion call structure for Hyperbolic"""
     # This is primarily a structure test since we don't have actual API keys

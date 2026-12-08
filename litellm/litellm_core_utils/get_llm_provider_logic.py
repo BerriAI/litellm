@@ -440,6 +440,8 @@ def _get_llm_provider(
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
                     elif endpoint in ("https://api.hyperbolic.ai/inference/v1", "https://api.hyperbolic.xyz/v1"):
+                        if urlparse(api_base).scheme.lower() == "http":
+                            raise ValueError("Hyperbolic api_base must use https")
                         custom_llm_provider = "hyperbolic"
                         dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
