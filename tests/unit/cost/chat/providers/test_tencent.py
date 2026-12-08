@@ -1,4 +1,5 @@
 import math
+from collections.abc import Iterator
 
 import pytest
 
@@ -10,9 +11,8 @@ GUANGZHOU_INPUT_RATE = 3e-07
 
 
 @pytest.fixture
-def regional_models(monkeypatch: pytest.MonkeyPatch) -> None:
-    model_cost = {
-        **litellm.model_cost,
+def regional_models() -> Iterator[None]:
+    rows = {
         "tencent/region-test": {
             "litellm_provider": "tencent",
             "mode": "chat",
@@ -32,7 +32,10 @@ def regional_models(monkeypatch: pytest.MonkeyPatch) -> None:
             "output_cost_per_token": SINGAPORE_INPUT_RATE * 4,
         },
     }
-    monkeypatch.setattr(litellm, "model_cost", model_cost)
+    litellm.model_cost.update(rows)
+    yield
+    for key in rows:
+        litellm.model_cost.pop(key, None)
 
 
 def _cost(model: str, api_base: str | None) -> float:
@@ -53,6 +56,7 @@ def _cost(model: str, api_base: str | None) -> float:
         ("https://tokenhub.tencentmaas.com/v1", GUANGZHOU_INPUT_RATE),
         ("https://tokenhub-intl.tencentcloudmaas.com/v1", SINGAPORE_INPUT_RATE),
         (None, SINGAPORE_INPUT_RATE),
+        ("http://[malformed", SINGAPORE_INPUT_RATE),
     ],
 )
 @pytest.mark.usefixtures("regional_models")

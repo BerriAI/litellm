@@ -22061,21 +22061,21 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/deepseek-v4-flash-0731": {
-        "cache_read_input_token_cost": 4.495e-08,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 4.495e-07,
+        "cache_read_input_token_cost": 4.4e-08,
+        "comment": "Singapore International prices. The official page lists them in CNY. Every row of this model divides to a round USD figure at about 7.2915 CNY per USD, and that USD figure is used here.",
+        "input_cost_per_token": 4.4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
         "off_peak_pricing": {
-            "cache_read_input_token_cost": 2.248e-08,
+            "cache_read_input_token_cost": 2.2e-08,
             "hours_utc": "14:00-00:00",
-            "input_cost_per_token": 2.248e-07,
-            "output_cost_per_token": 6.743e-07
+            "input_cost_per_token": 2.2e-07,
+            "output_cost_per_token": 6.6e-07
         },
-        "output_cost_per_token": 1.349e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 1.32e-06,
+        "source": "https://help.aliyun.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -22083,125 +22083,44 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/deepseek-v4-pro": {
-        "cache_read_input_token_cost": 1.498e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.798e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "input_cost_per_token": 2.4e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1000000,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 3.596e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 4.8e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
-    },
-    "qwen_ai_platform/deepseek-v4-pro-0813": {
-        "cache_read_input_token_cost": 1.349e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.349e-06,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 393216,
-        "mode": "chat",
-        "off_peak_pricing": {
-            "cache_read_input_token_cost": 6.743e-08,
-            "hours_utc": "14:00-00:00",
-            "input_cost_per_token": 6.743e-07,
-            "output_cost_per_token": 2.023e-06
-        },
-        "output_cost_per_token": 4.046e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true
-    },
-    "qwen_ai_platform/deepseek-v4.1-flash": {
-        "cache_read_input_token_cost": 5.994e-09,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 2.997e-07,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 393216,
-        "mode": "chat",
-        "off_peak_pricing": {
-            "cache_read_input_token_cost": 2.997e-09,
-            "hours_utc": "14:00-00:00",
-            "input_cost_per_token": 1.498e-07,
-            "output_cost_per_token": 5.994e-07
-        },
-        "output_cost_per_token": 1.199e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
     },
     "qwen_ai_platform/glm-5.1": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 202745,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "tiered_pricing": [
-            {
-                "cache_read_input_token_cost": 1.798e-07,
-                "input_cost_per_token": 8.991e-07,
-                "output_cost_per_token": 3.596e-06,
-                "range": [
-                    0,
-                    32000.0
-                ]
-            },
-            {
-                "cache_read_input_token_cost": 2.398e-07,
-                "input_cost_per_token": 1.199e-06,
-                "output_cost_per_token": 4.196e-06,
-                "range": [
-                    32000.0,
-                    200000.0
-                ]
-            }
-        ]
-    },
-    "qwen_ai_platform/glm-5.2": {
-        "cache_read_input_token_cost": 2.997e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.199e-06,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "output_cost_per_token": 4.196e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
-    "qwen_ai_platform/glm-5.3": {
-        "cache_read_input_token_cost": 2.997e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.199e-06,
+    "qwen_ai_platform/glm-5.2": {
+        "cache_read_input_token_cost": 2.8e-07,
+        "input_cost_per_token": 1.4e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 1048576,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 4.196e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -22209,70 +22128,14 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/kimi-k2.7-code": {
-        "cache_read_input_token_cost": 1.948e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 9.74e-07,
+        "cache_read_input_token_cost": 1.9e-07,
+        "input_cost_per_token": 9.5e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 229376,
         "max_output_tokens": 16384,
         "mode": "chat",
-        "output_cost_per_token": 4.046e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
-    },
-    "qwen_ai_platform/kimi-k2.6": {
-        "cache_read_input_token_cost": 1.948e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 9.74e-07,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 229376,
-        "max_output_tokens": 16384,
-        "mode": "chat",
-        "output_cost_per_token": 4.046e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": true
-    },
-    "qwen_ai_platform/kimi-k3": {
-        "cache_creation_input_token_cost": 2.997e-06,
-        "cache_creation_input_token_cost_above_1hr": 5.994e-06,
-        "cache_read_input_token_cost": 2.997e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 2.997e-06,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
-        "mode": "chat",
-        "output_cost_per_token": 1.498e-05,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_vision": false
-    },
-    "qwen_ai_platform/kimi-k3.1-pro": {
-        "cache_creation_input_token_cost": 1.948e-06,
-        "cache_creation_input_token_cost_above_1hr": 3.896e-06,
-        "cache_read_input_token_cost": 1.948e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.948e-06,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
-        "mode": "chat",
-        "output_cost_per_token": 1.019e-05,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 4e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -22293,38 +22156,28 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-flash": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 4.495e-09,
-                "input_cost_per_token": 2.248e-08,
-                "output_cost_per_token": 2.248e-07,
+                "cache_read_input_token_cost": 1e-08,
+                "input_cost_per_token": 5e-08,
+                "output_cost_per_token": 4e-07,
                 "range": [
                     0,
-                    128000.0
-                ]
-            },
-            {
-                "cache_read_input_token_cost": 1.798e-08,
-                "input_cost_per_token": 8.991e-08,
-                "output_cost_per_token": 8.991e-07,
-                "range": [
-                    128000.0,
                     256000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 3.596e-08,
-                "input_cost_per_token": 1.798e-07,
-                "output_cost_per_token": 1.798e-06,
+                "cache_read_input_token_cost": 5e-08,
+                "input_cost_per_token": 2.5e-07,
+                "output_cost_per_token": 2e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22333,35 +22186,26 @@
         ]
     },
     "qwen_ai_platform/qwen-flash-2025-07-28": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 2.248e-08,
-                "output_cost_per_token": 2.248e-07,
+                "input_cost_per_token": 5e-08,
+                "output_cost_per_token": 4e-07,
                 "range": [
                     0,
-                    128000.0
-                ]
-            },
-            {
-                "input_cost_per_token": 8.991e-08,
-                "output_cost_per_token": 8.991e-07,
-                "range": [
-                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 1.798e-07,
-                "output_cost_per_token": 1.798e-06,
+                "input_cost_per_token": 2.5e-07,
+                "output_cost_per_token": 2e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22370,55 +22214,43 @@
         ]
     },
     "qwen_ai_platform/qwen-max": {
-        "cache_read_input_token_cost": 7.193e-08,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 3.596e-07,
+        "cache_read_input_token_cost": 3.2e-07,
+        "input_cost_per_token": 1.6e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 30720,
         "max_output_tokens": 8192,
         "mode": "chat",
-        "output_cost_per_token": 1.439e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 6.4e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": false,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 2.398e-08,
-                "input_cost_per_token": 1.199e-07,
-                "output_cost_per_reasoning_token": 1.199e-06,
-                "output_cost_per_token": 2.997e-07,
+                "cache_read_input_token_cost": 8e-08,
+                "input_cost_per_token": 4e-07,
+                "output_cost_per_reasoning_token": 4e-06,
+                "output_cost_per_token": 1.2e-06,
                 "range": [
                     0,
-                    128000.0
-                ]
-            },
-            {
-                "cache_read_input_token_cost": 7.193e-08,
-                "input_cost_per_token": 3.596e-07,
-                "output_cost_per_reasoning_token": 3.596e-06,
-                "output_cost_per_token": 2.997e-06,
-                "range": [
-                    128000.0,
                     256000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 1.439e-07,
-                "input_cost_per_token": 7.193e-07,
-                "output_cost_per_reasoning_token": 9.59e-06,
-                "output_cost_per_token": 7.193e-06,
+                "cache_read_input_token_cost": 2.4e-07,
+                "input_cost_per_token": 1.2e-06,
+                "output_cost_per_reasoning_token": 1.2e-05,
+                "output_cost_per_token": 3.6e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22427,42 +22259,39 @@
         ]
     },
     "qwen_ai_platform/qwen-plus-2025-01-25": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.199e-07,
+        "input_cost_per_token": 4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 129024,
         "max_output_tokens": 8192,
         "mode": "chat",
-        "output_cost_per_token": 2.997e-07,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus-2025-04-28": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.199e-07,
+        "input_cost_per_token": 4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 129024,
         "max_output_tokens": 16384,
         "mode": "chat",
-        "output_cost_per_reasoning_token": 1.199e-06,
-        "output_cost_per_token": 2.997e-07,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_reasoning_token": 4e-06,
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen-plus-2025-07-14": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.199e-07,
+        "input_cost_per_token": 4e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 129024,
         "max_output_tokens": 16384,
         "mode": "chat",
-        "output_cost_per_reasoning_token": 1.199e-06,
-        "output_cost_per_token": 2.997e-07,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_reasoning_token": 4e-06,
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true
@@ -22528,38 +22357,28 @@
         ]
     },
     "qwen_ai_platform/qwen-plus-latest": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 1.199e-07,
-                "output_cost_per_reasoning_token": 1.199e-06,
-                "output_cost_per_token": 2.997e-07,
+                "input_cost_per_token": 4e-07,
+                "output_cost_per_reasoning_token": 4e-06,
+                "output_cost_per_token": 1.2e-06,
                 "range": [
                     0,
-                    128000.0
-                ]
-            },
-            {
-                "input_cost_per_token": 3.596e-07,
-                "output_cost_per_reasoning_token": 3.596e-06,
-                "output_cost_per_token": 2.997e-06,
-                "range": [
-                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 7.193e-07,
-                "output_cost_per_reasoning_token": 9.59e-06,
-                "output_cost_per_token": 7.193e-06,
+                "input_cost_per_token": 1.2e-06,
+                "output_cost_per_reasoning_token": 1.2e-05,
+                "output_cost_per_token": 3.6e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22629,47 +22448,46 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3-coder-flash": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 2.997e-08,
-                "input_cost_per_token": 1.498e-07,
-                "output_cost_per_token": 5.994e-07,
+                "cache_read_input_token_cost": 6e-08,
+                "input_cost_per_token": 3e-07,
+                "output_cost_per_token": 1.5e-06,
                 "range": [
                     0,
                     32000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 4.495e-08,
-                "input_cost_per_token": 2.248e-07,
-                "output_cost_per_token": 8.991e-07,
+                "cache_read_input_token_cost": 1e-07,
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 2.5e-06,
                 "range": [
                     32000.0,
                     128000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 7.492e-08,
-                "input_cost_per_token": 3.746e-07,
-                "output_cost_per_token": 1.498e-06,
+                "cache_read_input_token_cost": 1.6e-07,
+                "input_cost_per_token": 8e-07,
+                "output_cost_per_token": 4e-06,
                 "range": [
                     128000.0,
                     256000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 1.498e-07,
-                "input_cost_per_token": 7.492e-07,
-                "output_cost_per_token": 3.746e-06,
+                "cache_read_input_token_cost": 3.2e-07,
+                "input_cost_per_token": 1.6e-06,
+                "output_cost_per_token": 9.6e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22678,43 +22496,42 @@
         ]
     },
     "qwen_ai_platform/qwen3-coder-flash-2025-07-28": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 997952,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 1.498e-07,
-                "output_cost_per_token": 5.994e-07,
+                "input_cost_per_token": 3e-07,
+                "output_cost_per_token": 1.5e-06,
                 "range": [
                     0,
                     32000.0
                 ]
             },
             {
-                "input_cost_per_token": 2.248e-07,
-                "output_cost_per_token": 8.991e-07,
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 2.5e-06,
                 "range": [
                     32000.0,
                     128000.0
                 ]
             },
             {
-                "input_cost_per_token": 3.746e-07,
-                "output_cost_per_token": 1.498e-06,
+                "input_cost_per_token": 8e-07,
+                "output_cost_per_token": 4e-06,
                 "range": [
                     128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 7.492e-07,
-                "output_cost_per_token": 3.746e-06,
+                "input_cost_per_token": 1.6e-06,
+                "output_cost_per_token": 9.6e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -22996,39 +22813,38 @@
         "supports_vision": true
     },
     "qwen_ai_platform/qwen3-vl-plus": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 260096,
         "max_output_tokens": 32768,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 2.997e-08,
-                "input_cost_per_token": 1.498e-07,
-                "output_cost_per_token": 1.498e-06,
+                "cache_read_input_token_cost": 4e-08,
+                "input_cost_per_token": 2e-07,
+                "output_cost_per_token": 1.6e-06,
                 "range": [
                     0,
                     32000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 4.495e-08,
-                "input_cost_per_token": 2.248e-07,
-                "output_cost_per_token": 2.248e-06,
+                "cache_read_input_token_cost": 6e-08,
+                "input_cost_per_token": 3e-07,
+                "output_cost_per_token": 2.4e-06,
                 "range": [
                     32000.0,
                     128000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 8.991e-08,
-                "input_cost_per_token": 4.495e-07,
-                "output_cost_per_token": 4.495e-06,
+                "cache_read_input_token_cost": 1.2e-07,
+                "input_cost_per_token": 6e-07,
+                "output_cost_per_token": 4.8e-06,
                 "range": [
                     128000.0,
                     256000.0
@@ -23037,36 +22853,27 @@
         ]
     },
     "qwen_ai_platform/qwen3.5-plus": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "tiered_pricing": [
             {
-                "input_cost_per_token": 1.199e-07,
-                "output_cost_per_token": 7.193e-07,
+                "input_cost_per_token": 4e-07,
+                "output_cost_per_token": 2.4e-06,
                 "range": [
                     0,
-                    128000.0
-                ]
-            },
-            {
-                "input_cost_per_token": 2.997e-07,
-                "output_cost_per_token": 1.798e-06,
-                "range": [
-                    128000.0,
                     256000.0
                 ]
             },
             {
-                "input_cost_per_token": 5.994e-07,
-                "output_cost_per_token": 3.596e-06,
+                "input_cost_per_token": 5e-07,
+                "output_cost_per_token": 3e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -23075,16 +22882,16 @@
         ]
     },
     "qwen_ai_platform/qwen3.7-max": {
-        "cache_read_input_token_cost": 3.596e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
+        "cache_creation_input_token_cost": 3.125e-06,
+        "cache_read_input_token_cost": 5e-07,
         "explicit_cache_read_input_token_cost": 2.5e-07,
-        "input_cost_per_token": 1.798e-06,
+        "input_cost_per_token": 2.5e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "output_cost_per_token": 5.394e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -23092,12 +22899,11 @@
         "supports_tool_choice": true
     },
     "qwen_ai_platform/qwen3.7-plus": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 65536,
         "mode": "chat",
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -23106,18 +22912,18 @@
         "supports_vision": true,
         "tiered_pricing": [
             {
-                "cache_read_input_token_cost": 5.994e-08,
-                "input_cost_per_token": 2.997e-07,
-                "output_cost_per_token": 1.199e-06,
+                "cache_read_input_token_cost": 8e-08,
+                "input_cost_per_token": 4e-07,
+                "output_cost_per_token": 1.6e-06,
                 "range": [
                     0,
                     256000.0
                 ]
             },
             {
-                "cache_read_input_token_cost": 1.798e-07,
-                "input_cost_per_token": 8.991e-07,
-                "output_cost_per_token": 3.596e-06,
+                "cache_read_input_token_cost": 2.4e-07,
+                "input_cost_per_token": 1.2e-06,
+                "output_cost_per_token": 4.8e-06,
                 "range": [
                     256000.0,
                     1000000.0
@@ -23126,15 +22932,14 @@
         ]
     },
     "qwen_ai_platform/qwen3.8-max": {
-        "cache_read_input_token_cost": 2.248e-07,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.798e-06,
+        "cache_read_input_token_cost": 2.5e-07,
+        "input_cost_per_token": 2e-06,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 5.394e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 6e-06,
+        "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -23142,34 +22947,16 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-    "qwen_ai_platform/qwen4-max": {
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.498e-06,
-        "litellm_provider": "qwen_ai_platform",
-        "max_input_tokens": 991808,
-        "max_output_tokens": 131072,
-        "mode": "chat",
-        "output_cost_per_token": 4.495e-06,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
-        "supports_function_calling": true,
-        "supports_parallel_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_video_input": true,
-        "supports_vision": true,
-        "supports_web_search": true
-    },
     "qwen_ai_platform/qwen3.8-flash": {
-        "cache_read_input_token_cost": 1.498e-08,
-        "comment": "China (Beijing) prices from the CNY pricing page, converted at 6.6735 CNY per USD (ECB euro reference rates 7.2381 CNY and 1.0846 USD, 2026-12-08).",
-        "input_cost_per_token": 1.199e-07,
+        "cache_creation_input_token_cost": 2e-07,
+        "cache_read_input_token_cost": 1.6e-08,
+        "input_cost_per_token": 1.5e-07,
         "litellm_provider": "qwen_ai_platform",
         "max_input_tokens": 991808,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 4.046e-07,
-        "source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+        "output_cost_per_token": 4.7e-07,
+        "source": "https://docs.modelstudio.console.alibabacloud.com/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,

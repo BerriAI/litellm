@@ -1719,3 +1719,33 @@ def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_wi
     assert rows
 
     assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []
+
+
+def _regional_twins(prices: CostMap) -> Iterator[tuple[str, str]]:
+    for key in prices:
+        if key.startswith("qwen_ai_platform/"):
+            yield key, f"dashscope/{key.removeprefix('qwen_ai_platform/')}"
+        elif key.startswith("tencent/ap-guangzhou/"):
+            yield key, f"tencent/{key.removeprefix('tencent/ap-guangzhou/')}"
+
+
+def _cache_fields(entry: Mapping[str, JsonValue]) -> frozenset[str]:
+    return frozenset(field for field in entry if "cache" in field and field.endswith("_cost"))
+
+
+def test_regional_rows_price_every_cache_field_their_default_region_prices(prices: CostMap) -> None:
+    missing: Final = {
+        regional: sorted(_cache_fields(prices[base]) - _cache_fields(prices[regional]))
+        for regional, base in _regional_twins(prices)
+        if base in prices and _cache_fields(prices[base]) - _cache_fields(prices[regional])
+    }
+    assert missing == {}
+
+
+def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: CostMap) -> None:
+    def over(entry: Mapping[str, JsonValue]) -> bool:
+        cache_read: Final = entry.get("cache_read_input_token_cost")
+        input_rate: Final = entry.get("input_cost_per_token")
+        return isinstance(cache_read, float) and isinstance(input_rate, float) and cache_read > input_rate
+
+    assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []
