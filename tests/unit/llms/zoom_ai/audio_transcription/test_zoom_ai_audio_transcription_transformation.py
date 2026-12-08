@@ -187,19 +187,19 @@ def test_spend_adds_each_add_on_zoom_bills_on_top_of_the_model_rate(
 
 
 @pytest.mark.parametrize(
-    ("top_level", "expected_diarization"),
+    ("diarization", "additional_drop_params", "expected_diarization"),
     [
-        ({}, True),
-        ({"diarization": None, "text_polishing": None}, True),
-        ({"diarization": False}, False),
-        ({"additional_drop_params": ["diarization"]}, None),
+        (None, (), True),
+        (False, (), False),
+        (None, ("diarization",), None),
     ],
 )
 def test_zoom_extra_body_add_ons_are_sent_and_billed(
     zoom_ai_env: None,
     local_model_cost_map: None,
     respx_mock: respx.MockRouter,
-    top_level: Mapping[str, object],
+    diarization: bool | None,
+    additional_drop_params: tuple[str, ...],
     expected_diarization: bool | None,
 ) -> None:
     route: Final = respx_mock.post(ZOOM_AI_FAST_URL).respond(
@@ -208,8 +208,9 @@ def test_zoom_extra_body_add_ons_are_sent_and_billed(
     response: Final = litellm.transcription(
         model="zoom_ai/zoom-scribe-en",
         file=AUDIO,
+        diarization=diarization,
+        additional_drop_params=additional_drop_params,
         extra_body={"diarization": True, "text_polishing": True, "model": "ignored"},
-        **top_level,
     )
 
     request: Final = route.calls.last.request
