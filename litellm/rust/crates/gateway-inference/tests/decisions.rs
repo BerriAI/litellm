@@ -50,9 +50,13 @@ async fn a_system_one_call_reaches_the_deployment_and_answers_in_system_one(#[ca
     .await;
 
     assert_eq!(response.status(), 200);
+    let answered = support::json(response).await;
     assert_eq!(
-        support::json(response).await["answers"],
-        json!({"urgent": {"type": "noul", "noul": 0.8}})
+        (&answered["model"], &answered["answers"]),
+        (
+            &json!("public/model"),
+            &json!({"urgent": {"type": "noul", "noul": 0.8}})
+        )
     );
 }
 
@@ -85,9 +89,10 @@ async fn an_openai_call_answers_in_the_openai_format(#[case] route: &str) {
     .await;
 
     assert_eq!(response.status(), 200);
+    let answered = support::json(response).await;
     assert_eq!(
-        support::json(response).await["answers"][0]["probability"],
-        json!(0.75)
+        (&answered["model"], &answered["answers"][0]["probability"]),
+        (&json!("public/model"), &json!(0.75))
     );
 }
 
@@ -128,14 +133,36 @@ fn with_call_settings(body: Value) -> Value {
 }
 
 #[rstest]
-#[case::systemone_no_questions("/v1/systemone", json!({"model": "public/model", "state": "s", "questions": {}}))]
-#[case::systemone_unreadable("/v1/systemone", json!({"model": "public/model", "questions": "none"}))]
-#[case::openai_no_questions("/v1/decisions", json!({"model": "public/model", "input": "s", "questions": []}))]
-#[case::openai_unreadable("/v1/decisions", json!({"model": "public/model", "questions": [{"type": "predicate", "instructions": "?"}]}))]
+#[case::systemone_no_questions(
+    "/v1/systemone",
+    json!({"model": "public/model", "state": "s", "questions": {}}),
+    "litellm.BadRequestError: Invalid Decisions request: questions must name at least 1 question"
+)]
+#[case::systemone_unreadable(
+    "/v1/systemone",
+    json!({"model": "public/model", "questions": "none"}),
+    "litellm.BadRequestError: Invalid Decisions request: the body is not a request of its format: "
+)]
+#[case::openai_no_questions(
+    "/v1/decisions",
+    json!({"model": "public/model", "input": "s", "questions": []}),
+    "litellm.BadRequestError: Invalid Decisions request: questions must name at least 1 question"
+)]
+#[case::openai_unreadable(
+    "/v1/decisions",
+    json!({"model": "public/model", "questions": [{"type": "predicate", "instructions": "?"}]}),
+    "litellm.BadRequestError: Invalid Decisions request: the body is not a request of its format: missing field `input`"
+)]
+#[case::unsupported_params(
+    "/v1/decisions",
+    json!({"model": "public/model", "input": "s", "safety_identifier": "u1", "questions": [{"type": "predicate", "instructions": "?"}]}),
+    "litellm.UnsupportedParamsError: hosted_vllm does not support parameters: [\"safety_identifier\"]"
+)]
 #[tokio::test]
 async fn an_invalid_decisions_request_is_a_400_without_a_provider_call(
     #[case] route: &str,
     #[case] body: Value,
+    #[case] message_start: &str,
 ) {
     let upstream = MockServer::start().await;
 
@@ -147,7 +174,13 @@ async fn an_invalid_decisions_request_is_a_400_without_a_provider_call(
     .await;
 
     assert_eq!(response.status(), 400);
-    assert!(support::json(response).await["error"]["message"].is_string());
+    let error = support::json(response).await["error"].take();
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(message.starts_with(message_start), "{message}");
+    assert_eq!(
+        (&error["type"], &error["code"]),
+        (&json!("invalid_request_error"), &json!("400"))
+    );
     assert!(upstream.received_requests().await.unwrap().is_empty());
 }
 

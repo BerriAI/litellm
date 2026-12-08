@@ -7,13 +7,14 @@
 use axum::http::Uri;
 use litellm_config::{LitellmParams, Model, Spelled};
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
+use litellm_gateway_inference::decisions;
 use litellm_inference::provider::resolve_llm_provider;
 use litellm_model_catalog::Catalog;
-use litellm_router_core::{Reached, registry::DeploymentFilter};
+use litellm_router_core::{HostStep, Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
 use super::{
-    Admit, Reason, Refused,
+    Admit, Api, Reason, Refused,
     fields::{IsSet, other, unknown},
 };
 
@@ -27,10 +28,6 @@ const MESSAGES_PROVIDERS: [LlmProviders; 5] = [
     LlmProviders::BedrockMantle,
     LlmProviders::VertexAi,
 ];
-
-/// The `litellm_params` beyond the typed ones that the router or the messages call reads as
-/// Python's does.
-const HONORED_EXTRA_PARAMS: [&str; 3] = ["weight", "additional_drop_params", "request_timeout"];
 
 /// The `model_info` keys the router reads as Python's does. `access_groups` only decides which
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
@@ -55,15 +52,11 @@ const OFF_BY_DEFAULT_PARAMS: [&str; 4] = [
 ];
 /// `ModelInfo.member_auto_router`, which `/model/new` stores as `false`, its default.
 const OFF_BY_DEFAULT_MODEL_INFO: [&str; 1] = ["member_auto_router"];
-/// The `model_info.mode` values a native `/v1/messages` call serves as Python does: `chat` and
-/// `completion` change neither where Python sends a Claude call nor how it prices it. `responses`
-/// and `batch` reroute a call to another API, `embedding` holds a prompt to its window exactly in
-/// pre-call checks the native app does not port, and `image_generation` bills by the second.
-const SERVED_MODES: [&str; 2] = ["chat", "completion"];
 const MODE: &str = "mode";
 
 pub(in crate::admit) fn model(
     admit: &Admit,
+    api: Api,
     fields: &Map<String, Value>,
     team_id: Option<&str>,
 ) -> Option<Reason> {
@@ -78,8 +71,8 @@ pub(in crate::admit) fn model(
             let group = &reached.group;
             match (reached.served, hop) {
                 (false, _) => Some(format!("router_settings fallback to {group}").into()),
-                (true, 0) => unserved_in_group(admit, reached),
-                (true, _) => unserved_in_group(admit, reached)
+                (true, 0) => unserved_in_group(admit, api, reached),
+                (true, _) => unserved_in_group(admit, api, reached)
                     .map(|over| format!("router_settings fallback to {group}: {over}").into()),
             }
         })
@@ -88,7 +81,7 @@ pub(in crate::admit) fn model(
 
 /// What a router setting the Rust host does not serve for the group `reached`, or the first of
 /// its deployments the Rust app does not serve as Python does, is over.
-fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
+fn unserved_in_group(admit: &Admit, api: Api, reached: &Reached) -> Option<Box<str>> {
     let group = reached.group.as_str();
     super::router::group(&admit.config.router_settings, group)
         .or_else(|| admit.host.unhandled_step(reached))
@@ -98,18 +91,44 @@ fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
                 .model_list
                 .iter()
                 .filter(|model| model.model_name == group)
-                .find_map(|model| deployment(model).into_iter().next())
+                .find_map(|model| deployment(api, model).into_iter().next())
+        })
+        .or_else(|| match api {
+            Api::Messages => unserved_by_messages(admit, group),
+            Api::Decisions | Api::SystemOne => unserved_by_decisions(admit, reached),
         })
         .or_else(|| {
+            let cost_map = admit.inference.as_ref()?.cost_map();
             admit
-                .deployed
-                .iter()
-                .filter(|(deployed, _)| deployed == group)
-                .find_map(|(_, provider)| match provider {
-                    Ok(provider) if MESSAGES_PROVIDERS.contains(provider) => None,
-                    Ok(provider) => Some(of_provider(provider.into())),
-                    Err(unlisted) => Some(of_provider(unlisted)),
+                .router
+                .registry()
+                .deployments(&DeploymentFilter {
+                    model_name: Some(group),
+                    ..DeploymentFilter::default()
                 })
+                .iter()
+                .find_map(|deployment| {
+                    alias(
+                        cost_map.catalog(),
+                        deployment.provider(),
+                        &deployment.params.model,
+                    )
+                })
+                .map(|alias| format!("model_list.litellm_params.model alias {alias}").into())
+        })
+}
+
+/// The first deployment of `group` the Rust `/v1/messages` does not serve as Python does: one of
+/// a provider it was not compared on, or one Python translates to another API.
+fn unserved_by_messages(admit: &Admit, group: &str) -> Option<Box<str>> {
+    admit
+        .deployed
+        .iter()
+        .filter(|(deployed, _)| deployed == group)
+        .find_map(|(_, provider)| match provider {
+            Ok(provider) if MESSAGES_PROVIDERS.contains(provider) => None,
+            Ok(provider) => Some(of_provider(provider.into())),
+            Err(unlisted) => Some(of_provider(unlisted)),
         })
         .or_else(|| {
             admit
@@ -134,25 +153,31 @@ fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
                     .into()
                 })
         })
-        .or_else(|| {
-            let cost_map = admit.inference.as_ref()?.cost_map();
-            admit
-                .router
-                .registry()
-                .deployments(&DeploymentFilter {
-                    model_name: Some(group),
-                    ..DeploymentFilter::default()
-                })
-                .iter()
-                .find_map(|deployment| {
-                    alias(
-                        cost_map.catalog(),
-                        deployment.provider(),
-                        &deployment.params.model,
-                    )
-                })
-                .map(|alias| format!("model_list.litellm_params.model alias {alias}").into())
+}
+
+/// The pre-call checks of the group `reached`, which Python runs over a Decisions call's `input`
+/// and the Rust route hands no prompt to, or else the first of its deployments whose provider the
+/// Rust Decisions route declines, which Python serves, so the call goes to Python before it is
+/// made rather than failing in Rust.
+fn unserved_by_decisions(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
+    if reached.steps.contains(&HostStep::PreCallFacts) {
+        return Some("router_settings.enable_pre_call_checks".into());
+    }
+    admit
+        .router
+        .registry()
+        .deployments(&DeploymentFilter {
+            model_name: Some(&reached.group),
+            ..DeploymentFilter::default()
         })
+        .iter()
+        .find(|deployment| {
+            !litellm_inference_decisions::serves(
+                &deployment.params.model,
+                deployment.params.custom_llm_provider.as_deref(),
+            )
+        })
+        .map(|deployment| of_provider(deployment.provider()))
 }
 
 /// The name `catalog` holds `model` of `provider` under as another model's alias, as it holds
@@ -217,11 +242,17 @@ fn signs_itself(params: &LitellmParams) -> bool {
 }
 
 /// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
-/// logged and charged under. A deployment with no `api_key` outside
-/// the cloud credential providers gets its credential from a flow the proxy can host and the
-/// gateway may not, as Entra and workload identity are.
-fn params(params: &LitellmParams) -> Vec<Box<str>> {
-    let needs_api_key = !signs_itself(params);
+/// logged and charged under. A Messages deployment with no `api_key` outside the cloud credential
+/// providers, and a Decisions one of a provider Python mints a credential for, gets its credential
+/// from a flow the proxy can host and the gateway may not, as Entra and workload identity are.
+fn params(api: Api, params: &LitellmParams) -> Vec<Box<str>> {
+    let needs_api_key = match api {
+        Api::Messages => !signs_itself(params),
+        Api::Decisions | Api::SystemOne => litellm_inference_decisions::mints_credential(
+            &params.model,
+            params.custom_llm_provider.as_deref(),
+        ),
+    };
     let LitellmParams {
         model: _,
         api_version: _,
@@ -269,6 +300,12 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             "request_timeout",
             is_no_seconds(extra.get("request_timeout")),
         ),
+        (
+            "extra_headers",
+            extra
+                .get("extra_headers")
+                .is_some_and(|headers| !decisions::sends_headers_as_python(headers)),
+        ),
     ]
     .into_iter()
     .filter(|(_, found)| *found)
@@ -296,14 +333,14 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         "model_list.litellm_params.",
         extra.iter().filter_map(|(key, value)| {
             let off = *value == Value::Bool(false) && OFF_BY_DEFAULT_PARAMS.contains(&key.as_str());
-            (!off).then_some(key)
+            (!off && !api.reads_param(key)).then_some(key)
         }),
-        &HONORED_EXTRA_PARAMS,
+        &[],
     ))
     .collect()
 }
 
-fn deployment(model: &Model) -> Vec<Box<str>> {
+fn deployment(api: Api, model: &Model) -> Vec<Box<str>> {
     let Model {
         model_name: _,
         written_params: _,
@@ -312,7 +349,7 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
         blocked,
         additional_fields,
     } = model;
-    params(litellm_params)
+    params(api, litellm_params)
         .into_iter()
         .chain(other(
             "model_list.model_info.",
@@ -322,8 +359,9 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
                 let served_mode = key == MODE
                     && value
                         .as_str()
-                        .is_some_and(|mode| SERVED_MODES.contains(&mode));
-                (!off && !served_mode).then_some(key)
+                        .is_some_and(|mode| api.served_modes().contains(&mode));
+                let read = api.model_info().contains(&key.as_str());
+                (!off && !served_mode && !read).then_some(key)
             }),
             &HONORED_MODEL_INFO,
         ))
@@ -351,7 +389,8 @@ mod tests {
 
     fn refusal_for(admit: &Admit, name: &str) -> Option<String> {
         let fields = json!({"model": name, "messages": []});
-        model(admit, fields.as_object().unwrap(), None).map(|reason| reason.over.into())
+        model(admit, Api::Messages, fields.as_object().unwrap(), None)
+            .map(|reason| reason.over.into())
     }
 
     fn anthropic(groups: &[&str]) -> Vec<Deployed> {
@@ -622,5 +661,72 @@ mod tests {
         ];
 
         assert_eq!(one_deployment(DEPLOYMENT, deployed).as_deref(), over);
+    }
+
+    fn decisions_refusal(written: &str) -> Option<String> {
+        let config =
+            Config::from_yaml(&format!("model_list:\n  - model_name: judge\n{written}")).unwrap();
+        let fields = json!({"model": "judge", "input": "s", "questions": []});
+        model(
+            &Admit::over(&config, Vec::new()),
+            Api::Decisions,
+            fields.as_object().unwrap(),
+            None,
+        )
+        .map(|reason| reason.over.into())
+    }
+
+    #[rstest]
+    #[case::a_ported_provider_without_a_key(
+        "    litellm_params:\n      model: hosted_vllm/judge-1\n      api_base: http://vllm:8000\n",
+        None
+    )]
+    #[case::a_provider_named_apart(
+        "    litellm_params:\n      model: judge-1\n      custom_llm_provider: openai\n      api_key: provider-key\n",
+        None
+    )]
+    #[case::an_openai_deployment_without_a_key(
+        "    litellm_params:\n      model: openai/luna\n",
+        Some("model_list.litellm_params.api_key unset")
+    )]
+    #[case::a_header_that_is_no_text(
+        "    litellm_params:\n      model: hosted_vllm/judge-1\n      extra_headers: {x-a: 123}\n",
+        Some("model_list.litellm_params.extra_headers")
+    )]
+    #[case::the_decisions_params_and_flags(
+        "    litellm_params:\n      model: openai/luna\n      api_key: provider-key\n      safety_identifier: u\n      extra_headers: {x-a: b}\n    model_info:\n      mode: decisions\n      supports_box_questions: true\n",
+        None
+    )]
+    #[case::a_provider_the_route_declines(
+        "    litellm_params:\n      model: typesafe/judge-ts\n      api_key: provider-key\n",
+        Some("model_list.litellm_params.model of provider typesafe")
+    )]
+    #[case::a_model_no_provider_names(
+        "    litellm_params:\n      model: judge-1\n",
+        Some("model_list.litellm_params.model of provider openai")
+    )]
+    #[case::a_chat_mode(
+        "    litellm_params:\n      model: openai/luna\n      api_key: provider-key\n    model_info:\n      mode: chat\n",
+        Some("model_list.model_info.mode")
+    )]
+    #[case::a_messages_param(
+        "    litellm_params:\n      model: openai/luna\n      api_key: provider-key\n      additional_drop_params: [audio]\n",
+        Some("model_list.litellm_params.additional_drop_params")
+    )]
+    fn a_decisions_group_is_served_only_where_the_rust_route_serves_each_deployment(
+        #[case] written: &str,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(decisions_refusal(written).as_deref(), over);
+    }
+
+    #[rstest]
+    fn a_decisions_group_under_pre_call_checks_is_named() {
+        let routed = "    litellm_params:\n      model: openai/luna\n      api_key: provider-key\n    model_info:\n      max_input_tokens: 1000\nrouter_settings:\n  enable_pre_call_checks: true\n";
+
+        assert_eq!(
+            decisions_refusal(routed).as_deref(),
+            Some("router_settings.enable_pre_call_checks")
+        );
     }
 }

@@ -5,7 +5,8 @@ use axum::{
 };
 use litellm_gateway_auth_core::AuthzDenial;
 use litellm_inference::Error as InferenceError;
-use litellm_llms::base_llm::ocr::error::Error as OcrError;
+use litellm_llms::base_llm::{decisions::error::DecisionsRefusal, ocr::error::Error as OcrError};
+use litellm_llms::{Error as LlmError, ErrorDetail};
 use litellm_llms_types::formats::messages::MessagesErrorType;
 use litellm_python_compat::{Value as PyValue, repr::repr};
 use litellm_router_core::FailureKind;
@@ -145,12 +146,21 @@ impl<E: Into<Error>> From<E> for Ended {
 pub(crate) enum ErrorFormat {
     Anthropic,
     OpenAi,
+    /// The OpenAI envelope, with a request the Decisions route refused before the send answered
+    /// as the proxy answers the litellm exception Python raises for it.
+    Decisions,
 }
 
 impl Ended {
     pub(crate) fn response(self, format: ErrorFormat, request_id: Option<&str>) -> Response {
         match format {
-            ErrorFormat::OpenAi => (*self.error).into_response(),
+            ErrorFormat::Decisions
+                if let Some(refusal) = self.error.decisions_refusal()
+                    && self.error.status() == StatusCode::BAD_REQUEST =>
+            {
+                (StatusCode::BAD_REQUEST, Json(decisions_body(refusal))).into_response()
+            }
+            ErrorFormat::OpenAi | ErrorFormat::Decisions => (*self.error).into_response(),
             ErrorFormat::Anthropic => (
                 self.error.status(),
                 AppendHeaders(self.error.retry_after()),
@@ -205,6 +215,16 @@ impl Error {
             self,
             Self::ModelAccess(_) | Self::InvalidBody(_) | Self::BodyTooLarge
         )
+    }
+
+    /// The Decisions request the route refused before the send, as each such refusal is a 400.
+    fn decisions_refusal(&self) -> Option<&DecisionsRefusal> {
+        match self {
+            Self::Route(InferenceError::Llm(LlmError::InvalidRequest(ErrorDetail::Decisions(
+                refusal,
+            )))) => Some(refusal),
+            _ => None,
+        }
     }
 
     pub(crate) fn raised_by_provider(&self) -> bool {
@@ -316,6 +336,22 @@ impl Error {
             | Self::Internal => litellm_error::Report::new(self).to_string(),
         }
     }
+}
+
+/// The body the proxy answers a refused Decisions request with: the message of the litellm
+/// exception Python raises for it, `UnsupportedParamsError` for parameters the provider does not
+/// take and `BadRequestError` for any other, with the code as the proxy writes it, in text.
+fn decisions_body(refusal: &DecisionsRefusal) -> Value {
+    let exception = match refusal {
+        DecisionsRefusal::UnsupportedParams { .. } => "UnsupportedParamsError",
+        _ => "BadRequestError",
+    };
+    json!({"error": {
+        "message": format!("litellm.{exception}: {refusal}"),
+        "type": "invalid_request_error",
+        "param": null,
+        "code": "400",
+    }})
 }
 
 /// The message Python's proxy answers a pre-call check's `RateLimitError` with.

@@ -10,7 +10,7 @@ use litellm_host::interceptors::{Cost, PricedCost};
 use litellm_inference::pricing::PricingIdentity;
 use litellm_llms_types::formats::decisions::DecisionsIRUsage;
 
-use crate::prepare::CallerFormat;
+use crate::prepare::{self, CallerFormat};
 
 /// One finished call to price
 pub(crate) struct PricedDecision<'a> {
@@ -66,6 +66,39 @@ impl PricedDecision<'_> {
     }
 }
 
+/// Whether `pricing` prices a call to `model` named and identified as the route names and identifies it when it
+/// prices the answer. A call it holds no price for is left `Deferred` unless its provider reports what it cost
+pub fn has_price(
+    pricing: &dyn TokenPricing,
+    model: &str,
+    custom_llm_provider: Option<&str>,
+    identity: &PricingIdentity,
+) -> bool {
+    let Ok((provider, upstream_model)) = prepare::ported(model, custom_llm_provider) else {
+        return false;
+    };
+    let Ok(model) = provider.config().canonical_model(upstream_model) else {
+        return false;
+    };
+    let usage = DecisionsIRUsage {
+        input_tokens: 1,
+        output_tokens: 1,
+        ..DecisionsIRUsage::default()
+    };
+    let priced = PricedDecision {
+        provider: provider.into(),
+        request_model: &model,
+        response_model: None,
+        identity,
+        usage: &usage,
+        format: CallerFormat::OpenAi,
+    };
+    matches!(
+        priced.cost(pricing, jiff::Timestamp::now()),
+        Cost::Priced(_)
+    )
+}
+
 /// The billed quantities of `usage`, as `billed_usage` reads the `Usage` that `decisions_usage` builds: the input
 /// tokens are the prompt with the cache reads and writes in it, and the output tokens are all text. Only the OpenAI
 /// shape reports the lifetime of its cache writes: the 30 minute ones and the writes no lifetime covers bill at the
@@ -107,10 +140,64 @@ pub(crate) fn token_usage(usage: &DecisionsIRUsage, format: CallerFormat) -> Tok
 
 #[cfg(test)]
 mod tests {
+    use litellm_cost::{candidates::price_token_call, receipt::Receipt};
     use litellm_llms_types::formats::decisions::OpenAIDecisionCacheWriteTokensDetails;
+    use litellm_model_catalog::{Catalog, CostLookup, KnownNames, LoweredRow, PricingContext};
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
+
+    /// Prices over a catalog with one hosted vLLM row
+    struct CatalogPricing(Catalog);
+
+    impl TokenPricing for CatalogPricing {
+        fn price(&self, call: TokenCall) -> Option<Receipt> {
+            let context = PricingContext {
+                rules: self.0.capability_rules().clone(),
+                names: KnownNames {
+                    providers: ["hosted_vllm".to_owned()].into(),
+                    renamed_models: Default::default(),
+                },
+                config: Default::default(),
+            };
+            price_token_call(
+                &CostLookup::new(&self.0, &context),
+                call,
+                None::<fn(&str) -> LoweredRow>,
+            )
+        }
+    }
+
+    #[rstest]
+    #[case::a_row_with_decisions_rates("hosted_vllm/judge", None, true)]
+    #[case::a_provider_named_apart("judge", Some("hosted_vllm"), true)]
+    #[case::a_model_with_no_row("hosted_vllm/unlisted", None, false)]
+    #[case::a_provider_not_ported("anthropic/judge", None, false)]
+    fn a_call_has_a_price_when_the_route_would_price_its_usage(
+        #[case] model: &str,
+        #[case] custom_llm_provider: Option<&str>,
+        #[case] priced: bool,
+    ) {
+        let rows = json!({"hosted_vllm/judge": {
+            "litellm_provider": "hosted_vllm",
+            "mode": "decisions",
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_token_decisions": 5e-7,
+            "output_cost_per_token": 4e-6,
+        }});
+        let pricing = CatalogPricing(Catalog::parse(rows.to_string().as_bytes()).unwrap().value);
+
+        assert_eq!(
+            has_price(
+                &pricing,
+                model,
+                custom_llm_provider,
+                &PricingIdentity::default()
+            ),
+            priced
+        );
+    }
 
     fn usage() -> DecisionsIRUsage {
         DecisionsIRUsage {

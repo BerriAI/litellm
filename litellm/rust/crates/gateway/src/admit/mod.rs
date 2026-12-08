@@ -30,8 +30,8 @@ use crate::{
     host::{self, RustHost, RustRows, auth::AuthStore},
     middleware::{body_limit, request_allowlist, root_path},
 };
-use checks::Fields;
 pub use checks::Reason;
+use checks::{Api, Fields};
 pub use python_enforced::{
     Companion, Enforcement, PythonEnforced, Settings as PythonEnforcedSettings,
 };
@@ -267,11 +267,18 @@ impl Admit {
     /// not price the body at, such as one whose row has no search price for a body offering web
     /// search. One unpriced deployment anywhere in the group or its fallbacks sends the whole
     /// call to Python on purpose, since that is the safe direction for budgets.
-    fn unpriced_reason(&self, caller: &Authenticated<RustRows>, fields: &Fields) -> Option<Reason> {
+    fn unpriced_reason(
+        &self,
+        api: Api,
+        caller: &Authenticated<RustRows>,
+        fields: &Fields,
+    ) -> Option<Reason> {
         if budgets::counters(caller, budgets::Settings::default()).is_empty() {
             return None;
         }
-        if let Some(unpriced) = litellm_inference_messages::detect_unpriced(fields) {
+        if let Some(unpriced) =
+            litellm_inference_messages::detect_unpriced(fields).filter(|_| api == Api::Messages)
+        {
             let over = format!("unpriced {}", <&str>::from(unpriced));
             return Some(Reason::new(Refused::Body, over));
         }
@@ -287,7 +294,7 @@ impl Admit {
                     ..DeploymentFilter::default()
                 })
             })
-            .find(|deployment| !inference.prices(deployment, fields))
+            .find(|deployment| !api.prices(inference, deployment, fields))
             .map(|deployment| {
                 let over = format!(
                     "unpriced model_list.litellm_params.model {}",
@@ -303,10 +310,11 @@ impl Admit {
     /// nothing Rust reads yet goes over that column, and any other over `end_user`.
     async fn with_end_user(
         &self,
+        api: Api,
         caller: Authenticated<RustRows>,
         fields: &Fields,
     ) -> Result<Authenticated<RustRows>, Reason> {
-        let Some(end_user_id) = checks::end_user_id(fields) else {
+        let Some(end_user_id) = api.end_user_id(fields) else {
             return Ok(caller);
         };
         let store = match &self.end_users {
@@ -371,6 +379,10 @@ impl Admit {
         if let Some(reason) = checks::HEAD.iter().find_map(|check| check(&self, &parts)) {
             return Err(refuse(parts, body, reason));
         }
+        let Some(api) = Api::of(parts.uri.path()) else {
+            let reason = Reason::new(Refused::Route, "unserved_route");
+            return Err(refuse(parts, body, reason));
+        };
         if request_allowlist::check_allowlists(
             &self.allowlists,
             parts.uri.path(),
@@ -408,7 +420,7 @@ impl Admit {
                 Reason::new(Refused::Body, "unreadable"),
             ));
         };
-        if let Some(reason) = checks::body_fields(&self, &fields) {
+        if let Some(reason) = checks::body_fields(&self, api, &fields) {
             return Err(refuse(parts, body, reason));
         }
         let caller = authenticated.as_ref().ok();
@@ -425,20 +437,20 @@ impl Admit {
                 Reason::new(Refused::Credential, "team_owned_deployment"),
             ));
         }
-        if let Some(reason) = checks::model(&self, &fields, team_id) {
+        if let Some(reason) = checks::model(&self, api, &fields, team_id) {
             return Err(refuse(parts, body, reason));
         }
         let over_its_caller = caller.and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
-                .or_else(|| self.unpriced_reason(caller, &fields))
+                .or_else(|| self.unpriced_reason(api, caller, &fields))
                 .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refuse(parts, body, reason));
         }
         let authenticated = match authenticated {
-            Ok(caller) => match self.with_end_user(caller, &fields).await {
+            Ok(caller) => match self.with_end_user(api, caller, &fields).await {
                 Ok(caller) => Some(caller),
                 Err(reason) => return Err(refuse(parts, body, reason)),
             },

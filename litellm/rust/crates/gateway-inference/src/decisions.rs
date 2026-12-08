@@ -12,9 +12,14 @@ use litellm_inference_decisions::types::{
     CatalogFacts, DecisionsBody, DecisionsReply, DecisionsRequest, DecisionsResponseBody,
     DeploymentCapabilities,
 };
-use litellm_llms::ErrorDetail;
+use litellm_llms::{
+    ErrorDetail,
+    base_llm::decisions::error::{DecisionsRefusal, RequestFault},
+};
 use litellm_llms_types::formats::chat_completions::{ChatCompletionsUsage, PromptTokensDetails};
-use litellm_llms_types::formats::decisions::DecisionsIRUsage;
+use litellm_llms_types::formats::decisions::{
+    DecisionsIRUsage, OpenAIDecisionResponse, SystemOneResponse,
+};
 use litellm_model_catalog::Catalog;
 use litellm_router_core::{Attempt, Deployment, Op};
 use serde_json::{Map, Value};
@@ -22,7 +27,7 @@ use serde_json::{Map, Value};
 use crate::{
     CallType, Checked, Error, Gateway,
     error::ErrorFormat,
-    model_restamp::ReportedModel,
+    model_restamp::{NamesModel, ReportedModel},
     pricing,
     record::Recorder,
     request::JsonObject,
@@ -30,6 +35,31 @@ use crate::{
     serve::{self, Endpoint},
     stream_event::Counts,
 };
+
+/// The keys a request sets its own call settings by, which the route takes out of the body and
+/// never sends on
+pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "extra_headers"];
+/// The keys of an OpenAI-format body the route reads
+pub const OPENAI_FIELDS: [&str; 8] = [
+    "model",
+    "input",
+    "questions",
+    "safety_identifier",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "audio",
+    "videos",
+];
+/// The keys of a System One body the route reads
+pub const SYSTEMONE_FIELDS: [&str; 7] = [
+    "model",
+    "state",
+    "questions",
+    "images",
+    "assets",
+    "audio",
+    "videos",
+];
 
 /// What tells the two Decisions routes apart: the format a caller writes and what the proxy calls
 /// the route
@@ -82,7 +112,7 @@ struct DecisionsAttempt<'a, H, F> {
 }
 
 /// The `adecisions` params a deployment's `litellm_params` can set for every call to it
-const DEPLOYMENT_BODY_PARAMS: [&str; 5] = [
+pub const DEPLOYMENT_BODY_PARAMS: [&str; 5] = [
     "safety_identifier",
     "prompt_cache_key",
     "prompt_cache_options",
@@ -99,10 +129,12 @@ struct DecisionsCall {
 
 impl DecisionsCall {
     fn read<F: Format>(mut body: Map<String, Value>) -> Result<Self, Error> {
-        let drop_params = body.remove("drop_params");
-        let extra_headers = body.remove("extra_headers");
-        let decisions = F::body(Value::Object(body))
-            .map_err(|error| invalid(ErrorDetail::invalid("Decisions request", error)))?;
+        let [drop_params, extra_headers] = REQUEST_SETTINGS.map(|key| body.remove(key));
+        let decisions = F::body(Value::Object(body)).map_err(|error| {
+            invalid(ErrorDetail::Decisions(DecisionsRefusal::Invalid(
+                RequestFault::Unreadable(litellm_error::Source::new(error)),
+            )))
+        })?;
         Ok(Self {
             decisions,
             drop_params,
@@ -182,6 +214,16 @@ fn invalid(detail: ErrorDetail) -> Error {
     Error::Route(InferenceError::invalid_request(detail))
 }
 
+/// Whether `headers`, a request's or a deployment's `extra_headers`, is sent as Python sends it:
+/// absent, or an object of text values. Python refuses any other shape, or drops the entries that
+/// are not text when it drops params, where the route would send each value as its JSON
+pub fn sends_headers_as_python(headers: &Value) -> bool {
+    headers.is_null()
+        || headers
+            .as_object()
+            .is_some_and(|named| named.values().all(Value::is_string))
+}
+
 /// The call's `extra_headers`, which Python takes from its kwargs as the router builds them,
 /// `{**deployment, **request}`, so a request's own replace the deployment's whole. A value that
 /// is not text is passed as its JSON so the route's header check refuses it
@@ -255,11 +297,28 @@ fn catalog_facts(catalog: &Catalog, model: &str, provider: Option<&str>) -> Cata
     }
 }
 
+/// Both formats name a model, the System One one even when its provider sent none, since the proxy
+/// sets the `model` attribute every `DecisionsResponse` has
+impl NamesModel for DecisionsResponseBody {
+    fn naming(self, model: &str) -> Self {
+        match self {
+            Self::SystemOne(body) => Self::SystemOne(SystemOneResponse {
+                model: Some(model.to_owned()),
+                ..body
+            }),
+            Self::OpenAi(body) => Self::OpenAi(OpenAIDecisionResponse {
+                model: model.to_owned(),
+                ..body
+            }),
+        }
+    }
+}
+
 impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
     const CALL_TYPE: CallType = F::CALL_TYPE;
     const OP: Op = F::OP;
     const PATH: &'static str = F::PATH;
-    const ERRORS: ErrorFormat = ErrorFormat::OpenAi;
+    const ERRORS: ErrorFormat = ErrorFormat::Decisions;
 
     fn usage(counts: Counts) -> Option<ChatCompletionsUsage> {
         Some(logged_usage(counts))
@@ -278,8 +337,8 @@ impl<H: Host, F: Format> Endpoint for DecisionsAttempt<'_, H, F> {
         gateway.messages_settings.request_timeout()
     }
 
-    fn render(output: DecisionsReply, _reported: ReportedModel<'_>) -> Result<Response, Error> {
-        Ok(match output.body {
+    fn render(output: DecisionsReply, reported: ReportedModel<'_>) -> Result<Response, Error> {
+        Ok(match reported.complete(output.body) {
             DecisionsResponseBody::SystemOne(body) => Json(body).into_response(),
             DecisionsResponseBody::OpenAi(body) => Json(body).into_response(),
         })
@@ -320,10 +379,63 @@ fn usage_counts(usage: &DecisionsIRUsage) -> Counts {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+
+    type Parse = fn(Value) -> Result<DecisionsBody, serde_json::Error>;
+
+    #[rstest]
+    #[case::openai(
+        OpenAi::body as Parse,
+        &OPENAI_FIELDS,
+        json!({"model": "m", "input": "s", "questions": [{"type": "predicate", "instructions": "?"}],
+            "safety_identifier": "u", "prompt_cache_key": "k", "prompt_cache_options": {"ttl": "30m"},
+            "audio": [], "videos": []})
+    )]
+    #[case::systemone(
+        SystemOne::body as Parse,
+        &SYSTEMONE_FIELDS,
+        json!({"model": "m", "state": "s", "questions": {"q": {"type": "noul", "instructions": "?"}},
+            "images": [], "assets": {}, "audio": [], "videos": []})
+    )]
+    fn the_fields_the_route_reads_are_the_ones_its_types_name(
+        #[case] parse: Parse,
+        #[case] fields: &[&str],
+        #[case] sent: Value,
+    ) {
+        let keys: BTreeSet<String> = sent.as_object().unwrap().keys().cloned().collect();
+        let unnamed = match parse(sent).unwrap() {
+            DecisionsBody::OpenAi(body) => body.extra,
+            DecisionsBody::SystemOne(body) => body.extra,
+        };
+
+        assert_eq!(
+            (keys, unnamed),
+            (
+                fields.iter().map(|field| (*field).to_owned()).collect(),
+                Map::new()
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::absent(json!(null), true)]
+    #[case::text_values(json!({"x-a": "b"}), true)]
+    #[case::empty(json!({}), true)]
+    #[case::a_number(json!({"x-a": 123}), false)]
+    #[case::an_object(json!({"x-a": {"b": "c"}}), false)]
+    #[case::a_list(json!([["x-a", "b"]]), false)]
+    #[case::text(json!("x-a: b"), false)]
+    fn only_headers_of_text_values_are_sent_as_python_sends_them(
+        #[case] headers: Value,
+        #[case] sent: bool,
+    ) {
+        assert_eq!(sends_headers_as_python(&headers), sent);
+    }
 
     fn catalog(rows: Value) -> Catalog {
         Catalog::parse(rows.to_string().as_bytes()).unwrap().value

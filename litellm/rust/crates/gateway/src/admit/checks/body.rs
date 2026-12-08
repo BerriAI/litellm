@@ -1,32 +1,36 @@
-//! What a Messages request carries in its body.
+//! What a request carries in its body, read by the API it is written in.
 
-use litellm_gateway_inference::messages::REQUEST_SETTINGS;
-use litellm_llms_types::formats::messages::MessagesOptionalParams;
-use litellm_python_compat::unicode::isspace;
+use litellm_gateway_inference::decisions;
 use serde_json::{Map, Value};
 
-use super::{Admit, Reason, Refused};
+use super::{Admit, Api, Reason, Refused};
 
-const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 
-/// A key the Messages request type does not name is sent on to the provider by the Rust route,
-/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
-/// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
-/// The rest are Messages params the proxy acts on before the provider sees them.
-pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
-    let sent = |key: &str| fields.get(key).filter(|value| !value.is_null());
-    let is_read = |key: &str| {
-        REQUIRED.contains(&key)
-            || REQUEST_SETTINGS.contains(&key)
-            || MessagesOptionalParams::fields().any(|name| name == key)
-    };
+/// A key the route does not read is one the proxy reads itself (`user`, `metadata`, `tags`,
+/// `timeout`, `fallbacks`) or one the Messages route would send on to the provider. Beyond those,
+/// each API names what the proxy acts on before the provider sees it.
+pub(in crate::admit) fn fields(_: &Admit, api: Api, fields: &Map<String, Value>) -> Option<Reason> {
     [
         (
             "unreadable",
             !fields.get("model").is_some_and(Value::is_string),
         ),
-        ("unread_key", fields.keys().any(|key| !is_read(key))),
+        ("unread_key", fields.keys().any(|key| !api.reads(key))),
+    ]
+    .into_iter()
+    .chain(match api {
+        Api::Messages => messages(fields),
+        Api::Decisions | Api::SystemOne => decisions(fields),
+    })
+    .find(|(_, found)| *found)
+    .map(|(over, _)| Reason::new(Refused::Body, over))
+}
+
+/// The Messages params the proxy acts on before the provider sees them.
+fn messages(fields: &Map<String, Value>) -> Vec<(&'static str, bool)> {
+    let sent = |key: &str| fields.get(key).filter(|value| !value.is_null());
+    vec![
         ("cache_control", sent("cache_control").is_some()),
         ("thread", sent("thread").is_some()),
         (
@@ -39,9 +43,26 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
         ),
         ("hosted_tool", names_a_hosted_tool(fields)),
     ]
-    .into_iter()
-    .find(|(_, found)| *found)
-    .map(|(over, _)| Reason::new(Refused::Body, over))
+}
+
+/// A `safety_identifier` that is not text names the end user to the proxy as its `str()`, which
+/// the Rust app does not read, and `extra_headers` Python refuses or thins out the route would
+/// send whole.
+fn decisions(fields: &Map<String, Value>) -> Vec<(&'static str, bool)> {
+    vec![
+        (
+            "safety_identifier",
+            fields
+                .get("safety_identifier")
+                .is_some_and(|named| !named.is_null() && !named.is_string()),
+        ),
+        (
+            "extra_headers",
+            fields
+                .get("extra_headers")
+                .is_some_and(|headers| !decisions::sends_headers_as_python(headers)),
+        ),
+    ]
 }
 
 /// The proxy's MCP gateway and the advisor are tools the proxy answers itself.
@@ -53,14 +74,6 @@ fn names_a_hosted_tool(fields: &Map<String, Value>) -> bool {
         .flatten()
         .filter_map(|tool| tool.get("type")?.as_str())
         .any(|kind| HOSTED_TOOLS.contains(&kind))
-}
-
-/// The end user a body's `metadata.user_id` names (`get_end_user_id_from_request_body`), trimmed
-/// of whitespace (`isspace`), and nobody when nothing is left. Every other place the proxy reads an
-/// end user from is a key or a header an earlier check sends to Python.
-pub(in crate::admit) fn end_user_id(fields: &Map<String, Value>) -> Option<&str> {
-    let named = fields.get("metadata")?.get("user_id")?.as_str()?;
-    Some(named.trim_matches(isspace)).filter(|end_user_id| !end_user_id.is_empty())
 }
 
 /// Any other `metadata` is in a shape the proxy rewrites before the provider sees it.
@@ -79,10 +92,14 @@ mod tests {
 
     use super::*;
 
-    fn named(body: &str) -> Option<String> {
+    fn named_in(api: Api, body: &str) -> Option<String> {
         let admit = Admit::over(&Config::default(), vec![]);
         let sent: Map<String, Value> = serde_json::from_str(body).unwrap();
-        fields(&admit, &sent).map(|reason| reason.over.into())
+        fields(&admit, api, &sent).map(|reason| reason.over.into())
+    }
+
+    fn named(body: &str) -> Option<String> {
+        named_in(Api::Messages, body)
     }
 
     fn named_with(rest: &str) -> Option<String> {
@@ -130,24 +147,78 @@ mod tests {
     }
 
     #[rstest]
-    #[case::text(r#"{"user_id":"eu-1"}"#, Some("eu-1"))]
-    #[case::text_inside_whitespace(r#"{"user_id":" \u001c\u0085eu-1\u3000\n"}"#, Some("eu-1"))]
-    #[case::space_alone(r#"{"user_id":" \u001f\t"}"#, None)]
-    #[case::empty_text(r#"{"user_id":""}"#, None)]
-    #[case::no_user_id("{}", None)]
-    fn the_end_user_is_the_user_id_trimmed_of_whitespace(
-        #[case] metadata: &str,
-        #[case] end_user: Option<&str>,
-    ) {
-        let sent: Map<String, Value> =
-            serde_json::from_str(&format!(r#"{{"metadata":{metadata}}}"#)).unwrap();
-        assert_eq!(end_user_id(&sent), end_user);
-    }
-
-    #[rstest]
     #[case::no_model(r#"{"messages":[]}"#)]
     #[case::a_model_that_is_not_a_name(r#"{"model":7,"messages":[]}"#)]
     fn a_body_that_names_no_model_is_unreadable(#[case] sent: &str) {
         assert_eq!(named(sent).as_deref(), Some("unreadable"));
+    }
+
+    #[rstest]
+    #[case::decisions(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"safety_identifier":"u","prompt_cache_key":"k","prompt_cache_options":null,"audio":[],"videos":[],"drop_params":true,"extra_headers":{}}"#,
+        None
+    )]
+    #[case::systemone(
+        Api::SystemOne,
+        r#"{"model":"judge","state":"s","questions":{},"images":[],"assets":{},"audio":null,"videos":[],"drop_params":true,"extra_headers":{}}"#,
+        None
+    )]
+    #[case::decisions_with_a_system_one_field(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"state":"s"}"#,
+        Some("unread_key")
+    )]
+    #[case::systemone_with_a_safety_identifier(
+        Api::SystemOne,
+        r#"{"model":"judge","state":"s","questions":{},"safety_identifier":"u"}"#,
+        Some("unread_key")
+    )]
+    #[case::decisions_with_a_proxy_key(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"metadata":{"user_id":"u"}}"#,
+        Some("unread_key")
+    )]
+    #[case::decisions_with_messages_settings(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"additional_drop_params":["audio"]}"#,
+        Some("unread_key")
+    )]
+    #[case::decisions_streamed(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"stream":true}"#,
+        Some("unread_key")
+    )]
+    #[case::a_safety_identifier_that_is_no_text(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"safety_identifier":7}"#,
+        Some("safety_identifier")
+    )]
+    #[case::a_safety_identifier_sent_as_null(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"safety_identifier":null}"#,
+        None
+    )]
+    #[case::headers_of_text(
+        Api::Decisions,
+        r#"{"model":"judge","input":"s","questions":[],"extra_headers":{"x-a":"b"}}"#,
+        None
+    )]
+    #[case::a_header_that_is_no_text(
+        Api::SystemOne,
+        r#"{"model":"judge","state":"s","questions":{},"extra_headers":{"x-a":123}}"#,
+        Some("extra_headers")
+    )]
+    #[case::decisions_without_a_model(
+        Api::Decisions,
+        r#"{"input":"s","questions":[]}"#,
+        Some("unreadable")
+    )]
+    fn a_decisions_body_is_kept_only_with_the_keys_its_route_reads(
+        #[case] api: Api,
+        #[case] sent: &str,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(named_in(api, sent).as_deref(), over);
     }
 }
