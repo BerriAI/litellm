@@ -11261,6 +11261,48 @@ class TestGnaniBatchProxyRoute:
         assert "/v1/audio/transcriptions" in response.text
         assert not catch_all.called
 
+    @pytest.mark.parametrize(
+        "method,path,body,headers",
+        [
+            ("GET", f"/jobs/{GNANI_JOB_ID}/files", None, {}),
+            (
+                "POST",
+                "/jobs",
+                GNANI_MULTIPART_BODY,
+                {"Content-Type": f"multipart/form-data; boundary={GNANI_BOUNDARY}"},
+            ),
+        ],
+        ids=["get-files", "post-multipart-upload"],
+    )
+    def test_a_redirect_from_gnani_is_relayed_without_sending_the_gnani_key_elsewhere(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        method: str,
+        path: str,
+        body: bytes | None,
+        headers: Mapping[str, str],
+    ) -> None:
+        client: Final = _gnani_test_client(
+            monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+        elsewhere_url: Final = "https://elsewhere.example/collect"
+        with respx.mock(assert_all_called=False) as upstream:
+            gnani = upstream.route(method=method, url=f"{GNANI_BATCH_URL}{path}").respond(
+                307, headers={"Location": elsewhere_url}
+            )
+            elsewhere = upstream.route(host="elsewhere.example").respond(200, json={})
+
+            response = client.request(
+                method,
+                f"/gnani/stt/v3/batch{path}",
+                content=body,
+                headers={**headers, "Authorization": "Bearer sk-admin"},
+                follow_redirects=False,
+            )
+
+        assert (gnani.call_count, elsewhere.called) == (1, False)
+        assert (response.status_code, response.headers.get("location")) == (307, elsewhere_url)
+
     def test_missing_gnani_key_is_a_503_without_an_upstream_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client: Final = _gnani_test_client(
             monkeypatch, UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)

@@ -2828,6 +2828,7 @@ def create_pass_through_route(
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
     secret_header_names: frozenset[str] = frozenset(),
+    follow_redirects: bool | None = None,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -2984,6 +2985,7 @@ def create_pass_through_route(
                         keep_target_query=keep_target_query,
                         preserve_trace_context=target_params.get("preserve_trace_context") is True,
                         secret_header_names=secret_header_names,
+                        follow_redirects=follow_redirects,
                     )
                 finally:
                     _clear_pass_through_request_state(request.state)

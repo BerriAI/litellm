@@ -2595,6 +2595,7 @@ async def gnani_batch_proxy_route(
         custom_llm_provider=LlmProviders.GNANI.value,
         upstream_headers_filter=lambda _forwarded: upstream_headers,
         secret_header_names=frozenset({GNANI_API_KEY_HEADER.lower()}),
+        follow_redirects=False,
     )
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, raw_body)
     return await endpoint_func(request, fastapi_response, user_api_key_dict)
