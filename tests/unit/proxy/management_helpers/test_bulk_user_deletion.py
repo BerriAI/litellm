@@ -7,14 +7,22 @@ from contextlib import asynccontextmanager
 from typing import Final, cast
 
 import pytest
-from pytest_mock import MockerFixture
 from pydantic import BaseModel, ConfigDict, ValidationError
+from pytest_mock import MockerFixture
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.proxy._types import LiteLLM_TeamTable, LitellmTableNames, LitellmUserRoles, Member, UserAPIKeyAuth
+from litellm.proxy._types import (
+    DeleteUserRequest,
+    LiteLLM_TeamTable,
+    LitellmTableNames,
+    LitellmUserRoles,
+    Member,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.list_api.common import ManagementProblem
+from litellm.proxy.management_endpoints.internal_user_endpoints import delete_user
 from litellm.proxy.management_helpers.bulk_user_deletion import (
     bulk_delete_users,
     bulk_remove_team_members,
@@ -90,6 +98,9 @@ class _UserTable:
     def __init__(self, users: Sequence[_UserRow], after_read: Callable[[dict[str, _UserRow]], None]) -> None:
         self.rows: dict[str, _UserRow] = {u.user_id: u for u in users}
         self._after_read = after_read
+
+    async def find_unique(self, where: Mapping[str, str]) -> _UserRow | None:
+        return self.rows.get(where["user_id"])
 
     async def find_many(self, where: Mapping[str, object]) -> list[_UserRow]:
         found = [u for u in self.rows.values() if _matches(u.model_dump(), where)]
@@ -813,6 +824,41 @@ async def test_bulk_member_delete_does_not_let_team_admin_remove_a_restricted_me
     assert exc.value.problem.status == 403
     assert exc.value.problem.detail == "Only proxy admins can remove members with allowed AI tools."
     assert _roster(prisma, "t1") == ["someone", "restricted"]
+    assert prisma.db.litellm_teammembership.rows == [restricted]
+
+
+@pytest.mark.asyncio
+async def test_user_delete_leaves_keys_intact_when_membership_policy_rejects_the_batch(monkeypatch):
+    prisma = _FakePrisma(
+        users=[_user("unrestricted", "a"), _user("restricted", "b")],
+        teams=[_team("a", "unrestricted"), _team("b", "restricted")],
+        tokens=[
+            {"user_id": "unrestricted", "team_id": "a", "token": "team-key"},
+            {"user_id": "restricted", "token": "personal-key"},
+        ],
+        org_memberships=[
+            {"organization_id": "org", "user_id": ORG_ADMIN.user_id, "user_role": "org_admin"},
+            {"organization_id": "org", "user_id": "restricted"},
+            {"organization_id": "org", "user_id": "unrestricted"},
+        ],
+    )
+    restricted = {"team_id": "b", "user_id": "restricted", "allowed_ai_tools": ["claude-code"]}
+    prisma.db.litellm_teammembership.rows.append(restricted)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    with pytest.raises(ManagementProblem) as exc:
+        await delete_user(
+            data=DeleteUserRequest(user_ids=["unrestricted", "restricted"]),
+            user_api_key_dict=ORG_ADMIN,
+            litellm_changed_by=None,
+        )
+
+    assert exc.value.problem.status == 403
+    assert {key["token"] for key in prisma.db.litellm_verificationtoken.rows} == {"team-key", "personal-key"}
+    assert prisma.db.litellm_deletedverificationtoken.rows == []
+    assert set(prisma.db.litellm_usertable.rows) == {"unrestricted", "restricted"}
+    assert _roster(prisma, "a") == ["unrestricted"]
+    assert _roster(prisma, "b") == ["restricted"]
     assert prisma.db.litellm_teammembership.rows == [restricted]
 
 

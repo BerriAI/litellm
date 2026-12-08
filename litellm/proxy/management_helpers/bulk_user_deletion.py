@@ -605,10 +605,12 @@ async def delete_users_from_current_teams(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
     litellm_changed_by: str | None,
+    *,
+    user_keys: _UserKeys = "keep",
 ) -> int | str:
     """Deletes the users and the rows referencing them after taking them off every team they are on once
     their rows are locked, so a group push that added them while the caller cleaned up cannot leave them
-    listed. Their keys are left for the caller. Returns how many users were deleted, or why none were."""
+    listed. User keys can be deleted in the same transaction. Returns how many users were deleted, or why none were."""
     unique_ids: Final = frozenset(user_ids)
     users: Final = await UserRepository(prisma_client).table.find_many(where=_in_filter("user_id", unique_ids))
     if not users:
@@ -617,7 +619,7 @@ async def delete_users_from_current_teams(
         where=_in_filter("user_id", unique_ids)
     )
     deletion: Final = await _delete_users_on_current_teams(
-        prisma_client, users, _teams_of(users, memberships), "keep", user_api_key_dict, litellm_changed_by
+        prisma_client, users, _teams_of(users, memberships), user_keys, user_api_key_dict, litellm_changed_by
     )
     if isinstance(deletion, str):
         return deletion

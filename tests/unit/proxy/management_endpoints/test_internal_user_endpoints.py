@@ -3722,7 +3722,7 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
     The FK cascade drops the mapping rows with the key rows, so the cache keys have to be read
     before the delete: reading them afterwards finds nothing to evict.
     """
-    from litellm.proxy._types import DeleteUserRequest, UserAPIKeyAuth
+    from litellm.proxy._types import DeleteUserRequest, LiteLLM_VerificationToken, UserAPIKeyAuth
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints.internal_user_endpoints import delete_user
 
@@ -3757,8 +3757,12 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
     mock_prisma_client.db.litellm_usertable.find_unique = mocker.AsyncMock(return_value=user_row)
     mock_prisma_client.db.litellm_teamtable.find_many = mocker.AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_verificationtoken.find_many = mocker.AsyncMock(
-        return_value=[SimpleNamespace(token="hashed-jwt-key"), SimpleNamespace(token="hashed-issuer-key")]
+        return_value=[
+            LiteLLM_VerificationToken(token="hashed-jwt-key", user_id="jwt-user"),
+            LiteLLM_VerificationToken(token="hashed-issuer-key", user_id="jwt-user"),
+        ]
     )
+    mock_prisma_client.db.litellm_deletedverificationtoken.create_many = mocker.AsyncMock(return_value=2)
 
     async def cascading_delete_many(where):
         jwt_table.cascade(("hashed-jwt-key", "hashed-issuer-key"))
@@ -3784,6 +3788,7 @@ async def test_delete_user_evicts_jwt_key_mapping_cache_of_its_keys(mocker, rust
     await delete_user(
         data=DeleteUserRequest(user_ids=["jwt-user"]),
         user_api_key_dict=UserAPIKeyAuth(user_id="proxy-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
     )
 
     assert cache.get_cache(key=global_cache_key) is None
@@ -6240,6 +6245,7 @@ async def test_delete_user_writes_deleted_audit_log_for_user_keys(mocker):
 
     user_key = LiteLLM_VerificationToken(token="hashed-user-key", user_id="doomed-user")
     mock_prisma_client.db.litellm_verificationtoken.find_many = mocker.AsyncMock(return_value=[user_key])
+    mock_prisma_client.db.litellm_deletedverificationtoken.create_many = mocker.AsyncMock(return_value=1)
     mock_prisma_client.db.litellm_verificationtoken.delete_many = mocker.AsyncMock(return_value=1)
     mock_prisma_client.db.litellm_invitationlink.delete_many = mocker.AsyncMock(return_value=0)
     mock_prisma_client.db.litellm_organizationmembership.delete_many = mocker.AsyncMock(return_value=0)
@@ -6260,7 +6266,7 @@ async def test_delete_user_writes_deleted_audit_log_for_user_keys(mocker):
     )
 
     caller = UserAPIKeyAuth(user_id="proxy-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
-    await delete_user(data=DeleteUserRequest(user_ids=["doomed-user"]), user_api_key_dict=caller)
+    await delete_user(data=DeleteUserRequest(user_ids=["doomed-user"]), user_api_key_dict=caller, litellm_changed_by=None)
     for _ in range(100):
         if captured:
             break

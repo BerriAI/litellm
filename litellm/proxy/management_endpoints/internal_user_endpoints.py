@@ -35,11 +35,9 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
-    delete_cache_key_objects,
     escape_ilike,
     evict_budget_windows_absent_marker,
     forget_missing_user,
-    get_jwt_key_mapping_cache_keys_for_tokens,
     get_team_object,
     get_user_object,
 )
@@ -60,7 +58,6 @@ from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, kee
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
-from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -203,10 +200,6 @@ def _verification_token_table(
         prisma_client
     ).table
     return token_table
-
-
-class _UserIdInFilter(TypedDict):
-    user_id: ReadOnly[Mapping[str, Sequence[str]]]
 
 
 def _organization_membership_table(
@@ -2941,7 +2934,7 @@ async def delete_user(
                 continue
             target_org_ids_by_user.setdefault(m.user_id, set()).add(m.organization_id)
 
-    # check that all teams passed exist
+    audit_before: Final[dict[str, str]] = {}
     for user_id in data.user_ids:
         user_row = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
 
@@ -2968,12 +2961,24 @@ async def delete_user(
                     },
                 )
 
-        # we do this after the first for loop, since first for loop is for validation. we only want this inserted after validation passes
         if is_audit_logging_enabled():
-            # make an audit log for each team deleted
-            _user_row = user_row.model_dump_json(exclude_none=True)
+            audit_before[user_id] = user_row.model_dump_json(exclude_none=True)
 
-            asyncio.create_task(
+    deleted_users: Final = await delete_users_from_current_teams(
+        prisma_client=prisma_client,
+        user_ids=data.user_ids,
+        user_api_key_dict=user_api_key_dict,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        litellm_changed_by=litellm_changed_by,
+        user_keys="delete",
+    )
+    if isinstance(deleted_users, str):
+        raise HTTPException(status_code=500, detail={"error": deleted_users})
+
+    if deleted_users:
+        for deleted_user_id, before_value in audit_before.items():
+            _ = asyncio.create_task(
                 create_audit_log_for_update(
                     request_data=with_audit_actor(
                         LiteLLM_AuditLogs(
@@ -2986,50 +2991,16 @@ async def delete_user(
                             ),
                             changed_by_api_key=user_api_key_dict.api_key,
                             table_name=LitellmTableNames.USER_TABLE_NAME,
-                            object_id=user_id,
+                            object_id=deleted_user_id,
                             action="deleted",
                             updated_values="{}",
-                            before_value=_user_row,
+                            before_value=before_value,
                         ),
                         user_api_key_dict,
                     )
                 )
             )
 
-    # End of Audit logging
-
-    ## DELETE ASSOCIATED KEYS
-    key_filter: Final[_UserIdInFilter] = {"user_id": {"in": data.user_ids}}
-    keys_to_delete: Final = await _verification_token_table(prisma_client).find_many(where=key_filter)
-    hashed_tokens_to_delete: Final = tuple(key.token for key in keys_to_delete)
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=hashed_tokens_to_delete,
-        prisma_client=prisma_client,
-    )
-    await _verification_token_table(prisma_client).delete_many(where=key_filter)
-    if keys_to_delete:
-        KeyManagementEventHooks.create_key_deleted_audit_logs(
-            keys_being_deleted=keys_to_delete,
-            user_api_key_dict=user_api_key_dict,
-            litellm_changed_by=litellm_changed_by,
-        )
-    await delete_cache_key_objects(
-        hashed_tokens=hashed_tokens_to_delete,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-    await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
-
-    deleted_users: Final = await delete_users_from_current_teams(
-        prisma_client=prisma_client,
-        user_ids=data.user_ids,
-        user_api_key_dict=user_api_key_dict,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        litellm_changed_by=litellm_changed_by,
-    )
-    if isinstance(deleted_users, str):
-        raise HTTPException(status_code=500, detail={"error": deleted_users})
     return deleted_users
 
 
