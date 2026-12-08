@@ -3,9 +3,10 @@ from collections.abc import Callable
 from math import isfinite
 from time import monotonic
 from typing import Final
-from urllib.parse import urlsplit
 
 from pydantic import JsonValue, SecretStr, TypeAdapter
+from websockets.exceptions import InvalidURI
+from websockets.uri import parse_uri
 
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.soniox.realtime.transformation import build_soniox_realtime_url
@@ -19,8 +20,11 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 def soniox_passthrough_url(api_base: str | None) -> str:
     target: Final = build_soniox_realtime_url(api_base)
-    parsed: Final = urlsplit(target)
-    if parsed.hostname is None or (parsed.scheme != "wss" and parsed.hostname not in {"127.0.0.1", "::1"}):
+    try:
+        parsed: Final = parse_uri(target)
+    except (InvalidURI, ValueError):
+        raise ValueError("Soniox passthrough requires a valid TLS or loopback WebSocket URL") from None
+    if not parsed.secure and parsed.host not in {"127.0.0.1", "::1"}:
         raise ValueError("Soniox passthrough requires a TLS or loopback WebSocket URL")
     return target
 

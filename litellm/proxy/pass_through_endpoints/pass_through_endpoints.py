@@ -3709,8 +3709,14 @@ async def websocket_passthrough_request(
             )
 
     litellm_call_id: Final = str(uuid.uuid4())
-
-    verbose_proxy_logger.info("WebSocket passthrough (%s): Starting WebSocket connection to %s", endpoint, target)
+    logged_target: Final = (
+        target
+        if prepare_session is None
+        else str(httpx.URL(target).copy_with(userinfo=None, path="/", query=None, fragment=None))
+    )
+    verbose_proxy_logger.info(
+        "WebSocket passthrough (%s): Starting WebSocket connection to %s", endpoint, logged_target
+    )
 
     # Only accept the WebSocket if requested (for generic usage)
     if accept_websocket:
@@ -3736,7 +3742,7 @@ async def websocket_passthrough_request(
 
     def new_call_payload() -> PassthroughStandardLoggingPayload:
         return PassthroughStandardLoggingPayload(
-            url=target,
+            url=logged_target,
             request_body={},
             request_method="WEBSOCKET",
             cost_per_request=cost_per_request,
@@ -3765,7 +3771,7 @@ async def websocket_passthrough_request(
         if isinstance(configured_key_header, str):
             request_headers.pop(configured_key_header.lower(), None)
     dummy_request: Final = DummyRequest(
-        url=target,
+        url=logged_target,
         method="WEBSOCKET",
         headers=request_headers,
     )
@@ -3823,7 +3829,7 @@ async def websocket_passthrough_request(
             api_key="",
             additional_args={
                 "complete_input_dict": {},
-                "api_base": target,
+                "api_base": logged_target,
                 "headers": upstream_headers,
             },
         )
@@ -3844,7 +3850,7 @@ async def websocket_passthrough_request(
 
     ledger: Final = _WebsocketTurnLedger(
         opening=_TurnAuthorization(
-            requested_model=_opening_model(target),
+            requested_model=_opening_model(logged_target),
             access_groups=tuple(user_api_key_dict.matched_model_access_groups or ()),
         ),
         started=start_time,
@@ -3884,7 +3890,7 @@ async def websocket_passthrough_request(
 
         def success_event() -> Coroutine[object, object, None]:
             return pass_through_endpoint_logging.pass_through_async_success_handler(
-                httpx_response=MockWebSocketResponse(target),
+                httpx_response=MockWebSocketResponse(logged_target),
                 response_body=frames,
                 url_route=endpoint or "",
                 result="websocket_connection_successful",
@@ -3970,7 +3976,7 @@ async def websocket_passthrough_request(
     failed_session_usage: WebSocketSessionUsage | None = None  # rebind-ok: usage recovered from an upstream failure
     try:
         verbose_proxy_logger.debug(
-            "WebSocket passthrough (%s): Establishing upstream connection to %s", endpoint, target
+            "WebSocket passthrough (%s): Establishing upstream connection to %s", endpoint, logged_target
         )
         upstream_connection: Final = (
             connect(target, additional_headers=upstream_headers)
@@ -4282,7 +4288,7 @@ async def websocket_passthrough_request(
                 kwargs=kwargs,
                 logging_obj=logging_obj,
                 custom_llm_provider=None,
-                url=httpx.URL(target),
+                url=httpx.URL(logged_target),
                 builtin_provider_route=builtin_provider_route,
                 websocket_session_id=session_id,
             ),
@@ -4327,7 +4333,7 @@ async def websocket_passthrough_request(
                     if recovered_usage is None
                     else UpstreamReportedUsage(response_cost=recovered_usage.response_cost, total_tokens=None)
                 ),
-                url=httpx.URL(target),
+                url=httpx.URL(logged_target),
                 upstream_model=None if recovered_usage is None else recovered_usage.model,
                 builtin_provider_route=builtin_provider_route,
                 websocket_session_id=session_id,

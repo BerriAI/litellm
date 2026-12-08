@@ -18,7 +18,14 @@ def test_soniox_session_omits_empty_string_context() -> None:
 
 
 @pytest.mark.parametrize(
-    "api_base", ["ws://speech.example.test/stream", "http://speech.example.test/stream", "wss:///"]
+    "api_base",
+    [
+        "ws://speech.example.test/stream",
+        "http://speech.example.test/stream",
+        "wss:///",
+        "wss://fixture-user@speech.example.test/stream",
+        "wss://speech.example.test/stream#fragment",
+    ],
 )
 def test_soniox_passthrough_rejects_invalid_upstreams(api_base: str) -> None:
     with pytest.raises(ValueError, match="TLS or loopback"):
@@ -31,6 +38,10 @@ def test_soniox_passthrough_rejects_invalid_upstreams(api_base: str) -> None:
         ("https://speech.example.test/stream", "wss://speech.example.test/stream"),
         ("http://127.0.0.1:5555/stream", "ws://127.0.0.1:5555/stream"),
         ("ws://[::1]:5555/stream", "ws://[::1]:5555/stream"),
+        (
+            "wss://fixture-user:fixture-password@speech.example.test/stream?mode=realtime",
+            "wss://fixture-user:fixture-password@speech.example.test/stream?mode=realtime",
+        ),
     ],
 )
 def test_soniox_passthrough_accepts_tls_and_local_test_upstreams(api_base: str, expected: str) -> None:

@@ -12377,6 +12377,45 @@ async def test_websocket_passthrough_connect_failure_logs_the_model_the_caller_n
     assert failure.request_data["model"] == expected_model
 
 
+@pytest.mark.asyncio
+async def test_soniox_logs_only_the_upstream_origin_on_connect_failure(caplog: pytest.LogCaptureFixture) -> None:
+    from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+
+    target: Final = "wss://fixture-user:fixture-password@provider.example:8443/fixture-path?mode=fixture-query"
+    expected_origin: Final = "wss://provider.example:8443/"
+
+    async def configure() -> SonioxPassthroughSession:
+        return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001)
+
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging,
+        patch(
+            f"{_PT_MODULE}._DirectWebSocketConnect",
+            side_effect=OSError("connection refused"),
+        ) as connect_to_provider,
+        caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name),
+    ):
+        await websocket_passthrough_request(
+            websocket=_client_websocket(_pending_receive),
+            target=target,
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            accept_websocket=False,
+            model="soniox/stt-rt-v5",
+            prepare_session=configure,
+        )
+
+    assert connect_to_provider.call_args.args[0] == target
+    request_data: Final = proxy_logging.post_call_failure_hook.await_args.kwargs["request_data"]
+    assert request_data["litellm_params"]["proxy_server_request"]["url"] == expected_origin
+    assert request_data["passthrough_logging_payload"]["url"] == expected_origin
+    assert f"Establishing upstream connection to {expected_origin}" in caplog.text
+    assert all(
+        marker not in caplog.text for marker in ("fixture-user", "fixture-password", "fixture-path", "fixture-query")
+    )
+
+
 async def _run_websocket_connect_failure(
     failure_kind: str, target: str, builtin_provider_route: bool, model: str | None = None
 ) -> _RecordedFailure:
