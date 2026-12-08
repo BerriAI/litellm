@@ -1313,10 +1313,15 @@ async def find_mcp_proxy_tool(
     from litellm.proxy.mcp_server.catalog import get_filtered_server_tools
     from litellm.proxy.mcp_server.tool_search import mcp_proxy_tool_id
 
-    allowed_mcp_servers: Final = await get_usable_mcp_servers(
+    authorized_mcp_servers: Final = await _get_allowed_mcp_servers(
         user_api_key_auth=user_api_key_auth,
         mcp_servers=mcp_servers,
         client_ip=client_ip,
+    )
+    allowed_mcp_servers: Final = list(
+        (
+            await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth, preflight_token=False)
+        ).usable_or_refuse()
     )
     if mcp_servers and not allowed_mcp_servers:
         await raise_denied_scoped_mcp_access(
@@ -1347,7 +1352,7 @@ async def find_mcp_proxy_tool(
         page, _ = await get_filtered_server_tools(
             server,
             context=context,
-            allowed_mcp_servers=allowed_mcp_servers,
+            allowed_mcp_servers=authorized_mcp_servers,
             prefetched_oauth_creds=prefetched_oauth_creds,
             use_tool_list_cache=False,
         )
@@ -1483,7 +1488,9 @@ async def _get_tools_from_mcp_servers(
             client_ip=client_ip,
         )
         allowed_mcp_servers: Final = list(
-            (await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth)).usable_or_refuse()
+            (
+                await resolve_effective_servers(authorized_mcp_servers, user_api_key_auth, preflight_token=False)
+            ).usable_or_refuse()
         )
         if mcp_servers and not allowed_mcp_servers:
             await raise_denied_scoped_mcp_access(
