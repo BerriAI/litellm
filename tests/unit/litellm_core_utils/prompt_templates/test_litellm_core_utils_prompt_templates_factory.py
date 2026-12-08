@@ -11429,7 +11429,11 @@ def test_gemini_tool_result_promotes_a_data_uri_image_in_any_spelling(prefix: st
 
 @pytest.mark.parametrize(
     "content",
-    ["data:image/png;name=a,b.png;base64,iVBORw0KGgo=", "data:image/png;base64;name=a,b.png;base64,iVBORw0KGgo="],
+    [
+        "data:image/png;name=a,b.png;base64,iVBORw0KGgo=",
+        "data:image/png;base64;name=a,b.png;base64,iVBORw0KGgo=",
+        "data:image/png;n=a,b;BASE64,AAAA;base64,iVBORw0KGgo=",
+    ],
 )
 def test_gemini_tool_result_reads_the_payload_after_a_comma_inside_a_parameter(content: str) -> None:
     message: Final = cast(  # cast-ok: a tool message whose content is one data URI string

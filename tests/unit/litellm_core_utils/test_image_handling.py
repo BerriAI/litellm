@@ -285,6 +285,7 @@ def test_parse_data_uri(url: str, expected: DataUri | None) -> None:
         ("data:image/png" + ";" * 10_000 + ";base64,AAAA", DataUri("image/png", "AAAA", True)),
         ("data:application/pdf;name=a,b.pdf;base64,JVBERi0=", DataUri("application/pdf", "JVBERi0=", True)),
         ("data:image/png;base64;name=a,b.png;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        ("data:image/png;n=a,b;BASE64,AAAA;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
         ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),
         ("https://example.com/a.png", None),
     ],

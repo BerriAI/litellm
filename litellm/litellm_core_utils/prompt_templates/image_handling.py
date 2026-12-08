@@ -304,6 +304,15 @@ def parse_data_uri(url: str) -> DataUri | None:
 
 _LENIENT_BASE64_MARKER: Final = re.compile(r"(?:^|;)\s*base64\s*(?:;|$)", re.IGNORECASE)
 _LENIENT_BASE64_SEPARATOR: Final = re.compile(r";\s*base64\s*,", re.IGNORECASE)
+_BASE64_SEPARATOR: Final = ";base64,"
+
+
+def _base64_separator_span(body: str) -> tuple[int, int] | None:
+    literal: Final = body.find(_BASE64_SEPARATOR)
+    if literal >= 0:
+        return literal, literal + len(_BASE64_SEPARATOR)
+    lenient: Final = _LENIENT_BASE64_SEPARATOR.search(body)
+    return lenient.span() if lenient else None
 
 
 def parse_data_uri_leniently(url: str) -> DataUri | None:
@@ -312,10 +321,8 @@ def parse_data_uri_leniently(url: str) -> DataUri | None:
     if not has_data_scheme(trimmed):
         return None
     body: Final = trimmed[5:]
-    separator: Final = _LENIENT_BASE64_SEPARATOR.search(body)
-    header, comma, data = (
-        (body[: separator.start()], ",", body[separator.end() :]) if separator else body.partition(",")
-    )
+    separator: Final = _base64_separator_span(body)
+    header, comma, data = (body[: separator[0]], ",", body[separator[1] :]) if separator else body.partition(",")
     if not comma:
         return None
     return DataUri(
