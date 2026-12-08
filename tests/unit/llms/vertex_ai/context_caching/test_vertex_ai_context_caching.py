@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -3596,6 +3597,65 @@ async def test_a_web_video_reaches_the_vertex_cache_only_while_it_fits_beside_ev
     assert uncached == (turns[-2:] if video_cached else turns)
     assert len(created) == 1
     assert created[0].count(base64.b64encode(_SERVED_IMAGE)) == (copies if video_cached else 0)
+
+
+@pytest.mark.parametrize(("spare_bytes", "turns_cached"), [(0, True), (-1, False)], ids=["fits", "one-byte-over"])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_inline_media_before_the_mark_reaches_the_vertex_cache_only_while_the_cache_stays_within_10_mb(
+    local_model_cost_map: None, spare_bytes: int, turns_cached: bool, use_async: bool
+) -> None:
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    unfilled_cache_bytes: Final = content_bytes(
+        [system, *_conversation_cached_through_notes(*_inline_image_turn(0))[:-2]]
+    )
+    turns: Final = _conversation_cached_through_notes(
+        *_inline_image_turn(_VERTEX_CACHED_CONTENT_MAX_BYTES - unfilled_cache_bytes - spare_bytes)
+    )
+
+    (uncached, _, cache_name), calls = await _vertex_cache_check([system, *turns], {}, "gemini-2.5-flash", use_async)
+
+    created: Final = [call.content for call in calls if call.method == "POST"]
+    assert cache_name == "cachedContents/created"
+    assert uncached == (turns[-2:] if turns_cached else turns)
+    assert [b"inline_data" in cache for cache in created] == [turns_cached]
+
+
+def _questions_marking_the_newest_two(asked: int) -> tuple[AllMessageValues, ...]:
+    def question(number: int) -> AllMessageValues:
+        text: Final = f"What happens in scene {number}?"
+        return _marked_user(text) if number >= asked - 1 else {"role": "user", "content": text}
+
+    answered: Final = tuple(
+        chain.from_iterable(
+            (question(number), {"role": "assistant", "content": f"Scene {number} ends."}) for number in range(1, asked)
+        )
+    )
+    return (*answered, question(asked))
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_web_video_the_proxy_cannot_fetch_is_fetched_once_while_the_mark_moves_to_each_new_question(
+    local_model_cost_map: None, missing_images: list[str], caplog: pytest.LogCaptureFixture, use_async: bool
+) -> None:
+    video_url: Final = f"https://videos.example.com/moving-mark-{use_async}.mp4"
+    system: Final[ChatCompletionSystemMessage] = {"role": "system", "content": "house rules " * 3000}
+    endpoints: Final = ContextCachingEndpoints(FailedCacheDownloads())
+
+    async def ask(asked: int) -> bool:
+        turns: Final = [*_video_link_opening(video_url), *_questions_marking_the_newest_two(asked)]
+        (uncached, _, _), _ = await _vertex_cache_check(
+            [system, *turns], {}, "gemini-2.5-flash", use_async, endpoints=endpoints
+        )
+        return uncached == turns
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        caches_only_the_system_prompt: Final = [await ask(asked) for asked in (2, 3, 4)]
+
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert caches_only_the_system_prompt == [True, True, True]
+    assert missing_images == [video_url]
+    assert len(warnings) == 1
+    assert video_url not in warnings[0]
 
 
 @pytest.mark.parametrize(
