@@ -3953,6 +3953,7 @@ async def _events_until_error(stream: AsyncIterable[object]) -> AsyncIterator[ob
     [
         ("response.created", 0, True),
         ("response.in_progress", 1, True),
+        ("response.metadata", 2, True),
         ("response.queued", MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS - 1, True),
         ("response.in_progress", MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS, False),
         ("response.output_item.added", 0, False),
@@ -3964,6 +3965,156 @@ def test_responses_stream_holds_event_holds_only_pre_output_lifecycle_events_und
     event_type: str, held_event_count: int, expected: bool
 ):
     assert _responses_stream_holds_event(MagicMock(type=event_type), held_event_count) is expected
+
+
+@pytest.mark.asyncio
+async def test_aresponses_retries_when_response_metadata_precedes_retryable_failure(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    failed_attempt_stream = httpx.Response(
+        200,
+        content=b"".join(
+            [
+                _background_sse_frame(
+                    {
+                        "type": "response.created",
+                        "sequence_number": 0,
+                        "response": {**_background_response_body("in_progress", False), "id": "resp_attempt_1"},
+                    }
+                ),
+                _background_sse_frame(
+                    {
+                        "type": "response.in_progress",
+                        "sequence_number": 1,
+                        "response": {**_background_response_body("in_progress", False), "id": "resp_attempt_1"},
+                    }
+                ),
+                _background_sse_frame(
+                    {"type": "response.metadata", "response_id": "resp_attempt_1", "metadata": {}}
+                ),
+                _background_sse_frame(
+                    {
+                        "type": "error",
+                        "code": "server_is_overloaded",
+                        "message": "Our servers are currently overloaded. Please try again later.",
+                    }
+                ),
+            ]
+        ),
+        headers={"content-type": "text/event-stream"},
+    )
+    succeeded_attempt_stream = httpx.Response(
+        200,
+        content=b"".join(
+            [
+                _background_sse_frame(
+                    {
+                        "type": "response.created",
+                        "sequence_number": 0,
+                        "response": {**_background_response_body("in_progress", False), "id": "resp_attempt_2"},
+                    }
+                ),
+                _background_sse_frame(
+                    {
+                        "type": "response.in_progress",
+                        "sequence_number": 1,
+                        "response": {**_background_response_body("in_progress", False), "id": "resp_attempt_2"},
+                    }
+                ),
+                _background_sse_frame(
+                    {"type": "response.metadata", "response_id": "resp_attempt_2", "metadata": {}}
+                ),
+                _background_sse_frame(
+                    {"type": "response.output_text.delta", "sequence_number": 2, "item_id": "msg_1", "delta": "ok"}
+                ),
+                _background_sse_frame(
+                    {
+                        "type": "response.completed",
+                        "sequence_number": 3,
+                        "response": {**_background_response_body("completed", False), "id": "resp_attempt_2"},
+                    }
+                ),
+            ]
+        ),
+        headers={"content-type": "text/event-stream"},
+    )
+    route: Final = respx_mock.post(_BACKGROUND_PRIMARY_URL).mock(
+        side_effect=[failed_attempt_stream, succeeded_attempt_stream]
+    )
+    router: Final = Router(
+        model_list=[{"model_name": "gpt-meta", "litellm_params": {"model": "openai/gpt-6.1-terra", "api_key": "k"}}],
+        num_retries=2,
+        retry_after=0,
+        allowed_fails=100,
+    )
+
+    stream: Final = await router.aresponses(model="gpt-meta", input="hi", stream=True)
+    events: Final = [event async for event in stream]
+
+    assert route.call_count == 2
+    assert [event.type for event in events] == [
+        "response.created",
+        "response.in_progress",
+        "response.metadata",
+        "response.output_text.delta",
+        "response.completed",
+    ]
+    assert events[0].response.id == events[-1].response.id
+    assert b"response_id:resp_attempt_2" in base64.b64decode(events[0].response.id.removeprefix("resp_"))
+
+
+@pytest.mark.asyncio
+async def test_aresponses_does_not_retry_after_output_text_follows_response_metadata(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    partial_output_stream = httpx.Response(
+        200,
+        content=b"".join(
+            [
+                _background_sse_frame(
+                    {
+                        "type": "response.created",
+                        "sequence_number": 0,
+                        "response": {**_background_response_body("in_progress", False), "id": "resp_partial"},
+                    }
+                ),
+                _background_sse_frame(
+                    {"type": "response.metadata", "response_id": "resp_partial", "metadata": {}}
+                ),
+                _background_sse_frame(
+                    {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "msg_1", "delta": "partial"}
+                ),
+                _background_sse_frame(
+                    {
+                        "type": "error",
+                        "code": "server_is_overloaded",
+                        "message": "Our servers are currently overloaded. Please try again later.",
+                    }
+                ),
+            ]
+        ),
+        headers={"content-type": "text/event-stream"},
+    )
+    route: Final = respx_mock.post(_BACKGROUND_PRIMARY_URL).mock(return_value=partial_output_stream)
+    router: Final = Router(
+        model_list=[{"model_name": "gpt-meta", "litellm_params": {"model": "openai/gpt-6.1-terra", "api_key": "k"}}],
+        num_retries=2,
+        retry_after=0,
+        allowed_fails=100,
+    )
+
+    stream: Final = await router.aresponses(model="gpt-meta", input="hi", stream=True)
+    received: Final = [item async for item in _events_until_error(stream)]
+
+    assert route.call_count == 1
+    assert [item.type for item in received[:-1]] == [
+        "response.created",
+        "response.metadata",
+        "response.output_text.delta",
+    ]
+    assert isinstance(received[-1], Exception)
 
 
 _BACKGROUND_PRIMARY_URL: Final = "https://api.openai.com/v1/responses"

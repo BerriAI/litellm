@@ -440,7 +440,9 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
     return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
 
 
-PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
+PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset(
+    {"response.created", "response.in_progress", "response.queued", "response.metadata"}
+)
 SEQUENCE_NUMBER_STAMPED_ON_EMISSION: Final = -1
 
 
