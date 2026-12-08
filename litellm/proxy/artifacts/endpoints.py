@@ -6,7 +6,7 @@ opaque origin, cannot read the viewer's gateway cookies or call gateway APIs as 
 by the dashboard.
 """
 
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -100,10 +100,13 @@ def _refused(error: ArtifactError) -> HTTPException:
 
 @router.get("/artifact/list", tags=["artifacts"])
 async def list_artifacts(
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
     search: str = "",
     tag: str = "",
     visibility: ArtifactVisibility | None = None,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ) -> ArtifactListResponse:
     """The artifacts the caller can open, newest first, filtered by title or description text, tag and visibility."""
     prisma_client, settings = _enabled()
@@ -120,7 +123,10 @@ async def list_artifacts(
 async def update_artifact(
     artifact_id: str,
     data: ArtifactSharingUpdate,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
 ) -> ArtifactSummary:
     """Change who can open an artifact. Only its owner or a proxy admin may."""
     prisma_client, settings = _enabled()
@@ -134,7 +140,10 @@ async def update_artifact(
 @router.delete("/artifact/{artifact_id}", tags=["artifacts"])
 async def delete_artifact(
     artifact_id: str,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    user_api_key_dict: Annotated[
+        UserAPIKeyAuth,
+        Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+    ],
 ) -> dict[str, str]:
     """Delete an artifact and its stored page. Only its owner or a proxy admin may."""
     prisma_client, settings = _enabled()

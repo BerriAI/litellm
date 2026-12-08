@@ -587,8 +587,12 @@ async def _after_users_deleted(
     )
     await evict_and_broadcast(cache_keys=deletion.jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
     await evict_and_broadcast(cache_keys=sorted(user_ids), user_api_key_cache=user_api_key_cache)
-    from litellm.proxy.proxy_server import spend_counter_store
+    from litellm.proxy.artifacts import service as artifact_service
+    from litellm.proxy.proxy_server import general_settings_view, prisma_client, spend_counter_store
 
+    if prisma_client is not None:
+        artifact_settings: Final = artifact_service.load_artifact_settings(general_settings_view())
+        await artifact_service.forget_users(prisma_client, artifact_settings, sorted(user_ids))
     await drop_committed_spend(spend_counter_store, tuple(user_counter(user_id) for user_id in sorted(user_ids)))
     for removal in deletion.removals.values():
         _emit_team_members_metric(removal.team)

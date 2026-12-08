@@ -55,7 +55,10 @@ const respond = async (request: Request): Promise<Response> => {
     path: `${url.pathname}${url.search}`,
     body: text ? JSON.parse(text) : undefined,
   });
-  const payload = request.method === "GET" ? { artifacts: [OWNED, SHARED], allow_public_links: false } : OWNED;
+  const payload =
+    request.method === "GET"
+      ? { artifacts: [OWNED, SHARED], allow_public_links: false }
+      : { ...OWNED, shared_with: text ? JSON.parse(text).share_with : OWNED.shared_with };
   return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
 };
 
@@ -131,5 +134,21 @@ describe("Artifacts page", () => {
         },
       ]),
     );
+  });
+
+  it("shows the saved invite list when sharing again from the open viewer", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "Open actions for <img src=x onerror=alert(1)>" }));
+    await user.click(await screen.findByRole("menuitem", { name: "View" }));
+    await user.click(await screen.findByRole("button", { name: "Share" }));
+    fireEvent.change(await screen.findByLabelText("Invite people"), { target: { value: "bo@example.com" } });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByLabelText("Invite people")).not.toBeInTheDocument());
+
+    await user.click(await screen.findByRole("button", { name: "Share" }));
+
+    expect(await screen.findByLabelText("Invite people")).toHaveValue("bo@example.com");
   });
 });

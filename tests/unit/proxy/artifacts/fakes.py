@@ -34,7 +34,14 @@ class FakeArtifactTable:
 
     async def find_many(self, where=None, order=None, take=None):
         self.last_where = where
-        return list(self.rows.values())
+        owners = (where or {}).get("user_id", {}).get("in")
+        invited = (where or {}).get("shared_with_user_ids", {}).get("hasSome")
+        return [
+            row
+            for row in self.rows.values()
+            if (owners is None or row.user_id in owners)
+            and (invited is None or set(row.shared_with_user_ids) & set(invited))
+        ]
 
     async def create(self, data):
         defaults = {
@@ -55,6 +62,9 @@ class FakeArtifactTable:
 
     async def delete(self, where):
         return self.rows.pop(where["artifact_id"])
+
+    async def delete_many(self, where):
+        return len([self.rows.pop(artifact_id) for artifact_id in where["artifact_id"]["in"]])
 
 
 class FakeUserTable:

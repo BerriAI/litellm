@@ -65,10 +65,10 @@ export function ArtifactsTable({
   onDeleteClick,
 }: ArtifactsTableProps) {
   const { t } = useTranslation();
-  const columns = useMemo(
-    () => getArtifactsTableColumns({ onViewClick, onShareClick, onDeleteClick, onTagClick: onTagChange, t }),
-    [onViewClick, onShareClick, onDeleteClick, onTagChange, t],
-  );
+  const columns = useMemo(() => {
+    const handlers = { onViewClick, onShareClick, onDeleteClick, onTagClick: onTagChange, t };
+    return getArtifactsTableColumns(handlers);
+  }, [onViewClick, onShareClick, onDeleteClick, onTagChange, t]);
   const visibilityItems = useMemo(
     () => [
       { value: ANY_VISIBILITY, label: t("artifacts.table.filters.anyVisibility") },

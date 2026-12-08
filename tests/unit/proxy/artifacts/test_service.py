@@ -428,3 +428,41 @@ def test_valid_settings_default_public_links_to_off():
 
     assert loaded is not None
     assert (loaded.allow_public_links, loaded.s3_path) == (False, "artifacts")
+
+
+@pytest.mark.asyncio
+async def test_republish_without_visibility_does_not_write_visibility_back(monkeypatch):
+    prisma = fake_prisma()
+    table = prisma.db.litellm_artifacttable
+    written = []
+    update = table.update
+
+    async def recording_update(where, data):
+        written.append(data)
+        return await update(where, data)
+
+    with fake_s3(monkeypatch):
+        first = await _publish(prisma, visibility="org")
+        monkeypatch.setattr(table, "update", recording_update)
+        _ = await _publish(prisma, artifact_id=first.artifact_id, html="<p>v2</p>")
+        _ = await _publish(prisma, artifact_id=first.artifact_id, visibility="private")
+
+    assert ["visibility" in data for data in written] == [False, True]
+    assert table.rows[first.artifact_id].visibility == "private"
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_user_deletes_their_artifacts_and_withdraws_their_invites(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        owned = await _publish(prisma, viewer=Viewer(user_id="out"))
+        shared = await _publish(prisma, share_with=["out@example.com", "mate@example.com"])
+
+        await service.forget_users(prisma, settings(), ["out"])
+
+        rows = prisma.db.litellm_artifacttable.rows
+        assert list(rows) == [shared.artifact_id]
+        assert rows[shared.artifact_id].shared_with_user_ids == ["mate"]
+        assert len(objects) == 1
+        assert await service.read_artifact_html(prisma, settings(), Viewer(user_id="out"), owned.artifact_id) is None
+        assert await service.read_artifact_html(prisma, settings(), Viewer(user_id="out"), shared.artifact_id) is None

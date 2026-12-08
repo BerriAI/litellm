@@ -73,6 +73,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
     onSuccess: (artifact) => {
       toast.success(t("artifacts.view.toasts.shared", { name: artifact.title }));
       setSharing(null);
+      setViewing((open) => (open?.artifact_id === artifact.artifact_id ? artifact : open));
       invalidateList();
     },
     onError: (error: Error) => {
@@ -87,6 +88,7 @@ export function ArtifactsView({ accessToken }: ArtifactsViewProps) {
     onSuccess: (artifact) => {
       toast.success(t("artifacts.view.toasts.deleted", { name: artifact.title }));
       setDeleting(null);
+      setViewing((open) => (open?.artifact_id === artifact.artifact_id ? null : open));
       invalidateList();
     },
     onError: (error: Error) => {

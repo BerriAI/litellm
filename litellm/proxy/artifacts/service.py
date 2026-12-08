@@ -164,7 +164,8 @@ async def _discard(storage_url: str, settings: ArtifactSettings, prisma_client: 
 
 
 def _table(prisma_client: "PrismaClient") -> TableActions["prisma_models.LiteLLM_ArtifactTable"]:
-    return ArtifactRepository(prisma_client).table
+    """Always the primary. A replica that lags would keep serving a page after its owner revoked access."""
+    return ArtifactRepository(prisma_client, use_writer=True).table
 
 
 async def viewer_for_user(prisma_client: "PrismaClient", user_id: str | None) -> Viewer:
@@ -172,7 +173,7 @@ async def viewer_for_user(prisma_client: "PrismaClient", user_id: str | None) ->
     takes effect on the next request."""
     if not user_id:
         return Viewer()
-    user: Final = await UserRepository(prisma_client).find_by_id(user_id)
+    user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(user_id)
     if user is None:
         return Viewer(user_id=user_id)
     return Viewer(
@@ -187,7 +188,7 @@ async def _key_speaks_for_its_user(prisma_client: "PrismaClient", key: UserAPIKe
     key for a teammate, and that key must not open, replace or delete the teammate's private artifacts."""
     if key.created_by is None or key.created_by in (key.user_id, LITELLM_PROXY_ADMIN_NAME):
         return True
-    creator: Final = await UserRepository(prisma_client).find_by_id(key.created_by)
+    creator: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(key.created_by)
     return creator is not None and creator.user_role == LitellmUserRoles.PROXY_ADMIN.value
 
 
@@ -196,7 +197,7 @@ async def viewer_for_key(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> 
     Team A key neither lists Team B's artifacts nor publishes into Team B."""
     if not key.user_id or not await _key_speaks_for_its_user(prisma_client, key):
         return Viewer()
-    user: Final = await UserRepository(prisma_client).find_by_id(key.user_id)
+    user: Final = await UserRepository(prisma_client, use_writer=True).find_by_id(key.user_id)
     return Viewer(
         user_id=key.user_id,
         team_ids=frozenset({key.team_id} if key.team_id else ()),
@@ -227,7 +228,7 @@ async def _invited_user_ids(prisma_client: "PrismaClient", emails: Sequence[str]
     someone who later edits their own profile email to an invited address gains nothing."""
     if not emails:
         return ()
-    users: Final = await UserRepository(prisma_client).table.find_many(
+    users: Final = await UserRepository(prisma_client, use_writer=True).table.find_many(
         where={"OR": [{"user_email": {"equals": email, "mode": "insensitive"}} for email in emails]},
         take=MAX_SHARE_RECIPIENTS * 2,
     )
@@ -294,9 +295,11 @@ async def publish_artifact(
     )
     team_id: Final = existing.team_id if existing else viewer.publish_team_id
     _check_visibility(visibility, team_id, settings)
+    # An omitted visibility is left out of the write, so a republish that raced a sharing change cannot restore
+    # the audience it read before uploading.
     fields: Final[Mapping[str, object]] = {
         "title": request.title,
-        "visibility": visibility.value,
+        **({"visibility": visibility.value} if request.visibility is not None or existing is None else {}),
         **({"description": request.description} if request.description is not None else {}),
         **({"tags": list(_tags(request.tags))} if request.tags is not None else {}),
         **await _share_fields(prisma_client, request.share_with),
@@ -404,6 +407,29 @@ async def delete_artifact(
         raise ArtifactError(ARTIFACT_NOT_FOUND)
     await table.delete(where={"artifact_id": artifact_id})
     await _discard(existing.storage_url, settings, prisma_client)
+
+
+async def forget_users(
+    prisma_client: "PrismaClient", settings: ArtifactSettings | None, user_ids: Sequence[str]
+) -> None:
+    """Drop everything artifacts hold for deleted users. A user id can be reused by ``/user/new`` once the user is
+    gone, so their artifacts are deleted and their invites withdrawn instead of passing to whoever recreates it."""
+    if not user_ids:
+        return
+    table: Final = _table(prisma_client)
+    while owned := await table.find_many(where={"user_id": {"in": list(user_ids)}}, take=MAX_LISTED_ARTIFACTS):
+        _ = await table.delete_many(where={"artifact_id": {"in": [row.artifact_id for row in owned]}})
+        for row in owned:
+            if settings is not None or row.storage_url.startswith(LITELLM_DB_STORAGE_URL_PREFIX):
+                await _discard(row.storage_url, settings or ArtifactSettings(), prisma_client)
+    while invited := await table.find_many(
+        where={"shared_with_user_ids": {"hasSome": list(user_ids)}}, take=MAX_LISTED_ARTIFACTS
+    ):
+        for row in invited:
+            _ = await table.update(
+                where={"artifact_id": row.artifact_id},
+                data={"shared_with_user_ids": [kept for kept in row.shared_with_user_ids if kept not in user_ids]},
+            )
 
 
 async def read_artifact_html(

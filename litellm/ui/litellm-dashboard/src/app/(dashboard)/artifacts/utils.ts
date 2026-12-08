@@ -27,7 +27,7 @@ export const selectableVisibilities = (
   hasTeam: boolean,
   current: ArtifactVisibility,
 ): ArtifactVisibility[] =>
-  ARTIFACT_VISIBILITIES.filter(
-    (visibility) =>
-      visibility === current || ((visibility !== "public" || allowPublicLinks) && (visibility !== "team" || hasTeam)),
-  );
+  ARTIFACT_VISIBILITIES.filter((visibility) => {
+    const isOffered = visibility === "public" ? allowPublicLinks : visibility !== "team" || hasTeam;
+    return visibility === current || isOffered;
+  });
