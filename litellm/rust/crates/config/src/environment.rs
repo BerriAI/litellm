@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use litellm_env::Lookup;
 use litellm_python_compat::{
-    lenient::{FloatOrUnset, LimitOrUnset, UintOrUnset},
+    lenient::{FloatOrUnset, LaxBool, LimitOrUnset, UintOrUnset},
     unicode::isspace,
 };
 use serde::{Deserialize, Deserializer};
@@ -48,6 +48,8 @@ pub struct Environment {
     #[serde_as(as = "LimitOrUnset")]
     pub max_base64_length_for_logging: Option<u64>,
     pub litellm_tpm_token_reservation_enabled: Option<Flag>,
+    #[serde_as(as = "LaxBool")]
+    pub store_prompts_in_spend_logs: Option<bool>,
     #[serde_as(as = "UintOrUnset")]
     pub proxy_batch_write_at: Option<u64>,
     #[serde_as(as = "UintOrUnset")]

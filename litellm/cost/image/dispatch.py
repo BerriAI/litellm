@@ -1,0 +1,310 @@
+import re
+from collections.abc import Mapping
+from functools import partial
+from typing import Final, Protocol
+
+from pydantic import TypeAdapter
+
+import litellm
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
+from litellm.cost.shared.utils import ImageTokenCostReporter, deployment_pricing
+from litellm.types.utils import CallTypes, ImageResponse, ModelInfo, PassthroughCallTypes
+
+# Pre-resolved CallTypes enum values for fast membership checks
+_IMAGE_RESPONSE_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.image_generation.value,
+        CallTypes.aimage_generation.value,
+        PassthroughCallTypes.passthrough_image_generation.value,
+        CallTypes.image_edit.value,
+        CallTypes.aimage_edit.value,
+    }
+)
+
+_IMAGE_REQUEST_PARAMS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
+
+_FLAT_OUTPUT_IMAGE_PRICE: Final[frozenset[str]] = frozenset({"output_cost_per_image"})
+_VOLCENGINE_OUTPUT_IMAGE_PRICES: Final[frozenset[str]] = frozenset(
+    {"output_cost_per_image", "output_cost_per_image_1K", "output_cost_per_image_2K"}
+)
+
+
+def _deployment_prices_images_without_an_output_price(
+    pricing: ModelInfo | None, output_prices: frozenset[str] = _FLAT_OUTPUT_IMAGE_PRICE
+) -> bool:
+    return pricing is not None and (
+        "input_cost_per_pixel" in pricing or ("input_cost_per_image" in pricing and output_prices.isdisjoint(pricing))
+    )
+
+
+_IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
+
+
+def _requested_image_param(optional_params: Mapping[str, object] | None, key: str) -> str | None:
+    value: Final = None if optional_params is None else optional_params.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _requested_image_size(optional_params: Mapping[str, object] | None) -> str | None:
+    value: Final = _requested_image_param(optional_params, "size")
+    return value.replace("*", "x") if value is not None and _IMAGE_SIZE_PATTERN.fullmatch(value) else None
+
+
+class _ModelPricedImageCostCalculator(Protocol):
+    def __call__(self, model: str, image_response: ImageResponse, model_info: ModelInfo | None = None) -> float: ...
+
+
+def _model_priced_image_cost_calculator(
+    custom_llm_provider: str | None,
+    model: str,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+) -> _ModelPricedImageCostCalculator | None:
+    match custom_llm_provider:
+        case litellm.LlmProviders.RECRAFT.value:
+            from litellm.cost.image.providers.recraft import cost_calculator as recraft_image_cost_calculator
+
+            return recraft_image_cost_calculator
+        case litellm.LlmProviders.AIML.value:
+            from litellm.cost.image.providers.aiml import cost_calculator as aiml_image_cost_calculator
+
+            return aiml_image_cost_calculator
+        case litellm.LlmProviders.COMETAPI.value:
+            from litellm.cost.image.providers.cometapi import (
+                cost_calculator as cometapi_image_cost_calculator,
+            )
+
+            return cometapi_image_cost_calculator
+        case litellm.LlmProviders.TENCENT.value:
+            from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
+            from litellm.llms.tencent.image_generation.transformation import is_tokenhub_image_model
+
+            return (
+                partial(tencent_image_cost_calculator, report_token_cost=report_token_cost)
+                if is_tokenhub_image_model(model)
+                else None
+            )
+        case litellm.LlmProviders.VOLCENGINE.value:
+            if _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES):
+                return None
+            from litellm.cost.image.providers.volcengine import (
+                cost_calculator as volcengine_image_cost_calculator,
+            )
+
+            return volcengine_image_cost_calculator
+        case litellm.LlmProviders.DASHSCOPE.value:
+            if _deployment_prices_images_without_an_output_price(pricing):
+                return None
+            from litellm.cost.image.providers.dashscope import (
+                cost_calculator as dashscope_image_cost_calculator,
+            )
+
+            return dashscope_image_cost_calculator
+        case litellm.LlmProviders.MINIMAX.value:
+            from litellm.cost.image.providers.openai import (
+                cost_calculator as openai_gpt_image_cost_calculator,
+            )
+
+            return partial(
+                openai_gpt_image_cost_calculator,
+                custom_llm_provider=litellm.LlmProviders.MINIMAX.value,
+                report_token_cost=report_token_cost,
+            )
+        case _:
+            return None
+
+
+class CostCalculatorUtils:
+    @staticmethod
+    def call_type_has_image_response(call_type: str) -> bool:
+        """
+        Returns True if the call type has an image response
+
+        eg calls that have image response:
+        - Image Generation
+        - Image Edit
+        - Passthrough Image Generation
+        """
+        return call_type in _IMAGE_RESPONSE_CALL_TYPES
+
+    _call_type_has_image_response = call_type_has_image_response
+
+    @staticmethod
+    def route_image_generation_cost_calculator(
+        model: str,
+        completion_response: ImageResponse,
+        custom_llm_provider: str | None = None,
+        quality: str | None = None,
+        n: int | None = None,
+        size: str | None = None,
+        optional_params: Mapping[str, object] | None = None,
+        call_type: str | None = None,
+        model_info: ModelInfo | None = None,
+        vertex_location: str | None = None,
+        service_tier: str | None = None,
+        *,
+        report_token_cost: ImageTokenCostReporter | None = None,
+    ) -> float:
+        """
+        Route the image generation cost calculator based on the custom_llm_provider
+
+        ``model_info`` is the deployment's own price table. Its valid prices are laid over the shared
+        cost-map entry and handed to the provider calculator, so per-image, per-pixel and per-token
+        deployment prices all apply while provider logic (token-first billing, grounding surcharges,
+        image counting) stays in one place. An unparseable price is logged and ignored.
+        """
+        from litellm.cost.image.providers.azure_ai import (
+            cost_calculator as azure_ai_image_cost_calculator,
+        )
+        from litellm.cost.image.providers.bedrock import (
+            cost_calculator as bedrock_image_cost_calculator,
+        )
+        from litellm.cost.image.providers.gemini import (
+            cost_calculator as gemini_image_cost_calculator,
+        )
+        from litellm.cost.image.providers.vertex_ai import (
+            cost_calculator as vertex_ai_image_cost_calculator,
+        )
+
+        resolved_size: Final = (
+            size or completion_response.size or _requested_image_size(optional_params) or "1024-x-1024"
+        )
+        resolved_quality: Final = (
+            quality or completion_response.quality or _requested_image_param(optional_params, "quality") or "standard"
+        )
+        resolved_n: Final = n if n is not None else (len(completion_response.data) if completion_response.data else 0)
+        pricing: Final = deployment_pricing(model_info)
+        if custom_llm_provider == litellm.LlmProviders.XAI.value:
+            from litellm.cost.image.providers.xai import cost_calculator as xai_image_cost_calculator
+
+            xai_cost: Final = xai_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                quality=quality,
+                n=resolved_n,
+                optional_params=_IMAGE_REQUEST_PARAMS.validate_python(optional_params),
+                call_type=call_type,
+                model_info=pricing,
+            )
+            if xai_cost is not None:
+                return xai_cost
+        model_priced_calculator: Final = _model_priced_image_cost_calculator(
+            custom_llm_provider, model, pricing, report_token_cost
+        )
+
+        if model_priced_calculator is not None:
+            return model_priced_calculator(model=model, image_response=completion_response, model_info=pricing)
+        if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
+            if isinstance(completion_response, ImageResponse):
+                return vertex_ai_image_cost_calculator(
+                    model=model,
+                    image_response=completion_response,
+                    model_info=pricing,
+                    vertex_location=vertex_location,
+                    service_tier=service_tier,
+                    report_token_cost=report_token_cost,
+                )
+        elif custom_llm_provider == litellm.LlmProviders.BEDROCK.value:
+            if isinstance(completion_response, ImageResponse):
+                return bedrock_image_cost_calculator(
+                    model=model,
+                    size=resolved_size,
+                    image_response=completion_response,
+                    optional_params=None if optional_params is None else dict(optional_params),
+                )
+            raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
+        elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
+            if call_type in (
+                CallTypes.image_edit.value,
+                CallTypes.aimage_edit.value,
+            ):
+                from litellm.cost.image.providers.gemini_edit import (
+                    cost_calculator as gemini_image_edit_cost_calculator,
+                )
+
+                return gemini_image_edit_cost_calculator(
+                    model=model,
+                    image_response=completion_response,
+                    model_info=pricing,
+                    report_token_cost=report_token_cost,
+                )
+            from litellm.cost.image.providers.gemini import (
+                cost_calculator as gemini_image_cost_calculator,
+            )
+
+            return gemini_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                model_info=pricing,
+                report_token_cost=report_token_cost,
+            )
+        elif custom_llm_provider == litellm.LlmProviders.AZURE_AI.value:
+            return azure_ai_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                size=resolved_size,
+                n=resolved_n,
+                optional_params=optional_params,
+                model_info=pricing,
+                report_token_cost=report_token_cost,
+            )
+        elif custom_llm_provider == litellm.LlmProviders.FAL_AI.value:
+            from litellm.cost.image.providers.fal_ai import (
+                cost_calculator as fal_ai_image_cost_calculator,
+            )
+
+            return fal_ai_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                optional_params=optional_params,
+                model_info=pricing,
+            )
+        elif custom_llm_provider == litellm.LlmProviders.RUNWAYML.value:
+            from litellm.cost.image.providers.runwayml import cost_calculator as runwayml_image_cost_calculator
+
+            return runwayml_image_cost_calculator(
+                model=model,
+                image_response=completion_response,
+                optional_params=optional_params,
+                model_info=pricing,
+                size=size or completion_response.size or _requested_image_size(optional_params),
+            )
+        elif (
+            custom_llm_provider == litellm.LlmProviders.OPENAI.value
+            or custom_llm_provider == litellm.LlmProviders.AZURE.value
+        ):
+            # gpt-image models use token-based pricing.
+            model_lower: Final = model.lower()
+            if "gpt-image" in model_lower:
+                from litellm.cost.image.providers.openai import (
+                    cost_calculator as openai_gpt_image_cost_calculator,
+                )
+
+                return openai_gpt_image_cost_calculator(
+                    model=model,
+                    image_response=completion_response,
+                    custom_llm_provider=custom_llm_provider,
+                    model_info=pricing,
+                    report_token_cost=report_token_cost,
+                )
+            # Fall through to default for DALL-E models
+            return default_image_cost_calculator(
+                model=model,
+                quality=resolved_quality,
+                custom_llm_provider=custom_llm_provider,
+                n=resolved_n,
+                size=resolved_size,
+                optional_params=optional_params,
+                model_info=pricing,
+            )
+        else:
+            return default_image_cost_calculator(
+                model=model,
+                quality=resolved_quality,
+                custom_llm_provider=custom_llm_provider,
+                n=resolved_n,
+                size=resolved_size,
+                optional_params=optional_params,
+                model_info=pricing,
+            )
+        return 0.0

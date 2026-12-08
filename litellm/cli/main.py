@@ -205,9 +205,18 @@ def _install_sdk_until_first_use() -> None:
     importlib.import_module = _import_module_initializing_sdk
 
 
+def _trust_system_certificates() -> None:
+    if importlib.util.find_spec("truststore") is None:
+        return
+    import truststore
+
+    truststore.inject_into_ssl()
+
+
 def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
     if SDK_PACKAGE not in sys.modules:
         _install_sdk_until_first_use()
+    _trust_system_certificates()
 
     from litellm.proxy.client.cli.main import cli as lite
     from litellm.proxy.client.cli.main import litellm_proxy_cli as deprecated_litellm_proxy

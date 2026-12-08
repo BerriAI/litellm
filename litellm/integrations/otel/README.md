@@ -296,8 +296,11 @@ nothing here imports outside it:
   `config.yaml` — the latter reach the config through the logger's constructor
   kwargs. `baggage_team_metadata_keys` is empty by default, so none of a team's
   free-form metadata is promoted until each sub-key is explicitly allowlisted.
-  To suppress service spans with no request parent, set `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`
-  or `emit_background_service_spans: false` under `callback_settings.otel`.
+  To suppress service spans that would start their own trace, set `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`
+  or `emit_background_service_spans: false` under `callback_settings.otel`. That covers background jobs with no
+  request parent and the post-response work (the response-cache write, the Redis batch flush, success-callback DB
+  reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
+  made after the response, like a shadow eval's classifier call, stays in its request's trace.
   `excluded_services` withholds datastore spans from key/team `callback_vars`
   destinations while the operator's own exporters keep them: set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`

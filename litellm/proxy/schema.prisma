@@ -11,6 +11,7 @@ generator client {
 
 // Budget / Rate Limits for an org
 model LiteLLM_BudgetTable {
+  scopes LiteLLM_BudgetScope[]
   rollover_max_budget Float?
   apps LiteLLM_AppTable[] @relation("AppBudget")
   app_groups LiteLLM_AppGroupTable[] @relation("AppGroupBudget")
@@ -303,11 +304,13 @@ model LiteLLM_AgentIdentity {
   tenant_id String
   client_id String
   service_principal_id String?
+  workload_principal_id String?
   required_roles String[] @default([])
   required_scopes String[] @default(["user_impersonation"])
   revision String @default(uuid())
   last_authenticated_at DateTime?
   @@unique([provider, tenant_id, client_id])
+  @@unique([provider, tenant_id, workload_principal_id], map: "LiteLLM_AgentIdentity_provider_tenant_workload_principal_key")
   @@unique([issuer, service_principal_id])
 }
 
@@ -497,6 +500,8 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    lens_self_opted_out Boolean @default(false) @ignore
+    lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?
@@ -551,6 +556,8 @@ model LiteLLM_ObjectPermissionTable {
   mcp_toolsets          String[]       @default([]) // Toolset IDs granted to this key/team/user
   search_tools          String[]       @default([]) // search_tool_name values this key/team/user may call
   mcp_tool_search_enabled Boolean?
+  mcp_tool_search_ranking String?
+  mcp_tool_search_embedding_model String?
   mcp_auth_profiles     Json?          @ignore
   skills                String[]       @default([]) // Claude Code plugin names granted to this key/team beyond the public (enabled) set
   apps                  String[]       @default([])
@@ -605,6 +612,7 @@ model LiteLLM_MCPServerTable {
   token_url          String?
   registration_url   String?
   oauth2_flow        String?
+  oauth_identity_binding Json?
   token_exchange_endpoint String?
   // Named for the RFC 8693 "audience" token-exchange request parameter (that flow only).
   // RFC 8707 resource indicators are a separate concept, named "resource" in the v2 egress types.
@@ -617,6 +625,7 @@ model LiteLLM_MCPServerTable {
   oauth_passthrough Boolean @default(false)
   dcr_bridge Boolean?
   per_server_oauth_discovery Boolean @default(false)
+  forward_client_meta Boolean @default(false)
   is_byok               Boolean  @default(false)
   byok_description      String[] @default([])
   byok_api_key_help_url String?
@@ -926,9 +935,27 @@ model LiteLLM_Config {
   reload_revision BigInt @default(0)
 }
 
+model LiteLLM_BudgetScope {
+  scope_id    String   @id @default(uuid())
+  budget_id   String
+  anchor_type String
+  anchor_id   String
+  match       Json
+  group_by    String[] @default([])
+  created_at  DateTime @default(now())
+  created_by  String
+  updated_at  DateTime @default(now()) @updatedAt
+  updated_by  String
+  budget      LiteLLM_BudgetTable @relation(fields: [budget_id], references: [budget_id])
+
+  @@index([anchor_type, anchor_id])
+  @@index([budget_id])
+}
+
 // View spend, model, api_key per request
 model LiteLLM_SpendLogs {
   request_id          String @id
+  ai_tool             String?
   call_type           String
   api_key             String  @default ("") // Hashed API Token. Not the actual Virtual Key. Equivalent to 'token' column in LiteLLM_VerificationToken
   spend               Float    @default(0.0)
@@ -1111,6 +1138,16 @@ model LiteLLM_DailyUserSpend {
   @@index([model])
   @@index([mcp_namespaced_tool_name])
   @@index([endpoint])
+}
+
+model LiteLLM_ProviderDailyBilledSpend {
+  provider     String
+  date         String
+  billed_spend Float
+  scope        String
+  fetched_at   DateTime @default(now())
+
+  @@id([provider, date])
 }
 
 // Key-free daily rollup of LiteLLM_DailyUserSpend, read by the global usage view
@@ -1313,6 +1350,8 @@ model LiteLLM_DailyAgentSpend {
 model LiteLLM_DailyTeamSpend {
   id                  String   @id @default(uuid())
   team_id             String?
+  user_id             String   @default("")
+  ai_tool             String   @default("")
   date                String
   api_key             String   
   model               String?
@@ -1341,7 +1380,7 @@ model LiteLLM_DailyTeamSpend {
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
-  @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])
+  @@unique([team_id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint, user_id, ai_tool], map: "LiteLLM_DailyTeamSpend_dimensions_key")
   @@index([date])
   @@index([team_id, date])
   @@index([api_key])
@@ -1531,6 +1570,7 @@ model LiteLLM_ManagedVectorStoresTable {
 model LiteLLM_GuardrailsTable {
   guardrail_id String @id @default(uuid())
   guardrail_name String @unique
+  activated_mounted_class String?
   litellm_params Json
   guardrail_info Json?
   team_id String?

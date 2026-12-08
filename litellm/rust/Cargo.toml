@@ -31,6 +31,7 @@ litellm-gateway-inference = { path = "crates/gateway-inference" }
 litellm-gateway-auth = { path = "crates/gateway-auth" }
 litellm-gateway-auth-core = { path = "crates/gateway-auth-core" }
 litellm-auth-store = { path = "crates/auth-store" }
+litellm-budget-scopes = { path = "crates/budget-scopes" }
 litellm-call-scope = { path = "crates/call-scope" }
 litellm-coroutine = { path = "crates/coroutine" }
 litellm-host = { path = "crates/host" }
@@ -80,6 +81,7 @@ litellm-cache = { path = "crates/cache" }
 litellm-cache-azure-blob = { path = "crates/cache-azure-blob" }
 litellm-cache-memory = { path = "crates/cache-memory" }
 litellm-cache-s3 = { path = "crates/cache-s3" }
+litellm-cache-redis = { path = "crates/cache-redis" }
 litellm-s3 = { path = "crates/s3" }
 litellm-cache-gcs = { path = "crates/cache-gcs" }
 litellm-cache-disk = { path = "crates/cache-disk" }
