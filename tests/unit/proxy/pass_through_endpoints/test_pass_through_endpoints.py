@@ -12403,6 +12403,7 @@ PROXY_STAMPED_NAMES: Final = frozenset(
         "_litellm_strip_stream_usage",
         "_litellm_stream_usage_injected",
         "client_side_timeout",
+        "client_side_stream_ttft_timeout",
         "model_file_id_mapping",
     )
 )

@@ -133,7 +133,9 @@ class AgentIdentityStore:
                 return None
         elif isinstance(cached, str):
             return cached
-        lease: Final = await self.cache.lease(cache_key) if self.cache is not None else None
+        shares_entra_miss: Final = provider == "microsoft_entra" and self.cache is not None and self.cache.has_redis
+        known_unbound: Final = shares_entra_miss and cached == _UNBOUND_CLIENT
+        lease: Final = await self.cache.lease(cache_key) if self.cache is not None and not known_unbound else None
         where: Final[LiteLLM_AgentIdentityWhereUniqueInput] = {
             "provider_tenant_id_client_id": {
                 "provider": provider,
@@ -146,11 +148,10 @@ class AgentIdentityStore:
         except Exception:
             return AgentIdentityFailure(code="policy_unavailable", message="Agent identity could not be loaded")
         if agent_id is None:
-            if check_retired:
-                return await self.unbound_client(where)
-            if self.cache is not None and lease is not None:
+            caches_miss: Final = shares_entra_miss or not check_retired
+            if self.cache is not None and lease is not None and caches_miss:
                 _ = await self.cache.async_set_leased(lease, _UNBOUND_CLIENT, _UNBOUND_CLIENT_TTL_SECONDS)
-            return None
+            return await self.unbound_client(where) if check_retired else None
         if self.cache is not None and lease is not None:
             _ = await self.cache.async_set_leased(lease, agent_id, get_management_object_ttl(self.cache))
         return agent_id
