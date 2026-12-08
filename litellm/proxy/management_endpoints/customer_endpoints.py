@@ -247,8 +247,8 @@ async def unblock_user(data: BlockUsers) -> Mapping[str, tuple[str, ...]]:
         )
     if prisma_client is None and blocked_user_list is None:
         raise HTTPException(
-            status_code=500,
-            detail={"error": CommonProxyErrors.db_not_connected_error.value},
+            status_code=400,
+            detail={"error": "Nothing to unblock. No database is connected and `blocked_user_list` is not set."},
         )
 
     if prisma_client is not None:

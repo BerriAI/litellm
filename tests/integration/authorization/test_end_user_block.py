@@ -292,7 +292,7 @@ def test_blocked_end_user_is_refused_on_every_proxy_and_unblock_restores(
             assert _observed(upstream) == expected_observations
 
 
-def test_unblock_route_requires_the_blocked_user_check_callback(gateway: Gateway, tmp_path: Path) -> None:
+def test_unblock_route_clears_the_stored_flag_with_and_without_the_callback(gateway: Gateway, tmp_path: Path) -> None:
     with ExitStack() as stack:
         callback_proxy: Final = _one_callback_proxy(gateway, tmp_path, stack)
         end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
@@ -304,18 +304,18 @@ def test_unblock_route_requires_the_blocked_user_check_callback(gateway: Gateway
         assert _blocked_row(end_user) == [{"blocked": True}]
 
         shared: Final = gateway.request("POST", "/customer/unblock", {"user_ids": [end_user]})
-        assert shared.status_code == 400, shared.text
-        assert shared.json() == {"detail": {"error": "Blocked user check was never set. This call has no effect."}}, (
-            shared.text
-        )
+        assert shared.status_code == 200, shared.text
+        assert shared.json() == {"blocked_users": []}, shared.text
+        assert _blocked_row(end_user) == [{"blocked": False}]
+
+        reblocked: Final = callback_proxy.request("POST", "/customer/block", {"user_ids": [end_user]})
+        assert reblocked.status_code == 200, reblocked.text
         assert _blocked_row(end_user) == [{"blocked": True}]
 
         callback_response: Final = callback_proxy.request("POST", "/customer/unblock", {"user_ids": [end_user]})
-        assert callback_response.status_code == 400, callback_response.text
-        assert callback_response.json() == {
-            "detail": {"error": "Blocked user check was never set. This call has no effect."}
-        }, callback_response.text
-        assert _blocked_row(end_user) == [{"blocked": True}]
+        assert callback_response.status_code == 200, callback_response.text
+        assert callback_response.json() == {"blocked_users": []}, callback_response.text
+        assert _blocked_row(end_user) == [{"blocked": False}]
 
 
 def test_block_route_returns_the_blocked_records(gateway: Gateway) -> None:

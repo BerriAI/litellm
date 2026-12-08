@@ -816,7 +816,7 @@ def test_unblock_customer_refuses_a_file_backed_list_before_writing_anything(
     mock_prisma_client.db.litellm_endusertable.update_many.assert_not_awaited()
 
 
-def test_unblock_customer_without_a_database_or_a_list_fails(mock_user_api_key_auth, monkeypatch):
+def test_unblock_customer_without_a_database_or_a_list_is_a_client_error(mock_user_api_key_auth, monkeypatch):
     monkeypatch.setattr(litellm, "blocked_user_list", None)
 
     with patch("litellm.proxy.proxy_server.prisma_client", None):
@@ -826,7 +826,7 @@ def test_unblock_customer_without_a_database_or_a_list_fails(mock_user_api_key_a
             headers={"Authorization": "Bearer test-key"},
         )
 
-    assert response.status_code == 500
+    assert response.status_code == 400
 
 
 def test_delete_customer_success_serializes_through_response_model(mock_prisma_client, mock_user_api_key_auth):
