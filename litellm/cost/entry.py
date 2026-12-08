@@ -827,7 +827,7 @@ def completion_cost(
                 if litellm_logging_obj is not None:
                     request_model_for_cost = litellm_logging_obj.model
 
-                request_rates: Final = partial(
+                request_rates = partial(
                     cost_per_token,
                     model=model,
                     custom_llm_provider=pricing_provider_for_cost_candidate(
