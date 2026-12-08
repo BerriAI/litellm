@@ -1950,6 +1950,26 @@ async def test_native_authorize_without_session_redirects_to_login_before_any_lo
 
 
 @pytest.mark.asyncio
+async def test_a_signed_out_caller_is_sent_to_login_before_the_moyai_connection_is_looked_up():
+    """Anyone can register a client, so a request with no session must cost no connection lookup,
+    whether or not a Moyai deployment is connected."""
+    callback = "https://moyai.example/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    looked_up = []
+
+    async def lookup():
+        looked_up.append(1)
+        return "https://moyai.example"
+
+    response = await _native_authorize(
+        client_id, session_user_id=None, redirect_uri=callback, lookup_hosted_redirect_origin=lookup
+    )
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("https://llm.example.com/sso/key/generate?return_to=")
+    assert looked_up == []
+
+
+@pytest.mark.asyncio
 async def test_native_authorize_validation_failures_never_reach_consent():
     client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
     lookup = _ConsentTeams()
@@ -2099,6 +2119,53 @@ async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credenti
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
     assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
     assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
+async def test_a_token_request_without_its_dpop_proof_never_looks_up_the_moyai_connection(grant_type):
+    """Holding a code or a refresh token is not enough to make the gateway read the connection: the
+    request must first prove the key, on redemption as on renewal."""
+    cache, minter, looked_up = DualCache(), _Minter(), []
+
+    async def lookup():
+        looked_up.append(1)
+        return "https://moyai.example"
+
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    if grant_type == "refresh_token":
+        payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+        grant = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+        code = None
+    unproven = await _redeem(
+        code, client_id, request=_token_request(key=None), **{**grant, "lookup_hosted_redirect_origin": lookup}
+    )
+    assert (unproven.status_code, json.loads(unproven.body)["error"]) == (400, "invalid_dpop_proof")
+    assert looked_up == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example"])
+async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(connected_now):
+    """A code an admin's disconnect overtakes buys no credential. The refusal spends nothing, so the
+    same code is redeemed once the deployment is connected again."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+
+    disconnected = {**grant, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(code, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == []
+
+    reconnected = await _redeem(code, client_id, request=_token_request(), **grant)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b")]
 
 
 @pytest.mark.asyncio

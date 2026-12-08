@@ -501,12 +501,14 @@ async def _session_cookie_user_id(request: Request) -> str | None:
 
 
 async def _connected_moyai_url() -> str | None:
-    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to."""
+    """The Moyai deployment a proxy admin connected: the one hosted origin a proxy-API grant may redirect to.
+    Read from the primary database on every call, so a disconnect ends sign-ins on every worker at once."""
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # circular import at module load
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (  # noqa: PLC0415  # circular import at module load
-        get_ui_settings_cached,
+        ui_setting_from_primary,
     )
 
-    moyai_url: Final = (await get_ui_settings_cached()).get("moyai_url")
+    moyai_url: Final = None if prisma_client is None else await ui_setting_from_primary(prisma_client, "moyai_url")
     return moyai_url if isinstance(moyai_url, str) and moyai_url else None
 
 
