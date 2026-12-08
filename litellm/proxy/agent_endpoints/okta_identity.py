@@ -111,13 +111,15 @@ def _actor_chain(act: object) -> tuple[str, ...]:
 
 def okta_token(claims: Mapping[str, object]) -> OktaToken | None:
     client: Final = _text(claims.get("cid"))
+    if client is None:
+        return None
     uid: Final = _text(claims.get("uid"))
-    if client is not None and uid is not None and "act" in claims:
+    if uid is not None and "act" in claims:
         chain: Final = _actor_chain(claims.get("act"))
         return Actor(client, uid, chain[0] if chain else None, chain)
-    if client is not None and uid is not None:
+    if uid is not None:
         return Person(client, uid)
-    if client is not None and "uid" not in claims and claims.get("sub") == client:
+    if "uid" not in claims and "act" not in claims and claims.get("sub") == client:
         return ClientCredentials(client)
     return None
 

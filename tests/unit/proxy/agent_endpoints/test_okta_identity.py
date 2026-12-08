@@ -948,11 +948,11 @@ async def test_actor_token_without_a_delegated_binding_keeps_todays_plain_path(
 
 
 @pytest.mark.asyncio
-async def test_row_03_actor_token_without_a_person_is_sorted_as_if_act_were_absent(gateway: Gateway) -> None:
+async def test_row_03_actor_token_without_a_person_is_not_classified_as_autonomous(gateway: Gateway) -> None:
     gateway.bind(okta_agent())
     machine: Final = {**CLIENT_CREDENTIALS, "act": {"sub": "wlp1agent", "sub_profile": "ai_agent"}}
 
-    assert await gateway.outcome(machine) == ("admitted", "invoice-bot", "autonomous", None)
+    assert await gateway.outcome(machine) == ("admitted", None, None, None)
 
 
 @pytest.mark.asyncio
@@ -993,6 +993,16 @@ async def test_client_credentials_rejects_empty_uid_claim(gateway: Gateway) -> N
     gateway.bind(okta_agent())
 
     assert okta_token({**CLIENT_CREDENTIALS, "uid": ""}) is None
+
+
+@pytest.mark.parametrize("act", [{"sub": APP}, {"sub": "other"}, None, ""])
+@pytest.mark.asyncio
+async def test_client_credentials_rejects_act_claim_without_uid(gateway: Gateway, act: object) -> None:
+    from litellm.proxy.agent_endpoints.okta_identity import okta_token
+
+    gateway.bind(okta_agent())
+
+    assert okta_token({**CLIENT_CREDENTIALS, "act": act}) is None
 
 
 def test_okta_issuers_follows_first_entry_for_duplicate_issuer() -> None:
