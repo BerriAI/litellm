@@ -204,8 +204,9 @@ async def _targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
     manager: Final = operations.global_mcp_server_manager
     auth, token, servers, server_headers, oauth_headers, headers, ip = context.legacy_auth()
     async with manager.catalog.operation():
+        authorized: Final = await operations._get_allowed_mcp_servers(auth, servers, ip)
         resolutions: Final = await resolve_effective_servers(
-            await operations._get_allowed_mcp_servers(auth, servers, ip),
+            authorized,
             auth,
             preflight_token=False,
         )
@@ -221,7 +222,7 @@ async def _targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
                 oauth2_headers=oauth_headers,
                 raw_headers=headers,
                 user_api_key_auth=auth,
-                scope_servers=list(allowed),
+                scope_servers=list(authorized),
             )
             client: Final = await manager.create_mcp_client(
                 server,

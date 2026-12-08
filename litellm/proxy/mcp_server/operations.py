@@ -3493,7 +3493,7 @@ async def mcp_read_resource(
                     client_ip=client_ip,
                     for_owner_lookup=True,
                 )
-        except TimeoutError as error:
+        except (TimeoutError, ProfileUnavailable) as error:
             return candidate, ResourceListingFailed(server_name=candidate.name, error=error)
         return candidate, listing
 
