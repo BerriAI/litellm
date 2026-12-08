@@ -429,27 +429,6 @@ _SpendTableName = Literal[
     "customer_team_list_transactions",
     "customer_member_list_transactions",
 ]
-_SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
-    "org_list_transactions",
-    "org_member_list_transactions",
-    "team_list_transactions",
-    "user_list_transactions",
-    "end_user_list_transactions",
-    "team_member_list_transactions",
-    "key_list_transactions",
-    "project_list_transactions",
-    "tag_list_transactions",
-    "model_access_group_list_transactions",
-    "agent_list_transactions",
-    "app_group_list_transactions",
-    "app_group_customer_org_list_transactions",
-    "app_list_transactions",
-    "app_customer_org_list_transactions",
-    "app_customer_member_list_transactions",
-    "customer_org_list_transactions",
-    "customer_team_list_transactions",
-    "customer_member_list_transactions",
-)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -462,6 +441,25 @@ class _CustomerHierarchyLevel:
 
 
 _CUSTOMER_HIERARCHY_LEVELS: Final = (
+    # Customer deletes lock the hierarchy before cascading to app and app-group associations.
+    _CustomerHierarchyLevel(
+        "customer_org_list_transactions",
+        "LiteLLM_CustomerOrganizationTable",
+        lambda batcher: batcher.litellm_customerorganizationtable,
+        "customer_org_id",
+    ),
+    _CustomerHierarchyLevel(
+        "customer_team_list_transactions",
+        "LiteLLM_CustomerTeamTable",
+        lambda batcher: batcher.litellm_customerteamtable,
+        "customer_team_id",
+    ),
+    _CustomerHierarchyLevel(
+        "customer_member_list_transactions",
+        "LiteLLM_CustomerMemberTable",
+        lambda batcher: batcher.litellm_customermembertable,
+        "customer_member_id",
+    ),
     _CustomerHierarchyLevel(
         "app_group_list_transactions",
         "LiteLLM_AppGroupTable",
@@ -503,24 +501,20 @@ _CUSTOMER_HIERARCHY_LEVELS: Final = (
         "app_id",
         "customer_member_id",
     ),
-    _CustomerHierarchyLevel(
-        "customer_org_list_transactions",
-        "LiteLLM_CustomerOrganizationTable",
-        lambda batcher: batcher.litellm_customerorganizationtable,
-        "customer_org_id",
-    ),
-    _CustomerHierarchyLevel(
-        "customer_team_list_transactions",
-        "LiteLLM_CustomerTeamTable",
-        lambda batcher: batcher.litellm_customerteamtable,
-        "customer_team_id",
-    ),
-    _CustomerHierarchyLevel(
-        "customer_member_list_transactions",
-        "LiteLLM_CustomerMemberTable",
-        lambda batcher: batcher.litellm_customermembertable,
-        "customer_member_id",
-    ),
+)
+_SPEND_TABLE_COMMIT_ORDER: Final[tuple[_SpendTableName, ...]] = (
+    "org_list_transactions",
+    "org_member_list_transactions",
+    "team_list_transactions",
+    "user_list_transactions",
+    "end_user_list_transactions",
+    "team_member_list_transactions",
+    "key_list_transactions",
+    "project_list_transactions",
+    "tag_list_transactions",
+    "model_access_group_list_transactions",
+    "agent_list_transactions",
+    *(level.transactions for level in _CUSTOMER_HIERARCHY_LEVELS),
 )
 
 
