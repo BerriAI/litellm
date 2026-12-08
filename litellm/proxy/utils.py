@@ -1303,6 +1303,10 @@ def _system_prompt_text(system_input: object) -> str:
     return "".join(_prompt_block_text(block) for block in object_items(system_input))
 
 
+_MAX_FORMATTED_TOOL_SCHEMA_DEPTH: Final = 32
+_MAX_FORMATTED_TOOL_SCHEMA_CHARS: Final = 1_000_000
+
+
 def count_request_input_tokens(
     model: str, request_input: object, system_input: object, tools: object = None, tool_choice: object = None
 ) -> int:
@@ -1316,6 +1320,14 @@ def count_request_input_tokens(
     sent_text: Final = _text_only_input(request_input)
     if sent_text is not None and sent_tools is None:
         return system_tokens + litellm.token_counter(model=model, text=sent_text)
+    if sent_tools is not None:
+        tools_text: Final = json.dumps(sent_tools, default=str)
+        if len(tools_text) > _MAX_FORMATTED_TOOL_SCHEMA_CHARS or not _nested_within(
+            sent_tools, _MAX_FORMATTED_TOOL_SCHEMA_DEPTH
+        ):
+            return count_request_input_tokens(model, request_input, system_input) + litellm.token_counter(
+                model=model, text=tools_text
+            )
     sent_messages: Final = (
         [{"role": "user", "content": sent_text}] if sent_text is not None else list(object_items(request_input))
     )
@@ -1328,6 +1340,11 @@ def count_request_input_tokens(
         tool_choice=tool_choice if isinstance(tool_choice, str) else object_mapping(tool_choice),
         use_default_image_token_count=True,
     )
+
+
+def _nested_within(value: object, levels: int) -> bool:
+    children: Final = value.values() if isinstance(value, Mapping) else object_items(value)
+    return levels >= 0 and all(_nested_within(child, levels - 1) for child in children)
 
 
 def _text_only_input(request_input: object) -> str | None:
@@ -1345,9 +1362,23 @@ def _estimate_dispatched_failure_usage(
     tokens, but no provider usage ever came back. Estimate the input side with
     the same tokenizer fallback interrupted streams use, so the spend log's
     failure row records what was sent instead of zero."""
+    counted_with_tools: Final = _counted_input_tokens(model, request_input, system_input, tools, tool_choice)
+    input_tokens: Final = (
+        counted_with_tools
+        if counted_with_tools is not None or not tools
+        else _counted_input_tokens(model, request_input, system_input, None, None)
+    )
+    if not input_tokens or input_tokens <= 0:
+        return None
+    return Usage(prompt_tokens=input_tokens, completion_tokens=0, total_tokens=input_tokens)
+
+
+def _counted_input_tokens(
+    model: str, request_input: object, system_input: object, tools: object, tool_choice: object
+) -> int | None:
     try:
         with without_huggingface_tokenizer_downloads():
-            input_tokens: Final = count_request_input_tokens(
+            return count_request_input_tokens(
                 model=model,
                 request_input=request_input,
                 system_input=system_input,
@@ -1356,9 +1387,6 @@ def _estimate_dispatched_failure_usage(
             )
     except Exception:
         return None
-    if input_tokens <= 0:
-        return None
-    return Usage(prompt_tokens=input_tokens, completion_tokens=0, total_tokens=input_tokens)
 
 
 _INPUT_ESTIMABLE_CALL_TYPES: Final = frozenset(
@@ -1479,9 +1507,23 @@ def _estimated_prompt_usage(
         ),
         request_input=_dispatched_request_input(dispatched_input, request_body, dispatched_call_type),
         system_input=system_input,
-        tools=dispatched_params.get("tools"),
-        tool_choice=dispatched_params.get("tool_choice"),
+        tools=_dispatched_tool_param("tools", dispatched_params, request_body, dispatched_call_type),
+        tool_choice=_dispatched_tool_param("tool_choice", dispatched_params, request_body, dispatched_call_type),
     )
+
+
+def _dispatched_tool_param(
+    name: str,
+    dispatched_params: Mapping[str, object],
+    request_body: Mapping[str, object],
+    dispatched_call_type: str | None,
+) -> object:
+    """The Responses handler lays extra_body over the provider payload after optional_params is recorded,
+    so its tools and tool_choice are the ones the provider received."""
+    extra_body: Final = (
+        object_mapping(request_body.get("extra_body")) if dispatched_call_type in _RESPONSES_CALL_TYPES else None
+    ) or {}
+    return extra_body[name] if name in extra_body else dispatched_params.get(name)
 
 
 def _dispatched_request_input(
