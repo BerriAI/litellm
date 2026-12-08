@@ -48,6 +48,12 @@ pub const FLOOR_TTL: Duration = Duration::from_secs(5);
 /// a copy refused against expires on time and a spend lowered on its row alone is read again.
 const PERIOD_TTL: Duration = Duration::from_secs(600);
 
+/// How far this process's clock may run behind the clock of Python's budget reset job. A
+/// `budget_reset_at` is taken as passed from this long before it, so a row the job rolled over
+/// while this clock still reads before the old reset time is rolled over here too, and a period
+/// moved by an edit made within this long of the old reset time is taken for a reset.
+pub const SKEW_MARGIN: Duration = Duration::from_secs(5);
+
 /// How many budget period row reads this process runs at once across all counters. A read is one
 /// key row by its primary key, so two at a time answer hundreds of refusing keys a second while
 /// leaving most of the default ten connection pool to auth reads and spend writes.
@@ -57,6 +63,31 @@ pub const PERIOD_READS_AT_ONCE: usize = 2;
 /// only when their keys hash to it, so a seed rarely waits on an unrelated counter, and the memory
 /// stays fixed however many counters the process sees.
 const SEED_LOCK_STRIPES: usize = 256;
+
+/// What a `budget_reset_at` a row read named did to this process's copy of a counter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Followed {
+    /// The copy stays, under the period this process keeps for it now.
+    Kept(IsoDateTime),
+    /// The copy and its floor were dropped, as a copy from the period before a reset.
+    Rolled(IsoDateTime),
+}
+
+impl Followed {
+    /// The period this process keeps for the counter.
+    pub fn period(self) -> IsoDateTime {
+        match self {
+            Self::Kept(period) | Self::Rolled(period) => period,
+        }
+    }
+}
+
+/// What [`SpendCounters::follow_period`] does with the period it is named against the one kept.
+enum Step {
+    Keep(IsoDateTime),
+    Adopt,
+    Roll,
+}
 
 /// A claim on one budget period row read, holding one of [`PERIOD_READS_AT_ONCE`] until dropped.
 pub struct PeriodRead<'a> {
@@ -492,41 +523,72 @@ impl SpendCounters {
         Ok(self.cache.memory().delete(&counter.floor_key())?)
     }
 
-    /// Keeps `reset_at`, a `budget_reset_at` a read of `counter`'s row named, as the budget period
-    /// of this process's copy of the counter, in the copy's own memory entry and never in Redis,
-    /// keeping a live entry's deadline and giving a new one [`PERIOD_TTL`]. A copy kept under an
-    /// earlier period, or under none, may hold spend from before `reset_at`, so it is dropped with
-    /// its floor. A copy kept under `reset_at` or a later one stays, and so does that later period.
-    /// Returns the period kept.
+    /// Follows `reset_at`, a `budget_reset_at` a read of `counter`'s row named, in the copy's own
+    /// memory entry and never in Redis, keeping a live entry's deadline and giving a new one
+    /// [`PERIOD_TTL`]. Python's budget reset job rolls a row over only once its `budget_reset_at`
+    /// has passed, and `/key/update` moves it to a time after now, so against the period kept:
+    /// - none kept: the copy may hold spend from before any reset, so it is dropped with its floor
+    /// - the same, or an earlier one already passed (a cached row from before a reset): kept as is
+    /// - another one before [`SKEW_MARGIN`] ahead of the kept reset time: an edit of the schedule,
+    ///   whose time is kept with the copy
+    /// - another one from then on: a reset, so the copy and its floor are dropped
     pub fn follow_period(
         &self,
         counter: &SpendCounter,
         reset_at: IsoDateTime,
-    ) -> Result<IsoDateTime, Error> {
+    ) -> Result<Followed, Error> {
         let key = counter.key();
         let memory = self.cache.memory();
         let _guard = memory.guard();
         let held = memory.get(&key)?.unwrap_or_default();
-        let (kept, period) = match held.period {
-            Some(period) if period.utc_microseconds() >= reset_at.utc_microseconds() => {
-                (held, period)
-            }
-            _ => {
+        let (local, followed) = match self.step(held.period, reset_at) {
+            Step::Keep(kept) => (held, Followed::Kept(kept)),
+            Step::Adopt => (
+                Local {
+                    period: Some(reset_at),
+                    ..held
+                },
+                Followed::Kept(reset_at),
+            ),
+            Step::Roll => {
                 memory.delete(&counter.floor_key())?;
                 let fresh = Local {
                     spend: None,
                     period: Some(reset_at),
                 };
-                (fresh, reset_at)
+                (fresh, Followed::Rolled(reset_at))
             }
         };
-        memory.set(&key, kept, Some(PERIOD_TTL))?;
-        Ok(period)
+        memory.set(&key, local, Some(PERIOD_TTL))?;
+        Ok(followed)
+    }
+
+    /// Whether [`Self::follow_period`] would drop `counter`'s copy for `reset_at` now, so a caller
+    /// can take the counter's seed lock first.
+    pub fn rolls_over(&self, counter: &SpendCounter, reset_at: IsoDateTime) -> Result<bool, Error> {
+        let held = self.cache.memory().get(&counter.key())?.unwrap_or_default();
+        Ok(matches!(self.step(held.period, reset_at), Step::Roll))
+    }
+
+    fn step(&self, kept: Option<IsoDateTime>, named: IsoDateTime) -> Step {
+        let Some(kept) = kept else {
+            return Step::Roll;
+        };
+        let now = self.period_reads.now_micros();
+        let margin = micros(SKEW_MARGIN);
+        let (kept_at, named_at) = (kept.utc_microseconds(), named.utc_microseconds());
+        if named_at == kept_at || (named_at < kept_at && named_at <= now.saturating_add(margin)) {
+            Step::Keep(kept)
+        } else if now < kept_at.saturating_sub(margin) {
+            Step::Adopt
+        } else {
+            Step::Roll
+        }
     }
 
     /// A claim on reading `counter`'s row for its budget period now, `None` while `kept`, the end
-    /// of the period this process keeps for it, has not passed, since Python's budget reset job
-    /// rolls a row over only after it. It is also `None` within [`FLOOR_TTL`] of the counter's last
+    /// of the period this process keeps for it, is more than [`SKEW_MARGIN`] away, since Python's
+    /// budget reset job rolls a row over only after it. It is also `None` within [`FLOOR_TTL`] of the counter's last
     /// claim, as a floor is read, so a counter that keeps refusing reads its row once per window,
     /// and while [`PERIOD_READS_AT_ONCE`] reads are running, so refusals never queue on the database.
     pub fn claim_period_read(
@@ -650,9 +712,13 @@ struct PeriodClaims {
 }
 
 impl PeriodReads {
+    fn now_micros(&self) -> i64 {
+        micros((self.now)())
+    }
+
     fn claim(&self, counter: &SpendCounter, kept: IsoDateTime) -> Option<PeriodRead<'_>> {
         let now = (self.now)();
-        if i64::try_from(now.as_micros()).unwrap_or(i64::MAX) < kept.utc_microseconds() {
+        if micros(now).saturating_add(micros(SKEW_MARGIN)) < kept.utc_microseconds() {
             return None;
         }
         let running = self.running.try_acquire().ok()?;
@@ -672,6 +738,10 @@ impl PeriodReads {
         claims.by_age.push_back((now, counter.clone()));
         Some(PeriodRead { running })
     }
+}
+
+fn micros(duration: Duration) -> i64 {
+    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
 }
 
 /// The seed lock stripe a counter's key hashes to.
