@@ -12,14 +12,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from datetime import datetime
-from typing import Any, Dict, Final, List, Never
+from typing import Any, Dict, Final, List, Literal, Never
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
 import litellm
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+from litellm.integrations.additional_logging_utils import billed_stream_failure_usage
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -27,7 +29,9 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     BaseAnthropicMessagesStreamingIterator,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import Usage
@@ -1103,6 +1107,60 @@ async def test_native_messages_only_meters_paid_guardrail_refusals(
     assert logging_obj.stream_success_refused
     assert len(failures) == 1 and isinstance(failures[0], (int, float)) and failures[0] > 0
     assert meters == (failures if blocked else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "status", "message"),
+    [
+        pytest.param("apply", 400, "invalid scan request", id="apply-error"),
+        pytest.param("checks", 403, "scan access denied", id="checks-error"),
+    ],
+)
+async def test_native_messages_stream_keeps_spend_without_metering_bedrock_api_errors(
+    proxy_logging,
+    make_user_api_key_auth,
+    monkeypatch,
+    mode: Literal["apply", "checks"],
+    status: int,
+    message: str,
+) -> None:
+    def scan(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"message": message})
+
+    handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(scan))
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-output",
+        event_hook=GuardrailEventHooks.post_call,
+        default_on=True,
+        guardrailIdentifier="test-guardrail" if mode == "apply" else None,
+        guardrailVersion="1" if mode == "apply" else None,
+        checks={"contentFilter": {"categories": [{"category": "VIOLENCE"}]}} if mode == "checks" else None,
+        streaming_end_of_stream_only=True,
+        streaming_buffer_until_moderated=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="unit",
+        aws_secret_access_key="unit",
+        async_handler=handler,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request_data: Final = {"metadata": {}, "stream": True}
+    logging_obj, stream = _armed_native_messages_stream("bedrock-guardrail-api-error", request_data, [])
+
+    try:
+        with pytest.raises(HTTPException, match=message) as failure:
+            async for _ in proxy_logging.async_post_call_streaming_iterator_hook(
+                response=stream,
+                user_api_key_dict=make_user_api_key_auth(request_route="/v1/messages"),
+                request_data=request_data,
+            ):
+                pass
+    finally:
+        await handler.client.aclose()
+
+    assert failure.value.status_code == status
+    assert logging_obj.model_call_details["response_cost"] > 0
+    assert billed_stream_failure_usage(logging_obj.model_call_details) is None
 
 
 async def _drain_stream_chain(
