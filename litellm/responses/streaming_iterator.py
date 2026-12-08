@@ -480,6 +480,7 @@ class BaseResponsesAPIStreamingIterator:
         self._output_started = False
         self._generated_content = ""
         self._generated_tool_arguments = ""
+        self._generated_reasoning = ""
         self._created_response: ResponsesAPIResponse | None = None
         self._completed_response_cached = False
         self._completed_response_logged = False
@@ -597,6 +598,10 @@ class BaseResponsesAPIStreamingIterator:
                     _args_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
                     if isinstance(_args_delta, str):
                         self._generated_tool_arguments += _args_delta
+                elif _event_type in _REASONING_DELTA_EVENTS:
+                    _reasoning_delta: Final = getattr(openai_responses_api_chunk, "delta", None)
+                    if isinstance(_reasoning_delta, str):
+                        self._generated_reasoning += _reasoning_delta
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
                 _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
@@ -664,7 +669,7 @@ class BaseResponsesAPIStreamingIterator:
                                     self.model or "",
                                     self.request_data.get("input"),
                                     self.request_data,
-                                    self._generated_content + self._generated_tool_arguments,
+                                    self._billable_output_text,
                                     use_default_image_token_count=False,
                                 )
                                 if _estimate_wanted
@@ -1101,7 +1106,7 @@ class BaseResponsesAPIStreamingIterator:
 
     def _record_partial_usage_for_failure(self) -> None:
         if (
-            not (self._generated_content or self._generated_tool_arguments)
+            not self._billable_output_text
             or self._replays_stored_stream
             or requests_background(self.request_data)
             or is_background_response(self._created_response)
@@ -1113,7 +1118,7 @@ class BaseResponsesAPIStreamingIterator:
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            self._generated_content + self._generated_tool_arguments,
+            self._billable_output_text,
             use_default_image_token_count=True,
         )
         if estimate is None:
@@ -1205,6 +1210,10 @@ class BaseResponsesAPIStreamingIterator:
         """Whether the stream began a tool call, which a text continuation could never finish."""
         return self._started_tool_call
 
+    @property
+    def _billable_output_text(self) -> str:
+        return self._generated_content + self._generated_tool_arguments + self._generated_reasoning
+
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
@@ -1224,13 +1233,13 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not (self._generated_content or self._generated_tool_arguments):
+        if reported is None and not self._billable_output_text:
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
             self.request_data.get("input"),
             self.request_data,
-            self._generated_content + self._generated_tool_arguments,
+            self._billable_output_text,
             use_default_image_token_count=False,
         )
         if usage is None:
@@ -2077,6 +2086,9 @@ _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS: Final = frozenset(
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS | {
     ResponsesAPIStreamEvents.MCP_CALL_ARGUMENTS_DELTA
 }
+_REASONING_DELTA_EVENTS: Final = frozenset(
+    {ResponsesAPIStreamEvents.REASONING_SUMMARY_TEXT_DELTA.value, "response.reasoning_text.delta"}
+)
 _STRING_TOOL_INPUT_FIELD_BY_EVENT: Final[Mapping[str, str]] = MappingProxyType(
     {
         ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value: "delta",
