@@ -34,6 +34,13 @@ def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
 
 
+@pytest.mark.parametrize("context_tier", ("", "_above_200k_tokens"))
+def test_perplexity_grok_cache_writes_cost_the_same_as_uncached_input(prices: CostMap, context_tier: str) -> None:
+    row: Final = prices["perplexity/xai/grok-4.7"]
+
+    assert row[f"cache_creation_input_token_cost{context_tier}"] == row[f"input_cost_per_token{context_tier}"]
+
+
 @pytest.mark.parametrize(
     ("model", "provider", "mode"),
     (
@@ -44,6 +51,9 @@ def prices() -> dict:
         ("databricks/databricks-gemini-nano-banana-2-1", "databricks", "chat"),
         ("azure_ai/MAI-Image-2.7", "azure_ai", "image_generation"),
         ("azure_ai/MAI-Image-2.7-Flash", "azure_ai", "image_generation"),
+        ("azure_ai/FW-Kimi-K3.1-Pro", "azure_ai", "chat"),
+        ("perplexity_orchestrator/amazon/ergo-1.0", "perplexity_orchestrator", "chat"),
+        ("perplexity_orchestrator/google/gemini-4-carbon", "perplexity_orchestrator", "chat"),
         ("mistral/zai-glm-5-4", "mistral", "chat"),
         ("nebius/zai-org/GLM-5.4", "nebius", "chat"),
     ),
@@ -60,6 +70,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("fal_ai/alibaba/happy-wan/prime/text-to-video", "video_generation", ("/v1/videos",)),
+        ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),
