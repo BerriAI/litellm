@@ -5,7 +5,7 @@ import os
 import re
 import time
 import traceback
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from typing import Final, List, TypeAlias
 from unittest.mock import MagicMock, patch
@@ -5293,19 +5293,25 @@ def test_sanitize_messages_cost_grows_linearly_with_the_number_of_answered_tool_
     assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the tool answers"
 
 
-class _ScanCountingToolCalls(list[object]):
-    scans: int = 0
+class _ReadCountingToolCall(dict[str, object]):
+    reads: int = 0
 
-    def __iter__(self) -> Iterator[object]:
-        self.scans += 1
-        return super().__iter__()
+    def get(self, key: str, default: object = None) -> object:
+        self.reads += 1
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> object:
+        self.reads += 1
+        return super().__getitem__(key)
 
 
-def _tool_call_scans(unanswered: int) -> int:
-    tool_calls: Final = _ScanCountingToolCalls(
-        {"id": f"call_{index}", "type": "function", "function": {"name": f"tool_{index}", "arguments": "{}"}}
+def _most_reads_of_one_tool_call(unanswered: int) -> int:
+    tool_calls: Final = [
+        _ReadCountingToolCall(
+            id=f"call_{index}", type="function", function={"name": f"tool_{index}", "arguments": "{}"}
+        )
         for index in range(unanswered)
-    )
+    ]
     sanitize_messages_for_tool_calling(
         [
             {"role": "user", "content": "Weather everywhere?"},
@@ -5313,15 +5319,15 @@ def _tool_call_scans(unanswered: int) -> int:
             {"role": "user", "content": "And now?"},
         ]
     )
-    return tool_calls.scans
+    return max(tool_call.reads for tool_call in tool_calls)
 
 
-def test_sanitize_messages_scans_tool_calls_a_fixed_number_of_times_however_many_go_unanswered(
+def test_sanitize_messages_reads_each_tool_call_a_fixed_number_of_times_however_many_go_unanswered(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    assert _tool_call_scans(400) == _tool_call_scans(4)
+    assert _most_reads_of_one_tool_call(400) == _most_reads_of_one_tool_call(4)
 
 
 def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_call_name(
@@ -5334,10 +5340,11 @@ def test_sanitize_messages_adds_missing_tool_results_in_call_order_with_each_cal
         "tool_calls": [
             ChatCompletionMessageToolCall(id="call_7", function=Function(name="get_time", arguments="{}")),
             {"id": "call_6", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
-            {"type": "function", "function": {"name": "get_moon", "arguments": "{}"}},
+            {"id": "", "type": "function", "function": {"name": "get_moon", "arguments": "{}"}},
             {"id": "call_5", "type": "function", "function": {"name": "get_news", "arguments": "{}"}},
             ChatCompletionMessageToolCall(id="call_4", function=Function(name="get_stock", arguments="{}")),
             {"id": "call_3", "type": "function", "function": {"name": "get_traffic", "arguments": "{}"}},
+            {"id": "call_3", "type": "function", "function": {"name": "get_traffic_again", "arguments": "{}"}},
             {"id": "call_2", "type": "function", "function": {"name": "get_tide", "arguments": "{}"}},
             {"id": "call_1", "type": "function", "function": {"name": "get_pollen", "arguments": "{}"}},
         ],

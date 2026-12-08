@@ -2550,12 +2550,10 @@ def _add_missing_tool_results(
     if not tool_calls or len(cast(list, tool_calls)) == 0:
         return ([current_message], 0)
 
+    ids_and_names: Final = tuple(map(_tool_call_id_and_name, parts_of(tool_calls)))
+    first_name_by_id: Final = MappingProxyType(dict(reversed(ids_and_names)))
     tool_names_by_id: Final = MappingProxyType(
-        {
-            tool_call_id: tool_name
-            for tool_call_id, tool_name in map(_tool_call_id_and_name, parts_of(tool_calls))
-            if tool_call_id
-        }
+        {tool_call_id: first_name_by_id[tool_call_id] for tool_call_id, _ in ids_and_names if tool_call_id}
     )
     expected_tool_call_ids: Final = tool_names_by_id.keys()
 
