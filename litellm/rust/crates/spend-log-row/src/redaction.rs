@@ -709,7 +709,6 @@ mod tests {
         );
     }
 
-    // Expected values are perform_redaction(model_call_details={}, result=response) on CPython
     #[rstest]
     #[case::chat_choice(
         r#"{"choices":[{"message":{"content":"hi"},"logprobs":{"content":[{"token":"hi","bytes":[104,105],"logprob":-0.1}]}}]}"#,
