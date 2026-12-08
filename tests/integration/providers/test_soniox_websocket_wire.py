@@ -122,6 +122,8 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
         provider_env: Final = {
             "SONIOX_API_KEY": PROVIDER_KEY,
             "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
+            "ws_proxy": "http://127.0.0.1:1",
+            "no_proxy": "example.invalid",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "SERVER_ROOT_PATHS": root_path,
         }

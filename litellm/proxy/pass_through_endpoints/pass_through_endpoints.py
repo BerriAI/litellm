@@ -3973,6 +3973,7 @@ async def websocket_passthrough_request(
             else _DirectWebSocketConnect(
                 target,
                 additional_headers=upstream_headers,
+                proxy=None if urlparse(target).scheme == "ws" else True,
                 logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
             )
         )

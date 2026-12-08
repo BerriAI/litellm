@@ -8086,8 +8086,8 @@ async def test_configured_websocket_admission_uses_starlette_trace_header_preced
 async def test_configured_websocket_closes_at_its_deadline_and_releases_its_slot() -> None:
     from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
 
-    upstream = RecordingUpstreamWebSocket()
-    socket = _client_websocket(_pending_receive)
+    upstream: Final = RecordingUpstreamWebSocket()
+    socket: Final = _client_websocket(_pending_receive)
 
     async def configure() -> SonioxPassthroughSession:
         return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001, deadline=0.0)
