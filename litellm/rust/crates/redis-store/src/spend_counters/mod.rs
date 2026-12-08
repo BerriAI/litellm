@@ -419,13 +419,27 @@ impl SpendCounters {
         spend: Number,
         lost: LostSeed,
     ) -> Result<Number, Error> {
+        self.seed_in_period(counter, spend, lost, None).await
+    }
+
+    /// [`Self::seed`], keeping `period`, the `budget_reset_at` of the row the seed was read for,
+    /// with the copy written to memory when memory keeps none for it. A period is only ever written
+    /// here together with a spend, so a copy seeded with Redis keeps its period for a later read
+    /// that Redis cannot answer.
+    pub async fn seed_in_period(
+        &self,
+        counter: &SpendCounter,
+        spend: Number,
+        lost: LostSeed,
+        period: Option<IsoDateTime>,
+    ) -> Result<Number, Error> {
         let key = counter.key();
         let Some(Remote {
             client,
             default_ttl,
         }) = self.cache.redis().get()
         else {
-            return self.write_local(&key, None, |held| match held {
+            return self.write_local_in(&key, None, period, |held| match held {
                 Some(cached) if cached.as_f64() > spend.as_f64() => Number::Float(cached.as_f64()),
                 _ => spend,
             });
@@ -452,7 +466,7 @@ impl SpendCounters {
                 },
             }
         };
-        self.write_local(&key, None, |_| current)
+        self.write_local_in(&key, None, period, |_| current)
     }
 
     /// A spend reset: memory, then Redis, each for `ttl` or its own default.
@@ -669,13 +683,24 @@ impl SpendCounters {
         ttl: Option<Duration>,
         spend: impl FnOnce(Option<Number>) -> Number,
     ) -> Result<Number, Error> {
+        self.write_local_in(key, ttl, None, spend)
+    }
+
+    /// [`Self::write_local`], keeping `period` with the copy when memory keeps none for it.
+    fn write_local_in(
+        &self,
+        key: &str,
+        ttl: Option<Duration>,
+        period: Option<IsoDateTime>,
+        spend: impl FnOnce(Option<Number>) -> Number,
+    ) -> Result<Number, Error> {
         let memory = self.cache.memory();
         let _guard = memory.guard();
         let held = memory.get(key)?.unwrap_or_default();
         let written = spend(held.spend);
         let local = Local {
             spend: Some(written),
-            period: held.period,
+            period: held.period.or(period),
         };
         match held.spend {
             Some(_) => memory.set(key, local, ttl)?,

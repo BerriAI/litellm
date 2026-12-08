@@ -116,7 +116,7 @@ impl SpendReader {
         };
         let current = match reseeded {
             Some(seeded) => seeded,
-            None => self.cached_or_seeded(counter).await,
+            None => self.cached_or_seeded(counter, kept).await,
         }
         .answer(fallback_spend);
         let current = match (kept, max_budget) {
@@ -198,9 +198,10 @@ impl SpendReader {
             _ => None,
         };
         match self.store.follow_period(counter, reset_at) {
-            Ok(Followed::Rolled(period)) if seeding.is_some() => {
-                (period, Some(self.cached_or_seeded_locked(counter).await))
-            }
+            Ok(Followed::Rolled(period)) if seeding.is_some() => (
+                period,
+                Some(self.cached_or_seeded_locked(counter, Some(period)).await),
+            ),
             Ok(followed) => (followed.period(), None),
             Err(error) => {
                 tracing::debug!(%error, "following a spend counter's budget period in memory failed");
@@ -209,34 +210,40 @@ impl SpendReader {
         }
     }
 
-    async fn cached_or_seeded(&self, counter: &SpendCounter) -> Seed {
+    /// What `counter` holds, a cold one seeded from its row with `period`, the budget period the
+    /// caller's row names, kept beside the seeded copy.
+    async fn cached_or_seeded(&self, counter: &SpendCounter, period: Option<IsoDateTime>) -> Seed {
         match self.read_cached_spend(counter).await {
             Some(current) => Seed::Warm(current),
-            None => self.seed(counter).await,
+            None => self.seed(counter, period).await,
         }
     }
 
     /// [`Self::cached_or_seeded`] for a caller already holding the counter's seed lock.
-    async fn cached_or_seeded_locked(&self, counter: &SpendCounter) -> Seed {
+    async fn cached_or_seeded_locked(
+        &self,
+        counter: &SpendCounter,
+        period: Option<IsoDateTime>,
+    ) -> Seed {
         match self.read_cached_spend(counter).await {
             Some(current) => Seed::Warm(current),
-            None => self.seed_from_row(counter).await,
+            None => self.seed_from_row(counter, period).await,
         }
     }
 
     /// `SpendCounterReseed.coalesced`: seeds a cold counter from its row under the counter's seed
     /// lock, so concurrent seeds in this process read the row once.
-    async fn seed(&self, counter: &SpendCounter) -> Seed {
+    async fn seed(&self, counter: &SpendCounter, period: Option<IsoDateTime>) -> Seed {
         let locks = self.store.lock_seeds(std::slice::from_ref(counter)).await;
         if locks.has_waited()
             && let Some(current) = self.read_cached_spend(counter).await
         {
             return Seed::Warm(current);
         }
-        self.seed_from_row(counter).await
+        self.seed_from_row(counter, period).await
     }
 
-    async fn seed_from_row(&self, counter: &SpendCounter) -> Seed {
+    async fn seed_from_row(&self, counter: &SpendCounter, period: Option<IsoDateTime>) -> Seed {
         let stored = match counter {
             SpendCounter::EndUser(_) => None,
             _ => self.rows.find_spend(counter).await,
@@ -246,7 +253,7 @@ impl SpendReader {
                 spend,
                 seeded: self
                     .store
-                    .seed(counter, Number::Float(spend), LostSeed::ReturnSeed)
+                    .seed_in_period(counter, Number::Float(spend), LostSeed::ReturnSeed, period)
                     .await,
             },
             None => Seed::NoRow,
@@ -1195,6 +1202,26 @@ mod tests {
         let read = reader.current(&team(), 3.0, Some(10.0), None).await;
 
         assert_eq!((read, rows.reads()), (2.0, 1));
+    }
+
+    /// A cold counter seeded with Redis keeps the budget period its caller's row named beside the
+    /// copy, so a charge mirrored into that copy and not yet in the row is still answered once
+    /// Redis cannot answer the next read, as on main.
+    #[rstest]
+    #[tokio::test]
+    async fn with_redis_down_a_charge_on_a_copy_seeded_under_a_period_is_kept(
+        #[future] server: RedisServer,
+    ) {
+        let server = server.await;
+        let store = store(&server);
+        let reader = SpendReader::new(store.clone(), Rows::holding(&key(), Some(4.0)));
+        reader.current(&key(), 4.0, Some(10.0), Some(day(1))).await;
+        store.increment(&key(), Number::Float(3.0)).await.unwrap();
+        server.stop().await.unwrap();
+
+        let read = reader.current(&key(), 4.0, Some(10.0), Some(day(1))).await;
+
+        assert_eq!(read, 7.0);
     }
 
     #[rstest]
