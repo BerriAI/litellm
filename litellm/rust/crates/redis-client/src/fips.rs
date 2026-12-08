@@ -83,11 +83,14 @@ pub(crate) fn decrypt(der: &[u8], password: &str) -> Result<SecretDocument, KeyE
         .decrypt(&mut buffer, DecryptionContext::Iv128(FixedLength::from(iv)))
         // The error `pkcs5`'s own decrypt returns for a wrong ssl_password
         .map_err(|_| refused(pkcs5::Error::EncryptFailed))?;
-    // `pkcs8`'s own decrypt builds the document from a `Vec`, which also requires one DER SEQUENCE. Checking that on
-    // the slice keeps the plaintext in the zeroized buffer when it is refused
+    // `pkcs8`'s own decrypt builds the document from a `Vec`, which requires one DER SEQUENCE and nothing after it.
+    // Checking both on the slice keeps the plaintext in the zeroized buffer when it is refused
     SliceReader::new(plaintext)
-        .and_then(|reader| reader.peek_header())
-        .and_then(|header| header.tag.assert_eq(Tag::Sequence))
-        .and_then(|_| SecretDocument::try_from(plaintext))
+        .and_then(|mut reader| {
+            reader.peek_header()?.tag.assert_eq(Tag::Sequence)?;
+            reader.tlv_bytes()?;
+            reader.finish(())
+        })
+        .and_then(|()| SecretDocument::try_from(plaintext))
         .map_err(|error| KeyError::Decrypt(error.into()))
 }
