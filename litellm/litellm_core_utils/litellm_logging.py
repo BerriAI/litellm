@@ -641,6 +641,13 @@ def configured_callbacks(configured: object) -> tuple[str | Callable[..., object
     return tuple(entry for entry in entries if isinstance(entry, str | CustomLogger) or callable(entry))
 
 
+def same_attempt_marker(first: object, second: object) -> bool:
+    return first is second or first == second
+
+
+_NO_DISPATCHED_ATTEMPT: Final = object()
+
+
 def _is_async_success_callback(callback: str | Callable[..., object] | CustomLogger) -> bool:
     return coroutine_checker.is_async_callable(callback) or callback in ("dynamodb", "s3")
 
@@ -673,6 +680,7 @@ class Logging(LiteLLMLoggingBaseClass):
     classifier_input: Mapping[str, JsonValue] | None = None
     baseline_cache_context: "BaselineCacheContext | None" = None
     baseline_observation: "CapturedBaselineObservation | None" = None
+    _failure_dispatched_attempt: object = _NO_DISPATCHED_ATTEMPT
 
     @property
     def _defer_async_logging(self) -> bool:
@@ -912,6 +920,10 @@ class Logging(LiteLLMLoggingBaseClass):
     @property
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
+
+    @property
+    def failure_dispatched_for_current_attempt(self) -> bool:
+        return same_attempt_marker(self._failure_dispatched_attempt, self.model_call_details.get("api_call_start_time"))
 
     def track_stream_success_log(self, success_log: asyncio.Task[None]) -> None:
         self._stream_success_log = success_log
@@ -2687,6 +2699,12 @@ class Logging(LiteLLMLoggingBaseClass):
             self.record_partial_usage_for_failure(
                 usage, self.response_cost_calculator(result=assembled, cache_hit=cache_hit) or 0.0
             )
+
+    def dispatch_attempt_failure_handlers(
+        self, exception: Exception, traceback_exception: str
+    ) -> Coroutine[None, None, None]:
+        self._failure_dispatched_attempt = self.model_call_details.get("api_call_start_time")
+        return self.dispatch_failure_handlers(exception, traceback_exception, prefer_async_handlers=True)
 
     async def dispatch_failure_handlers(
         self,

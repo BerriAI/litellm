@@ -21,7 +21,8 @@ import inspect
 import json
 import logging
 import threading
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -34,7 +35,7 @@ from fastapi.responses import StreamingResponse
 from openai import APIError as OpenAIAPIError
 from prometheus_client import REGISTRY
 from prometheus_client.registry import Collector
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as ps
@@ -49,8 +50,8 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.proxy._types import SpendLogsPayload, StreamingCallbackError, UserAPIKeyAuth
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy._types import Litellm_EntityType, SpendLogsPayload, StreamingCallbackError, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, create_response
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
@@ -74,6 +75,7 @@ from litellm.router_utils.router_callbacks.track_deployment_metrics import get_d
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.integrations.slack_alerting import AlertType, SlackAlertingCacheKeys
 from litellm.types.llms.openai import (
+    AllMessageValues,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
     ResponseFailedEvent,
@@ -2090,6 +2092,225 @@ async def test_a_chunk_hook_error_after_a_native_stream_ended_still_runs_its_par
 
     assert raised.value is error
     await asyncio.wait_for(success_logged.wait(), timeout=5)
+
+
+class _FailureHooksSeen(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.errors: tuple[str, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.errors = (*self.errors, type(original_exception).__name__)
+
+
+class _SpendRow(BaseModel, frozen=True):
+    status: str
+    completion_tokens: int
+    spend: float
+
+
+class _QueuedSpend(BaseModel, frozen=True):
+    entity_type: Litellm_EntityType
+    response_cost: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusedStreamOutcome:
+    successes: tuple[StandardLoggingPayload, ...]
+    failures: tuple[StandardLoggingPayload, ...]
+    failure_hooks: tuple[str, ...]
+    rows: tuple[_SpendRow, ...]
+    key_charges: tuple[float, ...]
+
+
+_LUNA_API_BASE: Final = "https://luna.example.com/v1"
+
+
+def _chat_event(text: str, finish_reason: str | None = None) -> bytes:
+    event: Final = {
+        "id": "chatcmpl-refused",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-6-luna",
+        "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(event)}\n\n".encode()
+
+
+class _ServesTwoChatEvents(httpx.AsyncByteStream):
+    def __init__(self, then_drops: bool) -> None:
+        self.then_drops: Final = then_drops
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _chat_event("amber ")
+        yield _chat_event("birch ")
+        if self.then_drops:
+            raise httpx.ReadError("the provider dropped the connection")
+        yield _chat_event("", finish_reason="stop")
+        yield b"data: [DONE]\n\n"
+
+
+def _serve_two_chat_events(respx_mock: respx.MockRouter, then_drops: bool) -> None:
+    respx_mock.post(f"{_LUNA_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200, stream=_ServesTwoChatEvents(then_drops), headers={"content-type": "text/event-stream"}
+        )
+    )
+
+
+class _RefusesOnceTheProviderDrops(CustomGuardrail):
+    def __init__(self, hung_up: asyncio.Event, waits_for_the_hang_up: bool) -> None:
+        super().__init__(
+            guardrail_name="refuses-once-the-provider-drops", event_hook=GuardrailEventHooks.post_call, default_on=True
+        )
+        self.hung_up: Final = hung_up
+        self.waits_for_the_hang_up: Final = waits_for_the_hang_up
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[ModelResponseStream],
+        request_data: dict[str, object],
+    ) -> AsyncGenerator[ModelResponseStream, None]:
+        try:
+            async for chunk in response:
+                yield chunk
+        except Exception:
+            self.hung_up.set()
+            if self.waits_for_the_hang_up:
+                await self._wait_for_the_hang_up()
+            raise HTTPException(status_code=400, detail="cedar is not allowed")
+
+    @staticmethod
+    async def _wait_for_the_hang_up() -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            current: Final = asyncio.current_task()
+            if current is not None:
+                current.uncancel()
+
+
+async def _serve_until_the_client_hangs_up(response: StreamingResponse, hung_up: asyncio.Event) -> None:
+    async def receive() -> dict[str, object]:
+        await hung_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Mapping[str, object]) -> None:
+        return None
+
+    await response({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "headers": []}, receive, send)
+
+
+async def _drain_logging_started_after(tasks_before: frozenset[asyncio.Task[object]]) -> None:
+    await GLOBAL_LOGGING_WORKER.flush()
+    started: Final = asyncio.all_tasks() - tasks_before
+    if started:
+        _ = await asyncio.wait(started, timeout=10)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+
+async def _open_luna_stream(routed: bool, metadata: Mapping[str, object]) -> CustomStreamWrapper:
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": "name four trees"}]
+    if not routed:
+        direct: Final = await litellm.acompletion(
+            model="openai/gpt-6-luna",
+            api_base=_LUNA_API_BASE,
+            api_key="<API_KEY>",
+            messages=messages,
+            stream=True,
+            metadata=dict(metadata),
+        )
+        assert isinstance(direct, CustomStreamWrapper)
+        return direct
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "luna",
+                "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "<API_KEY>", "api_base": _LUNA_API_BASE},
+            }
+        ]
+    )
+    routed_stream: Final = await router.acompletion(
+        model="luna", messages=messages, stream=True, metadata=dict(metadata)
+    )
+    assert isinstance(routed_stream, CustomStreamWrapper)
+    return routed_stream
+
+
+async def _serve_a_refused_chat_stream(
+    monkeypatch: pytest.MonkeyPatch, refusing_hook: CustomLogger, hung_up: asyncio.Event, routed: bool = False
+) -> _RefusedStreamOutcome:
+    from litellm.proxy.utils import hash_token
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    GLOBAL_LOGGING_WORKER.start()
+    tasks_before: Final = frozenset(asyncio.all_tasks())
+    logged: Final = _LoggedEvents()
+    failure_hooks: Final = _FailureHooksSeen()
+    db_logger: Final = ProxyDBLogger()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_logging)
+    written_rows: Final[list[object]] = []
+    monkeypatch.setattr(database, "spend_log_transactions", written_rows)
+    monkeypatch.setattr(litellm, "callbacks", [refusing_hook, failure_hooks, db_logger, logged])
+    monkeypatch.setattr(ps, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(ps, "prisma_client", database)
+    stream: Final = await _open_luna_stream(
+        routed, {"user_api_key": hash_token(_VIRTUAL_KEY), "user_api_key_user_id": "u"}
+    )
+    served: Final = await create_response(
+        async_data_generator(
+            response=stream,
+            user_api_key_dict=UserAPIKeyAuth(api_key=_VIRTUAL_KEY, user_id="u", request_route="/v1/chat/completions"),
+            request_data={"litellm_logging_obj": stream.logging_obj, "model": "openai/gpt-6-luna", "metadata": {}},
+        ),
+        "text/event-stream",
+        {},
+    )
+    assert isinstance(served, StreamingResponse)
+    await asyncio.wait_for(_serve_until_the_client_hangs_up(served, hung_up), timeout=30)
+    await _drain_logging_started_after(tasks_before)
+    await _drain_logging_started_after(tasks_before)
+    spend_queue: Final = proxy_logging.db_spend_update_writer.spend_update_queue
+    flushed: Final[list[object]] = await spend_queue.flush_all_updates_from_in_memory_queue()
+    queued: Final = TypeAdapter(tuple[_QueuedSpend, ...]).validate_python(flushed)
+    return _RefusedStreamOutcome(
+        successes=logged.successes,
+        failures=logged.failures,
+        failure_hooks=failure_hooks.errors,
+        rows=TypeAdapter(tuple[_SpendRow, ...]).validate_python(written_rows),
+        key_charges=tuple(item.response_cost or 0.0 for item in queued if item.entity_type == Litellm_EntityType.KEY),
+    )
+
+
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "routed"])
+@pytest.mark.parametrize("waits_for_the_hang_up", [False, True], ids=["hangs-up-as-it-refuses", "refuses-after"])
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_chat_stream_the_provider_cut_and_a_guardrail_refused_bills_its_failure_row_alone_on_a_hang_up(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, waits_for_the_hang_up: bool, routed: bool
+) -> None:
+    _serve_two_chat_events(respx_mock, then_drops=True)
+    hung_up: Final = asyncio.Event()
+
+    outcome: Final = await _serve_a_refused_chat_stream(
+        monkeypatch, _RefusesOnceTheProviderDrops(hung_up, waits_for_the_hang_up), hung_up, routed
+    )
+
+    refusal: Final = outcome.failures[-1]
+    assert outcome.successes == ()
+    assert outcome.failure_hooks == ("HTTPException",)
+    assert refusal["completion_tokens"] > 0
+    assert [(row.status, row.completion_tokens) for row in outcome.rows] == [("failure", refusal["completion_tokens"])]
+    assert sum(outcome.key_charges) == pytest.approx(refusal["response_cost"])
 
 
 # ---------------------------------------------------------------------------

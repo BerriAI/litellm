@@ -2448,7 +2448,7 @@ class CustomStreamWrapper:
                 _ = self._record_partial_usage_for_failure()
                 ## LOGGING
                 self._failure_logging = asyncio.create_task(
-                    self.logging_obj.dispatch_failure_handlers(e, traceback_exception, prefer_async_handlers=True)
+                    self.logging_obj.dispatch_attempt_failure_handlers(e, traceback_exception)
                 )
             await self.aclose()
             self._handle_stream_fallback_error(e)
@@ -2581,9 +2581,7 @@ class CustomStreamWrapper:
             _ = self._record_partial_usage_for_failure()
             ## LOGGING
             self._failure_logging = asyncio.create_task(
-                self.logging_obj.dispatch_failure_handlers(
-                    surfaced_error, traceback_exception, prefer_async_handlers=True
-                )
+                self.logging_obj.dispatch_attempt_failure_handlers(surfaced_error, traceback_exception)
             )
         self._handle_stream_fallback_error(surfaced_error)
 

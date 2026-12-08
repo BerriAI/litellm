@@ -303,6 +303,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointT
 from litellm.types.proxy.policy_engine.pipeline_types import PipelineExecutionResult
 from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
+    RecordsPartialStreamUsage,
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
     partial_usage_recorder,
@@ -4919,22 +4920,12 @@ class ProxyLogging:
             await ProxyLogging._record_served_stream_output(request_data, served_chunks)
             raise
         except Exception as e:
-            unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(
-                request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+            await ProxyLogging._settle_failed_guarded_stream(
                 e,
-                read_tap,
-                upstream,
-            )
-            if unlogged_billing is None and not ProxyLogging._discard_deferred_stream_logging_for_failure(
-                request_data, e, upstream
-            ):
-                await ProxyLogging._record_served_stream_output(request_data, served_chunks)
-                ProxyLogging.fire_deferred_stream_logging(request_data)
-                raise
-            await ProxyLogging._bill_refused_stream(
                 request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
                 served_chunks,
-                unlogged_billing,
+                read_tap,
+                upstream,
                 partial(
                     self.post_call_failure_hook,
                     request_data=request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
@@ -5316,6 +5307,37 @@ class ProxyLogging:
         logging_obj.refuse_stream_success()
 
     @staticmethod
+    async def _settle_failed_guarded_stream(
+        error: Exception,
+        request_data: dict[str, object],  # mutable-ok: same request-payload shape fire_deferred_stream_logging takes
+        served_chunks: Sequence[object],
+        read_tap: "_ReadBytesTap[object] | None",
+        upstream: object,
+        fail_request: Callable[[], Awaitable[HTTPException | None]],
+    ) -> None:
+        unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, error, read_tap, upstream)
+        if unlogged_billing is not None or ProxyLogging._discard_deferred_stream_logging_for_failure(
+            request_data, error, upstream
+        ):
+            await ProxyLogging._bill_refused_stream(request_data, served_chunks, unlogged_billing, fail_request)
+            return
+        if (
+            not isinstance(error, _STREAM_REFUSAL_ERRORS)
+            or ProxyLogging._refusable_stream_recorder(request_data, upstream) is None
+        ):
+            await ProxyLogging._record_served_stream_output(request_data, served_chunks)
+            ProxyLogging.fire_deferred_stream_logging(request_data)
+            return
+        ProxyLogging._refuse_stream_its_failure_log_billed(request_data)
+        await ProxyLogging._bill_refused_stream(request_data, served_chunks, None, fail_request)
+
+    @staticmethod
+    def _refuse_stream_its_failure_log_billed(request_data: Mapping[str, object]) -> None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging) and logging_obj.failure_dispatched_for_current_attempt:
+            logging_obj.refuse_stream_success()
+
+    @staticmethod
     def _refuse_unparked_stream(
         request_data: Mapping[str, object],
         error: Exception,
@@ -5336,16 +5358,23 @@ class ProxyLogging:
         return ProxyLogging._refuse_cut_off_stream(request_data, provider_stream)
 
     @staticmethod
+    def _refusable_stream_recorder(
+        request_data: Mapping[str, object], provider_stream: object
+    ) -> RecordsPartialStreamUsage | None:
+        logging_obj: Final = request_data.get("litellm_logging_obj")
+        if not isinstance(logging_obj, Logging) or logging_obj.stream_success_claimed:
+            return None
+        if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
+            return None
+        return partial_usage_recorder(provider_stream)
+
+    @staticmethod
     def _refuse_cut_off_stream(
         request_data: Mapping[str, object], provider_stream: object
     ) -> "Callable[[Logging], Awaitable[object]] | None":
         logging_obj: Final = request_data.get("litellm_logging_obj")
-        recorder: Final = partial_usage_recorder(provider_stream)
-        if not isinstance(logging_obj, Logging) or recorder is None or logging_obj.stream_success_claimed:
-            return None
-        if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
-            return None
-        if not recorder.has_streamed_usage_to_record:
+        recorder: Final = ProxyLogging._refusable_stream_recorder(request_data, provider_stream)
+        if not isinstance(logging_obj, Logging) or recorder is None or not recorder.has_streamed_usage_to_record:
             return None
         logging_obj.refuse_stream_success()
         logging_obj._on_deferred_stream_complete = None  # pyright: ignore[reportAttributeAccessIssue]  # slot parked by the stream iterators
