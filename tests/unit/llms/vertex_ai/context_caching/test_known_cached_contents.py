@@ -424,6 +424,28 @@ def test_registry_is_bounded():
     assert known.get(_SCOPE, "key-4") == "cachedContents/4"
 
 
+def test_a_prefix_that_fell_back_is_tried_again_once_its_seconds_pass(clock: MagicMock):
+    known: Final = KnownCachedContents(clock=clock)
+    known.remember_fallback(_SCOPE, "key", 300)
+
+    assert known.falls_back(_SCOPE, "key")
+    assert known.get(_SCOPE, "key") is None
+    assert not known.falls_back(_SCOPE, "other-key")
+    clock.return_value = _NOW + 299
+    assert known.falls_back(_SCOPE, "key")
+    clock.return_value = _NOW + 300
+    assert not known.falls_back(_SCOPE, "key")
+
+
+def test_a_created_cache_replaces_the_fallback_for_its_prefix(clock: MagicMock):
+    known: Final = KnownCachedContents(clock=clock)
+    known.remember_fallback(_SCOPE, "key", 300)
+    known.remember(_SCOPE, "key", "cachedContents/whole", _expire_time(60))
+
+    assert not known.falls_back(_SCOPE, "key")
+    assert known.get(_SCOPE, "key") == "cachedContents/whole"
+
+
 def _generated(stream: bool) -> httpx.Response:
     body: Final = {
         "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],

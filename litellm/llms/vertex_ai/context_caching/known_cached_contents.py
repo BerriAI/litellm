@@ -50,7 +50,7 @@ class KnownCachedContents:
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._clock: Final = clock
-        self._entries: dict[tuple[tuple[str, str], str], tuple[str, float]] = {}  # mutable-ok: guarded by _lock
+        self._entries: dict[tuple[tuple[str, str], str], tuple[str | None, float]] = {}  # mutable-ok: guarded by _lock
         self._lock: Final = threading.Lock()
         self._inflight: weakref.WeakKeyDictionary[  # mutable-ok: private, guarded by _lock
             asyncio.AbstractEventLoop, dict[tuple[tuple[str, str], str], asyncio.Future[str | None]]
@@ -94,7 +94,17 @@ class KnownCachedContents:
         expires_at: Final = parse_expire_time(expire_time)
         if not name or expires_at is None:
             return
-        reuse_until: Final = expires_at - KNOWN_CACHE_EXPIRY_MARGIN_SECONDS
+        self._store(scope, cache_key, name, expires_at - KNOWN_CACHE_EXPIRY_MARGIN_SECONDS)
+
+    def remember_fallback(self, scope: tuple[str, str], cache_key: str, seconds: float) -> None:
+        self._store(scope, cache_key, None, self._clock() + seconds)
+
+    def falls_back(self, scope: tuple[str, str], cache_key: str) -> bool:
+        with self._lock:
+            entry: Final = self._entries.get((scope, cache_key))
+            return entry is not None and entry[0] is None and entry[1] > self._clock()
+
+    def _store(self, scope: tuple[str, str], cache_key: str, name: str | None, reuse_until: float) -> None:
         now: Final = self._clock()
         if reuse_until <= now:
             return
