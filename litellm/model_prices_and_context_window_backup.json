@@ -130386,6 +130386,83 @@
         "output_vector_size": 4096,
         "source": "https://lyceum.technology/models/"
     },
+    "stav/zai-org/glm-5-2": {
+        "input_cost_per_token": 7.575e-07,
+        "litellm_provider": "stav",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.424e-06,
+        "reasoning_effort_levels": [
+            "none",
+            "high",
+            "max"
+        ],
+        "source": "https://stav.ai/models/zai-org/glm-5-2",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "stav/deepseek-ai/deepseek-v4-1-flash-1017": {
+        "input_cost_per_token": 2.02e-07,
+        "litellm_provider": "stav",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 64000,
+        "mode": "chat",
+        "output_cost_per_token": 8.08e-07,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://stav.ai/models/deepseek-ai/deepseek-v4-1-flash-1017",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "stav/mistral-ai/mistral-small-3-2-24b-instruct-2506": {
+        "input_cost_per_token": 7.575e-08,
+        "litellm_provider": "stav",
+        "max_input_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.02e-07,
+        "source": "https://stav.ai/models/mistral-ai/mistral-small-3-2-24b-instruct-2506",
+        "supports_function_calling": true,
+        "supports_reasoning": false,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "stav/moonshotai/kimi-k3-1-pro": {
+        "input_cost_per_token": 2.02e-06,
+        "litellm_provider": "stav",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.01e-05,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://stav.ai/models/moonshotai/kimi-k3-1-pro",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "us-gov.openai.gpt-5.6-cyber": {
         "cache_creation_input_token_cost": 2.109375e-05,
         "cache_read_input_token_cost": 1.6875e-06,
