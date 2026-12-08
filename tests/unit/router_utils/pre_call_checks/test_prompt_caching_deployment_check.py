@@ -2,7 +2,9 @@ import asyncio
 import copy
 import os
 import functools
+import time
 import uuid
+from datetime import datetime
 from typing import Final, cast
 
 import pytest
@@ -13,6 +15,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MINIMUM_PROMPT_CACHE_TOKEN_COUNT, PROMPT_CACHE_LOOKBACK_POSITIONS
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
     PromptCachingDeploymentCheck,
     _honors_one_hour_cache_ttl,
@@ -20,7 +23,7 @@ from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import
 )
 from litellm.router_utils.prompt_caching_cache import PROMPT_CACHE_PIN_TTL_SECONDS, PromptCachingCache
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import StandardLoggingPayload
+from litellm.types.utils import StandardLoggingPayload, Usage
 from litellm.utils import get_prompt_cache_min_tokens, is_prompt_caching_valid_prompt, token_counter
 
 MODEL_GROUP_ALIAS = "my-claude-group"
@@ -373,6 +376,53 @@ async def test_a_billed_failure_pins_the_deployment_that_served_its_prompt(total
     )
 
     assert filtered == ([deployments[1]] if pinned else deployments)
+
+
+class _LoggedFailureMessagesProbe(CustomLogger):
+    def __init__(self) -> None:
+        self.logged_messages: list[object] = []
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.logged_messages.append(kwargs["messages"])
+
+
+@pytest.mark.asyncio
+async def test_a_billed_failure_pins_its_prompt_with_message_logging_off_while_loggers_see_it_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    check: Final = PromptCachingDeploymentCheck(cache=DualCache())
+    probe: Final = _LoggedFailureMessagesProbe()
+    model: Final = "anthropic/claude-sonnet-5-5"
+    deployments: Final = _deployments(model, model, model)
+    messages: Final = _messages(word_count=3000)
+    logging_obj: Final = LitellmLogging(
+        model=model,
+        messages=messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="blocked-with-message-logging-off",
+        function_id="blocked-with-message-logging-off",
+        dynamic_async_failure_callbacks=[check, probe],
+    )
+    logging_obj.update_environment_variables(
+        model=model,
+        user="",
+        optional_params={},
+        litellm_params={"metadata": {"deployment": model, "model_info": {"id": "dep-2"}}},
+        custom_llm_provider="anthropic",
+    )
+    logging_obj.record_partial_usage_for_failure(Usage(prompt_tokens=3000, completion_tokens=100, total_tokens=3100), 0.01)
+    now: Final = datetime.now()
+
+    await logging_obj.async_failure_handler(Exception("blocked by a post_call guardrail"), "", now, now)
+    filtered: Final = await check.async_filter_deployments(
+        model=MODEL_GROUP_ALIAS, healthy_deployments=deployments, messages=messages
+    )
+
+    assert filtered == [deployments[1]]
+    assert probe.logged_messages == [[{"role": "user", "content": "redacted-by-litellm"}]]
 
 
 AUTO_CACHING_MODEL = "anthropic/claude-sonnet-4-5"

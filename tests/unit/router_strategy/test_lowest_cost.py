@@ -10,7 +10,6 @@ from litellm.router_strategy.lowest_cost import LowestCostLoggingHandler
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 DEPLOYMENT_ID = "9876"
 COST_KEY = "cost_map:gpt-5.5-pool"
@@ -128,6 +127,7 @@ def _priced_deployment(deployment_id: str, cost_per_token: float, limit: dict[st
 
 
 def _blocked_call(total_tokens: int) -> dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
     return {
         "exception": _GUARDRAIL_BLOCK,
         "litellm_params": {"metadata": {"model_group": "gpt-5.5-pool", "deployment": f"azure/{DEPLOYMENT_ID}"}},

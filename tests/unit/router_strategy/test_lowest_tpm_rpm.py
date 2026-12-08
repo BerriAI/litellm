@@ -11,7 +11,6 @@ from litellm.caching.dual_cache import DualCache
 from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
-from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
 
 MODEL_GROUP: Final = "lowest-tpm-router"
 HIGH_USAGE_DEPLOYMENT_ID: Final = "highest-usage"
@@ -220,6 +219,7 @@ _GUARDRAIL_BLOCK: Final = litellm.BadRequestError(
 
 
 def _blocked_call(deployment_id: str, total_tokens: int) -> dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
     return {
         "exception": _GUARDRAIL_BLOCK,
         "litellm_params": {
@@ -321,6 +321,7 @@ async def test_usage_based_routing_v1_counts_an_image_edit_failure_once_though_b
 async def test_usage_based_routing_v1_counts_nothing_for_a_billed_failure_that_names_no_deployment(
     use_async: bool,
 ) -> None:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
     cache: Final = DualCache()
     handler: Final = LowestTPMLoggingHandler(router_cache=cache)
     unattributed: Final = {

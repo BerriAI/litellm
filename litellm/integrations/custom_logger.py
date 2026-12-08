@@ -900,7 +900,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
     def exempt_from_message_redaction(self) -> bool:
         """Router pre-call checks that key routing off the request and never log it return True, so
-        `turn_off_message_logging` leaves the success event they receive unredacted."""
+        `turn_off_message_logging` leaves the success and failure events they receive unredacted."""
         return False
 
     def redact_standard_logging_payload_from_model_call_details(self, model_call_details: dict) -> dict:
