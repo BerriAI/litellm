@@ -30,23 +30,29 @@ pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 
 
 @pytest.mark.parametrize(
-    ("end_of_stream", "terminal", "close_code", "expected_status"),
+    ("end_of_stream", "terminal", "close_code", "expected_status", "root_path"),
     [
-        pytest.param("", FINISHED, 1000, "success", id="empty_text"),
-        pytest.param(b"", FINISHED, 1000, "success", id="empty_binary"),
+        pytest.param("", FINISHED, 1000, "success", "/langfuse", id="empty_text_under_root_path"),
+        pytest.param(b"", FINISHED, 1000, "success", "", id="empty_binary"),
         pytest.param(
             "",
             '{"error_code":503,"error_message":"Service unavailable","total_audio_proc_ms":2500}',
             1000,
             "failure",
+            "",
             id="provider_error_after_audio",
         ),
-        pytest.param("", None, 1011, "failure", id="provider_closes_abnormally"),
-        pytest.param(None, None, 1000, "success", id="client_disconnect"),
+        pytest.param("", None, 1011, "failure", "", id="provider_closes_abnormally"),
+        pytest.param(None, None, 1000, "success", "", id="client_disconnect"),
     ],
 )
 async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
-    tmp_path: Path, end_of_stream: str | bytes | None, terminal: str | None, close_code: int, expected_status: str
+    tmp_path: Path,
+    end_of_stream: str | bytes | None,
+    terminal: str | None,
+    close_code: int,
+    expected_status: str,
+    root_path: str,
 ) -> None:
     pricing: Final = JSON_OBJECT.validate_json(LOCAL_COST_MAP.read_bytes())[MODEL]
     assert isinstance(pricing, dict)
@@ -92,6 +98,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             "SONIOX_API_KEY": PROVIDER_KEY,
             "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            "SERVER_ROOT_PATHS": root_path,
         }
         with (
             gateway_from_environment() as base,
@@ -106,7 +113,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             key: Final = scenario.key(
                 models=[MODEL], max_budget=IDLE_SECONDS * rate / 2, metadata={"tags": ["soniox-wire"]}
             )
-            endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+            endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}{root_path}/soniox"
             headers: Final = {"Authorization": f"Bearer {key}"}
 
             for denied_key in (restricted, aliased, route_denied):
@@ -169,3 +176,40 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
                     pytest.fail("An over-budget key upgraded the socket")
             assert exhausted.value.response.status_code == 403
             assert calls.empty()
+
+
+async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(tmp_path: Path) -> None:
+    accepted: Final = asyncio.Queue[str | bytes]()
+
+    async def soniox(upstream: ServerConnection) -> None:
+        accepted.put_nowait(await upstream.recv())
+        await upstream.send(FINISHED)
+
+    async with serve(soniox, "127.0.0.1", 0) as peer:
+        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
+        provider_env: Final = {
+            "SONIOX_API_KEY": PROVIDER_KEY,
+            "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        }
+        with (
+            gateway_from_environment() as base,
+            owned_proxy(base, tmp_path, provider_env) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            scenario.model(name=MODEL, model=MODEL)
+            key: Final = scenario.key(
+                models=[MODEL], metadata={"tags": ["soniox-rpm"], "tag_rpm_limit": {"soniox-rpm": 1}}
+            )
+            endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+            headers: Final = {"Authorization": f"Bearer {key}"}
+            setup: Final = '{"model":"stt-rt-v5"}'
+            async with asyncio.timeout(15):
+                async with connect(endpoint, additional_headers=headers) as first:
+                    await first.send(setup)
+                    assert await first.recv() == FINISHED
+                async with connect(endpoint, additional_headers=headers) as second:
+                    await second.send(setup)
+                    await second.wait_closed()
+                    assert second.close_code == 1013
+            assert accepted.qsize() == 1

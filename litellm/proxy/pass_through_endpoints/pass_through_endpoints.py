@@ -147,6 +147,7 @@ from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_bod
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    get_tags_from_request_body,
     is_opaque_pass_through_request,
     read_request_body,
     request_sent_body,
@@ -3848,7 +3849,11 @@ async def websocket_passthrough_request(
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
     hook_data: Final = (
-        {"litellm_call_id": litellm_call_id, "model": model}
+        {
+            "litellm_call_id": litellm_call_id,
+            "model": model,
+            "tags": get_tags_from_request_body(_json_object(kwargs.get("litellm_params"))),
+        }
         if configured_session is not None and model is not None
         else {"litellm_call_id": litellm_call_id}
     )
@@ -3859,8 +3864,17 @@ async def websocket_passthrough_request(
             data=websocket_hook_data,
             call_type="pass_through_endpoint",
         )
-    except Exception:
+    except Exception as exc:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
+        if configured_session is None:
+            raise
+        from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+        await release_or_invalidate_budget_reservation(user_api_key_dict.budget_reservation)
+        code: Final = error_status_code(exc, 500)
+        if code == 429:
+            await websocket.close(code=CloseCode.TRY_AGAIN_LATER, reason="WebSocket rate limit exceeded")
+            return
         raise
     if upstream_frame_kind is not None:
         proxy_logging_obj.leave_responses_websocket_reservation_to_close()

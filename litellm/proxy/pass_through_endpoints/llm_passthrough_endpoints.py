@@ -4627,7 +4627,10 @@ async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: floa
     return None
 
 
-@router.websocket("/soniox")
+_SONIOX_WEBSOCKET_ROUTE: Final = "/soniox"
+
+
+@router.websocket(_SONIOX_WEBSOCKET_ROUTE)
 async def soniox_websocket_route(
     websocket: WebSocket,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
@@ -4637,10 +4640,9 @@ async def soniox_websocket_route(
 
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
     try:
-        route: Final = normalize_route_for_root_path(websocket.url.path) or websocket.url.path
         if (
             RouteChecks.matching_denied_passthrough_route(
-                route,
+                _SONIOX_WEBSOCKET_ROUTE,
                 (as_str_mapping(attribute_or_none(user_api_key_dict, "metadata")), user_api_key_dict.team_metadata),
             )
             is not None
@@ -4668,7 +4670,7 @@ async def soniox_websocket_route(
         custom_headers={},
         user_api_key_dict=user_api_key_dict,
         forward_headers=False,
-        endpoint=websocket.url.path,
+        endpoint=_SONIOX_WEBSOCKET_ROUTE,
         accept_websocket=False,
         model=SONIOX_REALTIME_REGISTRY_KEY,
         configured_session=session,
