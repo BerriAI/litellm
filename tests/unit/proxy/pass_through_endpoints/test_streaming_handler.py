@@ -653,7 +653,7 @@ async def test_a_fal_submit_relayed_as_a_stream_records_its_creator_and_polls_it
             request_body=submit_body,
             litellm_logging_obj=_background_create_logging_obj("fal_ai"),
             endpoint_type=EndpointType.GENERIC,
-            start_time=datetime.now(),
+            start_time=datetime(2025, 1, 1),
             passthrough_success_handler_obj=passthrough_logging,
             url_route=str(submit.url),
             route_streaming_logging=_no_stream_end_logging,
@@ -678,9 +678,9 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
         url_route=f"{FAL_QUEUE_URL}/{FAL_FLAT_PRICED_MODEL}",
         request_body={"prompt": "a red cube", "stream": True, "num_images": 2},
         endpoint_type=EndpointType.GENERIC,
-        start_time=datetime.now(),
+        start_time=datetime(2025, 1, 1),
         raw_bytes=[json.dumps({"status": "IN_QUEUE", "request_id": FAL_REQUEST_ID}).encode()],
-        end_time=datetime.now(),
+        end_time=datetime(2025, 1, 1),
         model=None,
     )
 
