@@ -1506,6 +1506,7 @@ def _cost_row(
     model: str = "gemini-2.5-flash",
     total_tokens: int = 38,
     metadata: Mapping[str, object] | None = None,
+    team_id: str | None = None,
 ) -> MagicMock:
     return MagicMock(
         spend=spend,
@@ -1516,6 +1517,7 @@ def _cost_row(
         completion_tokens=18,
         total_tokens=total_tokens,
         metadata=metadata,
+        team_id=team_id,
     )
 
 
@@ -1535,7 +1537,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
         return_value=_cost_row(0.42, metadata={"usage_object": stored_usage})
     )
 
-    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client)
+    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client, None)
 
     assert recorded is not None
     usage: Final = recorded.usage
@@ -1569,6 +1571,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
         (AsyncMock(return_value=_cost_row(0.42, call_type="acompletion")), None),
         (AsyncMock(return_value=_cost_row(0.42, model="")), None),
         (AsyncMock(return_value=_cost_row(0.42, total_tokens=0)), None),
+        (AsyncMock(return_value=_cost_row(0.42, team_id="team-that-ran-the-batch")), None),
         (AsyncMock(return_value=None), None),
         (AsyncMock(side_effect=RuntimeError("database unavailable")), None),
     ),
@@ -1582,6 +1585,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
         "row_of_another_request",
         "charge_written_without_its_model",
         "charge_written_without_its_usage",
+        "charge_of_another_team",
         "no_cost_row",
         "unreadable_spend_logs",
     ),
@@ -1595,7 +1599,7 @@ async def test_an_unmanaged_batch_cost_is_recorded_only_once_its_cost_row_carrie
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_spendlogs.find_unique = find_unique
 
-    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client)
+    recorded: Final = await recorded_unmanaged_batch_cost("8823717160934178816", prisma_client, None)
 
     assert (None if recorded is None else recorded.model_copy(update={"cost": round(recorded.cost, 9)})) == (
         None
@@ -1605,4 +1609,4 @@ async def test_an_unmanaged_batch_cost_is_recorded_only_once_its_cost_row_carrie
         )
     )
     assert find_unique.await_args.kwargs == {"where": {"request_id": "8823717160934178816_batch_cost"}}
-    assert await recorded_unmanaged_batch_cost("8823717160934178816", None) is None
+    assert await recorded_unmanaged_batch_cost("8823717160934178816", None, None) is None

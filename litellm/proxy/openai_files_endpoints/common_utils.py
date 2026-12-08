@@ -2109,7 +2109,7 @@ _COST_ROW_METADATA: Final = TypeAdapter(Mapping[str, object])
 
 
 async def recorded_unmanaged_batch_cost(
-    batch_id: str, prisma_client: "PrismaClient | None"
+    batch_id: str, prisma_client: "PrismaClient | None", team_id: str | None
 ) -> RecordedBatchCost | None:
     if prisma_client is None:
         return None
@@ -2125,6 +2125,8 @@ async def recorded_unmanaged_batch_cost(
     if cost_row is None or cost_row.call_type != CallTypes.aretrieve_batch.value or cost_row.status != "success":
         return None
     if cost_row.model == "" or cost_row.total_tokens <= 0:
+        return None
+    if (cost_row.team_id or None) != (team_id or None):
         return None
     row_metadata: Final = _COST_ROW_METADATA.validate_python(cost_row.metadata or {})
     batch_cost: Final = (

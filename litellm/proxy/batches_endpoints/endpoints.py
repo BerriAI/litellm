@@ -196,7 +196,7 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
 
 
 async def _batch_accounting_metadata(
-    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: PrismaClient | None
+    batch_id: str, unified_batch_id: str | Literal[False], prisma_client: PrismaClient | None, team_id: str | None
 ) -> Mapping[str, object]:
     poller_owns_unmanaged_batch: Final = not unified_batch_id and await batch_cost_poller_owns_unmanaged_batch(
         batch_id, prisma_client
@@ -205,7 +205,7 @@ async def _batch_accounting_metadata(
         return {"batch_ignore_default_logging": True, UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY: True}
     if unified_batch_id:
         return {"batch_ignore_default_logging": True} if batch_cost_poller_is_active() else {}
-    recorded_cost: Final = await recorded_unmanaged_batch_cost(batch_id, prisma_client)
+    recorded_cost: Final = await recorded_unmanaged_batch_cost(batch_id, prisma_client, team_id)
     if recorded_cost is None:
         return {}
     return {UNMANAGED_BATCH_COST_ALREADY_RECORDED_METADATA_KEY: recorded_cost.model_dump()}
@@ -754,7 +754,9 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        accounting_metadata: Final = await _batch_accounting_metadata(batch_id, unified_batch_id, prisma_client)
+        accounting_metadata: Final = await _batch_accounting_metadata(
+            batch_id, unified_batch_id, prisma_client, user_api_key_dict.team_id
+        )
         if accounting_metadata:
             _litellm_metadata_of(data).update(accounting_metadata)
         poller_owns_accounting: Final = accounting_metadata.get("batch_ignore_default_logging") is True
