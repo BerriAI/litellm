@@ -500,6 +500,9 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     litellm_native_routes = [
+        "/v1/3d/generations",
+        "/v1/3d/generations/{generation_id}",
+        "/v1/3d/generations/{generation_id}/content",
         "/rag/ingest",
         "/v1/rag/ingest",
         "/rag/query",

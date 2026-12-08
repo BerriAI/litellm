@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import guardrail_information_cost
 from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.types.generation_3d import GENERATION_3D_SETTLEMENT_ID
 from litellm.types.llms.openai import FileTypes, OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.types.videos.main import VideoObject
@@ -415,7 +416,7 @@ def is_batch_retrieve_call_type(call_type: object) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class ChargeOnceJob:
-    kind: Literal["batch", "video"]
+    kind: Literal["batch", "video", "3d_generation"]
     job_id: str
     repeat_poll_cost: float = 0.0
 
@@ -549,6 +550,9 @@ def job_to_charge_once(
 ) -> ChargeOnceJob | None:
     """A finished batch or video reports its whole cost on every poll, so it is charged once per counter."""
     call_type: Final = kwargs.get("call_type")
+    if call_type == "aget_3d_generation":
+        generation_id: Final = charged_3d_generation_id(kwargs, response_cost)
+        return ChargeOnceJob(kind="3d_generation", job_id=generation_id) if generation_id is not None else None
     if not is_video_status_call_type(call_type):
         return _charged_batch(kwargs, response_obj, response_cost)
     video_id: Final = charged_video_id(
@@ -561,3 +565,12 @@ def job_to_charge_once(
         job_id=video_id,
         repeat_poll_cost=repeat_poll_cost(call_type, response_cost, kwargs.get("standard_logging_object")),
     )
+
+
+def charged_3d_generation_id(kwargs: Mapping[str, object], response_cost: object) -> str | None:
+    if kwargs.get("call_type") != "aget_3d_generation":
+        return None
+    if job_cost_of_poll(response_cost, kwargs.get("standard_logging_object")) <= 0:
+        return None
+    job_id: Final = kwargs.get(GENERATION_3D_SETTLEMENT_ID)
+    return job_id if isinstance(job_id, str) and job_id else None

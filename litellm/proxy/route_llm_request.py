@@ -135,7 +135,7 @@ async def _route_user_config_request(data: dict, route_type: str) -> object:
     valid_args: Final = router_init_args()
     filtered_config: Final = {k: v for k, v in router_config.items() if k in valid_args}
 
-    logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
+    logging_obj: Final = request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
     cached_router: Final = user_config_routers.get(
         filtered_config, lambda: litellm.Router.from_config(build_router_config(router_arguments(**filtered_config)))
     )
@@ -143,7 +143,7 @@ async def _route_user_config_request(data: dict, route_type: str) -> object:
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
 
 
-def _request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:
+def request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:
     arrived_with: Final = data.get("litellm_logging_obj")
     if isinstance(arrived_with, LiteLLMLoggingObj):
         return arrived_with
@@ -181,6 +181,10 @@ def _raise_if_model_fully_blocked(llm_router: LitellmRouter, model_name: object,
 
 
 ROUTE_ENDPOINT_MAPPING: Final = {
+    "acreate_3d_generation": "/v1/3d/generations",
+    "aget_3d_generation": "/v1/3d/generations/{generation_id}",
+    "aget_3d_generation_content": "/v1/3d/generations/{generation_id}/content",
+    "adelete_3d_generation": "/v1/3d/generations/{generation_id}",
     "acompletion": "/chat/completions",
     "atext_completion": "/completions",
     "aembedding": "/embeddings",
@@ -767,6 +771,10 @@ async def add_shared_session_to_data(data: dict[str, object]) -> None:
 
 
 RouteType = Literal[
+    "acreate_3d_generation",
+    "aget_3d_generation",
+    "aget_3d_generation_content",
+    "adelete_3d_generation",
     "acompletion",
     "atext_completion",
     "aembedding",
@@ -989,6 +997,15 @@ async def route_request(
     Common helper to route the request
     """
     enforce_total_timeout_scope(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
+    if route_type in (
+        "acreate_3d_generation",
+        "aget_3d_generation",
+        "aget_3d_generation_content",
+        "adelete_3d_generation",
+    ):
+        from litellm.proxy.generation_3d_endpoints import dispatch_3d
+
+        return dispatch_3d(route_type, data, llm_router, user_api_key_dict)
     router_only_settings_from_override: Final = _merge_router_settings_override(data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     try:
         return await _route_request_single_attempt(

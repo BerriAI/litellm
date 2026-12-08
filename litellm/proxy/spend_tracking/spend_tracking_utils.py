@@ -39,6 +39,7 @@ from litellm.integrations.otel.model.trace_controls import TraceControls, caller
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.batch_utils import (
     BATCH_COST_REQUEST_ID_SUFFIX,
+    charged_3d_generation_id,
     charged_poll_cost,
     charged_video_id,
     pays_only_its_guardrail,
@@ -79,6 +80,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     with_compaction_summary,
 )
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.generation_3d import GENERATION_3D_COST_SUFFIX
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -448,6 +450,12 @@ def get_spend_logs_id(
     if resolved_id is None:
         return None
     response_cost: Final = charged_poll_cost(kwargs)
+    charged_3d: Final = charged_3d_generation_id(kwargs, response_cost)
+    if charged_3d is not None:
+        return f"{charged_3d}{GENERATION_3D_COST_SUFFIX}"
+    if call_type in ("acreate_3d_generation", "aget_3d_generation", "adelete_3d_generation"):
+        unique_id: Final = kwargs.get("litellm_call_id")
+        return unique_id if isinstance(unique_id, str) else None
     charged_video: Final = charged_video_id(call_type, kwargs, resolved_id, response_cost)
     if charged_video is not None:
         return f"{charged_video}{VIDEO_COST_REQUEST_ID_SUFFIX}"

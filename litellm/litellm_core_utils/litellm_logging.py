@@ -227,6 +227,7 @@ from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.containers.main import ContainerObject
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
+from litellm.types.generation_3d import Generation3D
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.integrations.s3_v2 import S3PartitionGranularity
 from litellm.types.interactions import (
@@ -2800,6 +2801,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if isinstance(result, (OpenAIStream, OpenAIAsyncStream)):
             return None
 
+        if isinstance(result, Generation3D):
+            from litellm.cost.generation_3d import generation_3d_cost
+
+            return generation_3d_cost(result, str(self.call_type))
+
         if is_unbilled_non_inference_call(
             self.call_type, StandardLoggingPayloadSetup.merge_litellm_metadata(self.litellm_params), result
         ):
@@ -4514,6 +4520,7 @@ class Logging(LiteLLMLoggingBaseClass):
             or isinstance(logging_result, dict)
             and logging_result.get("object") == "search"  # Search API (dict format)
             or isinstance(logging_result, VideoObject)
+            or isinstance(logging_result, Generation3D)
             or isinstance(logging_result, ContainerObject)
             or isinstance(logging_result, LiteLLMSendMessageResponse)  # A2A
             or (self.call_type == CallTypes.call_mcp_tool.value)

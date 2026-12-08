@@ -1,0 +1,245 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
+from io import BytesIO
+from time import time
+from typing import Final, Literal
+from zipfile import BadZipFile, ZipFile
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from litellm.exceptions import APIError, BadRequestError
+from litellm.secret_managers.main import get_secret_str
+from litellm.types.generation_3d import (
+    Detail3D,
+    Generation3D,
+    Generation3DError,
+    Generation3DId,
+    Generation3DUsage,
+    OutputFormat3D,
+    Provider3D,
+    Status3D,
+)
+
+_TASK_PATH: Final = "/contents/generations/tasks"
+_MAX_ASSET_BYTES: Final = 256 * 1024 * 1024
+
+
+class _Created(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+
+
+class _Content(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    file_url: str
+
+
+class _Task(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled", "expired"]
+    created_at: int
+    content: _Content | None = None
+    error: Generation3DError | None = None
+    usage: Generation3DUsage | None = None
+
+
+class _ArkError(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    error: Generation3DError | None = Field(default=None)
+
+
+def _status(task: _Task) -> Status3D:
+    match task.status:
+        case "queued" | "failed" | "cancelled":
+            return task.status
+        case "running":
+            return "in_progress"
+        case "succeeded":
+            return "completed"
+        case "expired":
+            return "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class Ark3DConfig:
+    provider: Provider3D
+    base_url: str
+    api_key_variables: tuple[str, ...]
+
+    def credentials(self, api_base: str | None, api_key: str | None, model: str) -> tuple[str, str]:
+        base: Final = api_base.rstrip("/") if api_base else self.base_url
+        configured_keys: Final = (get_secret_str(variable) for variable in self.api_key_variables)
+        key: Final = api_key or (
+            next((value for value in configured_keys if value), None) if base == self.base_url else None
+        )
+        if not key:
+            raise self.bad_request(
+                model, f"Pass api_key or set {', '.join(self.api_key_variables)} for the default API base"
+            )
+        tasks_url: Final = base if base.endswith(_TASK_PATH) else base + _TASK_PATH
+        return tasks_url, key
+
+    def bad_request(self, model: str, message: str) -> BadRequestError:
+        return BadRequestError(message=message, model=model, llm_provider=self.provider)
+
+    def upstream_error(self, model: str, message: str, status: int = 502) -> APIError:
+        return APIError(status_code=status, message=message, model=model, llm_provider=self.provider)
+
+    async def _request(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        api_key: str,
+        model: str,
+        payload: Mapping[str, object] | None = None,
+    ) -> bytes:
+        try:
+            response: Final = await client.request(
+                method, url, headers={"Authorization": f"Bearer {api_key}"}, json=payload, follow_redirects=False
+            )
+        except httpx.RequestError as exc:
+            raise self.upstream_error(model, "Could not reach the Ark task API") from exc
+        if response.is_success:
+            return response.content
+        try:
+            parsed: Final = _ArkError.model_validate_json(response.content)
+        except ValidationError:
+            raise self.upstream_error(model, "Ark rejected the 3D task request", response.status_code) from None
+        error: Final = parsed.error
+        message: Final = f"{error.code}: {error.message}" if error else "Ark rejected the 3D task request"
+        raise self.upstream_error(model, message, response.status_code)
+
+    async def create(
+        self,
+        client: httpx.AsyncClient,
+        model: str,
+        image: str | None,
+        prompt: str | None,
+        output_format: OutputFormat3D,
+        detail: Detail3D,
+        api_base: str | None,
+        api_key: str | None,
+        provider_options: Mapping[str, object],
+    ) -> Generation3D:
+        if not image or not image.startswith(("https://", "data:image/")):
+            raise self.bad_request(model, "Seed3D requires an image URL or an image data URL")
+        if prompt is not None:
+            raise self.bad_request(model, "Seed3D does not accept a text prompt")
+        if provider_options.keys() & {"model", "content", "file_format", "subdivision_level"}:
+            raise self.bad_request(model, "Use the unified 3D fields instead of overriding Ark's generation fields")
+        url, key = self.credentials(api_base, api_key, model)
+        payload: Final = {
+            **provider_options,
+            "model": model,
+            "content": [{"type": "image_url", "image_url": {"url": image}}],
+            "file_format": output_format,
+            "subdivision_level": detail,
+        }
+        raw: Final = await self._request(client, "POST", url, key, model, payload)
+        try:
+            created: Final = _Created.model_validate_json(raw)
+            job: Final = Generation3DId(
+                upstream_id=created.id,
+                provider=self.provider,
+                model=model,
+                output_format=output_format,
+                created_at=int(time()),
+            )
+        except ValidationError as exc:
+            raise self.upstream_error(model, "Ark returned an invalid 3D task ID") from exc
+        return Generation3D(
+            id=job.encode(),
+            status="queued",
+            model=f"{self.provider}/{model}",
+            output_format=output_format,
+            created_at=job.created_at,
+        )
+
+    async def _get_task(self, client: httpx.AsyncClient, job: Generation3DId, url: str, key: str) -> _Task:
+        raw: Final = await self._request(client, "GET", f"{url}/{job.upstream_id}", key, job.model)
+        try:
+            task: Final = _Task.model_validate_json(raw)
+        except ValidationError as exc:
+            raise self.upstream_error(job.model, "Ark returned an invalid 3D task") from exc
+        if task.id != job.upstream_id:
+            raise self.upstream_error(job.model, "Ark returned the wrong 3D task")
+        return task
+
+    def _result(self, job: Generation3DId, task: _Task) -> Generation3D:
+        return Generation3D(
+            id=job.encode(),
+            status=_status(task),
+            model=f"{self.provider}/{job.model}",
+            output_format=job.output_format,
+            created_at=task.created_at,
+            error=task.error,
+            usage=task.usage,
+        )
+
+    async def get(
+        self, client: httpx.AsyncClient, job: Generation3DId, api_base: str | None, api_key: str | None
+    ) -> Generation3D:
+        url, key = self.credentials(api_base, api_key, job.model)
+        return self._result(job, await self._get_task(client, job, url, key))
+
+    async def delete(
+        self, client: httpx.AsyncClient, job: Generation3DId, api_base: str | None, api_key: str | None
+    ) -> Generation3D:
+        url, key = self.credentials(api_base, api_key, job.model)
+        task: Final = await self._get_task(client, job, url, key)
+        if task.status == "cancelled":
+            return self._result(job, task)
+        if task.status == "running":
+            raise self.upstream_error(job.model, "A running 3D generation cannot be cancelled", 409)
+        await self._request(client, "DELETE", f"{url}/{job.upstream_id}", key, job.model)
+        return self._result(job, task.model_copy(update={"status": "cancelled"}) if task.status == "queued" else task)
+
+    async def content(
+        self, client: httpx.AsyncClient, job: Generation3DId, api_base: str | None, api_key: str | None
+    ) -> bytes:
+        url, key = self.credentials(api_base, api_key, job.model)
+        task: Final = await self._get_task(client, job, url, key)
+        if task.status != "succeeded" or task.content is None:
+            raise self.upstream_error(job.model, "3D generation content is not ready", 409)
+        download_url: Final = httpx.URL(task.content.file_url)
+        trusted_host: Final = download_url.host.endswith((".volces.com", ".bytepluses.com"))
+        if not trusted_host or download_url.scheme != "https" or download_url.userinfo:
+            raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
+        if download_url.port not in (None, 443):
+            raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
+        try:
+            async with client.stream("GET", download_url, follow_redirects=False) as response:
+                response.raise_for_status()
+                with BytesIO() as archive:
+                    async for chunk in response.aiter_bytes():
+                        if archive.tell() + len(chunk) > _MAX_ASSET_BYTES:
+                            raise self.upstream_error(job.model, "Ark's 3D archive is too large")
+                        _ = archive.write(chunk)
+                    return _model_from_archive(archive, job.output_format)
+        except (httpx.HTTPError, BadZipFile, ValueError, RuntimeError) as exc:
+            raise self.upstream_error(job.model, "Could not read Ark's 3D output archive") from exc
+
+
+def _model_from_archive(archive: BytesIO, output_format: OutputFormat3D) -> bytes:
+    with ZipFile(archive) as files:
+        assets: Final = tuple(info for info in files.infolist() if info.filename.lower().endswith(f".{output_format}"))
+        if len(assets) != 1 or assets[0].file_size > _MAX_ASSET_BYTES:
+            raise ValueError("Expected one 3D model of the requested format")
+        with files.open(assets[0]) as model:
+            data: Final = model.read(_MAX_ASSET_BYTES + 1)
+            if len(data) > _MAX_ASSET_BYTES:
+                raise ValueError("The 3D model is too large")
+            return data
+
+
+VOLCENGINE_3D: Final = Ark3DConfig(
+    "volcengine", "https://ark.cn-beijing.volces.com/api/v3", ("ARK_API_KEY", "VOLCENGINE_API_KEY")
+)
+BYTEPLUS_3D: Final = Ark3DConfig("byteplus", "https://ark.ap-southeast.bytepluses.com/api/v3", ("BYTEPLUS_API_KEY",))

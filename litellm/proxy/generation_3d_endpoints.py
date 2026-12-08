@@ -1,0 +1,275 @@
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from hashlib import sha256
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from litellm.generation_3d import (
+    acreate_3d_generation,
+    adelete_3d_generation,
+    aget_3d_generation,
+    aget_3d_generation_content,
+)
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
+from litellm.proxy.route_llm_request import request_logging_obj
+from litellm.router_api import deployment_usable_by_team
+from litellm.secret_managers.main import get_secret_str
+from litellm.types.generation_3d import (
+    GENERATION_3D_SETTLEMENT_ID,
+    Detail3D,
+    Generation3D,
+    Generation3DId,
+    OutputFormat3D,
+)
+from litellm.types.router import Deployment
+from litellm.utils import dispatch_success_logging
+
+if TYPE_CHECKING:
+    from litellm.router import Router
+
+Route3D: TypeAlias = Literal[
+    "acreate_3d_generation", "aget_3d_generation", "aget_3d_generation_content", "adelete_3d_generation"
+]
+ProxyKey: TypeAlias = Annotated[
+    UserAPIKeyAuth,
+    Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
+]
+_AUDIENCE: Final = "litellm.3d.generation"
+_MEDIA_TYPES: Final = MappingProxyType(
+    {
+        "glb": "model/gltf-binary",
+        "obj": "model/obj",
+        "usd": "application/octet-stream",
+        "usdz": "model/vnd.usdz+zip",
+    }
+)
+router: Final = APIRouter(prefix="/v1/3d/generations", tags=["3D generation"])
+
+
+class Create3DRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str = Field(min_length=1)
+    image: str
+    prompt: str | None = None
+    output_format: OutputFormat3D = "glb"
+    detail: Detail3D = "medium"
+    extra_body: Mapping[str, object] | None = None
+
+
+class _JobToken(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    owner: str
+    deployment: str
+    model: str
+
+
+def _signature_context(auth: UserAPIKeyAuth | None) -> tuple[str, str]:
+    from litellm.proxy.proxy_server import master_key
+
+    if not isinstance(master_key, str) or not master_key:
+        raise HTTPException(status_code=503, detail="A proxy master key is required for 3D generation")
+    owner: Final = auth.token if auth else None
+    if not owner:
+        raise HTTPException(status_code=403, detail="3D generation requires an authenticated proxy key")
+    return master_key, sha256(owner.encode()).hexdigest()
+
+
+def _job_token(generation_id: str, auth: UserAPIKeyAuth | None) -> _JobToken:
+    secret, owner = _signature_context(auth)
+    try:
+        if len(generation_id) > 8192:
+            raise ValueError("Invalid ID length")
+        payload: Final = _JobToken.model_validate(
+            jwt.decode(generation_id, secret, algorithms=["HS256"], audience=_AUDIENCE)
+        )
+    except (jwt.InvalidTokenError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="3D generation not found") from exc
+    if payload.owner != owner:
+        raise HTTPException(status_code=404, detail="3D generation not found")
+    return payload
+
+
+def _secret(value: str | None) -> str | None:
+    if value and value.startswith("os.environ/"):
+        return get_secret_str(value.removeprefix("os.environ/"))
+    return value
+
+
+def _creation_deployment(model: str, llm_router: "Router", team: str | None) -> Deployment | None:
+    registry: Final = llm_router.registry()
+    team_model: Final = registry.resolve(model, kind="team_model", team_id=team) if team else None
+    return registry.deployments(team_model or model, source="first_in_group", team_id=team)
+
+
+async def _run_3d(
+    route: Route3D, data: Mapping[str, object], llm_router: "Router | None", auth: UserAPIKeyAuth | None
+) -> Generation3D | Response:
+    secret, owner = _signature_context(auth)
+    if llm_router is None or auth is None:
+        raise HTTPException(status_code=503, detail="Configure a 3D generation model on the proxy")
+    if route == "acreate_3d_generation":
+        params: Final = Create3DRequest.model_validate(
+            {key: data[key] for key in Create3DRequest.model_fields if key in data}
+        )
+        await authorize_model_for_key(params.model, llm_router, auth)
+        deployment: Final = _creation_deployment(params.model, llm_router, auth.team_id)
+        if deployment is None or not deployment_usable_by_team(deployment, auth.team_id):
+            raise HTTPException(status_code=404, detail="3D generation model not found")
+        deployment_id: Final = deployment.model_info.id
+        if not deployment_id:
+            raise HTTPException(status_code=503, detail="The 3D generation deployment has no ID")
+        if llm_router.health().is_blocked(deployment):
+            raise HTTPException(status_code=503, detail="The 3D generation deployment is unavailable")
+        settings: Final = deployment.litellm_params
+        if (params.extra_body or {}).keys() & {
+            "api_key",
+            "api_base",
+            "client",
+            "timeout",
+            "model",
+            "image",
+            "prompt",
+            "detail",
+            "output_format",
+        }:
+            raise HTTPException(
+                status_code=400, detail="extra_body cannot override unified fields or provider credentials"
+            )
+        response: Final = await acreate_3d_generation(
+            settings.model,
+            image=params.image,
+            prompt=params.prompt,
+            output_format=params.output_format,
+            detail=params.detail,
+            api_key=_secret(settings.api_key),
+            api_base=_secret(settings.api_base),
+            timeout=60,
+            client=None,
+            **(params.extra_body or {}),
+        )
+        job_token: Final = _JobToken(id=response.id, owner=owner, deployment=deployment_id, model=params.model)
+        signed: Final = jwt.encode({**job_token.model_dump(), "aud": _AUDIENCE}, secret, algorithm="HS256")
+        return response.model_copy(update={"id": signed})
+    generation_id: Final = data.get("generation_id")
+    if not isinstance(generation_id, str):
+        raise HTTPException(status_code=404, detail="3D generation not found")
+    job: Final = _job_token(generation_id, auth)
+    await authorize_model_for_key(job.model, llm_router, auth)
+    active: Final = llm_router.registry().deployment(job.deployment)
+    upstream: Final = Generation3DId.decode(job.id)
+    if (
+        active is None
+        or not deployment_usable_by_team(active, auth.team_id)
+        or active.litellm_params.model != f"{upstream.provider}/{upstream.model}"
+    ):
+        raise HTTPException(status_code=404, detail="3D generation deployment not found")
+    api_key: Final = _secret(active.litellm_params.api_key)
+    api_base: Final = _secret(active.litellm_params.api_base)
+    match route:
+        case "aget_3d_generation_content":
+            content: Final = await aget_3d_generation_content(job.id, api_key=api_key, api_base=api_base)
+            return Response(
+                content=content,
+                media_type=_MEDIA_TYPES[upstream.output_format],
+                headers={"Content-Disposition": f'attachment; filename="model.{upstream.output_format}"'},
+            )
+        case "aget_3d_generation":
+            status: Final = await aget_3d_generation(job.id, api_key=api_key, api_base=api_base)
+            return status.model_copy(update={"id": generation_id})
+        case "adelete_3d_generation":
+            cancelled: Final = await adelete_3d_generation(job.id, api_key=api_key, api_base=api_base)
+            return cancelled.model_copy(update={"id": generation_id})
+
+
+async def dispatch_3d(
+    route: Route3D, data: Mapping[str, object], llm_router: "Router | None", auth: UserAPIKeyAuth | None
+) -> Generation3D | Response:
+    result: Final = await _run_3d(route, data, llm_router, auth)
+    if isinstance(result, Generation3D):
+        logging: Final = request_logging_obj(data, route)
+        provider, _, _ = result.model.partition("/")
+        logging.update_environment_variables(  # pyright: ignore[reportUnknownMemberType]  # legacy logger takes untyped dicts
+            litellm_params={}, optional_params={}, model=result.model, custom_llm_provider=provider
+        )
+        if route == "aget_3d_generation" and result.status == "completed" and auth is not None:
+            job: Final = _job_token(result.id, auth)
+            upstream: Final = Generation3DId.decode(job.id)
+            item: Final = f"{job.deployment}:{upstream.upstream_id}"
+            logging.model_call_details[GENERATION_3D_SETTLEMENT_ID] = sha256(item.encode()).hexdigest()
+        dispatch_success_logging(
+            logging,
+            result,
+            logging.start_time,
+            datetime.now(timezone.utc).replace(tzinfo=logging.start_time.tzinfo),
+            False,
+            False,
+        )
+    return result
+
+
+async def _process(
+    request: Request, response: Response, auth: UserAPIKeyAuth, route: Route3D, data: Mapping[str, object]
+) -> object:
+    from litellm.proxy import proxy_server
+
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(data))
+    try:
+        return await processor.base_process_llm_request(
+            request=request,
+            fastapi_response=response,
+            user_api_key_dict=auth,
+            route_type=route,
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+            general_settings=proxy_server.general_settings,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # legacy proxy settings are untyped
+            proxy_config=proxy_server.proxy_config,
+            llm_router=proxy_server.llm_router,
+            version=proxy_server.version,
+        )
+    except Exception as exc:  # noqa: BLE001  # proxy failure hooks translate all provider errors
+        await processor.handle_llm_api_exception(
+            e=exc,
+            user_api_key_dict=auth,
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+            version=proxy_server.version,
+        )
+
+
+@router.post("", response_model=Generation3D)
+async def create_generation(body: Create3DRequest, request: Request, response: Response, auth: ProxyKey) -> object:
+    """Submit an image-to-3D generation."""
+    return await _process(request, response, auth, "acreate_3d_generation", body.model_dump())
+
+
+async def _process_existing(
+    generation_id: str, request: Request, response: Response, auth: UserAPIKeyAuth, route: Route3D
+) -> object:
+    job: Final = _job_token(generation_id, auth)
+    return await _process(request, response, auth, route, {"generation_id": generation_id, "model": job.model})
+
+
+@router.get("/{generation_id}", response_model=Generation3D)
+async def get_generation(generation_id: str, request: Request, response: Response, auth: ProxyKey) -> object:
+    """Get the status and usage of a 3D generation."""
+    return await _process_existing(generation_id, request, response, auth, "aget_3d_generation")
+
+
+@router.get("/{generation_id}/content", response_class=Response)
+async def get_generation_content(generation_id: str, request: Request, response: Response, auth: ProxyKey) -> object:
+    """Download the model file of a completed 3D generation."""
+    return await _process_existing(generation_id, request, response, auth, "aget_3d_generation_content")
+
+
+@router.delete("/{generation_id}", response_model=Generation3D)
+async def delete_generation(generation_id: str, request: Request, response: Response, auth: ProxyKey) -> object:
+    """Cancel a queued generation or delete a finished one."""
+    return await _process_existing(generation_id, request, response, auth, "adelete_3d_generation")

@@ -105,6 +105,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
+from litellm.types.generation_3d import GENERATION_3D_COST_SUFFIX
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyIds,
     customer_budget_scopes_from_request,
@@ -235,6 +236,8 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
         return False
     if call_type == CallTypes.aretrieve_batch.value:
         return request_id.endswith(BATCH_COST_REQUEST_ID_SUFFIX)
+    if call_type == CallTypes.aget_3d_generation.value:
+        return request_id.endswith(GENERATION_3D_COST_SUFFIX)
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
 
 
