@@ -3413,6 +3413,104 @@ async def test_a_chat_stream_refused_after_its_success_was_logged_charges_the_ke
     assert sum(outcome.key_charges) == pytest.approx(success["response_cost"])
 
 
+_LUNA_DEPLOYMENT_KEY: Final = "-".join(("sk", "luna", "deployment", "key"))
+
+
+class _FailureCallbackInputs(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: tuple[Mapping[str, object], ...] = ()
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self.inputs = (*self.inputs, dict(kwargs))
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_refused_chat_stream_logs_its_provider_call_without_the_deployment_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_two_chat_events(respx_mock, then_drops=False)
+    failure_inputs: Final = _FailureCallbackInputs()
+    deployment: Final = {
+        "model": "openai/gpt-6-luna",
+        "api_key": _LUNA_DEPLOYMENT_KEY,
+        "api_base": _LUNA_API_BASE,
+        "extra_headers": {"x-gateway-auth": f"Bearer {_LUNA_DEPLOYMENT_KEY}"},
+    }
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router(deployment),
+        [_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")), failure_inputs],
+    )
+
+    (refusal,) = failure_inputs.inputs
+    logged_call: Final = {key: refusal.get(key) for key in ("api_key", "additional_args")}
+    assert _LUNA_DEPLOYMENT_KEY not in json.dumps(logged_call, default=str)
+    assert refusal["standard_logging_object"]["api_base"] == _LUNA_API_BASE
+    assert LLMCallEvent.from_dict(refusal).reached_a_provider
+
+
+class _RefusedStreamMarks(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.marks: tuple[tuple[str, Mapping[str, object]], ...] = ()
+
+    def _record(self, event: str, kwargs: Mapping[str, object]) -> None:
+        mark: Final = {key: value for key, value in kwargs.items() if key == LITELLM_LOGGING_PROXY_REFUSED_STREAM}
+        self.marks = (*self.marks, (event, mark))
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self._record("success", kwargs)
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self._record("failure", kwargs)
+
+
+@pytest.mark.parametrize(
+    ("refused", "marks"),
+    [(False, {}), (True, {LITELLM_LOGGING_PROXY_REFUSED_STREAM: True})],
+    ids=["provider-drops-the-stream", "guardrail-refuses-the-stream"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_only_a_refused_stream_marks_its_failure_callbacks_as_refused(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, refused: bool, marks: Mapping[str, object]
+) -> None:
+    _serve_two_chat_events(respx_mock, then_drops=not refused)
+    seen: Final = _RefusedStreamMarks()
+    refusal: Final = (_BlocksTheStreamAtItsEnd(HTTPException(status_code=400, detail="cedar is not allowed")),)
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        _luna_router({**_CHAT_API_DEPLOYMENT, "api_base": _LUNA_API_BASE}),
+        [*(refusal if refused else ()), seen],
+    )
+
+    assert seen.marks
+    assert seen.marks == tuple(("failure", marks) for _ in seen.marks)
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_success_after_a_failed_attempt_carries_no_refused_stream_mark(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _cut_the_chat_stream_before_its_first_word(respx_mock)
+    _serve_the_full_reply_as_responses_events(respx_mock)
+    seen: Final = _RefusedStreamMarks()
+
+    await _stream_through_the_proxy(
+        monkeypatch,
+        _cut_luna_falling_back_to_bridged_luna(),
+        [seen],
+        {**_FOUR_TREES_STREAM, "model": "luna-primary"},
+    )
+
+    assert sorted(seen.marks, key=lambda seen_mark: seen_mark[0]) == [("failure", {}), ("success", {})]
+
+
 # ---------------------------------------------------------------------------
 # _format_streaming_sse_chunk
 # ---------------------------------------------------------------------------

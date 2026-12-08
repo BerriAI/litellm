@@ -3771,6 +3771,10 @@ class Logging(LiteLLMLoggingBaseClass):
             self._failure_dispatched_attempt, self.model_call_details.get("current_attempt_api_call_start_time")
         )
 
+    def withhold_call_credentials(self) -> None:
+        self.model_call_details["api_key"] = ""
+        self.model_call_details["additional_args"] = {}
+
     async def mask_refused_stream_failure_log(self) -> None:
         if should_redact_message_logging(self.model_call_details):
             return
@@ -5819,7 +5823,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
         self._copy_logged_provider_to_litellm_params()
-        self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = self._stream_success_refused
+        if self._stream_success_refused:
+            self.model_call_details[LITELLM_LOGGING_PROXY_REFUSED_STREAM] = True
+        else:
+            self.model_call_details.pop(LITELLM_LOGGING_PROXY_REFUSED_STREAM, None)
 
         previous_exception: Final[object] = (
             self._failure_exception_ref()

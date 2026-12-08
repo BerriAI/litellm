@@ -5152,6 +5152,8 @@ class ProxyLogging:
                     input=input if responses_text is None else responses_text,
                     api_key="",
                 )
+            else:
+                logged_provider_call.withhold_call_credentials()
             if isinstance(litellm_logging_obj, Logging) and _is_refused_stream(litellm_logging_obj):
                 await litellm_logging_obj.mask_refused_stream_failure_log()
 
