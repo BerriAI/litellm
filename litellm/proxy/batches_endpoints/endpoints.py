@@ -803,15 +803,20 @@ async def retrieve_batch(
                 "Batch %s is in non-terminal state %s, syncing with provider", batch_id, response.status
             )
 
-        requested_provider: Final = (
-            "bedrock"
-            if is_bedrock_batch_job_arn(batch_id)
-            else provider
+        bedrock_batch_job: Final = is_bedrock_batch_job_arn(batch_id)
+        named_provider: Final = (
+            provider
             or get_custom_llm_provider_from_request_headers(request=request)
             or get_custom_llm_provider_from_request_query(request=request)
         )
+        requested_provider: Final = named_provider or ("bedrock" if bedrock_batch_job else None)
         accounting_flags: Final = await _batch_read_accounting_flags(
-            batch_id, unified_batch_id, model_from_id, requested_provider, llm_router, prisma_client
+            batch_id,
+            unified_batch_id,
+            model_from_id,
+            "bedrock" if bedrock_batch_job else requested_provider,
+            llm_router,
+            prisma_client,
         )
         if accounting_flags:
             _litellm_metadata_of(data).update(accounting_flags)

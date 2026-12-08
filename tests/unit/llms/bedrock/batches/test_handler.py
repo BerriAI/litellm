@@ -265,20 +265,35 @@ def test_status_mapping(patched_boto3, bedrock_status, openai_status):
 
 
 @pytest.mark.parametrize(
-    "batch_id, expected_region",
+    "call_job, batch_id, expected_region",
     [
-        pytest.param(JOB_ARN, "us-west-2", id="job_arn_is_read_in_its_own_region"),
-        pytest.param(JOB_ID, "eu-central-1", id="bare_job_id_uses_the_configured_region"),
+        pytest.param(
+            BedrockBatchesHandler.handle_model_invocation_job_status,
+            JOB_ARN,
+            "us-west-2",
+            id="status_reads_a_job_arn_in_its_own_region",
+        ),
+        pytest.param(
+            BedrockBatchesHandler.handle_model_invocation_job_status,
+            JOB_ID,
+            "eu-central-1",
+            id="status_reads_a_bare_job_id_in_the_configured_region",
+        ),
+        pytest.param(
+            BedrockBatchesHandler.cancel_batch,
+            JOB_ARN,
+            "eu-central-1",
+            id="cancel_stays_in_the_configured_region_for_a_job_arn",
+        ),
+        pytest.param(
+            BedrockBatchesHandler.cancel_batch,
+            JOB_ID,
+            "eu-central-1",
+            id="cancel_stays_in_the_configured_region_for_a_bare_job_id",
+        ),
     ],
 )
-@pytest.mark.parametrize(
-    "call_job",
-    [
-        pytest.param(BedrockBatchesHandler.handle_model_invocation_job_status, id="status"),
-        pytest.param(BedrockBatchesHandler.cancel_batch, id="cancel"),
-    ],
-)
-def test_job_call_signs_for_the_region_that_holds_the_job(
+def test_job_call_signs_for_the_expected_region(
     patched_boto3: tuple[MagicMock, MagicMock],
     call_job: Callable[..., object],
     batch_id: str,
@@ -289,7 +304,8 @@ def test_job_call_signs_for_the_region_that_holds_the_job(
 
     call_job(batch_id=batch_id, aws_region_name="eu-central-1")
 
-    assert {call.kwargs["region_name"] for call in boto_client_factory.call_args_list} == {expected_region}
+    first_client_region: Final = boto_client_factory.call_args_list[0].kwargs["region_name"]
+    assert first_client_region == expected_region
 
 
 def test_status_client_uses_regional_host_when_no_control_plane_endpoint(

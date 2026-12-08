@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 
 FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
+PROVIDER_BATCH_ID_MAX_LENGTH: Final = 256
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
@@ -2208,8 +2209,9 @@ async def batch_charged_under_any_id(
     prisma_client: "PrismaClient | None",
 ) -> bool:
     managed_batch_ids: Final = () if managed_batch_id is None else (managed_batch_id,)
+    searched_model_names: Final = model_names if len(raw_batch_id) <= PROVIDER_BATCH_ID_MAX_LENGTH else ()
     model_encoded_ids: Final = (
-        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch") for model_name in model_names
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch") for model_name in searched_model_names
     )
     return await batch_cost_already_charged(
         raw_batch_id, itertools.chain(managed_batch_ids, model_encoded_ids), prisma_client
