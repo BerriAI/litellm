@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Final
+from typing import ClassVar, Final
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -41,6 +41,8 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
     Reference: https://docs.voyageai.com/reference/embeddings-api
     """
 
+    forwards_float_encoding_format: ClassVar[bool] = False
+
     def __init__(self) -> None:
         pass
 
@@ -73,7 +75,12 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
 
         Reference: https://docs.voyageai.com/reference/embeddings-api
         """
-        encoding_format: Final = to_voyage_encoding_format(non_default_params.get("encoding_format"))
+        requested_encoding_format: Final = non_default_params.get("encoding_format")
+        encoding_format: Final = (
+            requested_encoding_format
+            if self.forwards_float_encoding_format
+            else to_voyage_encoding_format(requested_encoding_format)
+        )
         if encoding_format is not None:
             optional_params["encoding_format"] = encoding_format
         if "dimensions" in non_default_params:

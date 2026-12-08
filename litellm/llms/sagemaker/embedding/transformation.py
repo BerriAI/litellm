@@ -5,7 +5,7 @@ In the Huggingface TGI format.
 """
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -28,12 +28,22 @@ OPENAI_COMPATIBLE_ROUTE: Final = "openai/"
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+class SagemakerVoyageEmbeddingConfig(VoyageEmbeddingConfig):
+    """
+    Voyage models on a SageMaker endpoint still receive ``encoding_format: "float"`` as the caller sent it.
+
+    The Voyage API mapping leaves it out; that has not been checked against a Voyage SageMaker endpoint.
+    """
+
+    forwards_float_encoding_format: ClassVar[bool] = True
+
+
 def _model_specific_config(model: str) -> BaseEmbeddingConfig | None:
     if model.startswith(OPENAI_COMPATIBLE_ROUTE):
         return SagemakerOpenAIEmbeddingConfig()
     model_lower: Final = model.lower()
     if "voyage" in model_lower:
-        return VoyageEmbeddingConfig()
+        return SagemakerVoyageEmbeddingConfig()
     if "cohere" in model_lower:
         return SagemakerCohereEmbeddingConfig()
     return None

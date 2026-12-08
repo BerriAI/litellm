@@ -435,7 +435,7 @@ class TestSagemakerEmbeddingIntegration:
             assert call_args[1]["input"] == ["Hello", "World"]
             # Check that the parameters are in the optional_params
             optional_params = call_args[1].get("optional_params", {})
-            assert optional_params == {"output_dimension": 1024}, optional_params
+            assert optional_params == {"encoding_format": "float", "output_dimension": 1024}, optional_params
 
     def test_hf_embedding_request_format(self):
         """Test that HF models use correct request format"""
