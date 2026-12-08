@@ -274,7 +274,8 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
     proxy_config: Final = tmp_path / "proxy.yaml"
     proxy_config.write_text(
         PROXY_CONFIG.read_text().replace(
-            "general_settings:\n", "general_settings:\n  global_max_parallel_requests: 1\n"
+            "general_settings:\n",
+            "general_settings:\n  global_max_parallel_requests: 1\n  max_request_size_mb: 1\n",
         )
     )
     async with serve(soniox, "127.0.0.1", 0) as peer:
@@ -290,14 +291,32 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
             owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
             proxy.scenario() as scenario,
         ):
-            scenario.model(name=MODEL, model=MODEL)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+            blocked_model_id: Final = uuid4().hex
+            proxy.post(
+                "/model/new",
+                {
+                    "model_name": MODEL,
+                    "litellm_params": {"model": MODEL},
+                    "model_info": {"id": blocked_model_id},
+                    "blocked": True,
+                },
+            )
+            scenario.cleanups.callback(scenario.delete_model, blocked_model_id)
             first_key: Final = scenario.key(models=[MODEL])
             second_key: Final = scenario.key(models=[MODEL])
             first_headers: Final = {"Authorization": f"Bearer {first_key}"}
             second_headers: Final = {"Authorization": f"Bearer {second_key}"}
+            with pytest.raises(InvalidStatus) as blocked:
+                async with connect(endpoint, additional_headers=first_headers):
+                    pytest.fail("A blocked Soniox deployment accepted a new socket")
+            assert blocked.value.response.status_code == 403
+            scenario.model(name=MODEL, model=MODEL)
+            oversized: Final = json.dumps(
+                {"model": "stt-rt-v5", "client_reference_id": "é" * 600_000}, ensure_ascii=False
+            )
             async with asyncio.timeout(15):
-                for setup, close_code in (("invalid", 1008), ('{"model":"stt-rt-v5"}', 1000)):
+                for setup, close_code in (("invalid", 1008), (oversized, 1009), ('{"model":"stt-rt-v5"}', 1000)):
                     async with connect(endpoint, additional_headers=first_headers) as waiting:
                         with pytest.raises(InvalidStatus) as refused:
                             async with connect(endpoint, additional_headers=second_headers):

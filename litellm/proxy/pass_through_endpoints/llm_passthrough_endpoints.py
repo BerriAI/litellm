@@ -181,6 +181,7 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.middleware.request_size_limit_middleware import max_request_size_bytes
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -4599,6 +4600,17 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
 
 
+def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | None) -> bool:
+    if llm_router is None:
+        return False
+    deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all", team_id=team_id)
+    return any(
+        deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
+        and (as_str_mapping(deployment.get("model_info")) or {}).get("blocked") is not True
+        for deployment in deployments
+    )
+
+
 def _soniox_has_unsupported_content_controls() -> bool:
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 
@@ -4612,12 +4624,20 @@ def _soniox_has_unsupported_content_controls() -> bool:
 
 
 async def _prepare_soniox_session(websocket: WebSocket, api_key: str, rate: float) -> SonioxPassthroughSession | None:
+    from litellm.proxy.proxy_server import configured_max_request_size_mb, premium_user
+
+    max_bytes: Final = max_request_size_bytes(
+        websocket.scope, configured_max_request_size_mb() if premium_user is True else None, {}
+    )
     try:
         message: Final[Mapping[str, object]] = await asyncio.wait_for(websocket.receive(), timeout=10)
         if message["type"] == "websocket.disconnect":
             return None
         config: Final = message.get("text")
         if isinstance(config, str):
+            if max_bytes is not None and (len(config) > max_bytes or len(config.encode("utf-8")) > max_bytes):
+                await websocket.close(code=1009, reason="Soniox setup exceeds the configured request size limit")
+                return None
             return SonioxPassthroughSession(config, api_key, rate)
     except WebSocketDisconnect:
         return None
@@ -4638,7 +4658,7 @@ async def soniox_websocket_route(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(soniox_user_api_key_auth)],
     relay: Annotated[_WebsocketRelay, Depends(_websocket_relay)],
 ) -> None:
-    from litellm.proxy.proxy_server import proxy_logging_obj
+    from litellm.proxy.proxy_server import llm_router, proxy_logging_obj
     from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
 
     session: SonioxPassthroughSession | None = None  # rebind-ok: tracks reservation ownership
@@ -4650,6 +4670,7 @@ async def soniox_websocket_route(
             )
             is not None
             or _soniox_has_unsupported_content_controls()
+            or not _soniox_has_enabled_deployment(llm_router, user_api_key_dict.team_id)
         ):
             await websocket.close(code=1008, reason="Soniox realtime is unavailable under the configured policy")
             return
