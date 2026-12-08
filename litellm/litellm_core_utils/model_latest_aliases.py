@@ -10,7 +10,17 @@ def _cost_map() -> Mapping[str, object]:
     return cast("Mapping[str, object]", litellm.model_cost)  # cast-ok: per-lookup catalog validation is too slow
 
 
+def _priced_wire_name(key: str) -> bool:
+    """Unity Gateway ``system.ai`` keys share an endpoint's price and stay the request id.
+
+    Rewriting them to the retired ``databricks-`` name drops the AI Gateway route.
+    """
+    return key.removeprefix("databricks/").startswith("system.ai.")
+
+
 def _alias_entry(key: str) -> AliasedCostEntry | None:
+    if _priced_wire_name(key):
+        return None
     entry: Final = _cost_map().get(key)
     return entry if isinstance(entry, AliasedCostEntry) and entry.names[:1] not in ((), (key,)) else None
 

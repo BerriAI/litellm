@@ -29,6 +29,25 @@ def test_bare_alias_expands_to_its_cost_map_owner() -> None:
     assert expand_model_latest_alias(alias) == (alias, target)
 
 
+@pytest.mark.parametrize(
+    "model",
+    (
+        "system.ai.claude-sonnet-4-6",
+        "system.ai.claude-sonnet-5",
+        "system.ai.bge-large-en",
+        "system.ai.gte-large-en",
+        "system.ai.qwen3-embedding-0-6b",
+    ),
+)
+def test_unity_gateway_names_keep_their_wire_id_and_a_price(model: str) -> None:
+    assert model not in get_model_latest_aliases().get("databricks", {})
+    assert resolve_model_latest_alias(model, "databricks") == model
+    assert is_model_latest_alias(f"databricks/{model}") is False
+    assert expand_model_latest_alias(f"databricks/{model}") == (f"databricks/{model}",)
+    info: Final = litellm.get_model_info(model=f"databricks/{model}", custom_llm_provider="databricks")
+    assert info["input_cost_per_token"] > 0
+
+
 def test_latest_aliases_price_and_route_like_their_targets() -> None:
     aliases: Final = get_model_latest_aliases()
     assert aliases
