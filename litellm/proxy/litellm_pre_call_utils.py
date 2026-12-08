@@ -723,6 +723,7 @@ ROUTER_RESERVED_METADATA_FIELDS: Final = frozenset(
         "attempted_fallbacks",
         "client_seen_attempt",
         "failed_fallback_attempts",
+        "model_group",
         "original_model_group",
         "previous_models",
         "rate_limit_fallback",

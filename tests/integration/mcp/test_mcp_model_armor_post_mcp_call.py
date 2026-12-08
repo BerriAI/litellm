@@ -16,7 +16,8 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from integration._support.client import Gateway, Scenario, gateway_from_environment
+from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
+from integration._support.database import read_rows
 from integration._support.mcp import (
     EntryPoint,
     McpCaller,
@@ -270,7 +271,7 @@ class Rig:
         *,
         key: str | None = None,
         model_name: str | None = None,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         seen: Final[list[str]] = []
         with wire_server(_model_calling_lookup(self.alias, record, marker, seen)) as model_wire:
             model: Final = self.scenario.model(
@@ -307,7 +308,7 @@ class Rig:
             item["output"] for item in json.loads(seen[1])["input"] if item.get("type") == "function_call_output"
         ]
         assert len(outputs) == 1, seen[1]
-        return response.text, str(outputs[0])
+        return response.text, str(outputs[0]), response.headers["x-litellm-call-id"]
 
     def scans(self, marker: str) -> list[tuple[str, str]]:
         return [
@@ -416,7 +417,7 @@ def test_a_flagged_tool_result_is_withheld_from_the_model_and_client_on_the_resp
     marker: Final = "mark-" + uuid.uuid4().hex
     flagged: Final = f"{BLOCK_MARK} {marker}"
 
-    client_body, tool_output = rig.respond_with_lookup(BLOCK_MARK, marker, (STRICT,))
+    client_body, tool_output, _ = rig.respond_with_lookup(BLOCK_MARK, marker, (STRICT,))
 
     assert "Response blocked by Model Armor" in tool_output and flagged not in tool_output, tool_output
     assert flagged not in client_body, f"the flagged tool result reached the client: {client_body}"
@@ -427,7 +428,7 @@ def test_a_deidentify_match_is_masked_for_the_model_and_client_on_the_responses_
     marker: Final = "mark-" + uuid.uuid4().hex
     record: Final = f"account {SENSITIVE}"
 
-    client_body, tool_output = rig.respond_with_lookup(record, marker, (STRICT,))
+    client_body, tool_output, _ = rig.respond_with_lookup(record, marker, (STRICT,))
 
     assert tool_output == f"account {REDACTED} {marker}"
     assert f"{record} {marker}" not in client_body, f"the unmasked tool result reached the client: {client_body}"
@@ -437,7 +438,7 @@ def test_a_deidentify_match_is_masked_for_the_model_and_client_on_the_responses_
 def test_a_guardrail_named_on_the_request_masks_the_tool_result_on_the_responses_api(rig: Rig) -> None:
     marker: Final = "mark-" + uuid.uuid4().hex
 
-    _, tool_output = rig.respond_with_lookup(f"account {SENSITIVE}", marker, (), requested=(STRICT,))
+    _, tool_output, _ = rig.respond_with_lookup(f"account {SENSITIVE}", marker, (), requested=(STRICT,))
 
     assert tool_output == f"account {REDACTED} {marker}"
 
@@ -445,7 +446,7 @@ def test_a_guardrail_named_on_the_request_masks_the_tool_result_on_the_responses
 def test_a_default_off_guardrail_is_not_called_on_the_responses_api_for_a_key_that_does_not_name_it(rig: Rig) -> None:
     marker: Final = "mark-" + uuid.uuid4().hex
 
-    _, tool_output = rig.respond_with_lookup(BLOCK_MARK, marker, ())
+    _, tool_output, _ = rig.respond_with_lookup(BLOCK_MARK, marker, ())
 
     assert tool_output == f"{BLOCK_MARK} {marker}"
     assert rig.scans(marker) == []
@@ -458,7 +459,7 @@ def test_responses_auto_mcp_runs_the_inherited_teams_post_guardrail(rig: Rig) ->
     )
     key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
     marker: Final = "mark-" + uuid.uuid4().hex
-    _, tool_output = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key)
+    _, tool_output, _ = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key)
 
     assert rig.scans(marker) == [(_sanitize_target(STRICT), f"account {SENSITIVE} {marker}")], tool_output
     assert tool_output == f"account {REDACTED} {marker}"
@@ -473,10 +474,31 @@ def test_responses_auto_mcp_resolves_inherited_team_policy_for_the_parent_model(
     key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
     marker: Final = "mark-" + uuid.uuid4().hex
     model_name: Final = POLICY_MODEL_PREFIX + uuid.uuid4().hex if matches_model else None
-    _, tool_output = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key, model_name=model_name)
+    _, tool_output, _ = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key, model_name=model_name)
 
     assert rig.scans(marker) == ([(_sanitize_target(STRICT), f"account {SENSITIVE} {marker}")] if matches_model else [])
     assert tool_output == f"account {REDACTED if matches_model else SENSITIVE} {marker}"
+
+
+def test_responses_auto_mcp_records_the_inherited_teams_post_guardrail_in_the_tool_spend_row(rig: Rig) -> None:
+    team: Final = rig.scenario.team(
+        object_permission={"mcp_servers": [rig.server_id]},
+        metadata={"guardrails": [STRICT]},
+    )
+    key: Final = rig.scenario.key(user_id=rig.scenario.member(team))
+    marker: Final = "mark-" + uuid.uuid4().hex
+    _, tool_output, call_id = rig.respond_with_lookup(f"account {SENSITIVE}", marker, key=key)
+
+    rows: Final = eventually(
+        lambda: read_rows(
+            "SELECT jsonb_path_query_array(metadata, '$.guardrail_information[*].guardrail_name') AS evaluations "
+            'FROM "LiteLLM_SpendLogs" WHERE request_id=%s AND call_type=%s AND status=%s',
+            (f"{call_id}_call_lookup", "call_mcp_tool", "success"),
+        ),
+        bool,
+        seconds=70,
+    )
+    assert rows == [{"evaluations": [STRICT]}], tool_output
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

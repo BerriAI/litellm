@@ -1129,6 +1129,11 @@ class LiteLLM_Proxy_MCP_Handler:
                                 else {"mcp_tool_name": tool_name}
                             ),
                             "metadata": logging_metadata,
+                            **(
+                                {"litellm_logging_obj": litellm_logging_obj}
+                                if guardrail_auth is not None and guardrail_auth is not typed_user_api_key_auth
+                                else {}
+                            ),
                         },
                         policy_model=parent_model if isinstance(parent_model, str) else None,
                     )
