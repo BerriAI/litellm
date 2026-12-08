@@ -803,7 +803,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
 
     async def _scan_request_text(
         self,
-        data: dict,  # mutable-ok: the verdict is recorded on the request's own metadata
+        data: dict[str, object],  # mutable-ok: the verdict is recorded on the request's own metadata
         content: str,
     ) -> str | None:
         """Scan one request text, record the verdict on the request, raise when blocked, and return its masked form."""
@@ -875,7 +875,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 data["prompt"] = masked_prompt
         with self._request_scan_errors("pre-call"):
             masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
-            if masked_message:
+            if messages and masked_message:
                 data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
 
         return data
@@ -918,7 +918,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 data["prompt"] = masked_prompt
         with self._request_scan_errors("moderation"):
             masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
-            if masked_message:
+            if messages and masked_message:
                 data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
 
         return data
