@@ -41,6 +41,7 @@ from litellm.constants import (
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
@@ -689,7 +690,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     "_agentic_loop_depth",
     "max_agentic_loops",
-    "agent_actor_chain",
+    *PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
 
 
@@ -2506,6 +2507,24 @@ class LiteLLMProxyRequestSetup:
         )
 
     @staticmethod
+    def proxy_stamped_agent_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+        managed_context: Final = user_api_key_dict.managed_agent_context
+        return MappingProxyType(
+            {
+                "actor_agent_id": user_api_key_dict.agent_id,
+                "target_agent_id": user_api_key_dict.invoked_agent_id,
+                "billing_agent_id": user_api_key_dict.agent_id or user_api_key_dict.invoked_agent_id,
+                "agent_execution_mode": managed_context.mode if managed_context else None,
+                "verified_human_user_id": managed_context.user_id if managed_context else None,
+                **(
+                    {"agent_actor_chain": ",".join(managed_context.actor_chain)}
+                    if managed_context and managed_context.actor_chain
+                    else {}
+                ),
+            }
+        )
+
+    @staticmethod
     def add_user_api_key_auth_to_request_metadata(
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2536,23 +2555,7 @@ class LiteLLMProxyRequestSetup:
         _existing_agent_id: Final = data[_metadata_variable_name].get("agent_id")
         _resolved_agent_id: Final = _key_agent_id or _existing_agent_id
         data[_metadata_variable_name]["agent_id"] = user_api_key_dict.invoked_agent_id or _resolved_agent_id
-        managed_context: Final = user_api_key_dict.managed_agent_context
-        data[_metadata_variable_name].update(
-            MappingProxyType(
-                {
-                    "actor_agent_id": user_api_key_dict.agent_id,
-                    "target_agent_id": user_api_key_dict.invoked_agent_id,
-                    "billing_agent_id": user_api_key_dict.agent_id or user_api_key_dict.invoked_agent_id,
-                    "agent_execution_mode": managed_context.mode if managed_context else None,
-                    "verified_human_user_id": managed_context.user_id if managed_context else None,
-                    **(
-                        {"agent_actor_chain": ",".join(managed_context.actor_chain)}
-                        if managed_context and managed_context.actor_chain
-                        else {}
-                    ),
-                }
-            )
-        )
+        data[_metadata_variable_name].update(LiteLLMProxyRequestSetup.proxy_stamped_agent_fields(user_api_key_dict))
 
         data[_metadata_variable_name]["user_api_end_user_max_budget"] = getattr(
             user_api_key_dict, "end_user_max_budget", None

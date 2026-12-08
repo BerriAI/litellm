@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Final, Literal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import DEFAULT, AsyncMock, patch
 
 import httpx2
 import pytest
@@ -1339,7 +1339,14 @@ def _scoped_rig(
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=[memory.server_id, other.server_id]))
     monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
-    listing: Final = AsyncMock()
+
+    def publish_listed_routes(*, mcp_servers: Sequence[str], **_: object) -> object:  # kwargs-ok: listing's keywords
+        manager.tool_name_to_mcp_server_name_mapping.update(
+            {f"{name}-list_rules": name for name in (manager.config_mcp_servers[sid].name for sid in mcp_servers)}
+        )
+        return DEFAULT
+
+    listing: Final = AsyncMock(side_effect=publish_listed_routes)
     monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", listing)
     handled: Final = AsyncMock(
         return_value=CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
@@ -1709,6 +1716,7 @@ async def test_url_elicitation_output_guardrail_rewrites_only_message_strings_an
             guardrail_auth=None,
             request_data={},
             start_time=datetime(2026, 1, 1),
+            server_guardrails=(),
         )
     assert "consent for a" not in "".join(traceback.format_exception(raised.value))
     assert raised.value.error.model_dump(exclude_none=True) == {

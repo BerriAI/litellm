@@ -129,8 +129,8 @@ def test_fal_queue_unit_priced_job_is_settled_once_for_the_key_that_submitted_it
             {"FAL_AI_QUEUE_API_BASE": wire.url, "FAL_AI_API_KEY": "synthetic-fal-key"},
             config=config,
         ) as candidate:
-            submitter: Final = str(candidate.post("/key/generate", {})["key"])
-            fetcher: Final = str(candidate.post("/key/generate", {})["key"])
+            submitter: Final = str(candidate.post("/key/generate", {"allowed_passthrough_routes": ["/fal_ai"]})["key"])
+            fetcher: Final = str(candidate.post("/key/generate", {"allowed_passthrough_routes": ["/fal_ai"]})["key"])
             submit: Final = candidate.request("POST", f"/fal_ai/{model}", request_body, key=submitter)
             assert submit.status_code == 200, submit.text
             submit_call_id: Final = submit.headers["x-litellm-call-id"]
