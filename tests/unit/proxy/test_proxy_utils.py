@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -5298,3 +5299,91 @@ async def test_refused_messages_stream_frees_its_parallel_slot_when_the_client_h
 
     assert "pii-output" in str(relayed[-1])
     assert slot_freed_once_the_client_heard_the_refusal == [False]
+
+
+@pytest.mark.asyncio
+async def test_refused_bedrock_messages_stream_still_billing_at_shutdown_bills_what_it_read_before_the_spend_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    GracefulShutdownManager.reset()
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
+        monkeypatch,
+        BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+        relays_before_refusing=True,
+        provider_finished=asyncio.Event(),
+        custom_llm_provider="bedrock",
+        model=_BEDROCK_SONNET,
+    )
+
+    relayed: Final = [chunk async for chunk in refused.relayed]
+    GracefulShutdownManager.start_shutdown()
+    await GracefulShutdownManager.wait_for_drain(timeout=0.2, poll_interval=0.01)
+    await GracefulShutdownManager.settle_work_left_running(timeout=5)
+    rows_before_the_spend_flush: Final = list(refused.failure_spend_rows)
+    await worker.flush()
+    logged: Final = list(refused.spend_rows.rows)
+    await worker.stop()
+    GracefulShutdownManager.reset()
+
+    assert "pii-output" in str(relayed[-1])
+    assert rows_before_the_spend_flush == [(False, 1)]
+    assert [row[:3] for row in logged] == [("failure", 30, 1)]
+
+
+@pytest.mark.asyncio
+async def test_refused_bedrock_messages_stream_priced_while_shutdown_cuts_it_short_bills_every_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils import logging_worker
+    from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+        AnthropicPassthroughLoggingHandler,
+    )
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+    GracefulShutdownManager.reset()
+    worker: Final = logging_worker.LoggingWorker()
+    monkeypatch.setattr(logging_worker, "GLOBAL_LOGGING_WORKER", worker)
+    pricing_started: Final = threading.Event()
+    pricing_released: Final = threading.Event()
+    price: Final = AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure
+
+    def price_once_released(**kwargs: object) -> None:
+        pricing_started.set()
+        _ = pricing_released.wait(5)
+        price(**kwargs)
+
+    monkeypatch.setattr(
+        AnthropicPassthroughLoggingHandler, "record_partial_usage_for_failure", staticmethod(price_once_released)
+    )
+    provider_finished: Final = asyncio.Event()
+    refused: Final = _bridged_messages_stream_refused_at_its_fourth_read(
+        monkeypatch,
+        BlockedPiiEntityError(entity_type="PHONE_NUMBER", guardrail_name="pii-output"),
+        relays_before_refusing=True,
+        provider_finished=provider_finished,
+        custom_llm_provider="bedrock",
+        model=_BEDROCK_SONNET,
+    )
+
+    relayed: Final = [chunk async for chunk in refused.relayed]
+    provider_finished.set()
+    assert await asyncio.to_thread(pricing_started.wait, 5)
+    GracefulShutdownManager.start_shutdown()
+    settling: Final = asyncio.ensure_future(GracefulShutdownManager.settle_work_left_running(timeout=5))
+    await asyncio.sleep(0)
+    pricing_released.set()
+    await settling
+    rows_before_the_spend_flush: Final = list(refused.failure_spend_rows)
+    await worker.flush()
+    logged: Final = list(refused.spend_rows.rows)
+    await worker.stop()
+    GracefulShutdownManager.reset()
+
+    assert "pii-output" in str(relayed[-1])
+    assert rows_before_the_spend_flush == [(True, 20)]
+    assert [row[:3] for row in logged] == [("failure", 30, 20)]

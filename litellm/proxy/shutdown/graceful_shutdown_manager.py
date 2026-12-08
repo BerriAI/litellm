@@ -39,6 +39,7 @@ DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Final = 30.0
 _DRAIN_POLL_INTERVAL: Final = 0.1
 _DRAIN_LOG_INTERVAL: Final = 5.0
 _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS: Final[set[asyncio.Future[object]]] = set()  # mutable-ok: strong refs
+_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN: Final[set[asyncio.Future[None]]] = set()  # mutable-ok: strong refs
 
 
 def _in_flight_requests_and_their_unfinished_work() -> int:
@@ -66,6 +67,30 @@ class GracefulShutdownManager:
         """Make the drain wait for work a request left running after it answered, as it would for the request."""
         _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS.add(work)
         work.add_done_callback(_WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS.discard)
+
+    @classmethod
+    def cut_short_at_shutdown(cls, waiting_on_provider: "asyncio.Future[None]") -> None:
+        """Cancel ``waiting_on_provider`` if it has not ended once the drain ends, so the refused stream waiting on
+        it bills what it has read."""
+        _PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN.add(waiting_on_provider)
+        waiting_on_provider.add_done_callback(_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN.discard)
+
+    @classmethod
+    async def settle_work_left_running(cls, timeout: float) -> None:
+        """Cut short the provider waits answered requests left running, and wait up to ``timeout`` seconds for the
+        work that logs and bills them, so their spend rows are queued before the spend flush."""
+        for waiting_on_provider in tuple(_PROVIDER_WAITS_CUT_SHORT_AT_SHUTDOWN):
+            waiting_on_provider.cancel()
+        unfinished_work: Final = tuple(work for work in _WORK_LEFT_RUNNING_BY_ANSWERED_REQUESTS if not work.done())
+        if not unfinished_work:
+            return
+        unfinished: Final = (await asyncio.wait(unfinished_work, timeout=timeout))[1]
+        if unfinished:
+            verbose_proxy_logger.warning(
+                "%d refused streams did not bill within %.3fs of shutdown; their spend may be lost",
+                len(unfinished),
+                timeout,
+            )
 
     @classmethod
     def get_timeout(cls) -> float:

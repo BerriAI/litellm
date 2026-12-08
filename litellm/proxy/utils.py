@@ -6365,11 +6365,12 @@ class ProxyLogging:
             AnthropicPassthroughLoggingHandler,
         )
 
-        try:
-            await read_tap.aclose()
-        except Exception as exc:  # noqa: BLE001  # closing is best-effort, so the refusal still reaches the client
+        closing: Final = asyncio.shield(read_tap.aclose())
+        GracefulShutdownManager.cut_short_at_shutdown(closing)
+        _ = await asyncio.wait((closing,))
+        if not closing.cancelled() and (close_error := closing.exception()) is not None:
             verbose_proxy_logger.warning(
-                "Closing a refused /v1/messages stream failed: %s(%s)", type(exc).__name__, exc
+                "Closing a refused /v1/messages stream failed: %s(%s)", type(close_error).__name__, close_error
             )
         pricing_request: Final[Mapping[str, object]] = (
             {"speed": request_data["speed"]} if "speed" in request_data else {}
