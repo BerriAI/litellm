@@ -100,6 +100,7 @@ from litellm.types.management_endpoints.auto_router_endpoints import (
     StartShadowEvalRequest,
     StartShadowEvalRubricRequest,
 )
+from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -644,6 +645,7 @@ async def preview_auto_router_routing(
             model=resolved.router_name,
             request_kwargs=request_kwargs,
             messages=request_kwargs["messages"],
+            call_type=CallTypes.anthropic_messages.value if resolved.system is not None else None,
         )
     except Exception as e:  # noqa: BLE001 -- surfaces any classifier/plugin failure to the caller as a 400 instead of a 500, since the config under test is caller input
         verbose_proxy_logger.exception("Auto router routing test failed. Due to error - %s", e)

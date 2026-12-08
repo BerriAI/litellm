@@ -134,7 +134,9 @@ AGENTIC_MESSAGES = [
 PLAN_MODE_TOOLS = [{"type": "function", "function": {"name": "exit_plan_mode", "description": "Leave plan mode"}}]
 
 
-async def _classifier_user_payload(body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch) -> str:
+async def _classifier_user_payload(
+    body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch, **config_overrides: object
+) -> str:
     """The variable half of the classifier call this body produces."""
     from litellm.proxy import proxy_server
 
@@ -143,7 +145,9 @@ async def _classifier_user_payload(body: Mapping[str, object], monkeypatch: pyte
 
     await preview_auto_router_routing(
         http_request=ROUTING_HTTP_REQUEST,
-        data=_request_from(body, classifier_type="llm", classifier_llm_config={"model": "classifier-model"}),
+        data=_request_from(
+            body, classifier_type="llm", classifier_llm_config={"model": "classifier-model"}, **config_overrides
+        ),
         user_api_key_dict=ADMIN,
     )
     return recorded_calls[0]["messages"][1]["content"]
@@ -354,6 +358,21 @@ async def test_a_top_level_system_prompt_is_not_classified_as_the_ask(monkeypatc
 
     assert payload.endswith("Classify this message:\nok do it")
     assert "You migrate payment ledgers" not in payload
+
+
+@pytest.mark.parametrize("mode, quoted", (("include", True), ("auto", False), ("omit", False)))
+@pytest.mark.asyncio
+async def test_include_quotes_the_top_level_system_the_preview_body_carries(
+    monkeypatch: pytest.MonkeyPatch, mode: str, quoted: bool
+):
+    payload = await _classifier_user_payload(
+        {"messages": [{"role": "user", "content": "ok do it"}], "system": "You migrate payment ledgers"},
+        monkeypatch,
+        classifier_caller_system_prompt=mode,
+    )
+
+    assert ("You migrate payment ledgers" in payload) is quoted
+    assert payload.endswith("Classify this message:\nok do it")
 
 
 @pytest.mark.parametrize(
