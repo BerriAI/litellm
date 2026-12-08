@@ -873,7 +873,7 @@ def completion_cost(
                     idx == len(potential_model_names) - 1 and custom_llm_provider != "ai21_chat"
                 ):
                     raise e
-        raise Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
+        raise _no_candidate_priced_error(potential_model_names)
     except Exception as e:
         raise e
 
@@ -892,6 +892,10 @@ def _estimated_prompt_usage(
             audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
         ),
     )
+
+
+def _no_candidate_priced_error(potential_model_names: Sequence[tuple[str | None, str | None]]) -> Exception:
+    return Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
 
 
 def _flat_fee_candidate_error(
@@ -945,7 +949,7 @@ def _raise_unless_a_candidate_reaches_its_flat_fee(
             return
         if idx == len(candidates) - 1 or (idx == len(potential_model_names) - 1 and custom_llm_provider != "ai21_chat"):
             raise error
-    raise Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
+    raise _no_candidate_priced_error(potential_model_names)
 
 
 _ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[str, object])
