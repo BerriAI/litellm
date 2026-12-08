@@ -2855,3 +2855,34 @@ def test_explicit_content_wins_without_mutating_form_fields():
     assert prepared[0] is fields
     assert prepared[1] == "\ufffd"
     assert _prepare_request_data_and_content(data="ignored\ud800", content=b"chosen") == (None, b"chosen")
+
+
+STREAMED_ERROR_BODY: Final = '{"error": {"code": 429, "message": "quota exceeded for é at /v1?key=' + "abc" + '"}}'
+STREAMED_ERROR_TEXT: Final = '{"error": {"code": 429, "message": "quota exceeded for é at /v1?key=[REDACTED_API_KEY]'
+
+
+def _streamed_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=STREAMED_ERROR_BODY))
+
+
+@pytest.mark.asyncio
+async def test_async_streamed_error_body_is_masked_text_like_the_unstreamed_one():
+    handler: Final = AsyncHTTPHandler()
+    handler.client._transport = _streamed_error_transport()
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        await handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        await handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_TEXT, STREAMED_ERROR_TEXT)
+    assert streamed.value.text == unstreamed.value.text
+
+
+def test_sync_streamed_error_body_is_masked_text_like_the_unstreamed_one():
+    handler: Final = HTTPHandler()
+    handler.client._transport = _streamed_error_transport()
+    with pytest.raises(MaskedHTTPStatusError) as streamed:
+        handler.post("https://upstream.test", stream=True)
+    with pytest.raises(MaskedHTTPStatusError) as unstreamed:
+        handler.post("https://upstream.test")
+    assert (streamed.value.message, streamed.value.text) == (STREAMED_ERROR_TEXT, STREAMED_ERROR_TEXT)
+    assert streamed.value.text == unstreamed.value.text
