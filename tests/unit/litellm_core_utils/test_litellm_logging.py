@@ -12060,15 +12060,20 @@ def test_billed_stream_failure_callback_keys_distinguish_custom_instances_and_or
     other_custom_meter: Final = CustomMeter()
     ordinary_logger: Final = CustomLogger()
 
-    assert (
-        Logging._billed_stream_failure_callback_key(builtin_meter, 0),
-        Logging._billed_stream_failure_callback_key(other_builtin_meter, 1),
-        Logging._billed_stream_failure_callback_key(custom_meter, 2),
-        Logging._billed_stream_failure_callback_key(custom_meter, 3),
-        Logging._billed_stream_failure_callback_key(other_custom_meter, 4),
-        Logging._billed_stream_failure_callback_key(ordinary_logger, 5),
-        Logging._billed_stream_failure_callback_key(ordinary_logger, 6),
-    ) == (OpenMeterLogger, OpenMeterLogger, id(custom_meter), id(custom_meter), id(other_custom_meter), (5,), (6,))
+    builtin_key: Final = Logging._billed_stream_failure_callback_key(builtin_meter, 0)
+    custom_key: Final = Logging._billed_stream_failure_callback_key(custom_meter, 2)
+
+    assert builtin_key == Logging._billed_stream_failure_callback_key(other_builtin_meter, 1)
+    assert custom_key == Logging._billed_stream_failure_callback_key(custom_meter, 3)
+    assert len(
+        {
+            builtin_key,
+            custom_key,
+            Logging._billed_stream_failure_callback_key(other_custom_meter, 4),
+            Logging._billed_stream_failure_callback_key(ordinary_logger, 5),
+            Logging._billed_stream_failure_callback_key(ordinary_logger, 6),
+        }
+    ) == 5
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
