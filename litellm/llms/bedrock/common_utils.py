@@ -1607,7 +1607,8 @@ def bedrock_request_needs_converse(
     ``bedrock_rejects_stop_sequences``, where both routes drop it), operator-owned request metadata is only
     written onto the Converse body,
     function tools (``tools`` or legacy ``functions``) on a model without
-    ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` are rejected there unless
+    ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` (a boolean in the deployment's
+    ``model_info`` overrides the catalog's) are rejected there unless
     ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
     ``{"type": "json_schema", "json_schema": ...}`` (a pydantic model is converted to that) on a model with
     ``supports_bedrock_runtime_chat_completions_response_format``: a schema on any other model is only

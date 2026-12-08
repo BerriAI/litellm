@@ -3,6 +3,8 @@
 import json
 import logging
 import re
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -1974,6 +1976,7 @@ def test_capability_flags_are_read_from_the_cost_map(monkeypatch, capability_fla
     assert (route == "chat_completions") is (not needs_converse)
 
 
+@pytest.mark.parametrize("deployment_mapping", [dict, MappingProxyType])
 @pytest.mark.parametrize("provider_kwargs", [{}, {"custom_llm_provider": "bedrock"}])
 @pytest.mark.parametrize("catalog_flag", [False, True])
 def test_deployment_tools_with_reasoning_controls_wire_route(
@@ -1982,6 +1985,7 @@ def test_deployment_tools_with_reasoning_controls_wire_route(
     monkeypatch: pytest.MonkeyPatch,
     provider_kwargs: dict[str, str],
     catalog_flag: bool,
+    deployment_mapping: Callable[[Mapping[str, bool]], Mapping[str, bool]],
 ) -> None:
     flag: Final = "supports_bedrock_runtime_chat_completions_tools_with_reasoning"
     model_id: Final = "us.moonshotai.kimi-k3.1"
@@ -1994,7 +1998,7 @@ def test_deployment_tools_with_reasoning_controls_wire_route(
         litellm.completion(
             model=model,
             messages=[{"role": "user", "content": "Weather?"}],
-            model_info=deployment,
+            model_info=deployment_mapping(deployment),
             reasoning_effort="high",
             tools=[GET_WEATHER_TOOL],
             client=client,

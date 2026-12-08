@@ -6663,7 +6663,7 @@ def completion(
             )
 
         validated_model_info: Final = (
-            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, dict) else None
+            _MODEL_INFO_ADAPTER.validate_python(model_info) if isinstance(model_info, Mapping) else None
         )
         optional_params = optional_params_for_model_info(validated_model_info, reasoning_drop_warnings)
         fakes_stream: Final = partial(
