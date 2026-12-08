@@ -21,7 +21,12 @@ from litellm.llms.vertex_ai.gemini.transformation import (
     transform_request_body,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionFileObject, ChatCompletionVideoObject
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionFileObject,
+    ChatCompletionImageObject,
+    ChatCompletionVideoObject,
+)
 from litellm.types.llms.vertex_ai import BlobType, ContentType, PartType
 from litellm.types.utils import Message
 
@@ -94,6 +99,9 @@ def test_files_api_reference_in_gemini_tool_result(version: str) -> None:
 
 
 
+_UNTYPED_FILES_API_IMAGE: Final = "https://generativelanguage.googleapis.com/v1beta/files/screenshot"
+
+
 def _original_detail_messages(surface: str) -> list[AllMessageValues]:
     if surface == "chat":
         return [
@@ -104,13 +112,35 @@ def _original_detail_messages(surface: str) -> list[AllMessageValues]:
                 ],
             }
         ]
+    if surface == "file":
+        return [
+            {
+                "role": "user",
+                "content": [{"type": "file", "file": {"file_data": "data:image/png;base64,aW1hZ2U=", "detail": "original"}}],
+            }
+        ]
+    if surface == "assistant":
+        return [
+            {"role": "user", "content": "Draw it"},
+            {
+                "role": "assistant",
+                "content": "Here it is",
+                "images": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,aW1hZ2U=", "detail": "original"},
+                        "index": 0,
+                    }
+                ],
+            },
+        ]
     image: Final = {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U=", "detail": "original"}
     return LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
         [{"role": "user", "content": [image]}], {}
     )
 
 
-@pytest.mark.parametrize("surface", ["chat", "responses"])
+@pytest.mark.parametrize("surface", ["chat", "file", "assistant", "responses"])
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
 def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str, surface: str) -> None:
     result: Final = gemini_convert_messages_with_history(
@@ -120,6 +150,23 @@ def test_original_detail_requests_ultra_high_resolution(custom_llm_provider: str
         "inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"},
         "media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"},
     } in result[-1]["parts"]
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        {"type": "image_url", "image_url": {"url": _UNTYPED_FILES_API_IMAGE, "detail": "original"}},
+        {"type": "file", "file": {"file_id": _UNTYPED_FILES_API_IMAGE, "detail": "original"}},
+    ],
+)
+def test_original_detail_on_a_files_api_reference_without_a_type_requests_ultra_high_resolution(
+    image: ChatCompletionImageObject | ChatCompletionFileObject,
+) -> None:
+    messages: Final[list[AllMessageValues]] = [{"role": "user", "content": [image]}]
+
+    result: Final = gemini_convert_messages_with_history(messages, model="gemini-4-argon", custom_llm_provider="gemini")
+
+    assert result[-1]["parts"][0]["media_resolution"] == {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
