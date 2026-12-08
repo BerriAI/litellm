@@ -31,14 +31,14 @@ def test_dropping_a_resent_large_parallel_tool_batch_from_stored_history() -> No
         {"role": "user", "content": "run them all"},
         call_turn,
         *outputs,
+        {"role": "assistant", "content": "All done."},
         call_turn,
         *outputs,
-        {"role": "assistant", "content": "All done."},
     )
 
     kept: Final = without_repeated_tool_call_turns(history)
 
-    assert kept == (*history[: 2 + PARALLEL_CALLS], *history[3 + PARALLEL_CALLS :])
+    assert kept == (*history[: 3 + PARALLEL_CALLS], *history[4 + PARALLEL_CALLS :])
 
 
 @pytest.mark.benchmark
