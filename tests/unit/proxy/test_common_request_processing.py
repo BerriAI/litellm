@@ -8058,7 +8058,10 @@ class TestCancelOnDisconnect:
             skip_pre_call_logic=True,
         )
 
-    @pytest.mark.parametrize("cancel_setting", [{}, {"cancel_on_disconnect": "false"}])
+    @pytest.mark.parametrize(
+        "cancel_setting",
+        [{}, {"cancel_on_disconnect": "false"}, {"cancel_on_disconnect": "off"}, {"cancel_on_disconnect": "0"}],
+    )
     async def test_disconnect_ignored_when_flag_disabled(self, monkeypatch, cancel_setting):
         upstream_cancelled = asyncio.Event()
         model_response = litellm.ModelResponse()
@@ -8111,7 +8114,7 @@ class TestCancelOnDisconnect:
 
         assert retained.is_set() is keeps_reading
 
-    @pytest.mark.parametrize("cancel_setting", [True, "true"])
+    @pytest.mark.parametrize("cancel_setting", [True, "true", "on", "1"])
     async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch, cancel_setting):
         upstream_cancelled = asyncio.Event()
 

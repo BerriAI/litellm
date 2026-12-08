@@ -112,6 +112,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
     independent_snapshot,
     is_expected_client_error,
+    lax_bool,
     map_finish_reason,
     proxy_request_headers,
     redact_nested_match_and_regex_keys,
@@ -253,7 +254,6 @@ from litellm.responses.streaming_iterator import (
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
-from litellm.secret_managers.main import str_to_bool
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.router import RouterRateLimitError
@@ -4467,7 +4467,7 @@ class ProxyBaseLLMRequestProcessing:
         try:
             cancel_setting: Final = general_settings.get("cancel_on_disconnect")
             cancel_on_disconnect: Final = (
-                str_to_bool(cancel_setting) is True if isinstance(cancel_setting, str) else bool(cancel_setting)
+                lax_bool(cancel_setting) is True if isinstance(cancel_setting, str) else bool(cancel_setting)
             )
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
