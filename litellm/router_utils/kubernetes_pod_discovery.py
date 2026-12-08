@@ -435,7 +435,9 @@ class KubernetesPodDiscovery:
         retry_count: int,
     ) -> _PodSelection | None:
         session_hash_prefix: Final = (
-            hashlib.blake2b(f"{session_id}\x00".encode(), digest_size=8) if session_id is not None else None
+            hashlib.blake2b(f"{session_id}\x00".encode(), digest_size=8, usedforsecurity=False)
+            if session_id is not None
+            else None
         )
 
         def session_rank(address: str) -> int:
