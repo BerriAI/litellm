@@ -57,7 +57,7 @@ const OFF_BY_DEFAULT_PARAMS: [&str; 4] = [
 const OFF_BY_DEFAULT_MODEL_INFO: [&str; 1] = ["member_auto_router"];
 
 /// `_POINTER_REF_PREFIXES` in `litellm/llms/base_llm/auth/identity_source.py`, the spellings Python
-/// takes for a secret pointer rather than a key. The native app would send such an api_key as
+/// takes for a secret pointer rather than a key. The Rust app would send such an api_key as
 /// written, so Python answers it, resolving `oidc/` and `os.environ/` in `get_secret`.
 const SECRET_REFERENCE_PREFIXES: [&str; 5] = [
     "oidc/",

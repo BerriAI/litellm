@@ -408,6 +408,7 @@ fn python_secret_reference_prefixes() -> Vec<&'static str> {
     tuple.split('"').skip(1).step_by(2).collect()
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn every_api_key_python_takes_as_a_secret_reference_goes_to_python() {
     let prefixes = python_secret_reference_prefixes();
