@@ -382,3 +382,69 @@ async def test_async_speech_polls_the_gateway_with_the_ssl_verify_of_the_deploym
             api_base=gateway_with_a_self_signed_certificate,
             ssl_verify=False,
         )
+
+
+def test_speech_checks_the_audio_address_when_the_runwayml_poll_was_not_tls_verified(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    download: Final = _mock_runwayml_task_whose_audio_is_on(
+        respx_mock, "http://127.0.0.1:8500/v1/agent/self", "https://api.dev.runwayml.com"
+    )
+
+    with pytest.raises((SSRFError, litellm.APIConnectionError), match="blocked address"):
+        litellm.speech(
+            model="runwayml/eleven_multilingual_v2", input="Hello.", voice="alloy", api_key="rw-key", ssl_verify=False
+        )
+
+    assert download.call_count == 0, "the private address was fetched"
+
+
+@pytest.mark.asyncio
+async def test_async_speech_checks_the_audio_address_when_the_runwayml_poll_was_not_tls_verified(
+    respx_mock: respx.MockRouter, httpx_transport: None
+) -> None:
+    download: Final = _mock_runwayml_task_whose_audio_is_on(
+        respx_mock, "http://127.0.0.1:8500/v1/agent/self", "https://api.dev.runwayml.com"
+    )
+
+    with pytest.raises((SSRFError, litellm.APIConnectionError), match="blocked address"):
+        await litellm.aspeech(
+            model="runwayml/eleven_multilingual_v2", input="Hello.", voice="alloy", api_key="rw-key", ssl_verify=False
+        )
+
+    assert download.call_count == 0, "the private address was fetched"
+
+
+def test_speech_polls_within_the_configured_request_timeout(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "request_timeout", 30)
+    poll: Final = _mock_runwayml_task_on(respx_mock, "https://gateway.example.com")
+
+    litellm.speech(
+        model="runwayml/eleven_multilingual_v2",
+        input="Hello.",
+        voice="alloy",
+        api_key="rw-key",
+        api_base="https://gateway.example.com",
+    )
+
+    assert poll.calls.last.request.extensions["timeout"]["read"] == 30
+
+
+@pytest.mark.asyncio
+async def test_async_speech_polls_within_the_configured_request_timeout(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "request_timeout", 30)
+    poll: Final = _mock_runwayml_task_on(respx_mock, "https://gateway.example.com")
+
+    await litellm.aspeech(
+        model="runwayml/eleven_multilingual_v2",
+        input="Hello.",
+        voice="alloy",
+        api_key="rw-key",
+        api_base="https://gateway.example.com",
+    )
+
+    assert poll.calls.last.request.extensions["timeout"]["read"] == 30
