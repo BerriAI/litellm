@@ -51,12 +51,20 @@ pub enum CostProvider {
     LiteLlmProxy,
     #[strum(serialize = "lm_studio")]
     LmStudio,
+    #[strum(serialize = "nace")]
+    Nace,
     #[strum(serialize = "openai")]
     OpenAi,
     #[strum(serialize = "openrouter")]
     OpenRouter,
+    #[strum(serialize = "parallel_ai")]
+    ParallelAi,
     #[strum(serialize = "perplexity")]
     Perplexity,
+    #[strum(serialize = "strands_decider")]
+    StrandsDecider,
+    #[strum(serialize = "typesafe")]
+    TypeSafe,
     #[strum(serialize = "vercel_ai_gateway")]
     VercelAiGateway,
 }

@@ -21,6 +21,7 @@ use url::Url;
 use crate::{
     Error,
     prepare::{PreparedCall, leaves_no_input},
+    provider::DecisionsProvider,
     refuse,
     validate::BASE64_MARKER,
 };
@@ -80,6 +81,10 @@ fn checked_count(call: PreparedCall) -> Result<PreparedCall, Error> {
 }
 
 fn checked_sizes(call: PreparedCall) -> Result<PreparedCall, Error> {
+    refused_sizes(&call).map_or(Ok(call), Err)
+}
+
+fn refused_sizes(call: &PreparedCall) -> Option<Error> {
     let sizes: Vec<usize> = input_images(&call.request.input)
         .iter()
         .map(decoded_bytes)
@@ -90,7 +95,7 @@ fn checked_sizes(call: PreparedCall) -> Result<PreparedCall, Error> {
     if let Some(max) = call.config.max_image_bytes()
         && largest > max
     {
-        return Err(refuse(DecisionsRefusal::ImageTooLarge {
+        return Some(refuse(DecisionsRefusal::ImageTooLarge {
             provider,
             max,
             got: largest,
@@ -99,13 +104,32 @@ fn checked_sizes(call: PreparedCall) -> Result<PreparedCall, Error> {
     if let Some(max) = call.config.max_total_image_bytes()
         && total > max
     {
-        return Err(refuse(DecisionsRefusal::ImagesTooLarge {
+        return Some(refuse(DecisionsRefusal::ImagesTooLarge {
             provider,
             max,
             got: total,
         }));
     }
-    Ok(call)
+    None
+}
+
+/// What is left of Gemini's image budget for the images it fetches, once the inline ones are
+/// counted. Every other provider fetches each image up to the download limit
+fn remaining_image_bytes(call: &PreparedCall) -> Result<Option<u64>, Error> {
+    let Some(total) = call.config.max_total_image_bytes() else {
+        return Ok(None);
+    };
+    if call.provider != DecisionsProvider::Gemini {
+        return Ok(None);
+    }
+    if let Some(refused) = refused_sizes(call) {
+        return Err(refused);
+    }
+    let inline: usize = input_images(&call.request.input)
+        .iter()
+        .map(decoded_bytes)
+        .sum();
+    Ok(Some(total.saturating_sub(inline) as u64))
 }
 
 fn decoded_bytes(image: &DecisionsMedia) -> usize {
@@ -127,19 +151,40 @@ async fn inlined(mut call: PreparedCall, fetcher: &MediaFetcher) -> Result<Prepa
     if urls.is_empty() {
         return Ok(call);
     }
-    let data_urls: HashMap<String, String> = futures_util::stream::iter(urls)
-        .map(|url| async move {
-            let data = data_url(fetcher, &url).await?;
-            Ok::<_, Error>((url, data))
-        })
-        .buffered(CONCURRENT_DOWNLOADS)
-        .try_collect()
-        .await?;
+    let data_urls = match remaining_image_bytes(&call)? {
+        Some(remaining) => budgeted_data_urls(fetcher, urls, remaining).await?,
+        None => {
+            futures_util::stream::iter(urls)
+                .map(|url| async move {
+                    let data = data_url(fetcher, &url, MAX_DOWNLOAD_BYTES).await?;
+                    Ok::<_, Error>((url, data))
+                })
+                .buffered(CONCURRENT_DOWNLOADS)
+                .try_collect()
+                .await?
+        }
+    };
     call.request.input = with_inlined_images(&call.request.input, &data_urls);
     Ok(call)
 }
 
-async fn data_url(fetcher: &MediaFetcher, url: &str) -> Result<String, Error> {
+/// The images fetched one after another, each within what the ones before it left of `remaining`
+async fn budgeted_data_urls(
+    fetcher: &MediaFetcher,
+    urls: Vec<String>,
+    mut remaining: u64,
+) -> Result<HashMap<String, String>, Error> {
+    let mut data_urls = HashMap::new();
+    for url in urls {
+        let data = data_url(fetcher, &url, remaining.min(MAX_DOWNLOAD_BYTES)).await?;
+        let fetched = decoded_bytes(&DecisionsMedia::Url(data.clone())) as u64;
+        remaining = remaining.saturating_sub(fetched);
+        data_urls.insert(url, data);
+    }
+    Ok(data_urls)
+}
+
+async fn data_url(fetcher: &MediaFetcher, url: &str, max_bytes: u64) -> Result<String, Error> {
     let parsed = Url::parse(url).map_err(|error| {
         unfetchable(
             url.split(['?', '#']).next().unwrap_or_default().to_owned(),
@@ -153,7 +198,7 @@ async fn data_url(fetcher: &MediaFetcher, url: &str) -> Result<String, Error> {
             parsed,
             DownloadPolicy {
                 timeout: DOWNLOAD_TIMEOUT,
-                max_bytes: MAX_DOWNLOAD_BYTES,
+                max_bytes,
                 max_redirects: MAX_DOWNLOAD_REDIRECTS,
             },
         )

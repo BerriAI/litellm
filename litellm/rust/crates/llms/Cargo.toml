@@ -33,12 +33,15 @@ crc32fast = "1.5"
 data-url = "0.3.2"
 fancy-regex.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 indexmap = { version = "2.14.0", features = ["serde"] }
+percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_path_to_error = "0.1"
 serde_with.workspace = true
+sha2.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 time.workspace = true
