@@ -4816,9 +4816,9 @@ class ProxyLogging:
 
         upstream: Final = cast(AsyncIterable[object], response)  # cast-ok: the hook's response parameter is untyped
         read_tap: Final = _ReadBytesTap(upstream) if _is_messages_route(user_api_key_dict) else None
-        current_response: AsyncIterable[object] = (
+        current_response: AsyncIterable[object] = (  # rebind-ok: each guardrail wraps the previous layer
             upstream if read_tap is None else read_tap
-        )  # rebind-ok: each guardrail wraps the previous layer
+        )
         stream_needs_translation: Final = ProxyLogging._stream_requires_guardrail_translation(user_api_key_dict)
 
         pipeline_gated_names: Final = _pipeline_step_guardrail_names(post_call_pipelines)

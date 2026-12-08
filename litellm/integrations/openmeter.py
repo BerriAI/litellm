@@ -59,7 +59,7 @@ class OpenMeterLogger(CustomLogger):
 
     def _common_logic(self, kwargs: Mapping[str, object], response_obj: object) -> Mapping[str, object]:
         if not isinstance(response_obj, SupportsBillingEventGet):
-            raise AttributeError("OpenMeter: response must support get()")
+            raise TypeError("OpenMeter: response must support get()")
         call_id: Final = response_obj.get("id", kwargs.get("litellm_call_id"))
         dt: Final = get_utc_datetime().isoformat()
         cost: Final = kwargs.get("response_cost", None)

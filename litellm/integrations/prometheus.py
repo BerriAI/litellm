@@ -2632,12 +2632,12 @@ class PrometheusLogger(CustomLogger):
     ) -> None:
         verbose_logger.debug(
             "prometheus Logging - Enters failure logging function (kwargs keys: %s)",
-            list(kwargs.keys()) if isinstance(kwargs, dict) else type(kwargs).__name__,
+            list(kwargs),
         )
 
-        standard_logging_payload: Final = cast(
+        standard_logging_payload: Final = cast(  # cast-ok: failure logging builds the standard payload before dispatch
             StandardLoggingPayload, kwargs.get("standard_logging_object", {})
-        )  # cast-ok: failure logging builds the standard payload before dispatch
+        )
 
         if self._should_skip_metrics_for_invalid_key(kwargs=kwargs, standard_logging_payload=standard_logging_payload):
             return
