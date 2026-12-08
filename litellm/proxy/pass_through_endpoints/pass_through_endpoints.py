@@ -3595,9 +3595,8 @@ async def _record_websocket_failure_usage(
     from litellm.proxy.proxy_server import model_max_budget_limiter
 
     _log_session_usage(logging_obj, usage)
-    logging_obj.model_call_details["combined_usage_object"] = Usage(
-        total_tokens=0
-    )  # rebind-ok: failure logging reads usage from the shared logging object
+    combined: Final = Usage(total_tokens=0)
+    logging_obj.model_call_details["combined_usage_object"] = combined  # rebind-ok: for failure spend logging
     try:
         await model_max_budget_limiter.record_passthrough_failure_spend(
             kwargs, model=usage.model, response_cost=usage.response_cost or 0.0

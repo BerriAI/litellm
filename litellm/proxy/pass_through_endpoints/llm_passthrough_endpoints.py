@@ -4606,7 +4606,7 @@ def _soniox_has_enabled_deployment(llm_router: Router | None, team_id: str | Non
         return False
     deployments: Final = llm_router.registry().deployments(SONIOX_REALTIME_REGISTRY_KEY, source="all", team_id=team_id)
     for deployment in deployments:
-        model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+        model_info = as_str_mapping(deployment.get("model_info")) or {}
         if (
             deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
             and model_info.get("blocked") is not True
