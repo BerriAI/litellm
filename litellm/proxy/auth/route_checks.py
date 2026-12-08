@@ -13,6 +13,7 @@ from litellm.constants import (
     CLI_LOCAL_PROXY_ROUTE_GRANT,
     CLI_LOCAL_PROXY_ROUTE_METHODS,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import (
     MODEL_LIST_ROUTES,
     UI_TEAM_ID,
@@ -171,10 +172,11 @@ def _cli_inference_query_allowed(route: str, request: Request | None) -> bool:
 def _includes_mcp_tool(tools: object) -> bool:
     if not isinstance(tools, list):
         return False
-    return any(
-        isinstance(tool, Mapping) and tool.get("type") == "mcp"
-        for tool in cast("list[object]", tools)  # cast-ok: the JSON value was checked to be a list
-    )
+    for raw_tool in cast("list[object]", tools):  # cast-ok: the JSON value was checked to be a list
+        tool: Final = as_str_mapping(raw_tool)
+        if tool is not None and tool.get("type") == "mcp":
+            return True
+    return False
 
 
 class RouteChecks:

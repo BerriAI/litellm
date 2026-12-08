@@ -469,12 +469,12 @@ class LocalProxyServer(ThreadingHTTPServer):
         with self._body_budget_lock:
             if self._reserved_body_bytes + length > _MAX_BUFFERED_BODY_BYTES:
                 return False
-            self._reserved_body_bytes += length  # rebind-ok: the lock protects the shared buffer budget
+            self._reserved_body_bytes += length
             return True
 
     def release_body_bytes(self, length: int) -> None:
         with self._body_budget_lock:
-            self._reserved_body_bytes -= length  # rebind-ok: the lock protects the shared buffer budget
+            self._reserved_body_bytes -= length
 
     @override
     def get_request(self) -> tuple[socket.socket, object]:
