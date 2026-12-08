@@ -259,7 +259,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
         start_time: Final = time.time()
 
-        verbose_logger.debug("Polling RunwayML task: %s", task_url)
+        verbose_logger.debug("Polling RunwayML task")
 
         while True:
             self._check_timeout(start_time=start_time, timeout_secs=timeout_secs)
@@ -307,7 +307,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         )
         start_time: Final = time.time()
 
-        verbose_logger.debug("Polling RunwayML task (async): %s", task_url)
+        verbose_logger.debug("Polling RunwayML task (async)")
 
         while True:
             self._check_timeout(start_time=start_time, timeout_secs=timeout_secs)
