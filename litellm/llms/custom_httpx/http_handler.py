@@ -684,7 +684,9 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
 
 
 _MIN_MASKED_CREDENTIAL_LENGTH: Final = 8
-_CREDENTIAL_HEADERS: Final = ("authorization", "x-goog-api-key", "x-api-key", "api-key")
+_API_KEY_HEADERS: Final = ("x-goog-api-key", "x-api-key", "api-key")
+_REDACTED_API_KEY: Final = "[REDACTED_API_KEY]"
+_KEY_PARAMETER_VALUE: Final = re.compile(rf"""(?<=key=)(?!{re.escape(_REDACTED_API_KEY)})[^&\s"'\\<>,;)}}\]]+""")
 
 
 def _written_forms(credential: str) -> tuple[str, ...]:
@@ -694,7 +696,8 @@ def _written_forms(credential: str) -> tuple[str, ...]:
 def mask_request_credentials_in_error_body(body: bytes, request: httpx.Request) -> str:
     sent: Final = (
         *request.url.params.get_list("key"),
-        *((header_value(request.headers, name) or "").rpartition(" ")[2] for name in _CREDENTIAL_HEADERS),
+        *(value.rpartition(" ")[2] for value in request.headers.get_list("authorization")),
+        *chain.from_iterable(request.headers.get_list(name) for name in _API_KEY_HEADERS),
     )
     forms: Final = sorted(
         frozenset(
@@ -705,10 +708,13 @@ def mask_request_credentials_in_error_body(body: bytes, request: httpx.Request) 
         key=len,
         reverse=True,
     )
-    return reduce(
-        lambda text, form: text.replace(form, "[REDACTED_API_KEY]"),
-        forms,
-        body.decode("utf-8", errors="replace"),
+    return _KEY_PARAMETER_VALUE.sub(
+        _REDACTED_API_KEY,
+        reduce(
+            lambda text, form: text.replace(form, _REDACTED_API_KEY),
+            forms,
+            body.decode("utf-8", errors="replace"),
+        ),
     )
 
 
