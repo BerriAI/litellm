@@ -12844,3 +12844,38 @@ def test_caller_metadata_strips_forged_agent_actor_chain() -> None:
         {"agent_actor_chain": "forged-actor", "caller_key": "kept"}
     )
     assert cleaned == {"caller_key": "kept"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_agent", [None, "invoice-bot"])
+async def test_responses_body_metadata_keeps_only_the_agent_label_of_the_agent_fields_a_caller_sends(
+    monkeypatch: pytest.MonkeyPatch, key_agent: str | None
+) -> None:
+    from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "client": ("127.0.0.1", 1234),
+            "server": ("localhost", 80),
+            "scheme": "http",
+        }
+    )
+    sent: Final = {**dict.fromkeys(AGENT_ATTRIBUTION_METADATA_KEYS, "other-bot"), "caller_key": "kept"}
+
+    updated_data: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "input": "hi", "metadata": sent},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", agent_id=key_agent),
+        proxy_config=MagicMock(),
+        general_settings={},
+    )
+
+    assert updated_data["metadata"] == {"agent_id": "other-bot", "caller_key": "kept"}

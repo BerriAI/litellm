@@ -1936,6 +1936,33 @@ async def test_a_pass_through_route_registered_after_startup_joins_openai_routes
     assert result["is_proxy_admin"] is True
 
 
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.asyncio
+async def test_a_jwt_route_list_gets_nothing_from_a_route_group_scoped_by_http_method(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A JWT route list matches by path alone, so a group that grants a path for one HTTP method is
+    not one it can name: naming the Skills Hub reading group opens no route, the delete on a
+    skill's path included."""
+    from litellm.proxy.auth import core
+    from litellm.proxy.auth import jwt as proxy_jwt
+
+    _serve_jwks(
+        monkeypatch,
+        LiteLLM_JWTAuth(
+            admin_jwt_scope="litellm_proxy_endpoints_access", admin_allowed_routes=["skill_hub_catalog_routes"]
+        ),
+    )
+    token: Final = _signed_jwt(
+        {"sub": "44a87a63-ab55-4785-b2af-3369eec8e139", "scope": "litellm_proxy_endpoints_access"}
+    )
+
+    with pytest.raises(Exception, match="Admin not allowed to access this route"):
+        await proxy_jwt.authorize(
+            core.proxy_settings(), token, "/skill-hub/skills/release-notes", method, provisioning=True
+        )
+
+
 def test_user_api_key_auth_end_user_str():
     from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
