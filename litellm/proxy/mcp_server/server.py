@@ -989,11 +989,22 @@ if MCP_AVAILABLE:
                 ),
             )
 
-    def _sse_message_team_id(user_api_key_auth: UserAPIKeyAuth | None, scope: Scope) -> str | object | None:
+    def _sse_message_team_id(
+        user_api_key_auth: UserAPIKeyAuth | None,
+        scope: Scope,
+        *,
+        path: str = "",
+        mcp_servers: list[str] | None = None,
+        client_ip: str | None = None,
+    ) -> str | object | None:
         if TEAM_HEADER in StarletteRequest(scope).headers or (
             user_api_key_auth is not None and user_api_key_auth.team_id
         ):
             return user_api_key_auth.mcp_passthrough_team_id if user_api_key_auth is not None else None
+        if not MCPRequestHandler.can_inherit_passthrough_team_id(
+            path=path, mcp_servers=mcp_servers, client_ip=client_ip
+        ):
+            return None
         return _USE_SSE_CONNECTION_TEAM
 
     def _legacy_message_billing_auth(
@@ -3060,7 +3071,13 @@ if MCP_AVAILABLE:
                 "user": AuthenticatedUser(AccessToken(token=owner, client_id=owner, scopes=[])),
             }
             if scope["method"] == "POST":
-                transport_scope[_MCP_SSE_MESSAGE_TEAM_ID] = _sse_message_team_id(user_api_key_auth, scope)
+                transport_scope[_MCP_SSE_MESSAGE_TEAM_ID] = _sse_message_team_id(
+                    user_api_key_auth,
+                    scope,
+                    path=path,
+                    mcp_servers=mcp_servers,
+                    client_ip=_sse_client_ip,
+                )
                 await sse.handle_post_message(transport_scope, receive, send)
                 return
 

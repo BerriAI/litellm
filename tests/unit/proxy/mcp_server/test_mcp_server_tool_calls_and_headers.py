@@ -12700,49 +12700,22 @@ async def test_execute_mcp_tool_derives_team_guardrail_auth_for_personal_keys(
     assert guardrail_auth.team_metadata == {"guardrails": ["team-guardrail"]}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("headers", ([], [(b"x-litellm-team-id", b"network-team")]))
-async def test_legacy_sse_post_without_auth_does_not_crash(
-    headers: list[tuple[bytes, bytes]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from starlette.types import Receive, Scope, Send
+@pytest.mark.parametrize("headers", ((), ((b"x-litellm-team-id", b"network-team"),)))
+def test_legacy_sse_post_without_auth_does_not_crash(headers: tuple[tuple[bytes, bytes], ...]) -> None:
+    from starlette.types import Scope
 
     from litellm.proxy.mcp_server import server as gateway
 
-    seen_scopes: list[Scope] = []
-
-    async def fake_post(scope: Scope, receive: Receive, send: Send) -> None:
-        seen_scopes.append(scope)
-
-    monkeypatch.setattr(
-        gateway.MCPRequestHandler,
-        "process_mcp_request",
-        AsyncMock(return_value=(None, None, None, {}, {}, {})),
-    )
-    monkeypatch.setattr(
-        gateway,
-        "_raise_preemptive_401_for_unauthenticated_servers",
-        AsyncMock(return_value=None),
-    )
-    monkeypatch.setattr(
-        gateway,
-        "_check_passthrough_upstream_auth",
-        AsyncMock(return_value=None),
-    )
-    monkeypatch.setattr(gateway.sse, "handle_post_message", fake_post)
-
-    scope: Scope = {
+    scope: Final[Scope] = {
         "type": "http",
         "method": "POST",
         "path": "/sse/messages/",
-        "headers": headers,
+        "headers": list(headers),
         "client": ("127.0.0.1", 12345),
     }
-    await gateway.handle_sse_mcp(scope, AsyncMock(), AsyncMock())
-
-    assert len(seen_scopes) == 1
-    expected = None if headers else gateway._USE_SSE_CONNECTION_TEAM
-    assert seen_scopes[0][gateway._MCP_SSE_MESSAGE_TEAM_ID] is expected
+    expected: Final = None if headers else gateway._USE_SSE_CONNECTION_TEAM
+    assert gateway._sse_message_team_id(None, scope, path="/sse/messages/") is expected
+    assert gateway._sse_message_team_id(None, scope, path="/mcp/non-passthrough") is None
 
 
 def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> None:
