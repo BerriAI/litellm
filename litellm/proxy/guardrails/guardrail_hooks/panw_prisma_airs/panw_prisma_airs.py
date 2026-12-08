@@ -193,18 +193,20 @@ def _parse_bool_setting(name: str, value: object) -> bool:
 _MASK_SETTING: Final = TypeAdapter(bool)
 
 
-def _parse_mask_setting(name: str, value: object) -> bool:
+def _parse_mask_setting(guardrail_name: str, name: str, value: object) -> bool:
     if value is None:
         return False
     try:
-        return _MASK_SETTING.validate_python(value)
+        return _MASK_SETTING.validate_python(value.strip() if isinstance(value, str) else value)
     except ValidationError:
         verbose_proxy_logger.warning(
-            "PANW Prisma AIRS: %s must be true or false but got a value of type %s, so masking stays off for it",
+            "PANW Prisma AIRS guardrail %s: %s should be true or false but got a value of type %s, so it is read as %s",
+            guardrail_name,
             name,
             type(value).__name__,
+            bool(value),
         )
-        return False
+        return bool(value)
 
 
 class PanwPrismaAirsHandler(CustomGuardrail):
@@ -257,12 +259,12 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         """Initialize PANW Prisma AIRS guardrail handler."""
 
         # Masking configuration - mask_on_block enables both for backwards compatibility
-        self.mask_on_block = _parse_mask_setting("mask_on_block", mask_on_block)
+        self.mask_on_block = _parse_mask_setting(guardrail_name, "mask_on_block", mask_on_block)
         _mask_request_content: Final = (
-            _parse_mask_setting("mask_request_content", mask_request_content) or self.mask_on_block
+            _parse_mask_setting(guardrail_name, "mask_request_content", mask_request_content) or self.mask_on_block
         )
         _mask_response_content: Final = (
-            _parse_mask_setting("mask_response_content", mask_response_content) or self.mask_on_block
+            _parse_mask_setting(guardrail_name, "mask_response_content", mask_response_content) or self.mask_on_block
         )
 
         # Initialize parent CustomGuardrail with masking flags
