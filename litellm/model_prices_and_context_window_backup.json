@@ -86718,7 +86718,7 @@
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/nano-banana-latest": {
-        "alias_of": "vertex_ai/gemini-nano-banana-3"
+        "alias_of": "vertex_ai/gemini-nano-banana-2.1"
     },
     "azure_ai/grok-4.7": {
         "cache_read_input_token_cost": 5e-07,
