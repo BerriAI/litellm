@@ -1,3 +1,4 @@
+import copy
 import logging
 from typing import Final
 
@@ -5,7 +6,11 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.router_rust.surface.registry import _backend_cost_map_keys
 from litellm.types.router import Deployment
+from litellm.utils import supports_native_streaming
 
 PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a5md7k8bk571"
 SYSTEM_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-5-5"
@@ -267,3 +272,53 @@ def test_adding_an_application_profile_arn_without_base_model_warns_once_per_dep
     warnings: Final = _unpriced_warnings(caplog)
     assert len(warnings) == 1
     assert "'claude-arn-added'" in warnings[0]
+
+
+def _restore_model_cost(original: dict[str, object]) -> None:
+    for key, value in original.items():
+        if value is None:
+            litellm.model_cost.pop(key, None)
+        else:
+            litellm.model_cost[key] = value
+    publish(litellm.model_cost)
+
+
+def test_explicit_azure_provider_registers_a_prefixed_model_once_and_keeps_native_streaming() -> None:
+    """azure/x with provider azure is the cost-map key azure/x, so a stream stays native."""
+    keys: Final = _backend_cost_map_keys("azure/x", "azure")
+    assert "azure/x" in keys
+    assert "azure/azure/x" not in keys
+    assert _backend_cost_map_keys("x", "azure") == ("azure/x",)
+
+    model: Final = "azure/my-ptu-deploy-37800"
+    doubled: Final = "azure/azure/my-ptu-deploy-37800"
+    deployment_id: Final = "ptu-37800"
+    saved: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (model, doubled, deployment_id)}
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "my-ptu-deploy-37800",
+                    "litellm_params": {
+                        "model": model,
+                        "custom_llm_provider": "azure",
+                        "api_key": "local-mock-key",
+                        "api_base": "https://mock.invalid",
+                    },
+                    "model_info": {"id": deployment_id, "supports_native_streaming": True},
+                }
+            ]
+        )
+        litellm.get_model_info.cache_clear()
+
+        assert model in litellm.model_cost
+        assert doubled not in litellm.model_cost
+        assert litellm.model_cost[model].get("supports_native_streaming") is True
+        assert supports_native_streaming(model, "azure") is True
+        fake_stream: Final = OpenAIResponsesAPIConfig().should_fake_stream(
+            model=model, stream=True, custom_llm_provider="azure"
+        )
+        assert fake_stream is False
+    finally:
+        _restore_model_cost(saved)
+        litellm.get_model_info.cache_clear()
