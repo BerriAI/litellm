@@ -115,10 +115,9 @@ def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str
 
 
 def gemini_rejects_part_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
-    return (
-        _gemini_catalog_flag(model, "supports_part_media_resolution", custom_llm_provider) is False
-        and not gemini_supports_global_media_resolution(model, custom_llm_provider)
-    )
+    return _gemini_catalog_flag(
+        model, "supports_part_media_resolution", custom_llm_provider
+    ) is False and not gemini_supports_global_media_resolution(model, custom_llm_provider)
 
 
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
