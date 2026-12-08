@@ -3574,6 +3574,107 @@ async def _authorize_authenticated_request(
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
 
 
+async def _authorize_customer_request(
+    user_api_key_auth_obj: UserAPIKeyAuth,
+    request: Request,
+    request_data: Mapping[str, object],
+    route: str,
+    general_settings: Mapping[str, object],
+) -> None:
+    from litellm.proxy.proxy_server import (
+        litellm_jwtauth,
+        llm_router,
+        prisma_client,
+        user_api_key_cache,
+    )
+
+    request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
+    customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(general_settings)
+    customer_identity: Final = customer_identity_from_request(
+        request_headers,
+        user_api_key_auth_obj.jwt_claims,
+        litellm_jwtauth,
+        names=customer_header_names,
+    )
+    user_api_key_auth_obj.customer_hierarchy = None  # rebind-ok: request state, never inherited from a cached key
+    received_at: Final = getattr(getattr(request, "state", None), "litellm_received_at", None)
+    user_api_key_auth_obj.customer_hierarchy_started_at = (  # rebind-ok: server request clock, never a cached key or caller field
+        received_at if isinstance(received_at, datetime) else datetime.now(timezone.utc)
+    )
+    has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(route, core.proxy_settings())
+    if has_customer or RouteChecks.runs_inference_checks(route):
+        key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
+            getattr(user_api_key_auth_obj, "metadata", None) or {}
+        )
+        request_model: Final = get_model_from_request_context(
+            request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
+        )
+        try:
+            fixed_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
+            if fixed_websocket and (
+                key_metadata.get("customer_team_id") is not None or key_metadata.get("customer_member_id") is not None
+            ):
+                bound: Final = await resolve_bound_customer_team_or_member(
+                    customer_identity,
+                    key_metadata,
+                    prisma_client,
+                    user_api_key_cache,
+                    llm_router,
+                    request_model,
+                    route,
+                    member_header=customer_header_names.member_id,
+                )
+                user_api_key_auth_obj.customer_hierarchy = bound  # rebind-ok: request state
+            elif customer_identity is not None and has_customer:
+                with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
+                    hierarchy: Final = await resolve_registered_customer(
+                        customer_identity,
+                        partial(registration_refusal, prisma_client, user_api_key_auth_obj, request, route),
+                        lambda register, register_organization: resolve_customer_hierarchy(
+                            identity=customer_identity,
+                            prisma_client=prisma_client,
+                            user_api_key_cache=user_api_key_cache,
+                            llm_router=llm_router,
+                            request_model=request_model,
+                            route=route,
+                            key_metadata=key_metadata,
+                            register=register,
+                            register_organization=register_organization,
+                            header_names=customer_header_names,
+                        ),
+                        header_names=customer_header_names,
+                    )
+                user_api_key_auth_obj.customer_hierarchy = hierarchy  # rebind-ok: request state
+            admitted_hierarchy: Final = (
+                await resolve_key_bound_customer_hierarchy(
+                    user_api_key_auth_obj.customer_hierarchy,
+                    key_metadata,
+                    prisma_client,
+                    llm_router,
+                    request_model,
+                    route,
+                    member_header=customer_header_names.member_id,
+                )
+                if fixed_websocket
+                else user_api_key_auth_obj.customer_hierarchy
+            )
+            if admitted_hierarchy is not None or RouteChecks.runs_inference_checks(route):
+                app_hierarchy: Final = await resolve_app_hierarchy(
+                    admitted_hierarchy,
+                    request_headers,
+                    key_metadata,
+                    prisma_client,
+                    llm_router,
+                    request_model,
+                    route,
+                    user_api_key_auth_obj,
+                )
+                user_api_key_auth_obj.customer_hierarchy = app_hierarchy  # rebind-ok: request auth state
+        except CustomerBudgetExceededError as error:
+            user_api_key_auth_obj.customer_hierarchy = error.customer_hierarchy  # rebind-ok: request state
+            raise
+
+
 async def _authorize_authenticated_request_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,
@@ -3599,104 +3700,19 @@ async def _authorize_authenticated_request_checks(
         from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
         from litellm.proxy.proxy_server import (
             general_settings,
-            litellm_jwtauth,
             llm_model_list,  # pyright: ignore[reportUnknownVariableType]  # proxy global has untyped deployment entries
             llm_router,
             prisma_client,
-            user_api_key_cache,
             user_model,
         )
 
-        request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
-        customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(
+        await _authorize_customer_request(
+            user_api_key_auth_obj,
+            request,
+            request_data,
+            route,
             cast("Mapping[str, object]", general_settings),  # cast-ok: proxy settings are a string-keyed dict
         )
-        customer_identity: Final = customer_identity_from_request(
-            request_headers,
-            user_api_key_auth_obj.jwt_claims,
-            litellm_jwtauth,
-            names=customer_header_names,
-        )
-        user_api_key_auth_obj.customer_hierarchy = None  # rebind-ok: request state, never inherited from a cached key
-        received_at: Final = getattr(getattr(request, "state", None), "litellm_received_at", None)
-        user_api_key_auth_obj.customer_hierarchy_started_at = (  # rebind-ok: server request clock, never a cached key or caller field
-            received_at if isinstance(received_at, datetime) else datetime.now(timezone.utc)
-        )
-        has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(
-            route, core.proxy_settings()
-        )
-        if has_customer or RouteChecks.runs_inference_checks(route):
-            key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
-                getattr(user_api_key_auth_obj, "metadata", None) or {}
-            )
-            request_model: Final = get_model_from_request_context(
-                request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
-            )
-            try:
-                fixed_websocket: Final = request.scope.get("litellm_fixed_model_websocket") is True
-                if fixed_websocket and (
-                    key_metadata.get("customer_team_id") is not None
-                    or key_metadata.get("customer_member_id") is not None
-                ):
-                    bound: Final = await resolve_bound_customer_team_or_member(
-                        customer_identity,
-                        key_metadata,
-                        prisma_client,
-                        user_api_key_cache,
-                        llm_router,
-                        request_model,
-                        route,
-                        member_header=customer_header_names.member_id,
-                    )
-                    user_api_key_auth_obj.customer_hierarchy = bound  # rebind-ok: request state
-                elif customer_identity is not None and has_customer:
-                    with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
-                        hierarchy: Final = await resolve_registered_customer(
-                            customer_identity,
-                            partial(registration_refusal, prisma_client, user_api_key_auth_obj, request, route),
-                            lambda register, register_organization: resolve_customer_hierarchy(
-                                identity=customer_identity,
-                                prisma_client=prisma_client,
-                                user_api_key_cache=user_api_key_cache,
-                                llm_router=llm_router,
-                                request_model=request_model,
-                                route=route,
-                                key_metadata=key_metadata,
-                                register=register,
-                                register_organization=register_organization,
-                                header_names=customer_header_names,
-                            ),
-                            header_names=customer_header_names,
-                        )
-                    user_api_key_auth_obj.customer_hierarchy = hierarchy  # rebind-ok: request state
-                admitted_hierarchy: Final = (
-                    await resolve_key_bound_customer_hierarchy(
-                        user_api_key_auth_obj.customer_hierarchy,
-                        key_metadata,
-                        prisma_client,
-                        llm_router,
-                        request_model,
-                        route,
-                        member_header=customer_header_names.member_id,
-                    )
-                    if fixed_websocket
-                    else user_api_key_auth_obj.customer_hierarchy
-                )
-                if admitted_hierarchy is not None or RouteChecks.runs_inference_checks(route):
-                    app_hierarchy: Final = await resolve_app_hierarchy(
-                        admitted_hierarchy,
-                        request_headers,
-                        key_metadata,
-                        prisma_client,
-                        llm_router,
-                        request_model,
-                        route,
-                        user_api_key_auth_obj,
-                    )
-                    user_api_key_auth_obj.customer_hierarchy = app_hierarchy  # rebind-ok: request auth state
-            except CustomerBudgetExceededError as error:
-                user_api_key_auth_obj.customer_hierarchy = error.customer_hierarchy  # rebind-ok: request state
-                raise
 
         grants: Final = await access_group_ids_for_identity(user_api_key_auth_obj)
         user_api_key_auth_obj.apply_access_group_rule_grants(grants)

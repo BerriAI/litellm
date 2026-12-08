@@ -389,8 +389,8 @@ async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_p
                     "SELECT metadata->>'user_api_key_customer_org_id' AS org, "
                     "metadata->>'user_api_key_customer_team_id' AS team, "
                     "metadata->>'user_api_key_customer_member_id' AS member "
-                    'FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
-                    (key_hash,),
+                    'FROM "LiteLLM_SpendLogs" WHERE api_key = %s AND model = %s AND status = %s',
+                    (key_hash, MODEL, "success"),
                 ),
                 bool,
                 seconds=70,
