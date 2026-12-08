@@ -2752,7 +2752,6 @@ async def test_streaming_generate_content_accumulates_and_flushes_tool_call_ids(
         _tool_call_stream_chunk("toolu_stream_1", "read_file", '{"pa', 0),
         _tool_call_stream_chunk(None, None, 'th": "a.py"}', 0),
         _tool_call_stream_chunk(None, "no_id_tool", "{}", 1),
-        # Empty arguments stay buffered until stream end, exercising the __anext__ flush path.
         _tool_call_stream_chunk("toolu_stream_2", None, "", 2),
         _tool_call_stream_chunk(None, "list_dir", "", 2),
     )

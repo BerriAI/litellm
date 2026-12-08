@@ -6448,8 +6448,12 @@ def _unanswered(calls: range) -> tuple[int, ...]:
     return ()
 
 
-def _shuffled(calls: range) -> list[int]:
-    return random.Random(0).sample(calls, len(calls))
+def _shuffled(calls: range) -> tuple[int, ...]:
+    return tuple(random.Random(0).sample(calls, len(calls)))
+
+
+def _every_other(calls: range) -> range:
+    return calls[::2]
 
 
 def _traced_events_to_sanitize(tool_calls: int, answer_order: Callable[[range], Iterable[int]]) -> int:
@@ -6485,7 +6489,9 @@ def _traced_events_to_sanitize(tool_calls: int, answer_order: Callable[[range], 
 
 
 @pytest.mark.parametrize(
-    "answer_order", [_unanswered, reversed, _shuffled], ids=["unanswered", "answered_in_reverse", "answered_shuffled"]
+    "answer_order",
+    [_unanswered, reversed, _shuffled, _every_other],
+    ids=["unanswered", "answered_in_reverse", "answered_shuffled", "half_answered"],
 )
 def test_sanitize_messages_work_grows_linearly_with_the_number_of_tool_calls(
     monkeypatch: pytest.MonkeyPatch, answer_order: Callable[[range], Iterable[int]]
