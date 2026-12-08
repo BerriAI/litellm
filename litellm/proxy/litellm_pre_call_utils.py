@@ -598,6 +598,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "_excluded_deployment_ids",
     "_retry_skipped_deployment_ids",
     "proxy_server_request",
+    "standard_logging_object",
     "secret_fields",
     "github_copilot_user_session",
     "mock_response",
@@ -3167,7 +3168,7 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    strip_client_failure_billing(data)
+    strip_client_guardrail_information(data)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
