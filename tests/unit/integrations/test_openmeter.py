@@ -10,6 +10,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lago import LagoLogger
 from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -501,6 +502,23 @@ def lago_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LAGO_API_BASE", "https://lago.example")
     monkeypatch.setenv("LAGO_API_EVENT_CODE", "llm-usage")
     monkeypatch.delenv("LAGO_API_CHARGE_BY", raising=False)
+
+
+def test_refusal_callback_selection_preserves_ordinary_failure_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback: Final = CustomLogger()
+    monkeypatch.setattr(litellm, "_async_failure_callback", [callback, callback])
+    request: Final = Logging(
+        model="claude-haiku-5-5",
+        messages=[],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=CALL_TIME,
+        litellm_call_id="call-refused",
+        function_id="test",
+    )
+    assert request._async_failure_callbacks(include_billing_callbacks=True) == (callback, callback)
 
 
 @pytest.mark.asyncio

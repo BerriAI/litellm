@@ -4269,24 +4269,26 @@ class Logging(LiteLLMLoggingBaseClass):
             for logger in billing_loggers
             if isinstance(logger, CustomLogger) and logger.billed_stream_failure_delivery is not None
         )
-        return self._deduplicate_refusal_callbacks((*callbacks, *billed_failure_callbacks))
+        keyed_callbacks: Final = tuple(
+            (self._billed_stream_failure_callback_key(callback, index), callback)
+            for index, callback in enumerate((*callbacks, *billed_failure_callbacks))
+        )
+        # Keep the first registration and its position, including failure-side precedence.
+        first_by_key: Final = dict(reversed(keyed_callbacks))
+        return tuple(first_by_key[key] for key in dict.fromkeys(key for key, _ in keyed_callbacks))
 
     @staticmethod
-    def _deduplicate_refusal_callbacks(
-        callbacks: tuple[str | Callable[..., object] | CustomLogger, ...],
-    ) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
-        unique: Final[  # mutable-ok: preserve first registration order
-            dict[object, str | Callable[..., object] | CustomLogger]
-        ] = {}
-        for callback in callbacks:
-            callback_type = type(callback)
-            inline_meter = isinstance(callback, CustomLogger) and callback.billed_stream_failure_delivery == "inline"
-            shared_destination = callback_type in (LagoLogger, OpenMeterLogger) or (
-                inline_meter and callback_type is _get_cached_prometheus_logger()
-            )
-            key = callback_type if shared_destination else id(callback)
-            unique.setdefault(key, callback)
-        return tuple(unique.values())
+    def _billed_stream_failure_callback_key(
+        callback: str | Callable[..., object] | CustomLogger, index: int
+    ) -> tuple[int] | int | type[CustomLogger]:
+        if not isinstance(callback, CustomLogger) or callback.billed_stream_failure_delivery is None:
+            return (index,)
+        logger_type: Final = type(callback)
+        if logger_type in (LagoLogger, OpenMeterLogger) or (
+            callback.billed_stream_failure_delivery == "inline" and logger_type is _get_cached_prometheus_logger()
+        ):
+            return logger_type
+        return id(callback)
 
     def _handle_callback_failure(self, callback: object):
         """
