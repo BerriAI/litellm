@@ -6506,15 +6506,18 @@ async def test_unsecured_free_response_reads_count_without_touching_the_creation
     daily_user_requests: Final = (
         [
             dict(contribution.increments)["api_requests"]
-            for row in prisma.spend_log_transactions
-            for contribution in project(row["accounting_payload"])
+            for contribution in itertools.chain.from_iterable(
+                project(row["accounting_payload"]) for row in prisma.spend_log_transactions
+            )
             if contribution.table == "LiteLLM_DailyUserSpend"
         ]
         if ledger_enabled
         else [
             row["api_requests"]
-            for update in await writer.daily_spend_update_queue.flush_all_updates_from_in_memory_queue()
-            for row in update.values()
+            for row in itertools.chain.from_iterable(
+                update.values()
+                for update in await writer.daily_spend_update_queue.flush_all_updates_from_in_memory_queue()
+            )
         ]
     )
     assert daily_user_requests == [1]
