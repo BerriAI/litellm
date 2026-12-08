@@ -127,28 +127,28 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 }));
 
 vi.mock("@/components/team/TeamMemberTab", () => ({
-  default: vi.fn(({ teamData, setIsAddMemberModalVisible, setSelectedEditMember, setIsEditMemberModalVisible }) => (
-    <div>
-      <button onClick={() => setIsAddMemberModalVisible(true)}>Add Member</button>
-      <button
-        type="button"
-        onClick={() => {
-          const member = {
-            user_id: "dev-example",
-            user_email: "dev@example.com",
-            role: "user",
-            allowed_ai_tools: teamData.team_memberships.find(
-              (member: TeamData["team_memberships"][number]) => member.user_id === "dev-example",
-            )?.allowed_ai_tools,
-          };
-          setSelectedEditMember(member);
-          setIsEditMemberModalVisible(true);
-        }}
-      >
-        Edit dev@example.com
-      </button>
-    </div>
-  )),
+  default: vi.fn(({ teamData, setIsAddMemberModalVisible, setSelectedEditMember, setIsEditMemberModalVisible }) => {
+    const editMember = () => {
+      const member = {
+        user_id: "dev-example",
+        user_email: "dev@example.com",
+        role: "user",
+        allowed_ai_tools: teamData.team_memberships.find(
+          (member: TeamData["team_memberships"][number]) => member.user_id === "dev-example",
+        )?.allowed_ai_tools,
+      };
+      setSelectedEditMember(member);
+      setIsEditMemberModalVisible(true);
+    };
+    return (
+      <div>
+        <button onClick={() => setIsAddMemberModalVisible(true)}>Add Member</button>
+        <button type="button" onClick={editMember}>
+          Edit dev@example.com
+        </button>
+      </div>
+    );
+  }),
 }));
 
 vi.mock("@/components/common_components/user_search_modal", () => ({

@@ -6953,7 +6953,7 @@ async def _authorize_and_filter_teams(
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
-) -> list:
+) -> Sequence[_RawTeamRow]:
     """
     Authorize the /team/list request and return filtered teams.
 
