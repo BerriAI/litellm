@@ -230,6 +230,9 @@ class Ark3DConfig:
             raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
         if not _downloads.acquire(blocking=False):
             raise self.upstream_error(job.model, "Too many 3D downloads are in progress, retry shortly", 429)
+        return await self._download_model(client, download_url, job)
+
+    async def _download_model(self, client: httpx.AsyncClient, download_url: httpx.URL, job: Generation3DId) -> bytes:
         handed_to_worker = False
         try:
             async with client.stream("GET", download_url, follow_redirects=False) as response:
