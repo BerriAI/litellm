@@ -58,8 +58,12 @@ def test_image_edit_sends_the_default_strength_when_the_caller_gives_none():
     }
 
 
-def test_image_edit_sends_the_default_strength_when_the_caller_sends_a_blank_strength():
-    assert _recraft_edit_fields(strength="")["strength"] == str(RecraftImageEditConfig.DEFAULT_STRENGTH)
+def test_image_edit_treats_blank_fields_as_not_sent():
+    assert _recraft_edit_fields(strength="", negative_prompt="", style_id="") == {
+        "model": "recraftv3",
+        "prompt": "make it winter",
+        "strength": str(RecraftImageEditConfig.DEFAULT_STRENGTH),
+    }
 
 
 class TestRecraftImageEditTransformation:
