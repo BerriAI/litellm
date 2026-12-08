@@ -1,14 +1,17 @@
 import copy
 import json
 import time
+import urllib.parse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final, cast, get_args
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
@@ -20,7 +23,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
-from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.common_utils import BEDROCK_SERVICE_TIER_HEADER, BedrockError
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
     merge_bedrock_invoke_headers,
@@ -48,6 +51,12 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
 _GUARDRAIL_CONFIG_VALIDATOR: Final["TypeAdapter[GuardrailConfigBlock]"] = TypeAdapter(GuardrailConfigBlock)
 
+
+class _InvokeServiceTierParams(TypedDict):
+    serviceTier: NotRequired[ReadOnly[object]]
+
+
+_INVOKE_SERVICE_TIER_PARAMS: Final = TypeAdapter(_InvokeServiceTierParams)
 _GUARDRAIL_CONFIG_EXPECTED_FORMAT: Final = (
     "{'guardrailIdentifier': str, 'guardrailVersion': str, 'trace': 'enabled'|'disabled'|'enabled_full'}"
 )
@@ -59,6 +68,14 @@ _INVOKE_PROVIDERS: Final = TypeAdapter(tuple[litellm.BEDROCK_INVOKE_PROVIDERS_LI
 
 def _response_header(headers: Mapping[str, str], name: str) -> str | None:
     return headers.get(name, None)
+
+
+def _bedrock_invoke_service_tier_headers(optional_params: _InvokeServiceTierParams) -> tuple[tuple[str, str], ...]:
+    match optional_params.get("serviceTier"):
+        case {"type": str(tier)}:
+            return ((BEDROCK_SERVICE_TIER_HEADER, tier),)
+        case _:
+            return ()
 
 
 def bedrock_invoke_guardrail_headers(raw_guardrail_config: object) -> "dict[str, str]":
@@ -133,6 +150,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             provider=provider,
             optional_params=optional_params,
         )
+        unencoded_model_id: Final = urllib.parse.unquote(modelId)
         ### SET RUNTIME ENDPOINT ###
         aws_bedrock_runtime_endpoint: Final = optional_params.get(
             "aws_bedrock_runtime_endpoint", None
@@ -140,7 +158,11 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         endpoint_url, proxy_endpoint_url = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=aws_bedrock_runtime_endpoint,
-            aws_region_name=self._get_aws_region_name(optional_params=optional_params, model=model),
+            aws_region_name=self._get_aws_region_name(
+                optional_params=optional_params,
+                model=model,
+                model_id=unencoded_model_id if contains_bedrock_arn(unencoded_model_id) else None,
+            ),
         )
 
         if (stream is not None and stream is True) and provider != "ai21":
@@ -185,22 +207,29 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         headers: dict,
-    ) -> dict:
+    ) -> dict[str, object]:
         ## SETUP ##
         stream: Final = optional_params.pop("stream", None)
-        custom_prompt_dict: Final[dict] = litellm_params.pop("custom_prompt_dict", None) or {}
+        custom_prompts: Final = litellm_params.pop("custom_prompt_dict", None)
+        custom_prompt_dict: Final[dict] = custom_prompts if isinstance(custom_prompts, dict) else {}
         hf_model_name: Final = litellm_params.get("hf_model_name", None)
+        prompt_model: Final = hf_model_name if isinstance(hf_model_name, str) and hf_model_name else model
 
         provider: Final = self.get_bedrock_invoke_provider(model)
 
-        prompt, chat_history = self.convert_messages_to_prompt(
-            model=hf_model_name or model,
-            messages=messages,
-            provider=provider,
-            custom_prompt_dict=custom_prompt_dict,
+        has_custom_prompt: Final = prompt_model in custom_prompt_dict
+        prompt, chat_history = (
+            ("", None)
+            if provider == "mistral" and litellm.AmazonMistralConfig.sends_messages(model, messages, has_custom_prompt)
+            else self.convert_messages_to_prompt(
+                model=prompt_model,
+                messages=messages,
+                provider=provider,
+                custom_prompt_dict=custom_prompt_dict,
+            )
         )
         inference_params: Final = {
             k: v
@@ -251,7 +280,13 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             ## LOAD CONFIG
             config = litellm.AmazonMistralConfig.get_config()
             self._apply_config_to_params(config, inference_params)
-            request_data = {"prompt": prompt, **inference_params}
+            mistral_input: Final = litellm.AmazonMistralConfig.request_input(
+                model=model,
+                messages=messages,
+                prompt=prompt,
+                has_custom_prompt=has_custom_prompt,
+            )
+            request_data = {**mistral_input, **inference_params}
         elif provider == "amazon":  # amazon titan
             ## LOAD CONFIG
             config = litellm.AmazonTitanConfig.get_config()
@@ -446,8 +481,15 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             if raw_guardrail_config is None
             else tuple(bedrock_invoke_guardrail_headers(raw_guardrail_config).items())
         )
+        service_tier_headers: Final = (
+            _bedrock_invoke_service_tier_headers(_INVOKE_SERVICE_TIER_PARAMS.validate_python(optional_params))
+            if self.get_bedrock_invoke_provider(model) == "nova"
+            else ()
+        )
         owned_names, metadata_headers = bedrock_request_metadata_headers(litellm_params)
-        return merge_bedrock_invoke_headers(headers, guardrail_headers, metadata_headers, owned_names)
+        return merge_bedrock_invoke_headers(
+            headers, (*guardrail_headers, *service_tier_headers), metadata_headers, owned_names
+        )
 
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         return BedrockError(status_code=status_code, message=error_message, headers=headers)

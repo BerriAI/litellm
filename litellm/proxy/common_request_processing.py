@@ -86,6 +86,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
     guardrail_entries,
@@ -325,6 +326,11 @@ def _delivered_provider_output(response: object, delivered_chunk: bool) -> bool:
     return delivered_chunk and getattr(response, "delivered_provider_output", True) is not False
 
 
+def _stream_success_refused(request_data: Mapping[str, object]) -> bool:
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    return isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused
+
+
 async def close_guarded_stream(stream: object) -> None:
     if not isinstance(stream, AsyncGenerator):
         return
@@ -404,6 +410,9 @@ async def _record_streaming_client_disconnect_if_needed(
             return False
 
     logging_obj: Final = request_data.get("litellm_logging_obj")
+    # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
+    if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
+        return True
     if logging_obj is not None:
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
         _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)
@@ -491,13 +500,14 @@ async def _bill_partial_streamed_spend_on_disconnect(request_data: dict, respons
     max_parallel_requests slot release (one was dispatched here, or one had
     already been dispatched for this stream), so the caller can skip the
     explicit slot release and avoid a double release. Returns False when no
-    success event fired (logging disabled, nothing streamed, or assembly
-    failed) and the caller must release the slot itself.
+    success event fired (logging disabled, nothing streamed, assembly failed,
+    or a guardrail refused the stream, whose failure log is its only spend row)
+    and the caller must release the slot itself.
     """
     if litellm.disable_streaming_logging is True:
         return False
     logging_obj: Final = request_data.get("litellm_logging_obj")
-    if not isinstance(logging_obj, LiteLLMLoggingObj):
+    if not isinstance(logging_obj, LiteLLMLoggingObj) or logging_obj.stream_success_refused:
         return False
     if logging_obj.model_call_details.get("has_dispatched_final_stream_success"):
         # A natural end-of-stream success event already fired and released the
@@ -4112,6 +4122,8 @@ class ProxyBaseLLMRequestProcessing:
 
         async def _on_deferred_native_stream_complete(*args: object) -> None:
             match args:
+                case (BilledRoundsDispatch() as billed,):
+                    GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=billed.dispatch)
                 case (logging_coroutine,) if asyncio.iscoroutine(logging_coroutine):
                     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=logging_coroutine)
                 case (assembled_response, cache_hit):
@@ -4597,7 +4609,11 @@ class ProxyBaseLLMRequestProcessing:
             # only sees GeneratorExit on GC) cannot own the refund.
             client_disconnected = not stream_completed
             await close_guarded_stream(guarded_stream)
-            if not _delivered_provider_output(response, delivered_chunk) and not _withheld_provider_output(response):
+            if (
+                not _delivered_provider_output(response, delivered_chunk)
+                and not _withheld_provider_output(response)
+                and not _stream_success_refused(request_data)
+            ):
                 from litellm.proxy.spend_tracking.budget_reservation import (
                     release_budget_reservation_on_cancel,
                 )
@@ -4608,10 +4624,13 @@ class ProxyBaseLLMRequestProcessing:
             verbose_proxy_logger.exception(
                 "litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e
             )
-            transformed_exception: Final = await proxy_logging_obj.post_call_failure_hook(
-                user_api_key_dict=user_api_key_dict,
-                original_exception=e,
-                request_data=request_data,
+            transformed_exception: Final = await proxy_logging_obj.shield_refused_stream_failure_report(
+                proxy_logging_obj.post_call_failure_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    original_exception=e,
+                    request_data=request_data,
+                ),
+                request_data.get("litellm_logging_obj"),
             )
             if transformed_exception is not None:
                 e = transformed_exception

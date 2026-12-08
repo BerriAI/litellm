@@ -3,6 +3,7 @@
 import copy
 import json
 import logging
+import math
 import re
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from http import HTTPStatus
@@ -962,3 +963,9 @@ def get_recorded_rate_limit_headers(model_call_details: Mapping[str, object]) ->
     except ValidationError:
         return None
     return rate_limit_headers(recorded)
+
+
+def finite_cost(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)

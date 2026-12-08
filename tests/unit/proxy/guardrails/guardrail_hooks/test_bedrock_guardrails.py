@@ -8416,6 +8416,16 @@ async def test_during_call_masks_the_request_messages_with_their_own_outputs_not
 @pytest.mark.asyncio
 async def test_during_call_still_scans_the_messages_of_a_request_the_translation_cannot_read() -> None:
     recorder: Final = _ApplyGuardrailRecorder()
+    data: Final = {**_anthropic_request(()), "tool_choice": "auto"}
+
+    await _moderate(_during_call_guardrail(recorder), CallTypes.anthropic_messages.value, data)
+
+    assert recorder.scans == ((_SCAN_ASK,),)
+
+
+@pytest.mark.asyncio
+async def test_during_call_scans_the_system_prompt_of_a_request_with_a_message_without_a_role() -> None:
+    recorder: Final = _ApplyGuardrailRecorder()
     data: Final = {
         **_anthropic_request(()),
         "messages": [{"role": "user", "content": _SCAN_ASK}, {"content": "a message with no role"}],
@@ -8423,7 +8433,7 @@ async def test_during_call_still_scans_the_messages_of_a_request_the_translation
 
     await _moderate(_during_call_guardrail(recorder), CallTypes.anthropic_messages.value, data)
 
-    assert recorder.scans == ((_SCAN_ASK, "a message with no role"),)
+    assert recorder.scans == ((_SCAN_ASK, "a message with no role", _SCAN_SYSTEM),)
 
 
 @pytest.mark.asyncio

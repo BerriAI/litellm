@@ -169,6 +169,11 @@ class BasePassthroughConfig(BaseLLMModelInfo):
 
         return url
 
+    def price_region(
+        self, model: str, endpoint: str, api_base: str | None, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return None
+
     @abstractmethod
     def get_complete_url(
         self,
@@ -235,7 +240,7 @@ class BasePassthroughConfig(BaseLLMModelInfo):
         return None
 
     def create_stream_collector(
-        self, model: str, custom_llm_provider: str, endpoint: str
+        self, model: str, custom_llm_provider: str, endpoint: str, *, base_model: str | None = None
     ) -> PassthroughStreamCollector:
         return RawBytesStreamCollector(
             provider_config=self, model=model, custom_llm_provider=custom_llm_provider, endpoint=endpoint
