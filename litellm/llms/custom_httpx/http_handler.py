@@ -725,7 +725,7 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                )
+                ).decode("utf-8", errors="replace")
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -774,10 +774,12 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     if stream:
         try:
             _body: Final = mask_sensitive_info(
-                await _safe_aread_response(
-                    e.response,
-                    timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                )
+                (
+                    await _safe_aread_response(
+                        e.response,
+                        timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
+                    )
+                ).decode("utf-8", errors="replace")
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:

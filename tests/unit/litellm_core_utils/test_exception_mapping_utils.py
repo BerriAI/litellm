@@ -1181,6 +1181,23 @@ def test_gemini_upstream_error_body_code_429_maps_to_rate_limit(
     assert isinstance(excinfo.value, expected_exception), description
 
 
+
+def test_gemini_5xx_envelope_with_body_code_429_maps_to_rate_limit_when_body_arrives_as_bytes():
+    """Streaming handlers hand the raw response body (bytes) to the provider error.
+    The body must still parse as JSON, or a rate limit is reported as a 503 outage."""
+    body: Final = b'{"error":{"code":429,"message":"The service is currently unavailable.","status":"UNAVAILABLE"}}'
+    original_exception: Final = VertexAIError(status_code=503, message=body)
+
+    with pytest.raises(litellm.RateLimitError) as excinfo:
+        exception_type(
+            model="gemini/gemini-2.5-flash",
+            original_exception=original_exception,
+            custom_llm_provider="gemini",
+        )
+
+    assert excinfo.value.status_code == 429
+    assert "b'" not in str(excinfo.value)
+
 class TestExtractAndRaiseLitellmException:
     """Tests for extract_and_raise_litellm_exception function"""
 

@@ -310,3 +310,36 @@ class TestHTTPHandlerErrorPaths:
                 await getattr(async_handler, method)(**kwargs)
 
             assert "SECRET" not in str(exc_info.value.request.url)
+
+
+class TestStreamErrorBodyIsText:
+    """Streaming error bodies must reach exception mapping as text, not a bytes repr."""
+
+    body = '{"error":{"code":429,"message":"Café ☕ quota"}}'
+
+    def test_sync_stream_message_is_decoded_text(self):
+        orig = _make_httpx_status_error(status_code=503, body=self.body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=True)
+
+        err = exc_info.value
+        assert isinstance(err.message, str)
+        assert err.message == self.body
+        assert err.text == self.body
+
+    @pytest.mark.asyncio
+    async def test_async_stream_message_is_decoded_text(self):
+        orig = _make_httpx_status_error(status_code=503, body=self.body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            await _raise_masked_async_error(orig, stream=True)
+
+        err = exc_info.value
+        assert isinstance(err.message, str)
+        assert err.message == self.body
+
+    def test_sync_stream_body_key_is_masked(self):
+        orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=True)
+
+        assert "LEAKED_KEY" not in exc_info.value.message
