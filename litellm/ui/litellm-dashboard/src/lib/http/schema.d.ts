@@ -33605,6 +33605,12 @@ export interface components {
              */
             allowed_routes?: unknown[] | null;
             /**
+             * Antigravity Subscription Use Daily Upstream
+             * @description Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.
+             * @default false
+             */
+            antigravity_subscription_use_daily_upstream: boolean;
+            /**
              * Apply User Budget To Team Keys
              * @description If True, a user's personal max_budget is enforced on every request they make, including requests made with a team-scoped key. Defaults to False, where a team-scoped key is governed only by the team and team-member budgets and the key owner's personal max_budget does not apply (see GitHub issue #12905).
              */

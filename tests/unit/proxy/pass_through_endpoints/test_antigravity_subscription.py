@@ -58,9 +58,12 @@ def credentials(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("use_daily", [False, True])
 async def test_code_assist_relays_google_wire_format_and_logs_subscription_usage(
-    monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], stream: bool, httpx_transport: None
+    monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str], stream: bool, use_daily: bool, httpx_transport: None
 ) -> None:
+    if use_daily:
+        monkeypatch.setattr(proxy_server, "general_settings", {"antigravity_subscription_use_daily_upstream": True})
     logger: Final = _UsageLogger()
     monkeypatch.setattr(litellm, "_async_success_callback", [logger])
     monkeypatch.setattr(litellm, "price_subscriptions_at_api_rates", False)
@@ -76,8 +79,9 @@ async def test_code_assist_relays_google_wire_format_and_logs_subscription_usage
     )
     suffix: Final = "streamGenerateContent?alt=sse" if stream else "generateContent"
     content_type: Final = "text/event-stream" if stream else "application/json"
+    upstream_url: Final = "https://daily-cloudcode-pa.googleapis.com/v1internal:" if use_daily else _UPSTREAM
     with respx.mock as upstream:
-        google: Final = upstream.post(_UPSTREAM + suffix).respond(
+        google: Final = upstream.post(upstream_url + suffix).respond(
             200, headers={"content-type": content_type}, content=wire
         )
         async with httpx.AsyncClient(

@@ -41,11 +41,12 @@ else:
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 CODE_ASSIST_HOST: Final = "cloudcode-pa.googleapis.com"
+DAILY_CODE_ASSIST_HOST: Final = "daily-cloudcode-pa.googleapis.com"
 
 
 def is_code_assist_generation(url: str) -> bool:
     parsed: Final = urlsplit(url)
-    return parsed.hostname == CODE_ASSIST_HOST and parsed.path in (
+    return parsed.hostname in (CODE_ASSIST_HOST, DAILY_CODE_ASSIST_HOST) and parsed.path in (
         "/v1internal:generateContent",
         "/v1internal:streamGenerateContent",
     )

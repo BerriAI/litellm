@@ -2659,6 +2659,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
+    antigravity_subscription_use_daily_upstream: bool = Field(
+        False,
+        description="Use daily-cloudcode-pa.googleapis.com for the Antigravity subscription relay.",
+    )
+
     return_raw_model_name: bool = Field(
         False,
         description=(

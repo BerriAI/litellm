@@ -8,6 +8,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.gemini_passthrough_logging_handler import (
     CODE_ASSIST_HOST,
+    DAILY_CODE_ASSIST_HOST,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     pass_through_request,  # pyright: ignore[reportUnknownVariableType]  # Legacy optional query and guardrail parameters are not used here.
@@ -42,14 +43,18 @@ async def status() -> Response:
 
 
 async def _relay(request: Request, auth: UserAPIKeyAuth, path: str) -> Response:
+    from litellm.proxy.proxy_server import general_settings_view
+
     incoming: Final = caller_headers_without_litellm_secrets(request, auth, frozenset())
     authorization: Final = incoming.get("authorization", "")
     scheme, _, token = authorization.partition(" ")
     if len(request.headers.getlist("authorization")) != 1 or scheme.lower() != "bearer" or not token.strip():
         raise HTTPException(401, "A Google access token is required.")
+    use_daily: Final = general_settings_view().get("antigravity_subscription_use_daily_upstream") is True
+    host: Final = DAILY_CODE_ASSIST_HOST if use_daily else CODE_ASSIST_HOST
     return await pass_through_request(
         request=request,
-        target=f"https://{CODE_ASSIST_HOST}{path}",
+        target=f"https://{host}{path}",
         custom_headers={name: value for name, value in incoming.items() if name in _FORWARDED_HEADERS},
         user_api_key_dict=auth,
         stream=path == "/v1internal:streamGenerateContent" and request.query_params.get("alt") == "sse",
