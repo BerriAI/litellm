@@ -1880,15 +1880,21 @@ UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)
-async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
+    """One saved UI setting, read from the primary database on every call. For a setting that decides
+    access, where a cached or replica copy must not outlive an admin's change."""
     record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
         where={"id": "ui_settings"}
     )
     if record is None:
-        return False
+        return None
     stored: Final = record.ui_settings
     parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
-    return parsed is not None and parsed.get("allow_lens_self_opt_out") is True
+    return None if parsed is None else parsed.get(name)
+
+
+async def lens_self_opt_out_allowed(prisma_client: object) -> bool:
+    return await ui_setting_from_primary(prisma_client, "allow_lens_self_opt_out") is True
 
 
 @with_service_target(CONFIG_PARAMS_TARGET)

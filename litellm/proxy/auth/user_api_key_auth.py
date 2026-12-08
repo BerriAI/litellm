@@ -32,6 +32,7 @@ from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm.constants import (
     BODY_READ_AHEAD_NS,
+    CALLER_SESSION_ID_METADATA_KEY,
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
@@ -614,19 +615,27 @@ async def _resolve_latest_alias_before_jwt_auth(
 async def _first_callable_model(
     candidates: Sequence[str], valid_token: UserAPIKeyAuth, llm_router: litellm.Router
 ) -> str:
+    for candidate in candidates[:-1]:
+        if await is_model_allowed_for_key(candidate, valid_token, llm_router):
+            return candidate
+    return candidates[-1]
+
+
+async def is_model_allowed_for_key(
+    model: str, user_api_key_dict: UserAPIKeyAuth, llm_router: litellm.Router | None
+) -> bool:
     from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
 
-    for candidate in candidates[:-1]:
-        try:
-            await can_key_call_resolved_model(candidate, None, valid_token, llm_router)
-            await can_agent_call_model(
-                candidate, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
-            )
-            await _can_personal_key_owner_call_model(candidate, valid_token, llm_router)
-        except (ProxyException, HTTPException):
-            continue
-        return candidate
-    return candidates[-1]
+    try:
+        await can_key_call_resolved_model(model, None, user_api_key_dict, llm_router)
+        await can_agent_call_model(
+            model, user_api_key_dict, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+        )
+        if llm_router is not None:
+            await _can_personal_key_owner_call_model(model, user_api_key_dict, llm_router)
+    except (HTTPException, ProxyException):
+        return False
+    return True
 
 
 async def _can_personal_key_owner_call_model(
@@ -1960,17 +1969,46 @@ def _preflight_failure_model(
         return None
 
 
+def _preflight_failure_trace_metadata(
+    request: Request, body: Mapping[str, object], chain_id: str
+) -> Mapping[str, object]:
+    from litellm.proxy.litellm_pre_call_utils import (
+        _caller_session_beside_trace_header,  # pyright: ignore[reportPrivateUsage]  # share the post-body caller session rule
+    )
+
+    caller_metadata: Final[Mapping[str, object]] = (
+        as_str_mapping(body.get("metadata")) or as_str_mapping(body.get("litellm_metadata")) or {}
+    )
+    headers: Final = {key.lower(): value for key, value in request.headers.items()}
+    caller_session: Final = (
+        _caller_session_beside_trace_header(headers, {**body, "metadata": caller_metadata}, "metadata")
+        if chain_id == headers.get("x-litellm-trace-id")
+        else None
+    )
+    return {
+        **caller_metadata,
+        "trace_id": chain_id,
+        "session_id": chain_id,
+        **({CALLER_SESSION_ID_METADATA_KEY: caller_session} if caller_session else {}),
+    }
+
+
 async def _preflight_failure_request_data(
     request: Request, route: str, cached_key: UserAPIKeyAuth
 ) -> Mapping[str, object]:
     from litellm.proxy.common_request_processing import resolve_litellm_call_id
-    from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers, key_and_team_logging_fields
+    from litellm.proxy.litellm_pre_call_utils import (
+        _drop_client_session_metadata,  # pyright: ignore[reportPrivateUsage]  # share the post-body rule for proxy-set session keys
+        get_chain_id_from_headers,
+        key_and_team_logging_fields,
+    )
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
         _call_type_for_route,  # pyright: ignore[reportPrivateUsage]  # share proxy failure route classification
     )
 
     body: Final = await _small_preflight_failure_json(request)
+    _drop_client_session_metadata(body)
     chain_id: Final = get_chain_id_from_headers(dict(request.headers))
     model: Final = _preflight_failure_model(body, route, request, cached_key.team_id)
     call_type: Final = _call_type_for_route(route, method=request.method)
@@ -1979,17 +2017,7 @@ async def _preflight_failure_request_data(
     return {
         **{key: value for key, value in body.items() if key != "model"},
         **({"model": model} if model is not None else {}),
-        **(
-            {
-                "metadata": {
-                    **(metadata if isinstance(metadata := body.get("metadata"), Mapping) else {}),
-                    "trace_id": chain_id,
-                    "session_id": chain_id,
-                }
-            }
-            if chain_id
-            else {}
-        ),
+        **({"metadata": _preflight_failure_trace_metadata(request, body, chain_id)} if chain_id else {}),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
         **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),

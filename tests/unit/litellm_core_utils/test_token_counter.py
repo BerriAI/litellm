@@ -58,7 +58,13 @@ from litellm.litellm_core_utils.token_counter import (
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
-from litellm.types.utils import SelectTokenizerResponse
+from litellm.types.utils import (
+    ChatCompletionCustomToolCallPayload,
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
+    Function,
+    SelectTokenizerResponse,
+)
 from tests.large_text import text
 from tests.unit.litellm_core_utils.event_loop_lag import (
     assert_loop_stayed_free,
@@ -446,6 +452,234 @@ def test_token_counter_legacy_function_call_counts_arguments():
         f"got function_call={fc_tokens}, tool_calls={tc_tokens}"
     )
     assert fc_tokens > 500, f"4000-char arguments payload must contribute real tokens, got {fc_tokens}"
+
+
+def _tool_call_turn(tool_call: object) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "run the code"},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+    ]
+
+
+_CUSTOM_CODE = "print('hello world from a custom tool')\n" * 50
+
+
+@pytest.mark.parametrize(
+    "custom_call",
+    (
+        {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        {"id": "call_1", "type": "custom", "function": None, "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        {"id": "call_1", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+    ),
+    ids=("typed", "sdk-shaped-null-function", "typeless"),
+)
+def test_token_counter_custom_tool_call_counts_input_like_function_arguments(custom_call: dict[str, object]):
+    custom_tokens = token_counter(model="gpt-4o", messages=_tool_call_turn(custom_call))
+    function_tokens = token_counter(
+        model="gpt-4o",
+        messages=_tool_call_turn(
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+        ),
+    )
+
+    assert custom_tokens == function_tokens, (
+        f"custom tool call input must count like function arguments, got {custom_tokens} vs {function_tokens}"
+    )
+    assert custom_tokens > 300, f"custom tool call input must contribute real tokens, got {custom_tokens}"
+
+
+_FUNCTION_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_function_payload",
+    (
+        {**_FUNCTION_CALL, "custom": {}},
+        {"id": "call_1", "function": _FUNCTION_CALL["function"], "custom": {}},
+        {"id": "call_1", "type": "custom", "function": _FUNCTION_CALL["function"], "custom": {"name": "code_exec"}},
+    ),
+    ids=("function-typed-stray-custom", "typeless-stray-custom", "custom-typed-with-function"),
+)
+def test_token_counter_tool_call_carrying_a_function_payload_counts_its_arguments(
+    call_with_function_payload: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_function_payload)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+@pytest.mark.parametrize(
+    "text_call",
+    (
+        {"id": "call_1", "type": "function", "function": _CUSTOM_CODE},
+        {"id": "call_1", "type": "custom", "custom": _CUSTOM_CODE},
+    ),
+    ids=("function", "custom"),
+)
+def test_token_counter_counts_a_plain_text_tool_call_payload_by_its_text(text_call: dict[str, object]):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(text_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_FUNCTION_CALL)
+    )
+
+
+_CUSTOM_CALL: Final = {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}}
+
+
+@pytest.mark.parametrize(
+    "call_with_custom_input",
+    (
+        {**_CUSTOM_CALL, "function": {}},
+        {**_CUSTOM_CALL, "type": "function"},
+    ),
+    ids=("custom-typed-empty-function", "function-typed-custom-only"),
+)
+def test_token_counter_counts_the_custom_input_of_a_call_whatever_else_it_carries(
+    call_with_custom_input: dict[str, object],
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(call_with_custom_input)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(_CUSTOM_CALL)
+    )
+
+
+def test_token_counter_counts_both_payloads_of_a_call_carrying_both():
+    both, neither, custom_only, function_only = (
+        token_counter(model="gpt-4o", messages=_tool_call_turn(call))
+        for call in (
+            {**_CUSTOM_CALL, "function": _FUNCTION_CALL["function"]},
+            {**_FUNCTION_CALL, "function": {"name": "code_exec", "arguments": ""}},
+            _CUSTOM_CALL,
+            _FUNCTION_CALL,
+        )
+    )
+
+    assert both - neither == (custom_only - neither) + (function_only - neither)
+
+
+@pytest.mark.parametrize(
+    ("sdk_call", "dict_call"),
+    (
+        (
+            ChatCompletionMessageToolCall(
+                id="call_1", type="function", function=Function(name="code_exec", arguments=_CUSTOM_CODE)
+            ),
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}},
+        ),
+        (
+            ChatCompletionMessageCustomToolCall(
+                id="call_1", custom=ChatCompletionCustomToolCallPayload(name="code_exec", input=_CUSTOM_CODE)
+            ),
+            {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": _CUSTOM_CODE}},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": Function(name="code_exec", arguments=_CUSTOM_CODE)},
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": _CUSTOM_CODE}},
+        ),
+    ),
+    ids=("function", "custom", "dict-holding-function-object"),
+)
+def test_token_counter_counts_reused_sdk_tool_call_objects_like_their_dicts(
+    sdk_call: object, dict_call: dict[str, object]
+):
+    sdk_tokens = token_counter(model="gpt-4o", messages=_tool_call_turn(sdk_call))
+
+    assert sdk_tokens == token_counter(model="gpt-4o", messages=_tool_call_turn(dict_call))
+    assert sdk_tokens > 300, f"a reused SDK tool call must contribute its payload tokens, got {sdk_tokens}"
+
+
+@pytest.mark.parametrize(
+    ("null_call", "empty_call"),
+    (
+        (
+            {"id": "call_1", "type": "custom", "custom": None},
+            {"id": "call_1", "type": "custom", "custom": {"name": "code_exec", "input": ""}},
+        ),
+        (
+            {"id": "call_1", "type": "function", "function": None},
+            {"id": "call_1", "type": "function", "function": {"name": "code_exec", "arguments": ""}},
+        ),
+    ),
+    ids=("custom", "function"),
+)
+def test_token_counter_null_tool_call_payload_counts_as_empty_call(
+    null_call: dict[str, object], empty_call: dict[str, object]
+):
+    assert token_counter(model="gpt-4o", messages=_tool_call_turn(null_call)) == token_counter(
+        model="gpt-4o", messages=_tool_call_turn(empty_call)
+    )
+
+
+def test_token_counter_rejects_tool_call_without_function_or_custom_payload():
+    with pytest.raises(ValueError, match="must contain a function or custom key"):
+        token_counter(model="gpt-4o", messages=_tool_call_turn({"id": "call_1", "type": "function"}))
+
+
+def test_token_counter_counts_custom_tool_definition_description_and_grammar():
+    messages = [{"role": "user", "content": "run the code"}]
+    grammar = "start: " + " | ".join(f'"command_{index}"' for index in range(100))
+
+    def custom_tool(**fields: object) -> dict[str, object]:
+        return {"type": "custom", "custom": {"name": "code_exec", **fields}}
+
+    no_tools = token_counter(model="gpt-4o", messages=messages)
+    bare = token_counter(model="gpt-4o", messages=messages, tools=[custom_tool()])
+    described = token_counter(
+        model="gpt-4o",
+        messages=messages,
+        tools=[
+            custom_tool(
+                description="Runs one shell command",
+                format={"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}},
+            )
+        ],
+    )
+
+    assert bare > no_tools, f"a custom tool's name must count, got {bare} vs {no_tools} without tools"
+    assert described - bare > 300, f"description and grammar must count, got {described} vs {bare} bare"
+
+
+@pytest.mark.parametrize("type_field", ({"type": "function"}, {}), ids=("function-typed", "typeless"))
+def test_token_counter_counts_a_flat_function_tool_with_a_stray_custom_key_like_without_it(
+    type_field: dict[str, str],
+) -> None:
+    messages = [{"role": "user", "content": "run the code"}]
+    flat_tool = {
+        **type_field,
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "parameters": {
+            "type": "object",
+            "properties": {f"arg_{index}": {"type": "string", "description": "A command flag"} for index in range(40)},
+        },
+    }
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**flat_tool, "custom": {}}]) == token_counter(
+        model="gpt-4o", messages=messages, tools=[flat_tool]
+    )
+
+
+def test_token_counter_counts_responses_shaped_custom_tool_like_the_chat_shape():
+    messages = [{"role": "user", "content": "run the code"}]
+    grammar = "start: " + " | ".join(f'"command_{index}"' for index in range(100))
+    chat_tool = {
+        "type": "custom",
+        "custom": {
+            "name": "code_exec",
+            "description": "Runs one shell command",
+            "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": grammar}},
+        },
+    }
+    responses_tool = {
+        "type": "custom",
+        "name": "code_exec",
+        "description": "Runs one shell command",
+        "format": {"type": "grammar", "syntax": "lark", "definition": grammar},
+    }
+
+    chat_count = token_counter(model="gpt-4o", messages=messages, tools=[chat_tool])
+
+    assert token_counter(model="gpt-4o", messages=messages, tools=[responses_tool]) == chat_count
+    assert token_counter(model="gpt-4o", messages=messages, tools=[{**responses_tool, "custom": {}}]) == chat_count
 
 
 @pytest.mark.parametrize(
@@ -961,6 +1195,7 @@ def test_token_counter_counts_anthropic_tool_choices_like_openai_choices(
         {**_anthropic_tool(_WEATHER_FUNCTION), "strict": True},
         {**_anthropic_tool(_WEATHER_FUNCTION), "defer_loading": True, "input_examples": [{"location": "Paris"}]},
         {**_anthropic_tool(_WEATHER_FUNCTION), "custom": {"eager_input_streaming": True}},
+        {**_anthropic_tool(_WEATHER_FUNCTION), "type": "custom", "custom": {"eager_input_streaming": True}},
         _anthropic_tool(_WEB_SEARCH_FUNCTION),
     ],
 )

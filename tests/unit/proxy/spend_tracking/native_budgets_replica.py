@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -49,6 +50,10 @@ def refused_redis_client() -> RedisClient:
 
 
 SET_MAX_SCRIPT_MARKER: Final = "tonumber(cur) < tonumber(ARGV[1])"
+_INFO_SERVER_TEXT: Final = b"# Server\r\nredis_version:7.4.0\r\n"
+_INFO_SERVER_REPLY: Final = b"$%d\r\n%s\r\n" % (len(_INFO_SERVER_TEXT), _INFO_SERVER_TEXT)
+# The client's connection setup, which no test counts among the commands it sends
+_HANDSHAKE_REPLIES: Final = MappingProxyType({"INFO": _INFO_SERVER_REPLY, "CLIENT": b"+OK\r\n"})
 
 
 def _bulk(value: float | None) -> bytes:
@@ -124,6 +129,9 @@ class RespRedis:
         return b":1\r\n"
 
     def answer(self, command: tuple[str, ...]) -> bytes:
+        handshake_reply: Final = _HANDSHAKE_REPLIES.get(command[0].upper())
+        if handshake_reply is not None:
+            return handshake_reply
         self.commands.append(command)
         name, *args = command
         for key in self.values.keys() & set(args):
