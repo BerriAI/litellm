@@ -76,6 +76,8 @@ def granted_scope(claim: object, *, mcp_resource: bool) -> GrantedScope | Subjec
     if claim is not None and not isinstance(claim, str):
         return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
     requested: Final = frozenset(claim.split()) if claim else frozenset[str]()
+    if any(scope.startswith("litellm:") and scope not in SCOPE_ROUTE_GROUPS for scope in requested):
+        return SubjectTokenRefusal(error="invalid_scope", description=_SCOPE_DESCRIPTION)
     if mcp_resource:
         if SCOPE_LLM in requested:
             return SubjectTokenRefusal(error="invalid_scope", description=_MCP_RESOURCE_DESCRIPTION)

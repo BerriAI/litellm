@@ -634,7 +634,18 @@ def test_the_scope_claim_buys_exactly_the_route_groups_it_names(claim, scope, al
         assert "/mcp" in mcp_members and "/chat/completions" not in mcp_members
 
 
-@pytest.mark.parametrize("claim", ["openid", "llm.invoke", "litellm:admin", 7, ["litellm:mcp"]])
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "openid",
+        "llm.invoke",
+        "litellm:admin",
+        "litellm:mcp litellm:mcp_server:alpha",
+        "litellm:llm litellm:admin",
+        7,
+        ["litellm:mcp"],
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_scope_the_gateway_does_not_know_is_refused_as_invalid_scope_before_any_lookup(claim):
     refusal = granted_scope(claim, mcp_resource=False)
@@ -694,6 +705,12 @@ def test_llm_routes_cannot_be_granted_under_the_mcp_resource_audience(claim):
     assert isinstance(refusal, SubjectTokenRefusal)
     assert refusal.error == "invalid_scope"
     assert "/mcp audience" in refusal.description and "bare origin" in refusal.description
+
+
+def test_unknown_litellm_server_scope_is_refused_under_the_mcp_resource_audience():
+    refusal = granted_scope("litellm:mcp litellm:mcp_server:alpha", mcp_resource=True)
+    assert isinstance(refusal, SubjectTokenRefusal)
+    assert refusal.error == "invalid_scope"
 
 
 @pytest.mark.parametrize(
