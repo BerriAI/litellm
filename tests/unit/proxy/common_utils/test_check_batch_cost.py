@@ -4780,6 +4780,11 @@ class TestCreatorTurnedOffMessageLogging:
 _BATCH_MODEL_GROUPS: Final = (
     {"model_name": "gpt-4-batch", "litellm_params": {"model": "openai/gpt-4"}, "model_info": {"id": "model-123"}},
     {
+        "model_name": "gpt-4o-mini-batch",
+        "litellm_params": {"model": "openai/gpt-4o-mini"},
+        "model_info": {"id": "model-456"},
+    },
+    {
         "model_name": "claude-batch",
         "litellm_params": {"model": "bedrock/anthropic.claude-sonnet-4-5"},
         "model_info": {"id": "model-789"},
@@ -4841,9 +4846,15 @@ class TestThePollerBillsABatchOnlyOnce:
         (
             _spend_logs_charging(),
             _spend_logs_charging(encode_file_id_with_model("batch-456", "claude-batch", id_type="batch")),
+            _spend_logs_charging(encode_file_id_with_model("batch-456", "gpt-4o-mini-batch", id_type="batch")),
             SimpleNamespace(count=AsyncMock(side_effect=RuntimeError("spend logs are unreachable"))),
         ),
-        ids=("nothing_billed_it", "model_encoded_id_of_another_provider", "spend_logs_unreadable"),
+        ids=(
+            "nothing_billed_it",
+            "model_encoded_id_of_another_provider",
+            "model_encoded_id_of_another_deployment",
+            "spend_logs_unreadable",
+        ),
     )
     async def test_a_batch_no_read_billed_is_billed_by_the_poller(self, spend_logs: SimpleNamespace) -> None:
         journal: Final[list[str]] = []

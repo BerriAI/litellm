@@ -208,14 +208,29 @@ async def _batch_cost_reported_elsewhere(
     prisma_client: PrismaClient | None,
 ) -> bool:
     if model_from_id is not None:
-        return await batch_cost_already_charged(batch_id, (get_original_file_id(batch_id),), prisma_client)
+        return await _model_encoded_batch_cost_reported_elsewhere(batch_id, prisma_client)
     counterpart_id: Final = await managed_batch_counterpart_id(batch_id, unified_batch_id, prisma_client)
     counterpart_ids: Final = () if counterpart_id is None else (counterpart_id,)
     if unified_batch_id:
         return await batch_cost_already_charged(batch_id, counterpart_ids, prisma_client)
     if counterpart_id is not None and batch_cost_poller_is_active():
         return True
-    return await batch_charged_under_any_id(batch_id, counterpart_id, llm_router, requested_provider, prisma_client)
+    return await batch_charged_under_any_id(
+        batch_id,
+        counterpart_id,
+        model_names_served_for_provider(llm_router, requested_provider),
+        prisma_client,
+    )
+
+
+async def _model_encoded_batch_cost_reported_elsewhere(batch_id: str, prisma_client: PrismaClient | None) -> bool:
+    raw_batch_id: Final = get_original_file_id(batch_id)
+    if (
+        batch_cost_poller_is_active()
+        and await managed_batch_counterpart_id(raw_batch_id, False, prisma_client) is not None
+    ):
+        return True
+    return await batch_cost_already_charged(batch_id, (raw_batch_id,), prisma_client)
 
 
 def _model_encoded_batch_for_client(

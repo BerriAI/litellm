@@ -2177,22 +2177,20 @@ async def batch_cost_already_charged(
     return charged
 
 
-def deployment_batch_provider(llm_router: "Router | None", model_id: str) -> str | None:
+def deployment_batch_model_names(llm_router: "Router | None", model_id: str) -> tuple[str, ...]:
     deployment: Final = None if llm_router is None else as_str_mapping(llm_router.registry().deployment_dict(model_id))
-    return None if deployment is None else _deployment_batch_provider(deployment)
+    return () if deployment is None else _names_a_batch_create_routes_by(deployment)
 
 
 async def batch_charged_under_any_id(
     raw_batch_id: str,
     managed_batch_id: str | None,
-    llm_router: "Router | None",
-    custom_llm_provider: str | None,
+    model_names: Iterable[str],
     prisma_client: "PrismaClient | None",
 ) -> bool:
     managed_batch_ids: Final = () if managed_batch_id is None else (managed_batch_id,)
     model_encoded_ids: Final = (
-        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch")
-        for model_name in model_names_served_for_provider(llm_router, custom_llm_provider)
+        encode_file_id_with_model(raw_batch_id, model_name, id_type="batch") for model_name in model_names
     )
     return await batch_cost_already_charged(
         raw_batch_id, itertools.chain(managed_batch_ids, model_encoded_ids), prisma_client
