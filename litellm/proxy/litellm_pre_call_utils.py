@@ -3135,6 +3135,8 @@ async def add_litellm_data_to_request(
     general_settings: dict[str, object] | None = None,
     version: str | None = None,
     pricing_rates: ReferenceRateLookup = reference_rates,
+    *,
+    route_type: str | None = None,
 ):
     """
     Adds LiteLLM-specific data to the request.
@@ -3145,6 +3147,7 @@ async def add_litellm_data_to_request(
         user_api_key_dict (UserAPIKeyAuth): The user API key dictionary.
         general_settings (Optional[Dict[str, Any]], optional): General settings. Defaults to None.
         version (Optional[str], optional): Version. Defaults to None.
+        route_type: The dispatch type supplied by the proxy handler.
 
     Returns:
         dict: The modified data dictionary.
@@ -3709,10 +3712,7 @@ async def add_litellm_data_to_request(
         premium_user=premium_user,
     )
 
-    if (
-        stampable_hash is not None
-        and (get_request_route_template(request) or get_request_route(request)) == "/v1/messages"
-    ):
+    if stampable_hash is not None and route_type == "anthropic_messages":
         request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: normalized request has string keys
         provider_metadata: Final = as_str_mapping(request_fields.get("metadata"))
         cache_key_hint: Final = (

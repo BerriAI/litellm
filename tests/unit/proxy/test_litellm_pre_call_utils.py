@@ -7844,6 +7844,7 @@ async def test_overwrite_user_with_key_hash_sets_user_when_absent(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ("/v1/messages", "/claude_code_gateway/v1/messages"))
 @pytest.mark.parametrize(
     ("stamp", "metadata"),
     (
@@ -7853,7 +7854,7 @@ async def test_overwrite_user_with_key_hash_sets_user_when_absent(monkeypatch):
     ),
 )
 async def test_overwrite_user_with_key_hash_on_messages(
-    monkeypatch: pytest.MonkeyPatch, stamp: bool, metadata: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch, path: str, stamp: bool, metadata: Mapping[str, object]
 ) -> None:
     from litellm.proxy._types import hash_token
 
@@ -7862,11 +7863,12 @@ async def test_overwrite_user_with_key_hash_on_messages(
     auth: Final = UserAPIKeyAuth(api_key=key_hash).model_copy(update={"via_virtual_key": True})
     updated_data: Final = await add_litellm_data_to_request(
         data={"model": "messages-model", **metadata},
-        request=_make_request_mock("/v1/messages", {"Content-Type": "application/json"}),
+        request=_make_request_mock(path, {"Content-Type": "application/json"}),
         user_api_key_dict=auth,
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",
+        route_type="anthropic_messages",
     )
 
     assert updated_data["metadata"] == {"user_id": key_hash if stamp else "caller-id"}
@@ -7899,6 +7901,7 @@ async def test_messages_key_hash_preserves_bridge_cache_hint(
         proxy_config=MagicMock(),
         general_settings={},
         version="test-version",
+        route_type="anthropic_messages",
     )
     kwargs: Final = {
         **{key: value for key, value in updated.items() if key not in {"model", "metadata"}},
