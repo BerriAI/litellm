@@ -1,4 +1,7 @@
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as DownloadTimeoutError
 from dataclasses import dataclass
 from functools import partial
 from typing import Final, Literal
@@ -226,6 +229,9 @@ def _download_seconds(timeout: float | httpx.Timeout | None) -> float:
     return NON_LLM_CONNECTION_TIMEOUT if request_seconds is None else min(request_seconds, NON_LLM_CONNECTION_TIMEOUT)
 
 
+_CACHE_DOWNLOADS: Final = ThreadPoolExecutor(thread_name_prefix="litellm-vertex-cache-download")
+
+
 def _fallback_seconds(ttl: str | None) -> float:
     return _VERTEX_DEFAULT_CACHE_TTL_SECONDS if ttl is None else float(ttl.removesuffix("s"))
 
@@ -242,14 +248,18 @@ def _inline_cached_turns(
     turns: Final = inline_remote_media(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
+    seconds: Final = _download_seconds(timeout)
+    downloads: Final = _CACHE_DOWNLOADS.submit(
+        inline_remote_media,
+        turns,
+        should_inline=cache_inlines,
+        max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+        timeout=seconds,
+    )
     try:
-        cache_turns: Final = inline_remote_media(
-            turns,
-            should_inline=cache_inlines,
-            max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
-            timeout=_download_seconds(timeout),
-        )
-    except litellm.ImageFetchError as error:
+        cache_turns: Final = downloads.result(timeout=seconds)
+    except (litellm.ImageFetchError, DownloadTimeoutError) as error:
+        downloads.cancel()
         raise _CacheCannotDownloadWebMediaError(error) from error
     return (*cached_messages[:turns_start], *cache_turns)
 
@@ -266,14 +276,18 @@ async def _async_inline_cached_turns(
     turns: Final = await async_inline_remote_media(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
+    seconds: Final = _download_seconds(timeout)
     try:
-        cache_turns: Final = await async_inline_remote_media(
-            turns,
-            should_inline=cache_inlines,
-            max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
-            timeout=_download_seconds(timeout),
+        cache_turns: Final = await asyncio.wait_for(
+            async_inline_remote_media(
+                turns,
+                should_inline=cache_inlines,
+                max_total_bytes=_cache_bytes_left(cached_messages[:turns_start], turns, tools),
+                timeout=seconds,
+            ),
+            seconds,
         )
-    except litellm.ImageFetchError as error:
+    except (litellm.ImageFetchError, asyncio.TimeoutError) as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
     return (*cached_messages[:turns_start], *cache_turns)
 
