@@ -110,6 +110,7 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.auto_router_permissions import (
     MemberAutoRouterWrite,
     StoredAutoRouterIdentity,
+    authorize_auto_router_dependencies,
     authorize_member_auto_router_dependencies,
     authorize_member_auto_router_team,
     authorize_member_auto_router_write,
@@ -727,6 +728,22 @@ def _effective_complexity_router_params(
             "complexity_router_config": _effective_complexity_router_config(incoming_params, existing_params),
         }
     )
+
+
+def _effective_strategy_router_params(
+    incoming_params: GenericLiteLLMParams | None,
+    existing_params: GenericLiteLLMParams | None,
+    removed_fields: tuple[str, ...],
+) -> Mapping[str, object]:
+    remaining: Final = (
+        existing_params.model_copy(update=dict.fromkeys(removed_fields)) if existing_params is not None else None
+    )
+    stored: Final[Mapping[str, object]] = _decrypted_litellm_params(remaining) if remaining is not None else {}
+    incoming: Final[Mapping[str, object]] = _dump_without_none(incoming_params) if incoming_params is not None else {}
+    effective: Final = {**stored, **incoming}
+    if is_complexity_router_model(_effective_model(incoming_params, remaining)):
+        effective["complexity_router_config"] = _effective_complexity_router_config(incoming_params, remaining)
+    return MappingProxyType(effective)
 
 
 def _member_auto_router_marker_for_update(
@@ -3198,6 +3215,31 @@ class ModelManagementAuthChecks:
                     user_api_key_dict=user_api_key_dict,
                 )
             )
+            if member_operation is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                written: Final = (
+                    model_params.litellm_params
+                    if member_operation == "create"
+                    else incoming_model_params.litellm_params
+                    if incoming_model_params is not None
+                    else None
+                )
+                stored: Final = model_params.litellm_params if member_operation == "update" else None
+                if classify_strategy_router_model(_effective_model(written, stored) or "") is not None:
+                    from litellm.proxy.proxy_server import llm_router as catalog
+
+                    if catalog is None:
+                        raise HTTPException(status_code=400, detail="An auto-router model catalog is required.")
+                    await authorize_auto_router_dependencies(
+                        litellm_params=_effective_strategy_router_params(
+                            written,
+                            stored,
+                            _param_keys_to_remove(incoming_model_params) if incoming_model_params else (),
+                        ),
+                        user_api_key_dict=user_api_key_dict,
+                        team=team_obj,
+                        prisma_client=prisma_client,
+                        llm_router=catalog,
+                    )
             return team_write
         ## Check non-team model auth
         elif user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
