@@ -30,6 +30,7 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
+from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.shared.utils import generic_cost_per_token, parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
@@ -14695,6 +14696,40 @@ async def test_gemini_malformed_finish_with_no_output_raises_a_retriable_500(
 
     assert raised.value.status_code == 500
     assert f"{candidates[0]['finishReason']} and returned no output" in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE"])
+async def test_gemini_malformed_finish_with_no_output_reports_the_reason_and_googles_ids_on_the_error(
+    finish_reason: str,
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        headers={"x-goog-request-id": "request-1", "retry-after": "7"},
+        json={
+            "responseId": "response-1",
+            "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": finish_reason}],
+            "usageMetadata": _MALFORMED_USAGE,
+        },
+    )
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await litellm.acompletion(
+            model="gemini/gemini-4-carbon",
+            messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
+            api_key="test-api-key",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: reply)),
+        )
+
+    assert raised.value.status_code == 500
+    assert raised.value.code is None
+    assert getattr(raised.value, PROVIDER_ERROR_BODY_ATTRIBUTE) == {
+        "message": f"Gemini finished with {finish_reason} and returned no output",
+        "native_finish_reason": finish_reason,
+        "response_id": "response-1",
+        "request_id": "request-1",
+    }
+    assert dict(raised.value.response.headers) == {"content-length": str(len(raised.value.response.content))}
 
 
 @pytest.mark.asyncio

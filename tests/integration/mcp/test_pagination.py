@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final, Literal
@@ -18,10 +19,12 @@ from litellm.types.mcp import MCPTransport
 
 
 @asynccontextmanager
-async def catalog_session(gateway, protocol: str = "2025-11-25"):
+async def catalog_session(
+    gateway: Gateway, protocol: str = "2025-11-25", path: str = "/mcp/"
+) -> AsyncIterator[ClientSession]:
     async with httpx.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
         async with streamable_http_client(
-            str(gateway.client.base_url).rstrip("/") + "/mcp/", http_client=client
+            str(gateway.client.base_url).rstrip("/") + path, http_client=client
         ) as streams:
             async with ClientSession(streams[0], streams[1]) as session:
                 if protocol == "2026-07-28":
@@ -31,13 +34,17 @@ async def catalog_session(gateway, protocol: str = "2025-11-25"):
                 yield session
 
 
-def config_file(directory: Path, upstream: str, protocol: str | None = None) -> Path:
+def config_file(directory: Path, upstream: str | Mapping[str, str], protocol: str | None = None) -> Path:
+    servers: Final = {"pages": upstream} if isinstance(upstream, str) else upstream
     config = directory / "proxy.yaml"
     config.write_text(
         yaml.safe_dump(
             {
                 "model_list": [],
-                "mcp_servers": {"pages": {"url": upstream, "transport": "http", **({"protocol_version": protocol} if protocol else {})}},
+                "mcp_servers": {
+                    name: {"url": url, "transport": "http", **({"protocol_version": protocol} if protocol else {})}
+                    for name, url in servers.items()
+                },
                 "general_settings": {"master_key": "sk-pagination-test", "store_model_in_db": False, **({"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]} if protocol == "2026-07-28" else {})},
             }
         )
@@ -624,3 +631,74 @@ def test_discovery_cache_freshness_and_caller_isolation_over_http(ttl_ms: int) -
         observed: Final = peer.drain()
         listings: Final = [item for item in observed if item.get("body", {}).get("method") == "prompts/list"]
         assert len(listings) == (8 if ttl_ms == 0 else 4)
+
+
+BOUND_TOOLS: Final = 100
+PLAIN_TOOLS: Final = 3
+MAX_PAGES: Final = 50
+
+
+async def list_pages(
+    session: ClientSession, cursor: str | None, pages_left: int
+) -> tuple[tuple[str, ...], MCPError | None]:
+    if pages_left == 0:
+        raise AssertionError(f"tools/list did not end within {MAX_PAGES} pages")
+    try:
+        page: Final = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+    except MCPError as error:
+        return (), error
+    names: Final = tuple(tool.name for tool in page.tools)
+    if page.next_cursor is None:
+        return names, None
+    rest: Final = await list_pages(session, page.next_cursor, pages_left - 1)
+    return names + rest[0], rest[1]
+
+
+def continuation_sessions(peer: McpPeer) -> tuple[tuple[str, str | None], ...]:
+    return tuple(
+        (event["body"]["params"]["cursor"], event["headers"].get(b"mcp-session-id", b"").decode() or None)
+        for event in peer.drain()
+        if event["body"].get("method") == "tools/list" and (event["body"].get("params") or {}).get("cursor")
+    )
+
+
+@pytest.mark.parametrize(
+    "session_bound",
+    [
+        pytest.param(True, id="session-bound"),
+        pytest.param(False, id="portable-cursors"),
+    ],
+)
+@pytest.mark.parametrize("route", ["aggregate", "single-server"])
+def test_tool_listing_walks_session_bound_upstream_cursors(tmp_path: Path, route: str, session_bound: bool) -> None:
+    if session_bound:
+        pytest.skip("BUG: tools/list continues a session-bound upstream cursor on a fresh upstream session (LIT-11169)")
+
+    async def exercise(gateway: Gateway) -> tuple[tuple[str, ...], MCPError | None]:
+        async with catalog_session(gateway, path="/mcp/" if route == "aggregate" else "/bound/mcp") as session:
+            return await list_pages(session, None, MAX_PAGES)
+
+    with (
+        paginated_mcp_peer(page_size=30, total_tools=BOUND_TOOLS, session_bound=session_bound) as bound,
+        paginated_mcp_peer(page_size=PLAIN_TOOLS) as plain,
+        httpx.Client() as client,
+    ):
+        seed: Final = Gateway(client, "sk-pagination-test", bound.url)
+        config: Final = config_file(tmp_path, {"bound": bound.url, "plain": plain.url}, "2025-11-25")
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "session-bound-cursor-test",
+        }
+        with owned_proxy(
+            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+        ) as gateway:
+            bound.drain()
+            names, error = asyncio.run(exercise(gateway))
+
+    expected: Final = [f"bound-add{index}" for index in range(BOUND_TOOLS)] + (
+        [f"plain-add{index}" for index in range(PLAIN_TOOLS)] if route == "aggregate" else []
+    )
+    sessions: Final = continuation_sessions(bound)
+    assert error is None, f"listing failed after {len(names)} tools: {error!r}; upstream (cursor, session): {sessions}"
+    assert sorted(names) == sorted(expected)

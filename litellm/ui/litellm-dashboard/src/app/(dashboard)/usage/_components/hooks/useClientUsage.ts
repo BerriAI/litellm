@@ -6,7 +6,7 @@ import {
   clientUsageFromLogs,
   emptyClientUsage,
   type ClientUsageResult,
-  type UsageClient,
+  type ClientUsageScope,
 } from "./clientUsageData";
 
 interface ClientUsageOptions {
@@ -15,12 +15,21 @@ interface ClientUsageOptions {
   endTime: Date | null;
   userId: string | null;
   teamId?: string | null;
-  client: UsageClient | null;
+  client: ClientUsageScope["client"] | null;
+  fromToolBudget?: boolean;
 }
 
 const utcSecond = (time: number) => new Date(time).toISOString().slice(0, 19).replace("T", " ");
 
-export function useClientUsage({ accessToken, startTime, endTime, userId, teamId = null, client }: ClientUsageOptions) {
+export function useClientUsage({
+  accessToken,
+  startTime,
+  endTime,
+  userId,
+  teamId = null,
+  client,
+  fromToolBudget = false,
+}: ClientUsageOptions) {
   const start = startTime?.getTime() ?? Number.NaN;
   const end = endTime?.getTime() ?? Number.NaN;
   const scopeError = (() => {
@@ -34,7 +43,7 @@ export function useClientUsage({ accessToken, startTime, endTime, userId, teamId
   const enabled = client !== null && scopeError === null;
   const [attempt, setAttempt] = useState(0);
   const reload = useCallback(() => setAttempt((current) => current + 1), []);
-  const key = JSON.stringify([attempt, accessToken, start, end, userId, teamId, client]);
+  const key = JSON.stringify([attempt, accessToken, start, end, userId, teamId, client, fromToolBudget]);
   const [settled, setSettled] = useState<{ key: string; result: ClientUsageResult } | null>(null);
 
   useEffect(() => {
@@ -42,7 +51,7 @@ export function useClientUsage({ accessToken, startTime, endTime, userId, teamId
     if (!accessToken || !client) return;
     if (!userId && !teamId) return;
     let cancelled = false;
-    const scope = { userId, teamId, client, startTime: new Date(start), endTime: new Date(end) };
+    const scope = { userId, teamId, client, fromToolBudget, startTime: new Date(start), endTime: new Date(end) };
     const request = {
       accessToken,
       start_date: utcSecond(Math.floor(start / 1000) * 1000),
@@ -74,7 +83,7 @@ export function useClientUsage({ accessToken, startTime, endTime, userId, teamId
     return () => {
       cancelled = true;
     };
-  }, [enabled, accessToken, start, end, userId, teamId, client, key]);
+  }, [enabled, accessToken, start, end, userId, teamId, client, fromToolBudget, key]);
 
   const current = enabled && settled?.key === key ? settled.result : emptyClientUsage(scopeError);
   return { ...current, loading: enabled && settled?.key !== key, reload };

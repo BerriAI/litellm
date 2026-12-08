@@ -3,7 +3,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
-from typing import Protocol, TypeAlias
+from typing import Annotated, Protocol, TypeAlias
+
+from pydantic import BeforeValidator
 
 
 class DailyActivityTable(str, Enum):
@@ -137,25 +139,32 @@ class ExportRow:
     user_metadata: Mapping[str, object]
 
 
+def _postgres_json_cost(value: object) -> object:
+    return None if isinstance(value, str) and value in ("NaN", "Infinity", "-Infinity") else value
+
+
+_RollupCost: TypeAlias = Annotated[float | None, BeforeValidator(_postgres_json_cost)]
+
+
 @dataclass(frozen=True, slots=True)
 class RollupMetricsRow:
     date: str | None
     api_key: str | None
-    spend: float | None
-    ptu_flat_cost: float | None = field(default=None, kw_only=True)
+    spend: _RollupCost
+    ptu_flat_cost: _RollupCost = field(default=None, kw_only=True)
     prompt_tokens: int | None
     completion_tokens: int | None
     cache_read_input_tokens: int | None
     cache_creation_input_tokens: int | None
-    cache_cost: float | None = field(default=None, kw_only=True)
+    cache_cost: _RollupCost = field(default=None, kw_only=True)
     priced_cache_tokens: int | None = field(default=None, kw_only=True)
     compression_saved_tokens: int | None
-    compression_savings_spend: float | None
-    prompt_caching_savings_spend: float | None
-    gateway_injected_caching_savings_spend: float | None
-    autorouter_savings_spend: float | None
-    guardrail_spend: float | None = field(default=None, kw_only=True)
-    customer_margin_spend: float | None = field(default=None, kw_only=True)
+    compression_savings_spend: _RollupCost
+    prompt_caching_savings_spend: _RollupCost
+    gateway_injected_caching_savings_spend: _RollupCost
+    autorouter_savings_spend: _RollupCost
+    guardrail_spend: _RollupCost = field(default=None, kw_only=True)
+    customer_margin_spend: _RollupCost = field(default=None, kw_only=True)
     api_requests: int | None
     successful_requests: int | None
     failed_requests: int | None
@@ -193,7 +202,7 @@ class GuardrailSpendRow:
     guardrail_id: str
     guardrail_name: str
     api_key: str
-    spend: float
+    spend: Annotated[float, BeforeValidator(_postgres_json_cost)]
     untracked_units: int
 
 
