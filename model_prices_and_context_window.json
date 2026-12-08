@@ -64396,6 +64396,34 @@
         "mode": "embedding",
         "source": "https://docs.libertai.io/apis/text/"
     },
+    "sarvam/saaras:v3": {
+        "comment": "Pay-as-you-go INR per minute converted at INR 94 per USD, billed per second.",
+        "input_cost_per_second": 8.687943262e-05,
+        "litellm_provider": "sarvam",
+        "mode": "audio_transcription",
+        "provider_specific_entry": {
+            "sarvam_keyterms": 0,
+            "sarvam_word_timestamps": 0
+        },
+        "source": "https://docs.sarvam.ai/api/getting-started/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
+    "sarvam/saaras:v4": {
+        "comment": "Pay-as-you-go INR per minute converted at INR 94 per USD, billed per second.",
+        "input_cost_per_second": 8.687943262e-05,
+        "litellm_provider": "sarvam",
+        "mode": "audio_transcription",
+        "provider_specific_entry": {
+            "sarvam_keyterms": 1,
+            "sarvam_word_timestamps": 1
+        },
+        "source": "https://docs.sarvam.ai/api/getting-started/pricing",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ]
+    },
     "sarvam/sarvam-m": {
         "cache_creation_input_token_cost": 0,
         "cache_creation_input_token_cost_above_1hr": 0,

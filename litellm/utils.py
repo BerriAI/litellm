@@ -5227,7 +5227,7 @@ def get_optional_params_transcription(
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
     transcription_params: Final = (
         OPENAI_TRANSCRIPTION_PARAMS
-        if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider == "gnani"
+        if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider in ("gnani", "sarvam")
         else [param for param in OPENAI_TRANSCRIPTION_PARAMS if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS]
     )
     extra_openai_params: Final = GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS if custom_llm_provider == "gnani" else ()
@@ -5242,8 +5242,8 @@ def get_optional_params_transcription(
             message="`stream` must be a boolean. To drop it from the call, set `litellm.drop_params = True`.",
         )
 
-    gnani_stream_off: Final = custom_llm_provider == "gnani" and transcription_stream_flag(stream) is False
-    stream_ignored: Final = stream_unset or malformed_stream or gnani_stream_off
+    native_stream_off: Final = custom_llm_provider in ("gnani", "sarvam") and transcription_stream_flag(stream) is False
+    stream_ignored: Final = stream_unset or malformed_stream or native_stream_off
     passed_entries: Final[Mapping[str, object]] = MappingProxyType(passed_params)
     non_default_params: Final = {
         k: v
@@ -11504,6 +11504,10 @@ class ProviderConfigManager:
             return AzureSpeechAudioTranscriptionConfig()
         elif litellm.LlmProviders.DEEPGRAM == provider:
             return litellm.DeepgramAudioTranscriptionConfig()
+        elif litellm.LlmProviders.SARVAM == provider:
+            from litellm.llms.sarvam.audio_transcription.transformation import SarvamAudioTranscriptionConfig
+
+            return SarvamAudioTranscriptionConfig()
         elif litellm.LlmProviders.GNANI == provider:
             from litellm.llms.gnani.audio_transcription.transformation import GnaniAudioTranscriptionConfig
 
