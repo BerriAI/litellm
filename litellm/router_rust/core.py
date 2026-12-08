@@ -64,6 +64,8 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
+    FALLBACK_ALSO_FAILED,
+    ROUTER_OUTCOME_LEAD,
     format_content_policy_fallback_hint,
     format_fallback_outcome_message,
     format_no_fallback_group_message,
@@ -4806,9 +4808,16 @@ class _Driver:
         # The fallback level the walk is at, from its fallback events.
         self._level: int = self._base_level
         # The primary level reached the end of `async_function_with_fallbacks_common_utils`, the
-        # only place the outcome message is appended: not its early raises, nor its order path.
+        # only place the outcome message is appended: not its early raises.
         self._explains_failure: bool = False
         self._fallback_ran: bool = False
+        self._order_hops: Final[set[int]] = set()  # mutable-ok: tracks the open order hops
+        self._order_attempt_failed: bool = False
+        self._hop_labels: Final[dict[int, str]] = {}  # mutable-ok: tracks the open fallback hops
+        self._failed_hop_labels: Final[  # mutable-ok: child errors and labels move to their parent as hops unwind
+            dict[int, tuple[BaseException, str]]
+        ] = {}
+        self._order_failure: tuple[BaseException, BaseException, str] | None = None
 
     def clear_errors(self) -> None:
         self._last_error = None
@@ -4819,6 +4828,11 @@ class _Driver:
         self._attempt_errors.clear()
         self._raises_stream_origin = False
         self._level_picks.clear()
+        self._order_hops.clear()
+        self._order_attempt_failed = False
+        self._hop_labels.clear()
+        self._failed_hop_labels.clear()
+        self._order_failure = None
 
     def _blocked(self, response: object, endpoint_name: str) -> str | None:
         """How the provider blocked a served response, the first check of
@@ -5021,12 +5035,39 @@ class _Driver:
         hop's error, which the hop's level ended on, unless the level keeps its own."""
         level: Final = event.get("level")
         at: Final = level if isinstance(level, int) else 0
+        own: Final = self._level_errors.get(at)
         last_hop: Final = self._level_errors.get(at + 1)
         if event.get("last_hop") is True and last_hop is not None:
             self._level_errors[at] = last_hop
         if at == self._base_level:
+            distinct_order_failure: Final = self._order_attempt_failed and own is not last_hop
+            if distinct_order_failure and own is not None and last_hop is not None:
+                hop: Final = self._failed_hop_labels.get(at)
+                label: Final = hop[1] if hop is not None and hop[0] is last_hop else "A later attempt"
+                self._order_failure = own, last_hop, label
             self._explains_failure = False
             self._fallback_ran = True
+
+    def _remember_hop_label(self, event: Mapping[str, object]) -> None:
+        target: Final = event.get("to")
+        order: Final = event.get("order")
+        if not isinstance(target, str) or "unroutable" in event:
+            return
+        model: Final = redact_string(target)
+        self._hop_labels[self._level] = (
+            f"Deployment at order {order} in model group {model!r}"
+            if isinstance(order, int)
+            else f"Fallback to model group {model!r}"
+        )
+
+    def _remember_failed_hop_label(self, parent: int, failed: bool) -> None:
+        level: Final = parent + 1
+        label: Final = self._hop_labels.pop(level, "A later attempt")
+        nested: Final = self._failed_hop_labels.pop(level, None)
+        error: Final = self._level_errors.get(level)
+        self._failed_hop_labels.pop(parent, None)
+        if failed and error is not None:
+            self._failed_hop_labels[parent] = error, nested[1] if nested is not None and nested[0] is error else label
 
     def _logged_off_the_loop(self) -> bool:
         """Whether litellm logged the attempt's failure on a thread with no running loop. An async
@@ -5210,6 +5251,12 @@ class _Driver:
                 self._carry_superseded_usage()
                 hop_level = event.get("level")
                 self._level = hop_level if isinstance(hop_level, int) else self._level
+                self._remember_hop_label(event)
+                parent_level = self._level - 1
+                if isinstance(event.get("order"), int) and (
+                    parent_level == self._base_level or parent_level in self._order_hops
+                ):
+                    self._order_hops.add(self._level)
                 if "unroutable" in event:
                     self._level_errors[self._level] = self._unroutable_error(event["unroutable"])
                 continue
@@ -5231,6 +5278,8 @@ class _Driver:
                 level = event.get("level")
                 at = level if isinstance(level, int) else 0
                 self._level = at
+                self._order_hops.discard(at + 1)
+                self._remember_failed_hop_label(at, event.get("succeeded") is not True)
                 self.outcomes.done(
                     event,
                     self._level_errors.get(at, self._last_error),
@@ -5454,12 +5503,15 @@ class _Driver:
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
+        outside_deployment: Final = request_scoped or _raised_before_provider(error)
+        if isinstance(level, int) and level in self._order_hops and not outside_deployment:
+            self._order_attempt_failed = True
         return {
             **attempt_failure(error),
             "detail": detail,
             "create_may_exist": self._create_may_exist(error, str(step.get("model"))),
             **exits,
-            **({"outside_deployment": True} if request_scoped or _raised_before_provider(error) else {}),
+            **({"outside_deployment": True} if outside_deployment else {}),
             # `async_deployment_callback_on_failure` does not run for a sync call, and skips a batch retrieve.
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
@@ -6152,6 +6204,25 @@ class _Driver:
             return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
                 step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
             )
+        if self._order_failure is not None:
+            first, last, label = self._order_failure
+            message: Final[object] = getattr(primary, "message", None)
+            terminal_order_error: Final = primary is first or primary is last
+            if terminal_order_error and isinstance(message, str):
+                exposes_order_failure: Final = (
+                    self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # see above
+                    and not _answered_without_an_image(primary)
+                    and not self._is_create_that_may_already_exist(primary)
+                )
+                if exposes_order_failure:
+                    first_detail: Final = (
+                        message if primary is first else self._fallback_detail(primary, provider_error(first))
+                    )
+                    primary.message = (  # pyright: ignore[reportAttributeAccessIssue]  # checked above
+                        f"{first_detail}{ROUTER_OUTCOME_LEAD}{model}' failed with the error above. "
+                        f"{label}{FALLBACK_ALSO_FAILED}{self._fallback_detail(primary, provider_error(last))}"
+                    )
+                    return primary
         if (
             self._base_level == 0
             and (self._explains_failure or (not self._fallback_ran and self._is_create_that_may_already_exist(primary)))

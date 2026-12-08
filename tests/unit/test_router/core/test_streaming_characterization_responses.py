@@ -746,6 +746,26 @@ async def test_a_primary_cut_whose_fallback_fails_to_open_carries_the_outcome(
     assert raised.value.message == f"litellm.RateLimitError: stream cut{OUTCOME}{FALLBACK_BOOM}"
 
 
+async def test_a_precontent_error_and_failed_order_fallback_open_report_each_provider_error_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    host.answer("openai/a1", responses_stream(Event(CREATED), error=cut(original=rate_limit(message="first failure"))))
+    host.answer("openai/a2", rate_limit(message="terminal failure"))
+    core = make_core(model_list=[deployment("a", "a1", order=1), deployment("a", "a2", order=2)], num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await collect_event_types(await open_stream(core))
+
+    assert raised.value.status_code == 429
+    assert raised.value.message == (
+        "litellm.RateLimitError: first failure\n\n"
+        "LiteLLM: model group 'a' failed with the error above. Deployment at order 2 in model group 'a' also failed: "
+        "litellm.RateLimitError: terminal failure"
+    )
+    assert host.deployments_called() == ["a1", "a2"]
+
+
 async def test_a_primary_cut_whose_fallback_stream_fails_before_output_carries_both_errors(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
