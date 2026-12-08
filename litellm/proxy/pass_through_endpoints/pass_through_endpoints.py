@@ -4774,7 +4774,7 @@ class InitPassThroughEndpointHelpers:
         )
         forwarded: Final = tuple(
             path
-            if comparison_route == path
+            if route == path
             else HttpPassThroughEndpointHelpers.forwarded_route(
                 endpoint_path=path, subpath=comparison_route[len(path) :]
             )

@@ -217,9 +217,7 @@ def test_user_banner_read_open_to_non_admin_roles(role):
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_latest_release_info_read_open_to_non_admin_roles(
-    role,
-):  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_latest_release_info_read_open_to_non_admin_roles(role):  # test-quality-ok: allowed path returns None, not raising is the observable
     user_obj = LiteLLM_UserTable(
         user_id="test_user",
         user_email="test@example.com",
@@ -246,9 +244,7 @@ def test_latest_release_info_read_open_to_non_admin_roles(
         LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
     ],
 )
-def test_reference_exchange_rates_read_open_to_non_admin_roles(
-    role: str,
-) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
+def test_reference_exchange_rates_read_open_to_non_admin_roles(role: str) -> None:  # test-quality-ok: allowed path returns None, not raising is the observable
     RouteChecks.non_proxy_admin_allowed_routes_check(
         user_obj=LiteLLM_UserTable(user_id="test_user", user_email="test@example.com", user_role=role),
         _user_role=role,
@@ -1667,13 +1663,18 @@ _AUTH_ENFORCED_MODEL_HOST_ROUTES_WITH_SUBPATHS: Final = {
 }
 
 
-def _jwt_team_check_on_endpoint_with_subpaths(route: str, team_allowed_routes: list[str]) -> None:
+def _jwt_team_check_on_endpoint_with_subpaths(
+    route: str, team_allowed_routes: list[str], *, endpoint: str = "/model-host/v1/extractor", root_path: str = "/"
+) -> None:
     with (
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
-            _AUTH_ENFORCED_MODEL_HOST_ROUTES_WITH_SUBPATHS,
+            {
+                key.replace("/model-host/v1/extractor", endpoint): {**registered, "path": endpoint}
+                for key, registered in _AUTH_ENFORCED_MODEL_HOST_ROUTES_WITH_SUBPATHS.items()
+            },
         ),
-        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+        patch("litellm.proxy.utils.get_server_root_path", return_value=root_path),
         patch(
             "litellm.proxy.proxy_server.litellm_jwtauth",
             LiteLLM_JWTAuth(team_allowed_routes=team_allowed_routes),
@@ -1694,7 +1695,7 @@ def _jwt_team_check_on_endpoint_with_subpaths(route: str, team_allowed_routes: l
         )
 
 
-def test_jwt_team_exact_grant_reaches_the_pass_through_endpoint_that_also_forwards_subpaths():
+def test_jwt_team_exact_grant_reaches_the_pass_through_endpoint_that_also_forwards_subpaths():  # test-quality-ok: allowed path returns None, not raising is the observable
     _jwt_team_check_on_endpoint_with_subpaths(
         "/model-host/v1/extractor", team_allowed_routes=["/model-host/v1/extractor"]
     )
@@ -1718,6 +1719,15 @@ def test_jwt_team_grant_on_a_pass_through_endpoint_with_subpaths_stays_inside_wh
 
     assert exc_info.value.status_code == 403, exc_info.value.detail
     assert "allowed_passthrough_routes" in exc_info.value.detail
+
+
+def test_jwt_team_exact_grant_does_not_reach_a_subpath_named_like_the_server_root_path():
+    with pytest.raises(HTTPException) as exc_info:
+        _jwt_team_check_on_endpoint_with_subpaths(
+            "/svc/svc", team_allowed_routes=["/svc"], endpoint="/svc", root_path="/svc"
+        )
+
+    assert exc_info.value.status_code == 403, exc_info.value.detail
 
 
 @pytest.mark.parametrize(

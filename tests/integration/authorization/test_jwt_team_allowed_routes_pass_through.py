@@ -31,7 +31,7 @@ def test_jwt_team_exact_route_grant_reaches_a_pass_through_endpoint_that_forward
             return Reply(body=json.dumps({"keys": [{**json.loads(public_jwk), "kid": KEY_ID}]}).encode())
         return Reply(body=json.dumps({"upstream_saw": request.target}).encode())
 
-    with wire_server(respond) as peer, gateway.scenario() as scenario:
+    with wire_server(respond) as peer:
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
         config["general_settings"] = {
             **config["general_settings"],
@@ -59,7 +59,10 @@ def test_jwt_team_exact_route_grant_reaches_a_pass_through_endpoint_that_forward
             algorithm="RS256",
             headers={"kid": KEY_ID},
         )
-        with owned_proxy(gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": f"{peer.url}/jwks"}, config=path) as candidate:
+        with (
+            owned_proxy(gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": f"{peer.url}/jwks"}, config=path) as candidate,
+            candidate.scenario() as scenario,
+        ):
             scenario.cleanups.callback(scenario.delete_team, team)
             exact: Final = candidate.request("GET", ENDPOINT, key=token)
             subpath: Final = candidate.request("GET", f"{ENDPOINT}/sub", key=token)
