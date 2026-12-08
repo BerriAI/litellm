@@ -269,20 +269,29 @@ class DataUri:
     media_type: str
     data: str
     is_base64: bool
+    parameters: tuple[str, ...] = ()
+
+
+_URL_SURROUNDING_CHARS: Final = "".join(map(chr, range(0x21)))
 
 
 def parse_data_uri(url: str) -> DataUri | None:
-    """Split a `data:` URI into its bare media type (parameters such as `;charset=` dropped) and payload."""
-    if url[:5].lower() != "data:":
+    """Split a `data:` URI into its bare media type, its other parameters (e.g. `charset=utf-8`) and payload.
+
+    Surrounding C0 controls and spaces are ignored, as the WHATWG URL parser does."""
+    trimmed: Final = url.strip(_URL_SURROUNDING_CHARS)
+    if trimmed[:5].lower() != "data:":
         return None
-    header, comma, data = url[5:].partition(",")
+    header, comma, data = trimmed[5:].partition(",")
     if not comma:
         return None
-    unescaped_header: Final = header.replace("\\/", "/")
+    media_type, *parameters = (segment.strip() for segment in header.replace("\\/", "/").split(";"))
+    is_base64: Final = bool(parameters) and parameters[-1].lower() == "base64"
     return DataUri(
-        media_type=_bare_media_type(unescaped_header),
+        media_type=media_type.lower(),
         data=data,
-        is_base64=unescaped_header.rpartition(";")[2].strip().lower() == "base64",
+        is_base64=is_base64,
+        parameters=tuple(filter(None, parameters[:-1] if is_base64 else parameters)),
     )
 
 

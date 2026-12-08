@@ -22,6 +22,7 @@ from litellm.proxy.guardrails.anthropic_sse import anthropic_sse_error_frames
 from litellm.proxy.guardrails.guardrail_hooks.model_armor import ModelArmorGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.model_armor.file_scanning import (
     FileScanPlan,
+    ModelArmorFileAttachment,
     plan_file_scans,
 )
 from litellm.proxy.guardrails.guardrail_hooks.model_armor.model_armor import (
@@ -6768,3 +6769,22 @@ async def test_streaming_masks_a_responses_body_with_several_parts():
     assert b"4111-1111-1111-1111" not in _delivered_bytes(delivered)
     assert [delivered[0].delta, delivered[1].delta] == ["my card is [REDACTED]", ""]
     assert [part["text"] for part in delivered[-1].response.output[0]["content"]] == ["my card is [REDACTED]", ""]
+
+
+@pytest.mark.parametrize(
+    "file_data_template",
+    [
+        "DATA:application/pdf;base64,{}",
+        "data:application/pdf;BASE64,{}",
+        " data:application/pdf;charset=utf-8;base64,{}",
+    ],
+)
+def test_any_data_uri_spelling_a_provider_accepts_is_scanned(file_data_template: str) -> None:
+    file_data: Final = file_data_template.format(base64.b64encode(PDF_BYTES).decode())
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": [{"type": "file", "file": {"file_data": file_data}}]}
+    ]
+
+    assert plan_file_scans(messages) == FileScanPlan(
+        attachments=(ModelArmorFileAttachment(file_bytes=PDF_BYTES, byte_data_type="PDF"),), unscannable_count=0
+    )

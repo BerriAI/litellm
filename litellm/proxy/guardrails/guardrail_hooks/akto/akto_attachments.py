@@ -20,6 +20,8 @@ from urllib.parse import unquote, unquote_to_bytes, urlparse
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
+
 AttachmentType: TypeAlias = Literal["image", "audio", "file"]
 
 _REMOTE_URI_SCHEMES: Final = ("http://", "https://")
@@ -328,13 +330,11 @@ def _standard_base64(data: str) -> str | None:
 
 def _parse_data_uri(uri: str) -> tuple[str | None, str]:
     """(media type, base64 data); a plain data URI's text is encoded, anything else is taken as raw base64."""
-    if uri[:5].lower() != "data:" or "," not in uri:
+    parsed: Final = parse_data_uri(uri)
+    if parsed is None:
         return None, uri
-    header, data = uri[5:].split(",", 1)
-    params: Final = header.split(";")
-    encoded: Final = params[-1].strip().lower() == "base64"
-    return params[0], data if encoded else base64.b64encode(
-        unquote_to_bytes(data.encode(errors="surrogatepass"))
+    return parsed.media_type, parsed.data if parsed.is_base64 else base64.b64encode(
+        unquote_to_bytes(parsed.data.encode(errors="surrogatepass"))
     ).decode()
 
 

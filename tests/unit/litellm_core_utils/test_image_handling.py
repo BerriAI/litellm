@@ -242,7 +242,12 @@ def test_streaming_download_handles_petabyte_file(monkeypatch):
     "url, expected",
     [
         ("data:image/png;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
-        ("data:image/png;charset=utf-8;base64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
+        (
+            "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
+            DataUri("image/png", "iVBORw0KGgo=", True, ("charset=utf-8",)),
+        ),
+        ("data:audio/pcm;rate=24000;base64,AAAA", DataUri("audio/pcm", "AAAA", True, ("rate=24000",))),
+        (" \t\ndata:image/png;base64,iVBORw0KGgo=\r\n", DataUri("image/png", "iVBORw0KGgo=", True)),
         ("DATA:Image/PNG;BASE64,iVBORw0KGgo=", DataUri("image/png", "iVBORw0KGgo=", True)),
         (r"data:image\/jpeg;base64,/9j/", DataUri("image/jpeg", "/9j/", True)),
         ("data:text/plain,a,b", DataUri("text/plain", "a,b", False)),

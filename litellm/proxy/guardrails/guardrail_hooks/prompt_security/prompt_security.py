@@ -17,6 +17,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items, joined, length_of, require_get
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.llms.base_llm.guardrail_translation.utils import (
     message_slot_texts,
     message_with_slot_texts,
@@ -433,12 +434,10 @@ class PromptSecurityGuardrail(CustomGuardrail):
     async def _process_standalone_images(self, images: list[str], user_api_key_alias: str | None) -> None:
         """Process standalone images from inputs (data URLs)."""
         for image_url in images:
-            if image_url.startswith("data:"):
+            if (data_uri := parse_data_uri(image_url)) is not None:
                 try:
-                    header, encoded = image_url.split(",", 1)
-                    file_data = base64.b64decode(encoded)
-                    mime_type = header.split(";")[0].split(":")[1]
-                    extension = mime_type.split("/")[-1]
+                    file_data = base64.b64decode(data_uri.data)
+                    extension = data_uri.media_type.split("/")[-1]
                     filename = f"image.{extension}"
 
                     result = await self.sanitize_file_content(
@@ -614,14 +613,13 @@ class PromptSecurityGuardrail(CustomGuardrail):
         image_url_data: Final = item.get("image_url", {})
         url: Final = image_url_data.get("url", "") if isinstance(image_url_data, dict) else image_url_data
 
-        if not url.startswith("data:"):
+        data_uri: Final = parse_data_uri(url)
+        if data_uri is None:
             return item
 
         try:
-            header, encoded = url.split(",", 1)
-            file_data: Final = base64.b64decode(encoded)
-            mime_type: Final = header.split(";")[0].split(":")[1]
-            extension: Final = mime_type.split("/")[-1]
+            file_data: Final = base64.b64decode(data_uri.data)
+            extension: Final = data_uri.media_type.split("/")[-1]
             filename: Final = f"image.{extension}"
 
             sanitization_result: Final = await self.sanitize_file_content(
@@ -634,7 +632,7 @@ class PromptSecurityGuardrail(CustomGuardrail):
                 sanitized_content: Final = sanitization_result.get("content", "")
                 if sanitized_content:
                     sanitized_encoded: Final = base64.b64encode(sanitized_content.encode()).decode()
-                    sanitized_url: Final = f"{header},{sanitized_encoded}"
+                    sanitized_url: Final = f"data:{data_uri.media_type};base64,{sanitized_encoded}"
                     if isinstance(image_url_data, dict):
                         image_url_data["url"] = sanitized_url
                     else:
@@ -660,15 +658,14 @@ class PromptSecurityGuardrail(CustomGuardrail):
             url = doc_data if isinstance(doc_data, str) else ""
             doc_content = ""
 
-        if not (url.startswith("data:") or doc_content):
+        data_uri: Final = parse_data_uri(url)
+        if data_uri is None and not doc_content:
             return item
 
         try:
-            header = ""
-            if url.startswith("data:"):
-                header, encoded = url.split(",", 1)
-                file_data = base64.b64decode(encoded)
-                mime_type = header.split(";")[0].split(":")[1]
+            if data_uri is not None:
+                file_data = base64.b64decode(data_uri.data)
+                mime_type = data_uri.media_type
             else:
                 file_data = base64.b64decode(doc_content)
                 mime_type = (
@@ -700,8 +697,8 @@ class PromptSecurityGuardrail(CustomGuardrail):
                         sanitized_content if isinstance(sanitized_content, bytes) else sanitized_content.encode()
                     ).decode()
 
-                    if url.startswith("data:") and header:
-                        sanitized_url: Final = f"{header},{sanitized_encoded}"
+                    if data_uri is not None:
+                        sanitized_url: Final = f"data:{data_uri.media_type};base64,{sanitized_encoded}"
                         if isinstance(doc_data, dict):
                             doc_data[url_key] = sanitized_url
                     elif isinstance(doc_data, dict):

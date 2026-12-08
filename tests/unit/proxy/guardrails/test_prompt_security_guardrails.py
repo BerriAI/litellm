@@ -1347,3 +1347,51 @@ async def test_messages_api_pdf_reaches_file_sanitization_and_is_blocked() -> No
     assert blocked.value.status_code == 400
     assert "Malicious File" in str(blocked.value.detail)
     assert upload.call_args.kwargs["files"]["file"][1] == pdf
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("process", "item", "detail_prefix"),
+    [
+        (
+            "_process_image_url_item",
+            {"type": "image_url", "image_url": {"url": "DATA:image/png;BASE64," + base64.b64encode(b"img").decode()}},
+            "File",
+        ),
+        (
+            "_process_image_url_item",
+            {"type": "image_url", "image_url": {"url": " data:image/png;base64," + base64.b64encode(b"img").decode()}},
+            "File",
+        ),
+        (
+            "_process_document_item",
+            {"type": "file", "file": {"file_data": "DATA:application/pdf;BASE64," + base64.b64encode(b"%PDF").decode()}},
+            "Document",
+        ),
+    ],
+)
+async def test_every_data_uri_spelling_a_provider_accepts_is_sanitized(
+    monkeypatch: pytest.MonkeyPatch, process: str, item: dict, detail_prefix: str
+):
+    monkeypatch.setenv("PROMPT_SECURITY_API_KEY", "test-key")
+    monkeypatch.setenv("PROMPT_SECURITY_API_BASE", "https://test.prompt.security")
+    guardrail = PromptSecurityGuardrail(guardrail_name="test-guard", event_hook="pre_call", default_on=True)
+    guardrail.poll_interval = 0
+    upload_response = Response(
+        json={"jobId": "block-job"},
+        status_code=200,
+        request=Request(method="POST", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+    poll_response = Response(
+        json={"status": "done", "metadata": {"action": "block", "violations": ["Sensitive Data"]}},
+        status_code=200,
+        request=Request(method="GET", url="https://test.prompt.security/api/sanitizeFile"),
+    )
+
+    with patch.object(guardrail.async_handler, "post", AsyncMock(return_value=upload_response)):
+        with patch.object(guardrail.async_handler, "get", AsyncMock(return_value=poll_response)):
+            with pytest.raises(HTTPException) as exc_info:
+                await getattr(guardrail, process)(item, None)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == f"{detail_prefix} blocked by Prompt Security. Violations: Sensitive Data"

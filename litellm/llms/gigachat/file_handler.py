@@ -44,7 +44,9 @@ def _parse_data_url(data_url: str) -> tuple[bytes, str, str] | None:
         Tuple of (content_bytes, content_type, extension) or None
     """
     parsed: Final = parse_data_uri(data_url)
-    if parsed is None or not parsed.is_base64 or not parsed.media_type or not parsed.data:
+    if parsed is None or not parsed.is_base64:
+        return None
+    if not (parsed.media_type and parsed.data):
         return None
 
     content_bytes: Final = base64.b64decode(parsed.data)

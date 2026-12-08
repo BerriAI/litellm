@@ -21,6 +21,7 @@ from litellm.llms.vertex_ai.gemini.transformation import (
     _get_highest_media_resolution,
     check_if_part_exists_in_parts,
     gemini_convert_messages_with_history,
+    process_gemini_media,
     transform_request_body,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
@@ -4534,3 +4535,20 @@ def test_calls_whose_ids_embed_thought_signatures_dedup_by_their_call_id(
     assert _function_call_parts(parts) == expected_call_parts, (
         f"a call id replayed with a different embedded signature must be sent once, got {parts}"
     )
+
+
+@pytest.mark.parametrize(
+    "data_uri, expected_mime_type",
+    [
+        ("data:image/png;BASE64,iVBORw0KGgo=", "image/png"),
+        (" data:image/png;base64,iVBORw0KGgo=", "image/png"),
+        ("data:image/PNG;charset=utf-8;base64,iVBORw0KGgo=", "image/png"),
+        ("data:audio/pcm;rate=24000;base64,iVBORw0KGgo=", "audio/pcm;rate=24000"),
+    ],
+)
+def test_inline_data_uri_keeps_its_bytes_and_every_media_type_parameter_but_charset(
+    data_uri: str, expected_mime_type: str
+):
+    part: Final = process_gemini_media(image_url=data_uri)
+
+    assert part["inline_data"] == {"data": "iVBORw0KGgo=", "mime_type": expected_mime_type}

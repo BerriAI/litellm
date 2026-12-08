@@ -24,7 +24,7 @@ const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
 /// `_DATA_URI_RE`: a data URI's media type and its base64 payload.
 static DATA_URI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"data:([^;,\s]{1,255});base64,([A-Za-z0-9+/=]+)")
+    Regex::new(r"(?i)data:([^;,\s]{1,255}(?:;[^;,\s]{1,255})*?);base64,([A-Za-z0-9+/=]+)")
         .expect("the data URI pattern compiles")
 });
 
@@ -121,7 +121,10 @@ fn truncate_fields(fields: &mut Map<String, Value>, depth: usize, max_length: us
 /// `_truncate_base64_in_string`: each data URI in `text` whose payload is longer than
 /// `max_length` becomes `data:<media type>;base64,[base64_data truncated: <size>]`.
 fn truncate_data_uris(text: &mut String, max_length: usize) {
-    if !(text.contains(';') && text.contains("data:") && text.contains(";base64,")) {
+    if !(text.contains(';')
+        && (text.contains("data:") || text.contains("DATA:"))
+        && (text.contains(";base64,") || text.contains(";BASE64,")))
+    {
         return;
     }
     let truncated = DATA_URI.replace_all(text, |uri: &Captures<'_>| {
@@ -232,6 +235,14 @@ mod tests {
     #[case::two_uris(
         format!("data:a/b;base64,{0} data:c/d;base64,{0}", base64(65)),
         "data:a/b;base64,[base64_data truncated: 48B] data:c/d;base64,[base64_data truncated: 48B]".to_owned()
+    )]
+    #[case::media_type_parameters(
+        format!("data:image/png;charset=utf-8;base64,{}", base64(100)),
+        "data:image/png;charset=utf-8;base64,[base64_data truncated: 75B]".to_owned()
+    )]
+    #[case::any_case(
+        format!("DATA:image/PNG;BASE64,{}", base64(100)),
+        "data:image/PNG;base64,[base64_data truncated: 75B]".to_owned()
     )]
     #[case::no_uri(base64(100), base64(100))]
     fn a_long_data_uri_is_cut_to_a_note_of_its_size(

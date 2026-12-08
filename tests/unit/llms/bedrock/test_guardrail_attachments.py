@@ -53,6 +53,20 @@ TEXT = {"type": "text", "text": "hello"}
             id="chat-png-data-uri-after-text",
         ),
         pytest.param(
+            _chat({"type": "image_url", "image_url": {"url": f"DATA:image/png;BASE64,{PNG_B64}"}}),
+            CallTypes.acompletion.value,
+            [_png_item()],
+            [],
+            id="chat-png-data-uri-any-case",
+        ),
+        pytest.param(
+            _chat({"type": "image_url", "image_url": {"url": f" data:image/png;charset=utf-8;base64,{PNG_B64}"}}),
+            CallTypes.acompletion.value,
+            [_png_item()],
+            [],
+            id="chat-png-data-uri-padded-with-parameters",
+        ),
+        pytest.param(
             _chat({"type": "image_url", "image_url": f"data:image/jpeg;base64,{JPEG_B64}"}),
             CallTypes.completion.value,
             [_jpeg_item()],

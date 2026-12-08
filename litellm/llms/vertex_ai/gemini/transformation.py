@@ -46,7 +46,12 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_image_mime_type_from_url,
 )
-from litellm.litellm_core_utils.prompt_templates.image_handling import RemoteMedia, async_inline_remote_media
+from litellm.litellm_core_utils.prompt_templates.image_handling import (
+    DataUri,
+    RemoteMedia,
+    async_inline_remote_media,
+    parse_data_uri,
+)
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_system_message,
     message_field,
@@ -595,6 +600,14 @@ def _normalize_and_validate_gemini_mime_type(mime_type: str, model: str | None) 
     return get_file_mime_type_for_file_type(file_type)
 
 
+def _gemini_data_uri_mime_type(data_uri: DataUri) -> str:
+    """Keep the media type parameters Gemini reads, such as `rate=24000`.
+
+    Only `charset` is dropped, since it means nothing for base64 bytes."""
+    kept: Final = (parameter for parameter in data_uri.parameters if not parameter.lower().startswith("charset="))
+    return ";".join((data_uri.media_type, *kept))
+
+
 def process_gemini_media(
     image_url: str,
     format: str | None = None,
@@ -698,9 +711,14 @@ def process_gemini_media(
             file_data = FileDataType(mime_type=image_type, file_uri=image_url)
             part = {"file_data": file_data}
             return _apply_gemini_metadata(part, model, media_resolution_enum, video_metadata, custom_llm_provider)
-        elif "http://" in image_url or "https://" in image_url or "base64" in image_url:
+        elif (data_uri := parse_data_uri(image_url)) is not None or any(
+            marker in image_url for marker in ("http://", "https://", "base64")
+        ):
             image: Final = convert_to_anthropic_image_obj(image_url, format=format, max_bytes=max_download_bytes)
-            _blob: Final[BlobType] = {"data": image["data"], "mime_type": image["media_type"]}
+            inline_mime_type: Final = (
+                image["media_type"] if format or data_uri is None else _gemini_data_uri_mime_type(data_uri)
+            )
+            _blob: Final[BlobType] = {"data": image["data"], "mime_type": inline_mime_type}
             part = {"inline_data": cast(BlobType, _blob)}
             return _apply_gemini_metadata(part, model, media_resolution_enum, video_metadata, custom_llm_provider)
         raise Exception(f"Invalid image received - {image_url}")

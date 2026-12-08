@@ -8367,13 +8367,31 @@ def test_base64_image_input(url, expected_media_type):
         "data:image/png;base64,iVBORw0KGgo=",
         "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
         "data:Image/WEBP;base64,UklGRg==",
+        "data:image/png;BASE64,iVBORw0KGgo=",
+        " data:image/png;base64,iVBORw0KGgo=",
     ],
 )
 def test_anthropic_and_bedrock_converse_agree_on_data_uri_media_type(url):
-    anthropic_media_type = convert_to_anthropic_image_obj(openai_image_url=url, format=None)["media_type"]
-    bedrock_format = BedrockImageProcessor.process_image_sync(url)["image"]["format"]
+    anthropic_image = convert_to_anthropic_image_obj(openai_image_url=url, format=None)
+    bedrock_image = BedrockImageProcessor.process_image_sync(url)["image"]
 
-    assert anthropic_media_type == f"image/{bedrock_format}"
+    assert anthropic_image["media_type"] == f"image/{bedrock_image['format']}"
+    assert anthropic_image["data"] == bedrock_image["source"]["bytes"]
+
+
+def test_bedrock_converse_fetches_an_http_image_url_that_mentions_base64(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    png_bytes: Final = base64.b64decode("iVBORw0KGgo=")
+    image_url: Final = f"https://images.example.com/base64/{uuid.uuid4()}.png"
+
+    with respx.mock:
+        route: Final = respx.get(image_url).mock(
+            return_value=httpx.Response(200, content=png_bytes, headers={"content-type": "image/png"})
+        )
+        image: Final = BedrockImageProcessor.process_image_sync(image_url)["image"]
+
+    assert route.call_count == 1
+    assert image["source"]["bytes"] == base64.b64encode(png_bytes).decode("utf-8")
 
 
 def test_create_anthropic_image_param_with_http_url():

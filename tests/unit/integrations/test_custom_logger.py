@@ -542,3 +542,16 @@ def test_subclass_overrides_hook_stops_at_the_given_base():
 
     assert subclass_overrides_hook(CustomGuardrail, "apply_guardrail", CustomGuardrail) is False
     assert subclass_overrides_hook(_InheritsApplyGuardrail, "apply_guardrail", CustomGuardrail) is True
+
+
+@pytest.mark.parametrize(
+    "inline_uri",
+    ["data:image/png;charset=utf-8;base64,AAAA", "DATA:image/PNG;BASE64,AAAA"],
+    ids=["media_type_parameters", "upper_case"],
+)
+def test_strip_base64_redacts_every_data_uri_spelling_a_provider_accepts(inline_uri: str):
+    payload = {"messages": [{"role": "user", "content": f"see {inline_uri}"}]}
+
+    stripped = CustomLogger()._strip_base64_from_messages_sync(payload)
+
+    assert stripped["messages"] == [{"role": "user", "content": "see [BASE64_REDACTED]"}]

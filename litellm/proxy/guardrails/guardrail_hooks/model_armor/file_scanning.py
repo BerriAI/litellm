@@ -22,6 +22,7 @@ from typing import Annotated, Final, Literal
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
 
@@ -198,10 +199,10 @@ def _first_supported_byte_data_type(
 
 
 def _parse_data_uri(raw: str) -> tuple[str | None, str | None]:
-    if not raw.startswith("data:") or ";base64," not in raw:
+    parsed: Final = parse_data_uri(raw)
+    if parsed is None or not parsed.is_base64:
         return None, None
-    header, data = raw.split(";base64,", 1)
-    return header[len("data:") :] or None, data
+    return parsed.media_type or None, parsed.data
 
 
 def _mime_to_byte_data_type(mime: str | None) -> ModelArmorByteDataType | None:

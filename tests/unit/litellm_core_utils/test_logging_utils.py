@@ -100,6 +100,17 @@ class TestTruncateBase64InString:
         assert "application/pdf" in result
         assert payload not in result
 
+    @pytest.mark.parametrize(
+        "uri, kept_header",
+        [
+            ("data:image/png;charset=utf-8;base64,", "data:image/png;charset=utf-8;base64,"),
+            ("DATA:image/PNG;BASE64,", "data:image/PNG;base64,"),
+        ],
+        ids=["media_type_parameters", "upper_case"],
+    )
+    def test_every_data_uri_spelling_a_provider_accepts_is_truncated(self, uri: str, kept_header: str):
+        assert _truncate_base64_in_string(uri + "A" * 200) == f"{kept_header}[base64_data truncated: 150B]"
+
     def test_multiple_data_uris(self):
         payload = "B" * 200
         text = f"first: data:image/png;base64,{payload} second: data:image/jpeg;base64,{payload}"

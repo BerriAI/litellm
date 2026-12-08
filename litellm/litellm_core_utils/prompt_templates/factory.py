@@ -4652,6 +4652,13 @@ class BedrockImageProcessor:
             raise e
 
     @staticmethod
+    def _is_inline_base64(image_url: str) -> bool:
+        data_uri: Final = parse_data_uri(image_url)
+        if data_uri is not None:
+            return data_uri.is_base64
+        return "base64" in image_url and image_url.count(",") == 1 and not image_url.startswith(("http://", "https://"))
+
+    @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
         parsed: Final = parse_data_uri(image_url)
@@ -4838,7 +4845,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if cls._is_inline_base64(image_url):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = BedrockImageProcessor.get_image_details(image_url)
@@ -4861,7 +4868,7 @@ class BedrockImageProcessor:
 
         if is_s3_uri(image_url):
             return cls._create_s3_block(image_url, format, bucket_owner)
-        if "base64" in image_url:
+        if cls._is_inline_base64(image_url):
             img_bytes, mime_type, image_format = cls._parse_base64_image(image_url)
         elif "http://" in image_url or "https://" in image_url:
             img_bytes, mime_type = await BedrockImageProcessor.get_image_details_async(image_url)
