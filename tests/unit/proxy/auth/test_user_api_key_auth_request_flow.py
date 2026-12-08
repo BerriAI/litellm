@@ -2118,6 +2118,8 @@ async def test_customer_headers_follow_authenticated_policy(
             assert (auth.team_id, auth.customer_hierarchy) == (
                 None if credential == "jwt-admin" else "header-team", None,
             )
+            if credential == "introspection":
+                assert auth.api_key == hash_token(bearer)
         else:
             with pytest.raises(ProxyException) as rejected:
                 await user_api_key_auth(request=request, api_key=f"Bearer {bearer}")

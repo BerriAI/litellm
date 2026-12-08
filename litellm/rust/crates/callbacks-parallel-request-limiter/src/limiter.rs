@@ -306,6 +306,22 @@ pub struct PostCallFailureInputs {
     pub token_rate_limit_type: Value,
 }
 
+/// The smallest token limit a reservation's output floor is sized against: every token window but
+/// the input and output ones, with the team PTU share read as the raw output it allows.
+pub(crate) fn min_tpm_limit(descriptors: &[Descriptor], ceiling: Option<&Ceiling>) -> Option<i64> {
+    descriptors
+        .iter()
+        .filter(|descriptor| !descriptor.is_io())
+        .filter_map(|descriptor| {
+            let limit = descriptor.limits().tokens_per_unit?;
+            Some(match ceiling {
+                Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
+                _ => limit,
+            })
+        })
+        .min()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub reserves: bool,
@@ -2091,20 +2107,10 @@ impl ParallelRequestLimiter {
         let (descriptors, ceiling) = stash.pre_call.as_ref().map_or((&empty, None), |facts| {
             (&facts.descriptors, facts.ptu_ceiling.as_ref())
         });
-        let tpm_limits: Vec<i64> = descriptors
-            .iter()
-            .filter(|descriptor| !descriptor.is_io())
-            .filter_map(|descriptor| {
-                let limit = descriptor.limits().tokens_per_unit?;
-                Some(match ceiling {
-                    Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
-                    _ => limit,
-                })
-            })
-            .collect();
+        let min_tpm_limit = min_tpm_limit(descriptors, ceiling);
         Plan {
-            reserves: !tpm_limits.is_empty() && self.engine.settings().tpm_reservation_enabled,
-            min_tpm_limit: tpm_limits.iter().min().copied(),
+            reserves: min_tpm_limit.is_some() && self.engine.settings().tpm_reservation_enabled,
+            min_tpm_limit,
             min_otpm_limit: descriptors
                 .iter()
                 .filter(|descriptor| descriptor.is_otpm())
