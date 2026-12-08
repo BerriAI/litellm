@@ -1858,7 +1858,6 @@ def transform_request_body(
 
         generation_config: Final[GenerationConfig | None] = GenerationConfig(**filtered_params)
 
-        # Fall back to request-wide resolution on models that support it.
         if gemini_supports_global_media_resolution(model, custom_llm_provider) and not gemini_media_capability(
             model, "supports_part_media_resolution", custom_llm_provider=custom_llm_provider
         ):

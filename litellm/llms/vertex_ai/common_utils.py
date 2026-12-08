@@ -110,7 +110,6 @@ def gemini_media_capability(
 
 def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
     flag: Final = _gemini_catalog_flag(model, "supports_global_media_resolution", custom_llm_provider)
-    # Preserve legacy forwarding for models without a catalog flag.
     return "gemini-2" in model if flag is None else flag
 
 
