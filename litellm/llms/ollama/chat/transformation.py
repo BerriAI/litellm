@@ -1,19 +1,49 @@
 import json
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, Final, cast
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from httpx._models import Headers, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
+from typing_extensions import TypedDict
 
 import litellm
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
+from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
+from litellm.litellm_core_utils.core_helpers import (
+    decoded_json_object,
+    json_contains,
+    json_loaded,
+    keyword_arguments,
+    map_finish_reason,
+    require_attributes,
+    require_get,
+    subscript,
+    sum_of,
+)
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     extract_images_from_message,
-    extract_reasoning_content,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    concatenated_argument_object_count,
+    split_tool_use_ids_of_message,
+    split_tool_use_ids_per_message,
+)
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    extract_reasoning_content,
+    parse_content_for_reasoning,
+)
+from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
+    parse_tool_call_arguments,
+    salvage_concatenated_tool_arguments,
+)
+from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
+from litellm.litellm_core_utils.token_counter import without_input_audio
+from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -26,10 +56,11 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantToolCall,
     ChatCompletionUsageBlock,
+    OpenAIChatCompletionFinishReason,
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError
+from ..common_utils import OllamaError, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -38,6 +69,93 @@ if TYPE_CHECKING:
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj = Any
+
+_REQUEST_PARAMS: Final = TypeAdapter(dict[str, object])
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+_TOOL_CALL_ARGUMENTS: Final = TypeAdapter(dict[str, object])
+
+
+class _KeywordFields(TypedDict, total=False, extra_items=object):
+    pass
+
+
+class _SupportsSetItem(Protocol):
+    def __setitem__(self, key: str, value: object, /) -> None: ...
+
+
+class _MessageSlots(_SupportsSetItem, Protocol):
+    def __delitem__(self, key: str, /) -> None: ...
+
+
+_NON_STRING_FINISH_REASONS: Final[Mapping[object, OpenAIChatCompletionFinishReason]] = MappingProxyType({})
+
+
+def _json_finish_reason(value: object) -> OpenAIChatCompletionFinishReason:
+    if isinstance(value, str):
+        return map_finish_reason(value)
+    return _NON_STRING_FINISH_REASONS.get(value) or map_finish_reason(str(value))
+
+
+def _split_json_reasoning_content(content: object) -> tuple[str | None, str | None]:
+    return parse_content_for_reasoning(content)  # pyright: ignore[reportArgumentType]  # re raises its own TypeError
+
+
+def _ollama_tool_call(tool_id: str | None, function: OllamaToolCallFunction) -> OllamaToolCall:
+    return OllamaToolCall(function=function) if tool_id is None else OllamaToolCall(id=tool_id, function=function)
+
+
+def _salvaged_tool_calls(
+    name: str, raw_arguments: object, tool_id: str | None, split_ids: Mapping[str, tuple[str, ...]]
+) -> tuple[OllamaToolCall, ...]:
+    if not isinstance(raw_arguments, str):
+        return ()
+    objects: Final = salvage_concatenated_tool_arguments(raw_arguments)
+    call_ids: Final = (tool_id, *split_ids.get(tool_id, ())) if isinstance(tool_id, str) and tool_id else (tool_id,)
+    if len(objects) > len(call_ids):
+        return ()
+    return tuple(
+        _ollama_tool_call(call_id, OllamaToolCallFunction(name=name, arguments=call_arguments))
+        for call_id, call_arguments in zip(call_ids, objects, strict=False)
+    )
+
+
+def _to_ollama_tool_calls(
+    model: str, tool_call: ChatCompletionAssistantToolCall, split_ids: Mapping[str, tuple[str, ...]]
+) -> tuple[OllamaToolCall, ...]:
+    function: Final = tool_call["function"]
+    name: Final = function.get("name") or ""
+    raw_arguments: Final[object] = function.get("arguments")
+    tool_id: Final = tool_call.get("id")
+    try:
+        parsed: Final[object] = (
+            _DECODED_JSON.validate_python(
+                parse_tool_call_arguments(raw_arguments, tool_name=name, context="Ollama chat request")
+            )
+            if isinstance(raw_arguments, str) or raw_arguments is None
+            else raw_arguments
+        )
+        arguments: Final = _TOOL_CALL_ARGUMENTS.validate_python({} if parsed is None else parsed)
+    except ValueError:
+        salvaged: Final = _salvaged_tool_calls(name, raw_arguments, tool_id, split_ids)
+        if not salvaged:
+            raise litellm.BadRequestError(
+                message=f"OllamaException - arguments of assistant tool call {tool_id!r} are not a JSON object",
+                model=model,
+                llm_provider="ollama_chat",
+            ) from None
+        return salvaged
+    return (_ollama_tool_call(tool_id, OllamaToolCallFunction(name=name, arguments=arguments)),)
+
+
+def _tool_result_copies(
+    message: OllamaChatCompletionMessage, split_ids: Mapping[str, tuple[str, ...]]
+) -> tuple[OllamaChatCompletionMessage, ...]:
+    tool_call_id: Final = message.get("tool_call_id")
+    if not isinstance(tool_call_id, str):
+        return ()
+    return tuple({**message, "tool_call_id": split_id} for split_id in split_ids.get(tool_call_id, ()))
 
 
 class OllamaChatConfig(BaseConfig):
@@ -110,7 +228,7 @@ class OllamaChatConfig(BaseConfig):
         repeat_penalty: float | None = None,
         temperature: float | None = None,
         seed: int | None = None,
-        stop: list | None = None,
+        stop: Sequence[object] | None = None,
         tfs_z: float | None = None,
         num_predict: int | None = None,
         top_k: int | None = None,
@@ -127,7 +245,7 @@ class OllamaChatConfig(BaseConfig):
     def get_config(cls) -> dict[str, object]:
         return super().get_config()
 
-    def get_supported_openai_params(self, model: str):
+    def get_supported_openai_params(self, model: str) -> list[str]:
         return [
             "max_tokens",
             "max_completion_tokens",
@@ -144,14 +262,24 @@ class OllamaChatConfig(BaseConfig):
             "reasoning_effort",
         ]
 
+    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
+        return "drops"
+
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
-        for param, value in non_default_params.items():
+    ) -> dict[str, object]:
+        request_params: Final = tool_params_without_hosted_mcp(
+            _REQUEST_PARAMS.validate_python(non_default_params),
+            model=model,
+            route="ollama_chat",
+            drop_params=drop_params,
+            handling=self.hosted_mcp_tool_handling(model),
+        )
+        for param, value in request_params.items():
             if param == "max_tokens" or param == "max_completion_tokens":
                 optional_params["num_predict"] = value
             if param == "stream":
@@ -172,10 +300,7 @@ class OllamaChatConfig(BaseConfig):
                 if value.get("json_schema") and value["json_schema"].get("schema"):
                     optional_params["format"] = value["json_schema"]["schema"]
             if param == "reasoning_effort" and value is not None:
-                if model.startswith("gpt-oss"):
-                    optional_params["think"] = value
-                else:
-                    optional_params["think"] = value in {"low", "medium", "high"}
+                optional_params["think"] = ollama_think(model, OPAQUE_VALUE.validate_python(value))
             ### FUNCTION CALLING LOGIC ###
             # Ollama 0.4+ supports native tool calling - pass tools directly
             # and let Ollama handle model capability detection
@@ -191,14 +316,14 @@ class OllamaChatConfig(BaseConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         if api_key is not None and "Authorization" not in headers:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
@@ -208,8 +333,8 @@ class OllamaChatConfig(BaseConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -225,10 +350,10 @@ class OllamaChatConfig(BaseConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         stream: Final = optional_params.pop("stream", False)
         format: Final = optional_params.pop("format", None)
         keep_alive: Final = optional_params.pop("keep_alive", None)
@@ -236,9 +361,13 @@ class OllamaChatConfig(BaseConfig):
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
+        reject_input_audio("ollama_chat", messages, litellm_params)
 
-        new_messages: Final = []
-        for m in messages:
+        split_ids_by_message: Final = split_tool_use_ids_per_message(
+            messages, concatenated_argument_object_count, str, "_"
+        )
+        new_messages: Final[list[OllamaChatCompletionMessage]] = []
+        for message_index, m in enumerate(messages):
             if isinstance(
                 m, BaseModel
             ):  # avoid message serialization issues - https://github.com/BerriAI/litellm/issues/5319
@@ -250,16 +379,11 @@ class OllamaChatConfig(BaseConfig):
                 for tool in tool_calls:
                     typed_tool = ChatCompletionAssistantToolCall(**tool)
                     if typed_tool["type"] == "function":
-                        arguments = {}
-                        if "arguments" in typed_tool["function"]:
-                            arguments = json.loads(typed_tool["function"]["arguments"])
-                        ollama_tool_call = OllamaToolCall(
-                            function=OllamaToolCallFunction(
-                                name=typed_tool["function"].get("name") or "",
-                                arguments=arguments,
+                        new_tools.extend(
+                            _to_ollama_tool_calls(
+                                model, typed_tool, split_tool_use_ids_of_message(split_ids_by_message, message_index)
                             )
                         )
-                        new_tools.append(ollama_tool_call)
             reasoning_content, parsed_content = extract_reasoning_content(cast(dict, m))
             content_str = convert_content_list_to_str(cast(AllMessageValues, m))
             images = extract_images_from_message(cast(AllMessageValues, m))
@@ -280,6 +404,9 @@ class OllamaChatConfig(BaseConfig):
                 ollama_message["tool_call_id"] = cast(str, tool_call_id)
 
             new_messages.append(ollama_message)
+            new_messages.extend(
+                _tool_result_copies(ollama_message, split_tool_use_ids_of_message(split_ids_by_message, message_index))
+            )
 
         # Load Config
         config: Final = self.get_config()
@@ -287,7 +414,7 @@ class OllamaChatConfig(BaseConfig):
             if k not in optional_params:
                 optional_params[k] = v
 
-        data: Final = {
+        data: Final[dict[str, object]] = {
             "model": model,
             "messages": new_messages,
             "options": optional_params,
@@ -310,10 +437,10 @@ class OllamaChatConfig(BaseConfig):
         raw_response: Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -330,50 +457,58 @@ class OllamaChatConfig(BaseConfig):
         )
 
         response_json: Final = raw_response.json()
+        response_fields: Final = require_get(_DECODED_JSON.validate_python(response_json))
 
         ## RESPONSE OBJECT
-        _done_reason: Final = map_finish_reason(response_json.get("done_reason") or "stop")
+        _done_reason: Final = _json_finish_reason(response_fields.get("done_reason") or "stop")
         model_response.choices[0].finish_reason = _done_reason
-        response_json_message: Final = response_json.get("message")
+        response_json_message: Final = response_fields.get("message")
         if response_json_message is not None:
-            if "thinking" in response_json_message:
+            if json_contains(response_json_message, "thinking"):
                 # remap 'thinking' to 'reasoning_content'
-                response_json_message["reasoning_content"] = response_json_message["thinking"]
-                del response_json_message["thinking"]
-            elif response_json_message.get("content") is not None:
-                # parse reasoning content from content
-                from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                    parse_content_for_reasoning,
+                thinking: Final = subscript(response_json_message, "thinking")
+                message_slots: Final = require_attributes(
+                    response_json_message, _MessageSlots, "__setitem__", "__delitem__"
                 )
-
-                reasoning_content, content = parse_content_for_reasoning(response_json_message["content"])
-                response_json_message["reasoning_content"] = reasoning_content
-                response_json_message["content"] = content
+                message_slots["reasoning_content"] = thinking
+                del message_slots["thinking"]
+            elif decoded_json_object(response_json_message).get("content") is not None:
+                # parse reasoning content from content
+                reasoning_content, content = _split_json_reasoning_content(subscript(response_json_message, "content"))
+                content_slots: Final = require_attributes(response_json_message, _SupportsSetItem, "__setitem__")
+                content_slots["reasoning_content"] = reasoning_content
+                content_slots["content"] = content
 
         if (
             request_data.get("format", "") == "json"
             and litellm_params.get("function_name") is not None
             and response_json_message is not None
         ):
-            function_call: Final = json.loads(response_json_message["content"])
+            function_call: Final = decoded_json_object(json_loaded(subscript(response_json_message, "content")))
             message: Final = litellm.Message(
-                content=None,
-                tool_calls=[
-                    {
-                        "id": f"call_{uuid.uuid4()}",
-                        "function": {
-                            "name": function_call.get("name", litellm_params.get("function_name")),
-                            "arguments": json.dumps(function_call.get("arguments", function_call)),
-                        },
-                        "type": "function",
-                    }
-                ],
-                reasoning_content=response_json_message.get("reasoning_content"),
+                **_KeywordFields(
+                    content=None,
+                    tool_calls=[
+                        {
+                            "id": f"call_{uuid.uuid4()}",
+                            "function": {
+                                "name": function_call.get(
+                                    "name", _DECODED_JSON.validate_python(litellm_params.get("function_name"))
+                                ),
+                                "arguments": json.dumps(function_call.get("arguments", function_call)),
+                            },
+                            "type": "function",
+                        }
+                    ],
+                    reasoning_content=require_get(response_json_message).get("reasoning_content"),
+                )
             )
             model_response.choices[0].message = message
             model_response.choices[0].finish_reason = "tool_calls"
         else:
-            _message: Final = litellm.Message(**response_json_message)
+            _message: Final = litellm.Message(
+                **_KeywordFields(**keyword_arguments(response_json_message, litellm.Message))
+            )
             model_response.choices[0].message = _message
             # Set finish_reason to "tool_calls" when tool_calls are present
             # Fixes: https://github.com/BerriAI/litellm/issues/18922
@@ -381,8 +516,14 @@ class OllamaChatConfig(BaseConfig):
                 model_response.choices[0].finish_reason = "tool_calls"
         model_response.created = int(time.time())
         model_response.model = "ollama_chat/" + model
-        prompt_tokens = response_json.get("prompt_eval_count", litellm.token_counter(messages=messages))
-        completion_tokens: Final = response_json.get(
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama_chat/")
+        prompt_eval_count: Final = response_fields.get("prompt_eval_count")
+        prompt_tokens: Final = (
+            prompt_eval_count
+            if prompt_eval_count is not None
+            else litellm.token_counter(messages=without_input_audio(messages))
+        )
+        completion_tokens: Final = response_fields.get(
             "eval_count",
             litellm.token_counter(text=response_json["message"]["content"]),
         )
@@ -390,14 +531,18 @@ class OllamaChatConfig(BaseConfig):
             model_response,
             "usage",
             litellm.Usage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
+                **_KeywordFields(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=sum_of(prompt_tokens, completion_tokens),
+                )
             ),
         )
         return model_response
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | Headers
+    ) -> BaseLLMException:
         return OllamaError(status_code=status_code, message=error_message, headers=headers)
 
     def get_model_response_iterator(
@@ -429,8 +574,9 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
     started_reasoning_content: bool = False
     finished_reasoning_content: bool = False
     seen_tool_calls: bool = False
+    _next_tool_call_index: int = 0
 
-    def _is_function_call_complete(self, function_args: str | dict) -> bool:
+    def _is_function_call_complete(self, function_args: str | dict[str, object]) -> bool:
         if isinstance(function_args, dict):
             return True
         try:
@@ -476,6 +622,8 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             if tool_calls is not None:
                 self.seen_tool_calls = True
                 for tool_call in tool_calls:
+                    tool_call["index"] = self._next_tool_call_index
+                    self._next_tool_call_index += 1
                     function_args = tool_call.get("function").get("arguments")
                     if function_args is not None and len(function_args) > 0:
                         is_function_call_complete = self._is_function_call_complete(function_args)

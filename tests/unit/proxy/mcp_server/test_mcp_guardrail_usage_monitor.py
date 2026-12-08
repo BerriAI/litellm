@@ -67,6 +67,7 @@ def _fake_proxy_logging(capture: dict, *, guardrail_effect=None):
     way a blocking guardrail does).
     """
     plo = mock.MagicMock()
+    plo.has_pre_call_guardrails.return_value = False
     plo.enforce_mcp_server_rate_limits = mock.AsyncMock()
     plo.create_mcp_request_object_from_kwargs.return_value = mock.MagicMock()
     # Mirror the real conversion's metadata bucket so a test can prove it survives.
@@ -199,7 +200,7 @@ async def test_pre_call_without_logging_obj_is_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_during_hook_seeds_and_bridges_onto_request_logger():
+async def test_during_hook_seeds_and_bridges_onto_request_logger() -> None:
     """``during_mcp_call`` evaluations need the same treatment. The task is awaited
     before the tool call's success logging runs, so the record is serialized with
     that call."""
@@ -215,6 +216,7 @@ async def test_during_hook_seeds_and_bridges_onto_request_logger():
         proxy_logging_obj=plo,
         start_time=datetime.datetime(2026, 7, 14),
         litellm_logging_obj=logging_obj,
+        server_guardrails=(),
     )
 
     assert capture["data"]["litellm_logging_obj"] is logging_obj
@@ -222,7 +224,7 @@ async def test_during_hook_seeds_and_bridges_onto_request_logger():
 
 
 @pytest.mark.asyncio
-async def test_during_hook_bridges_even_when_hook_raises():
+async def test_during_hook_bridges_even_when_hook_raises() -> None:
     """A during-call guardrail block must still be recorded before the task's
     exception propagates to the ``asyncio.gather`` in ``call_tool``."""
     capture: dict = {}
@@ -237,6 +239,7 @@ async def test_during_hook_bridges_even_when_hook_raises():
         proxy_logging_obj=plo,
         start_time=datetime.datetime(2026, 7, 14),
         litellm_logging_obj=logging_obj,
+        server_guardrails=(),
     )
     with pytest.raises(GuardrailRaisedException):
         await task

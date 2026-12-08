@@ -10,7 +10,10 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.constants import (
     RUNWAYML_DEFAULT_API_VERSION,
+    RUNWAYML_DEFAULT_IMAGE_RATIO,
+    RUNWAYML_IMAGE_SIZE_TO_RATIO,
     RUNWAYML_POLLING_TIMEOUT,
+    RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -72,8 +75,8 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -86,14 +89,14 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         final_api_key: Final[str | None] = (
             api_key or get_secret_str("RUNWAYML_API_SECRET") or get_secret_str("RUNWAYML_API_KEY")
         )
@@ -317,9 +320,9 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         raw_response: httpx.Response,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
+        request_data: dict[str, object],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -382,10 +385,14 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         verbose_logger.debug("RunwayML polling complete, transforming to OpenAI format")
 
         # Transform RunwayML response to OpenAI format
-        return self._transform_runwayml_response_to_openai(
+        image_response: Final = self._transform_runwayml_response_to_openai(
             response_data=response_data,
             model_response=model_response,
         )
+        rendered_ratio: Final = request_data.get("ratio")
+        if isinstance(rendered_ratio, str):
+            image_response.hidden_params[RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM] = rendered_ratio
+        return image_response
 
     async def async_transform_image_generation_response(
         self,
@@ -393,9 +400,9 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         raw_response: httpx.Response,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
+        request_data: dict[str, object],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -443,10 +450,14 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         verbose_logger.debug("RunwayML polling complete (async), transforming to OpenAI format")
 
         # Transform RunwayML response to OpenAI format
-        return self._transform_runwayml_response_to_openai(
+        image_response: Final = self._transform_runwayml_response_to_openai(
             response_data=response_data,
             model_response=model_response,
         )
+        rendered_ratio: Final = request_data.get("ratio")
+        if isinstance(rendered_ratio, str):
+            image_response.hidden_params[RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM] = rendered_ratio
+        return image_response
 
     def get_supported_openai_params(self, model: str) -> list[OpenAIImageGenerationOptionalParams]:
         """
@@ -458,25 +469,18 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         supported_params: Final = self.get_supported_openai_params(model)
 
         # Map OpenAI 'size' parameter to RunwayML 'ratio' parameter
         if "size" in non_default_params:
-            size: Final = non_default_params["size"]
-            # Map common OpenAI sizes to RunwayML ratios
-            size_to_ratio_map: Final = {
-                "1024x1024": "1024:1024",
-                "1792x1024": "1792:1024",
-                "1024x1792": "1024:1792",
-                "1920x1080": "1920:1080",
-                "1080x1920": "1080:1920",
-            }
-            optional_params["ratio"] = size_to_ratio_map.get(size, "1920:1080")
+            optional_params["ratio"] = RUNWAYML_IMAGE_SIZE_TO_RATIO.get(
+                non_default_params["size"], RUNWAYML_DEFAULT_IMAGE_RATIO
+            )
 
         for k in non_default_params:
             if k not in optional_params:
@@ -495,10 +499,10 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         self,
         model: str,
         prompt: str,
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         """
         Transform the image generation request to the RunwayML image generation request body
 
@@ -507,17 +511,13 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         - promptText: The text prompt
         - ratio: The aspect ratio (e.g., '1920:1080', '1080:1920', '1024:1024')
         """
-        runwayml_request_body: Final = {
+        runwayml_request_body: Final[dict[str, object]] = {
             "model": model or "gen4_image",
             "promptText": prompt,
         }
 
         # Add any RunwayML-specific parameters
-        if "ratio" in optional_params:
-            runwayml_request_body["ratio"] = optional_params["ratio"]
-        else:
-            # Set default ratio if not provided
-            runwayml_request_body["ratio"] = "1920:1080"
+        runwayml_request_body["ratio"] = optional_params.get("ratio", RUNWAYML_DEFAULT_IMAGE_RATIO)
 
         # Add any other optional parameters
         for k, v in optional_params.items():

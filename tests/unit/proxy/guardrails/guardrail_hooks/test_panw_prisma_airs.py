@@ -25,14 +25,21 @@ from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm.caching import DualCache
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
     PanwPrismaAirsHandler,
     initialize_guardrail,
 )
+from litellm.proxy.mcp_server.tool_catalog_guard import (
+    guardrails_skipped_on_openapi_tools,
+    unresolved_guardrails_reason,
+)
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     ChatCompletionCustomToolCallPayload,
     ChatCompletionMessageCustomToolCall,
@@ -2074,6 +2081,69 @@ class TestPanwAirsShouldRunGuardrail:
         handler = make_handler(default_on=default_on, event_hook=event_hook)
         assert handler.should_run_guardrail(data, query_event) is expected
 
+    @pytest.mark.parametrize(
+        ("event_hook", "listed", "query_event", "expected"),
+        [
+            ("pre_call", ["test_panw_airs"], GuardrailEventHooks.pre_mcp_call, True),
+            ("during_call", ["test_panw_airs"], GuardrailEventHooks.during_mcp_call, True),
+            ("pre_call", ["other"], GuardrailEventHooks.pre_mcp_call, False),
+            ("pre_call", ["test_panw_airs"], GuardrailEventHooks.during_mcp_call, False),
+            ("post_call", ["test_panw_airs"], GuardrailEventHooks.post_mcp_call, False),
+        ],
+        ids=[
+            "listed_pre_call_mode_runs_for_pre_mcp_call",
+            "listed_during_call_mode_runs_for_during_mcp_call",
+            "another_guardrail_listed",
+            "pre_call_mode_does_not_run_for_during_mcp_call",
+            "post_call_mode_does_not_run_for_post_mcp_call",
+        ],
+    )
+    def test_server_listed_guardrail_maps_its_mode_onto_mcp_events_like_default_on(
+        self, event_hook: str, listed: Sequence[str], query_event: GuardrailEventHooks, expected: bool
+    ) -> None:
+        handler: Final = make_handler(default_on=False, event_hook=event_hook)
+        data: Final = _simple_data(**{MCP_SERVER_GUARDRAILS_KEY: list(listed)})
+        assert handler.should_run_guardrail(data, query_event) is expected
+
+    @pytest.mark.parametrize(
+        ("event_hook", "spec_path", "refused", "skipped"),
+        [
+            ("pre_call", None, False, ()),
+            ("during_call", None, False, ()),
+            ("post_call", None, True, ()),
+            ("pre_call", "https://tickets.example.invalid/openapi.json", False, ()),
+            ("during_call", "https://tickets.example.invalid/openapi.json", False, ("test_panw_airs",)),
+        ],
+        ids=[
+            "pre_call_mode_serves",
+            "during_call_mode_serves",
+            "post_call_mode_refuses",
+            "pre_call_mode_runs_on_openapi_tools",
+            "during_call_mode_is_skipped_on_openapi_tools",
+        ],
+    )
+    def test_server_listing_counts_a_mode_mapped_onto_mcp_events_as_runnable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        event_hook: str,
+        spec_path: str | None,
+        refused: bool,
+        skipped: tuple[str, ...],
+    ) -> None:
+        monkeypatch.setattr(litellm, "callbacks", [make_handler(default_on=False, event_hook=event_hook)])
+        server: Final = MCPServer(
+            server_id="tickets-id",
+            name="tickets",
+            url="https://example.com/mcp",
+            transport=MCPTransport.http,
+            guardrails=("test_panw_airs",),
+            spec_path=spec_path,
+        )
+        assert (unresolved_guardrails_reason(server) is not None, guardrails_skipped_on_openapi_tools(server)) == (
+            refused,
+            skipped,
+        )
+
 
 class TestPanwAirsPostMcpCall:
     """Explicit MCP output scans use the existing AIRS response contract."""
@@ -2368,6 +2438,70 @@ class TestPanwAirsStreamingBytesScan:
                 error_data = json.loads(chunks_received[0].removeprefix("data: "))
                 assert error_data["error"]["code"] == 400
                 assert "guardrail_violation" in error_data["error"]["type"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "padding",
+        [b'"pad": ' + b"9" * 5000, b'"pad": ' + b"[" * 100_000 + b"]" * 100_000],
+        ids=["huge-number", "deep-nesting"],
+    )
+    async def test_streaming_bytes_blocks_a_text_event_it_cannot_decode(self, padding: bytes):
+        handler = make_handler()
+        hidden_event = (
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,'
+            b'"delta":{"type":"text_delta","text":"4111 1111 1111 1111"},' + padding + b"}\n\n"
+        )
+        sse_bytes = [
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}\n\n',
+            hidden_event,
+        ]
+
+        async def mock_response_iter():
+            for chunk in sse_bytes:
+                yield chunk
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"action": "allow", "category": "benign"}
+            chunks_received: Final[list[object]] = [
+                chunk
+                async for chunk in handler.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+                    response=mock_response_iter(),
+                    request_data={"messages": [{"role": "user", "content": "test"}], "model": "claude-3-5-sonnet"},
+                )
+            ]
+
+        assert len(chunks_received) == 1
+        error_event: Final = chunks_received[0]
+        assert isinstance(error_event, str)
+        assert "4111" not in error_event
+        assert json.loads(error_event.removeprefix("data: "))["error"]["type"] == "guardrail_scan_error"
+
+    @pytest.mark.asyncio
+    async def test_streaming_bytes_skips_a_deeply_nested_array_line_and_scans_the_text(self):
+        handler = make_handler()
+        sse_bytes: Final = [
+            b"data: " + b"[" * 100_000 + b"]" * 100_000 + b"\n\n",
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}\n\n',
+        ]
+
+        async def mock_response_iter():
+            for chunk in sse_bytes:
+                yield chunk
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"action": "allow", "category": "benign"}
+            chunks_received: Final[list[object]] = [
+                chunk
+                async for chunk in handler.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=UserAPIKeyAuth(api_key="test_key"),
+                    response=mock_response_iter(),
+                    request_data={"messages": [{"role": "user", "content": "test"}], "model": "claude-3-5-sonnet"},
+                )
+            ]
+
+        assert chunks_received == sse_bytes
+        assert mock_api.call_args.kwargs["content"] == "Hello"
 
     @pytest.mark.asyncio
     async def test_bytes_streaming_success_adds_observability_header(self):
@@ -3242,9 +3376,7 @@ class TestPanwAirsMcpToolEventScan:
         mock_server.server_id = "abc-123"
 
         with (
-            patch(
-                "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager"
-            ) as mock_manager,
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_manager,
             patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api,
         ):
             mock_manager.get_mcp_server_by_id.return_value = mock_server
@@ -4775,6 +4907,35 @@ class TestPanwAirsLatestRoleMessageOnly:
             assert mock_api.call_count == 1
             assert mock_api.call_args.kwargs["content"] == "Developer instruction after user"
 
+    @pytest.mark.asyncio
+    async def test_latest_user_message_with_a_speech_style_is_the_only_one_scanned(self):
+        handler = make_handler(experimental_use_latest_role_message_only=True)
+        messages = [
+            {"role": "user", "content": "Earlier user question"},
+            {"role": "assistant", "content": "Assistant reply"},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Latest question", "speech_metadata": {"style": "Whisper"}}],
+            },
+        ]
+        inputs: GenericGuardrailAPIInputs = {
+            "texts": ["Earlier user question", "Assistant reply", "Whisper", "Latest question"],
+            "structured_messages": messages,
+        }
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"action": "allow", "category": "benign"}
+
+            await handler.apply_guardrail(
+                inputs=inputs,
+                request_data={"litellm_call_id": "test-call-id", "model": "gpt-4.1-mini", "messages": messages},
+                input_type="request",
+            )
+
+        scanned = "\n".join(str(call.kwargs["content"]) for call in mock_api.call_args_list)
+        assert "Whisper" in scanned and "Latest question" in scanned
+        assert "Earlier user question" not in scanned
+
 
 class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
     LATEST: Final = "Latest user turn"
@@ -4835,6 +4996,83 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
                 id="function_call_output",
             ),
             pytest.param(
+                (
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [{"type": "input_text", "text": "tool "}, {"type": "input_text", "text": "result"}],
+                    },
+                ),
+                None,
+                id="function_call_output_text_parts",
+            ),
+            pytest.param(
+                (
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [
+                            {"type": "input_text", "text": "tool "},
+                            {"type": "input_image", "image_url": "https://example.com/chart.png"},
+                            {"type": "input_text", "text": "result"},
+                        ],
+                    },
+                ),
+                None,
+                id="function_call_output_text_and_image_parts",
+            ),
+            pytest.param(
+                (
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {"type": "function_call_output", "output": "orphan tool result"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "tool result"},
+                ),
+                None,
+                id="function_call_output_without_call_id",
+            ),
+            pytest.param(
+                (
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {"type": "tool_result", "call_id": "call_1", "output": "tool result"},
+                ),
+                None,
+                id="tool_result",
+            ),
+            pytest.param(
+                (
+                    {"type": "computer_call", "call_id": "cu_1", "id": "cu_1", "action": {"type": "screenshot"}},
+                    {
+                        "type": "computer_call_output",
+                        "call_id": "cu_1",
+                        "output": {"type": "computer_screenshot", "image_url": "https://example.com/screen.png"},
+                    },
+                ),
+                None,
+                id="computer_call_output",
+            ),
+            pytest.param(
+                (
+                    {"type": "computer_call", "call_id": "cu_1", "id": "cu_1", "action": {"type": "screenshot"}},
+                    {
+                        "type": "computer_call_output",
+                        "call_id": "cu_1",
+                        "output": {"type": "computer_screenshot", "file_id": "file-screen"},
+                    },
+                ),
+                None,
+                id="computer_call_output_file_id",
+            ),
+            pytest.param(
+                (
+                    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": ""},
+                ),
+                None,
+                id="function_call_output_empty",
+            ),
+            pytest.param(
                 ({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "thinking"}]},),
                 None,
                 id="reasoning",
@@ -4891,6 +5129,25 @@ class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
             *history_tail,
             {"role": "user", "content": self.LATEST},
             instructions="answer briefly",
+        )
+        patcher, mock_api = self._scan(handler)
+        with patcher:
+            await OpenAIResponsesHandler().process_input_messages(data=request_data, guardrail_to_apply=handler)
+
+        assert [call.kwargs["content"] for call in mock_api.call_args_list] == [self.LATEST]
+
+    @pytest.mark.asyncio
+    async def test_flag_true_with_skip_tool_still_scans_only_the_latest_turn_on_responses(self) -> None:
+        from litellm.llms.openai.responses.guardrail_translation.handler import (
+            OpenAIResponsesHandler,
+        )
+
+        handler = make_handler(experimental_use_latest_role_message_only=True)
+        handler.skip_tool_message_in_guardrail = True
+        request_data = self._responses_request(
+            {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "tool result"},
+            {"role": "user", "content": self.LATEST},
         )
         patcher, mock_api = self._scan(handler)
         with patcher:
@@ -6146,6 +6403,179 @@ class TestPanwAirsErrorDetailWithheldFields:
         assert detail["error"]["scan_id"] == "scan-2"
 
 
+class TestPanwAirsIncludeMaskedResponseOnBlock:
+    """LIT-9336: opt-in passthrough of AIRS ``response_masked_data`` in the 400 body.
+
+    With ``include_masked_response_on_block=True`` the withheld
+    ``_CLIENT_HIDDEN_SCAN_FIELDS`` lift, so the 400 detail carries the masked
+    text and ``pattern_detections`` exactly as AIRS returned them.
+    """
+
+    _CUSTOMER_BLOCK_RESPONSE = {
+        "action": "block",
+        "category": "malicious",
+        "error": False,
+        "errors": [],
+        "profile_id": "a6ecc0c6-9aee-41bf-b967-22c690a8b989",
+        "profile_name": "DLP_PII_NexusOS",
+        "prompt_detected": {},
+        "report_id": "Rec62eb82-78a5-43b6-b4fe-9e9dab03ff76",
+        "response_detected": {
+            "dlp": True,
+            "toxic_content": False,
+            "ungrounded": False,
+        },
+        "scan_id": "ec62eb82-78a5-43b6-b4fe-9e9dab03ff76",
+        "session_id": "2718c56e-a46d-47b1-afed-573c16c67d89",
+        "source": "AI-Runtime-API",
+        "timeout": False,
+        "tool_detected": {},
+        "tr_id": "2718c56e-a46d-47b1-afed-573c16c67d89",
+        "transaction_id": "pan_8e754890-5816-46dc-99ba-c881b7603a08",
+        "response_masked_data": {
+            "data": "Sample (fictional) values:\n\n- Email ID: `XXXXXXXXXXXXXXXXXXXXX`\n- SSN: `XXXXXXXXXXX`",
+            "pattern_detections": [
+                {"locations": [[72, 74], [76, 82]], "pattern": "License Plate Number - USA"},
+                {"locations": [[72, 74], [79, 82]], "pattern": "Credit Card CVV"},
+                {"locations": [[72, 82]], "pattern": "Driver License - US"},
+                {"locations": [[41, 61]], "pattern": "Internet - addr_email"},
+            ],
+        },
+    }
+
+    @pytest.mark.asyncio
+    async def test_block_includes_response_masked_data_when_opted_in(self):
+        handler = make_handler(include_masked_response_on_block=True)
+        inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
+        request_data = {"litellm_call_id": "test-call-id", "model": "gpt-4"}
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = copy.deepcopy(self._CUSTOMER_BLOCK_RESPONSE)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await handler.apply_guardrail(
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                )
+
+        assert exc_info.value.status_code == 400
+        error = exc_info.value.detail["error"]
+
+        assert error["response_masked_data"] == self._CUSTOMER_BLOCK_RESPONSE["response_masked_data"]
+
+        for field in self._CUSTOMER_BLOCK_RESPONSE:
+            if field == "category":
+                continue
+            assert error[field] == self._CUSTOMER_BLOCK_RESPONSE[field], f"{field} missing or altered"
+
+        assert error["code"] == "panw_prisma_airs_response_blocked"
+        assert error["type"] == "guardrail_violation"
+        assert error["guardrail"] == "test_panw_airs"
+        assert error["category"] == "malicious"
+
+    @pytest.mark.asyncio
+    async def test_block_without_response_masked_data_stays_400(self):
+        """The opt-in passes through what AIRS sent; it does not invent the key."""
+        handler = make_handler(include_masked_response_on_block=True)
+        inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
+        request_data = {"litellm_call_id": "test-call-id", "model": "gpt-4"}
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {
+                "action": "block",
+                "category": "malicious",
+                "scan_id": "scan-no-mask",
+            }
+
+            with pytest.raises(HTTPException) as exc_info:
+                await handler.apply_guardrail(
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                )
+
+        assert exc_info.value.status_code == 400
+        error = exc_info.value.detail["error"]
+        assert "response_masked_data" not in error
+        assert error["scan_id"] == "scan-no-mask"
+        assert error["code"] == "panw_prisma_airs_response_blocked"
+
+    @pytest.mark.asyncio
+    async def test_mask_response_content_still_masks_when_flag_on(self):
+        """mask_response_content wins over the flag: masked text goes out as a 200."""
+        handler = make_handler(
+            include_masked_response_on_block=True,
+            mask_response_content=True,
+        )
+        inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
+        request_data = {"litellm_call_id": "test-call-id", "model": "gpt-4"}
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {
+                "action": "block",
+                "category": "dlp",
+                "response_masked_data": {"data": "XXXXXXXXX response data"},
+            }
+
+            result = await handler.apply_guardrail(
+                inputs=inputs,
+                request_data=request_data,
+                input_type="response",
+            )
+
+        assert result["texts"] == ["XXXXXXXXX response data"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["false", "False", " false "])
+    async def test_string_false_withholds_response_masked_data(self, raw):
+        """A persisted "false" string must not be truthy on the withhold check."""
+        handler = make_handler(include_masked_response_on_block=raw)
+        inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
+        request_data = {"litellm_call_id": "test-call-id", "model": "gpt-4"}
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = copy.deepcopy(self._CUSTOMER_BLOCK_RESPONSE)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await handler.apply_guardrail(
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                )
+
+        assert exc_info.value.status_code == 400
+        error = exc_info.value.detail["error"]
+        assert "response_masked_data" not in error
+        assert error["code"] == "panw_prisma_airs_response_blocked"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", ["true", "TRUE"])
+    async def test_string_true_includes_response_masked_data(self, raw):
+        handler = make_handler(include_masked_response_on_block=raw)
+        inputs: GenericGuardrailAPIInputs = {"texts": ["Sensitive response data"]}
+        request_data = {"litellm_call_id": "test-call-id", "model": "gpt-4"}
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = copy.deepcopy(self._CUSTOMER_BLOCK_RESPONSE)
+
+            with pytest.raises(HTTPException) as exc_info:
+                await handler.apply_guardrail(
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                )
+
+        assert exc_info.value.status_code == 400
+        error = exc_info.value.detail["error"]
+        assert error["response_masked_data"] == self._CUSTOMER_BLOCK_RESPONSE["response_masked_data"]
+
+    @pytest.mark.parametrize("raw", ["yes", 1, ""])
+    def test_non_boolean_value_fails_closed(self, raw):
+        with pytest.raises(ValueError, match="include_masked_response_on_block"):
+            make_handler(include_masked_response_on_block=raw)
+
+
 class TestPanwAirsToolCallBlockMaskedDataRouting:
     """A tool-call block must withhold model output and keep caller input.
 
@@ -6242,6 +6672,89 @@ class TestPanwAirsToolCallBlockMaskedDataRouting:
 
         assert error["prompt_masked_data"] == {"data": self.MODEL_ARGS}
         assert error["scan_id"] == "scan-tool-2"
+
+
+class TestPanwAirsServerToolCalls:
+    SERVER_TOOL_CALL: Final = {
+        "id": "srvtoolu_01",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query": "persimmon"}'},
+    }
+
+    @classmethod
+    def _response(cls, *client_tool_calls: ChatCompletionMessageToolCall) -> ModelResponse:
+        return ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="tool_calls",
+                    message=Message(
+                        role="assistant",
+                        content=None,
+                        tool_calls=list(client_tool_calls) or None,
+                        provider_specific_fields={"server_tool_calls": [copy.deepcopy(cls.SERVER_TOOL_CALL)]},
+                    ),
+                )
+            ],
+            model="claude-opus-4-1",
+        )
+
+    @staticmethod
+    def _airs(scan_result: Mapping[str, object]) -> tuple[PanwPrismaAirsHandler, MagicMock]:
+        transport: Final = MagicMock(side_effect=lambda request: httpx.Response(200, json=scan_result))
+        handler: Final = make_handler(
+            mask_response_content=True,
+            http_client=AsyncHTTPHandler(transport=httpx.MockTransport(transport)),
+        )
+        return handler, transport
+
+    @pytest.mark.asyncio
+    async def test_post_call_scan_sends_server_tool_call_query_to_airs(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        handler, transport = self._airs({"action": "allow", "category": "benign", "scan_id": "s1"})
+        response: Final = self._response(
+            ChatCompletionMessageToolCall(
+                id="call_1",
+                type="function",
+                function=Function(name="get_weather", arguments='{"city": "Paris"}'),
+            )
+        )
+
+        await handler.async_post_call_success_hook(
+            data={"model": "claude-opus-4-1", "litellm_call_id": "call-srv", "metadata": {}},
+            user_api_key_dict=user_api_key_dict,
+            response=response,
+        )
+
+        sent_contents: Final = [json.loads(call.args[0].content)["contents"] for call in transport.call_args_list]
+        assert sent_contents == [[{"response": '{"query": "persimmon"} {"city": "Paris"}'}]]
+
+    @pytest.mark.asyncio
+    async def test_post_call_masking_rewrites_server_tool_call_arguments(
+        self, user_api_key_dict: UserAPIKeyAuth
+    ) -> None:
+        masked: Final = '{"query": "*********"}'
+        handler, _ = self._airs(
+            {
+                "action": "block",
+                "category": "sensitive_data",
+                "scan_id": "s1",
+                "response_masked_data": {"data": masked},
+            }
+        )
+
+        result: Final = await handler.async_post_call_success_hook(
+            data={"model": "claude-opus-4-1", "litellm_call_id": "call-srv-mask", "metadata": {}},
+            user_api_key_dict=user_api_key_dict,
+            response=self._response(),
+        )
+
+        message: Final = result.choices[0].message
+        assert message.provider_specific_fields == {
+            "server_tool_calls": [
+                {"id": "srvtoolu_01", "type": "function", "function": {"name": "web_search", "arguments": masked}}
+            ]
+        }
+        assert message.tool_calls is None
 
 
 if __name__ == "__main__":

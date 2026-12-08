@@ -20,9 +20,10 @@ from typing import TYPE_CHECKING, Any, Final
 
 import litellm
 import litellm.constants as _c
+from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.url_utils import validate_url
 from litellm.llms.anthropic.common_utils import strip_advisor_blocks_from_messages
-from litellm.router_utils.cooldown_handlers import mark_advisor_orchestration_failure
+from litellm.router_api import mark_advisor_orchestration_failure
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
     from litellm.router import Router
 
 ADVISOR_MAX_USES: Final[int] = _c.ADVISOR_MAX_USES
-ADVISOR_NATIVE_PROVIDERS: Final[frozenset] = _c.ADVISOR_NATIVE_PROVIDERS
+ADVISOR_NATIVE_PROVIDERS: Final[frozenset[str]] = _c.ADVISOR_NATIVE_PROVIDERS
 ADVISOR_TOOL_DESCRIPTION: Final[str] = _c.ADVISOR_TOOL_DESCRIPTION
 
 from .base import MessagesInterceptor
@@ -61,11 +62,12 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
         self,
         *,
         model: str,
-        messages: list[dict],
+        messages: Sequence[Mapping[str, object]],
         tools: list[dict] | None,
         stream: bool | None,
         max_tokens: int,
         custom_llm_provider: str | None,
+        drop_params: object = None,
         **kwargs,
     ) -> AnthropicMessagesResponse | AsyncIterator:
         from litellm.llms.anthropic.messages.native.fake_stream_iterator import (
@@ -94,9 +96,16 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
             (synthetic_advisor_tool if t.get("type") == ANTHROPIC_ADVISOR_TOOL_TYPE else t) for t in (tools or [])
         ]
 
+        advisor_drop_params: Final[Mapping[str, object]] = (
+            {"drop_params": True} if normalize_drop_params(drop_params) is True else {}
+        )
+
         # Strip prior advisor blocks from history, preserving advice text as context.
-        current_messages: list[dict] = strip_advisor_blocks_from_messages(
-            [dict(m) for m in messages], replace_with_text=True
+        current_messages: list[dict[str, object]] = strip_advisor_blocks_from_messages(
+            [dict(m) for m in messages],
+            replace_with_text=True,
+            drop_params=drop_params,
+            model=model.removeprefix(f"{custom_llm_provider}/"),
         )
 
         parent_request_id: Final[str] = str(kwargs.pop("litellm_call_id", None) or uuid.uuid4())
@@ -125,6 +134,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                     "advisor_sub_call": False,
                     "parent_request_id": parent_request_id,
                 },
+                drop_params=drop_params,
                 **kwargs,
             )
 
@@ -158,6 +168,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         stream=False,
                         max_tokens=max_tokens,
                         metadata=advisor_metadata,
+                        **advisor_drop_params,
                     )
                     if advisor_router is not None
                     else await _call_messages_handler(
@@ -170,6 +181,7 @@ class AdvisorOrchestrationHandler(MessagesInterceptor):
                         metadata=advisor_metadata,
                         api_key=advisor_api_key,
                         api_base=advisor_api_base,
+                        **advisor_drop_params,
                     )
                 )
             except Exception as advisor_sub_call_exception:
@@ -251,7 +263,7 @@ def _resolve_advisor_credentials(advisor_tool: dict) -> tuple[str | None, str | 
     return api_key, api_base
 
 
-def _make_synthetic_advisor_tool() -> dict:
+def _make_synthetic_advisor_tool() -> dict[str, object]:
     """Build a regular tool definition the executor provider can understand."""
     return {
         "name": "advisor",
@@ -269,7 +281,7 @@ def _make_synthetic_advisor_tool() -> dict:
     }
 
 
-def _find_advisor_tool_use(response: object) -> dict | None:
+def _find_advisor_tool_use(response: object) -> dict[object, object] | None:
     """Return the first tool_use block with name='advisor', or None."""
     content: Final = response.get("content") if isinstance(response, dict) else []
     if not isinstance(content, list):
@@ -293,10 +305,10 @@ _PROVIDER_SPECIFIC_KEYS: Final = frozenset({"provider_specific_fields"})
 
 
 def _build_advisor_context(
-    messages: list[dict],
+    messages: list[dict[str, object]],
     executor_response: object,
     advisor_use_block: dict,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     """
     Build the message list for the advisor sub-call.
 
@@ -329,11 +341,11 @@ def _build_advisor_context(
 
 
 def _inject_advisor_turn(
-    messages: list[dict],
+    messages: list[dict[str, object]],
     executor_response: object,
-    advisor_use_block: dict,
+    advisor_use_block: Mapping[object, object],
     advisor_text: str,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     """
     Append the executor's response (as an assistant turn) and the advisor
     result (as a user tool_result turn) so the executor can continue.
@@ -357,10 +369,10 @@ def _inject_advisor_turn(
 
 
 def _inject_max_uses_error(
-    messages: list[dict],
+    messages: list[dict[str, object]],
     executor_response: object,
-    advisor_use_block: dict,
-) -> list[dict]:
+    advisor_use_block: Mapping[object, object],
+) -> list[dict[str, object]]:
     """
     Inject a max_uses_exceeded error tool_result so the executor continues
     without further advisor calls (mirrors Anthropic's server-side behaviour).
@@ -396,19 +408,20 @@ def _resolve_advisor_router(advisor_model: str) -> "Router | None":
         return None
     if llm_router is None:
         return None
-    if llm_router.is_recognized_model(advisor_model) or llm_router.pattern_router.route(advisor_model):
+    registry: Final = llm_router.registry()
+    if registry.resolve(advisor_model, kind="recognized") or registry.patterns().route(advisor_model):
         return llm_router
     return None
 
 
 async def _call_messages_handler(
     model: str,
-    messages: list[dict],
-    tools: list[dict] | None,
+    messages: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]] | None,
     stream: bool,
     max_tokens: int,
     custom_llm_provider: str | None,
-    **kwargs,
+    **kwargs: object,
 ) -> Any:
     """
     Call anthropic_messages() — the public async /messages entry point — for
