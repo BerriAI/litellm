@@ -1554,7 +1554,12 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
     prisma_client.db.litellm_spendlogs.find_unique = AsyncMock(
         return_value=_cost_row(
             0.42,
-            metadata={"usage_object": stored_usage, "batch_successful_requests": 3, "batch_failed_requests": 1},
+            metadata={
+                "usage_object": stored_usage,
+                "batch_successful_requests": 3,
+                "batch_failed_requests": 1,
+                "cost_breakdown": {"input_cost": 0.1, "output_cost": 0.32, "total_cost": 0.42},
+            },
         )
     )
 
@@ -1565,6 +1570,7 @@ async def test_a_recorded_unmanaged_batch_cost_keeps_the_usage_details_its_cost_
     assert (usage.prompt_tokens_details.cached_tokens, usage.completion_tokens_details.reasoning_tokens) == (12, 7)
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (20, 18, 38)
     assert (recorded.successful_requests, recorded.failed_requests) == (3, 1)
+    assert (recorded.prompt_cost, recorded.completion_cost) == (0.1, 0.32)
 
 
 @pytest.mark.asyncio

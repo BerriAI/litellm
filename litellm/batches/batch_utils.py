@@ -55,6 +55,8 @@ class RecordedBatchCost(BaseModel):
     usage_object: Mapping[str, object] | None = None
     successful_requests: int | None = None
     failed_requests: int | None = None
+    prompt_cost: float | None = None
+    completion_cost: float | None = None
 
     @model_validator(mode="after")
     def _usage_is_readable(self) -> "RecordedBatchCost":

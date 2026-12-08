@@ -17014,6 +17014,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
             self.models: tuple[object, ...] = ()
             self.total_tokens: tuple[object, ...] = ()
             self.request_counts: tuple[object, ...] = ()
+            self.cost_splits: tuple[object, ...] = ()
 
         async def async_log_success_event(
             self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
@@ -17024,6 +17025,8 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
                 *self.total_tokens,
                 getattr(getattr(response_obj, "usage", None), "total_tokens", None),
             )
+            cost_breakdown: Final = kwargs["standard_logging_object"]["cost_breakdown"]
+            self.cost_splits = (*self.cost_splits, (cost_breakdown["input_cost"], cost_breakdown["output_cost"]))
             hidden_params: Final = getattr(response_obj, "_hidden_params", {})
             self.request_counts = (
                 *self.request_counts,
@@ -17037,6 +17040,8 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
             models=["gpt-4o-mini"],
             successful_requests=1,
             failed_requests=0,
+            prompt_cost=0.1,
+            completion_cost=0.32,
         )
     )
     monkeypatch.setattr(logging_module, "handle_completed_batch", handle_completed_batch)
@@ -17066,6 +17071,8 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
                         "total_tokens": 38,
                         "successful_requests": 1,
                         "failed_requests": 0,
+                        "prompt_cost": 0.1,
+                        "completion_cost": 0.32,
                     }
                 }
                 if recorded_prompt_tokens is not None
@@ -17095,6 +17102,7 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
     assert recorder.models == ("gpt-4o-mini",)
     assert recorder.total_tokens == (38,)
     assert recorder.request_counts == ((1, 0),)
+    assert recorder.cost_splits == ((0.1, 0.32),)
 
 
 @pytest.mark.asyncio

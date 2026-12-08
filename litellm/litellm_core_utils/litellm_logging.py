@@ -5364,8 +5364,12 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_hidden_param(result, "batch_failed_requests", batch_failed_requests)
                 result.usage = batch_usage
                 self._attribute_batch_without_a_model(recorded_cost.models if recorded_cost else ())
-                batch_prompt_cost: Final = kwargs.get("batch_prompt_cost", None)
-                batch_completion_cost: Final = kwargs.get("batch_completion_cost", None)
+                batch_prompt_cost: Final = (
+                    recorded_cost.prompt_cost if recorded_cost else kwargs.get("batch_prompt_cost", None)
+                )
+                batch_completion_cost: Final = (
+                    recorded_cost.completion_cost if recorded_cost else kwargs.get("batch_completion_cost", None)
+                )
                 if (
                     isinstance(batch_prompt_cost, float)
                     and isinstance(batch_completion_cost, float)

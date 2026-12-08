@@ -2105,6 +2105,13 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
     return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
 
 
+class _CostRowBreakdown(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_cost: float | None = None
+    output_cost: float | None = None
+
+
 class _CostRowMetadata(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
@@ -2116,6 +2123,7 @@ class _CostRowMetadata(BaseModel):
 def _charge_held_by_cost_row(cost_row: "LiteLLM_SpendLogs") -> RecordedBatchCost | None:
     row_metadata: Final = _CostRowMetadata.model_validate(cost_row.metadata or {})
     surcharges: Final = row_metadata.model_extra or {}
+    cost_breakdown: Final = _CostRowBreakdown.model_validate(surcharges.get("cost_breakdown") or {})
     batch_cost: Final = (
         cost_row.spend
         - customer_margin_share_of_spend(surcharges, cost_row.spend)
@@ -2132,6 +2140,8 @@ def _charge_held_by_cost_row(cost_row: "LiteLLM_SpendLogs") -> RecordedBatchCost
         usage_object=row_metadata.usage_object or None,
         successful_requests=row_metadata.batch_successful_requests,
         failed_requests=row_metadata.batch_failed_requests,
+        prompt_cost=cost_breakdown.input_cost,
+        completion_cost=cost_breakdown.output_cost,
     )
 
 
