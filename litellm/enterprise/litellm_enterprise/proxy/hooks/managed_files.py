@@ -885,6 +885,18 @@ def _writer_database(db: _ManagedResourceDatabase) -> _ManagedResourceDatabase:
     return db.writer if isinstance(db, _WriterRoutedDatabase) else db
 
 
+def _writer_file_table(
+    prisma_client: _ManagedResourcePrismaClient,
+) -> _ManagedFileTableActions:
+    return _writer_database(_managed_database(prisma_client)).litellm_managedfiletable
+
+
+def _writer_object_table(
+    prisma_client: _ManagedResourcePrismaClient,
+) -> _ManagedObjectTableActions:
+    return _writer_database(_managed_database(prisma_client)).litellm_managedobjecttable
+
+
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _POSTGRES_UNSTORABLE_CHARACTER: Final = "\x00"
 
@@ -1326,7 +1338,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         )
 
     async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_file = await _managed_file_table(self.prisma_client).find_first(
+        managed_file = await _writer_file_table(self.prisma_client).find_first(
             where={"unified_file_id": unified_file_id}
         )
 
@@ -1342,7 +1354,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         )
 
     async def can_user_call_unified_object_id(self, unified_object_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
-        managed_object = await _managed_object_table(self.prisma_client).find_first(
+        managed_object = await _writer_object_table(self.prisma_client).find_first(
             where={"unified_object_id": unified_object_id}
         )
 
