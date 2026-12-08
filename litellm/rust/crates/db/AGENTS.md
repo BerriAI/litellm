@@ -11,6 +11,12 @@ Database integration tests are ignored by default, but still compile in workspac
 DATABASE_URL=postgresql://... cargo test -p litellm-db --locked -- --include-ignored
 ```
 
+A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/repositories/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`. Run it after a sqlx bump or a change to `connect_options`:
+
+```sh
+cargo test -p litellm-repositories --test pooler --locked
+```
+
 # Boundary with the hosts
 
 The Python gateway and the Rust gateway both host this crate during the migration, so it takes only what both can hand it:
@@ -31,7 +37,7 @@ Python and SQLx run side by side until every repository operation is native, so 
 | `connection_limit` | `proxy_cli.py`, `connection_budget.py` | Split, not added: `ConnectionBudget.split` gives the Rust pool the hard-coded `RUST_RESERVED_CONNECTIONS` and Prisma the rest, so an upgrade never grows the budget. No setting names Rust, SQLx or Prisma. The reserve is 2, for the auth reads the Rust stores answer on a cache miss, and the writer's grows by `SPEND_LOG_WRITER_RESERVED_CONNECTIONS` (2) for the Rust spend log writer while it runs (the spend logs ledger on). Prisma connections are tagged `application_name=litellm-prisma` and native ones `litellm-native` |
 | `pool_timeout`, `max_idle_connection_lifetime` | `proxy_cli.py`, `db_url_settings.py` | `PoolLimits`, with Prisma's 10s default. `pool_timeout=0` waits forever |
 | `socket_timeout` | `proxy_cli.py` | `PoolLimits::socket_timeout_seconds`, a deadline on each native operation |
-| `connect_timeout` | `proxy_cli.py` | Not carried over: SQLx has no per-connect timeout, so a black-holed connect fails at `pool_timeout` |
+| `connect_timeout` | `proxy_cli.py` | `PoolLimits::connect_timeout_seconds`, with Prisma's 5s default. `connect_timeout=0` never times out. SQLx has no per-connect timeout, so an acquire that has waited 100ms dials the server on a socket of its own, like the refusal check, and fails as unreachable when the TCP handshake is not answered within the timeout. A server that answers TCP and then stalls TLS or startup still fails at `pool_timeout`, until sqlx bounds its own connect |
 | `options` (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) | `proxy_cli.py` | `Endpoint::options`, sent as startup `-c` settings. Tokens that are not `-c name=value` are logged at boot and dropped |
 | `schema` | URL param | `search_path` startup setting when not `public`; a custom schema behind PgBouncer is rejected by PgBouncer |
 | `statement_cache_size`, `pgbouncer=true`, `DATABASE_DISABLE_PREPARED_STATEMENTS` | URL params, `db_url_settings.py` | `statement_cache_capacity`: `statement_cache_size` (Prisma's default 100), 0 under `pgbouncer=true`. Repositories run every query through `Statements::new(executor, endpoint.names_statements())`, via `Session::executor`, so a 0 capacity sends unnamed statements like Prisma, until a sqlx release carries transact-rs/sqlx#4337 |
