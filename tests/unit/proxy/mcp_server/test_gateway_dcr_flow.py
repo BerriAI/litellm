@@ -51,6 +51,8 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _GatewayAuthCode,
     _oauth_error,
     _open_sealed,
+    _refresh_claim_key,
+    _refresh_family_key,
     _seal,
     aggregate_authorize,
     aggregate_token,
@@ -2589,6 +2591,35 @@ class _SharedRedis:
 
     async def get(self, key: str) -> int | None:
         return self.landed.count(key) or None
+
+
+@pytest.mark.asyncio
+async def test_local_proxy_detected_reuse_retries_family_revocation_in_shared_redis(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_CLI_LOCAL_PROXY", "true")
+    resource = native_client_auth_contract(_request(), False)["inference_resource"]
+    keys = session_keys_from_master_key(MASTER_KEY)
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    redis = _SharedRedis(fault_on_write=3)
+    cache = _redis_that(redis.async_increment, redis.get)
+    with time_machine.travel(now, tick=False):
+        client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+        principal = SessionPrincipal(user_id="u1", client_id=client_id, audience=PROXY_INFERENCE_AUDIENCE)
+        family = "relay-test-family"
+        credential = mint_session_refresh_token(principal, keys, now, family=family).token.get_secret_value()
+        opened = open_session_refresh_bearer(credential, keys, now, expected_client_id=client_id)
+        assert isinstance(opened, SessionRefreshOpened)
+        await redis.async_increment(_refresh_claim_key(opened.jti), 1)
+
+        unavailable = await _refresh_native(credential, client_id, _Minter(), cache, resource=resource)
+        assert (unavailable.status_code, json.loads(unavailable.body)["error"]) == (503, "temporarily_unavailable")
+        assert await redis.get(_refresh_family_key(family)) is None
+
+        detected = await _refresh_native(credential, client_id, _Minter(), cache, resource=resource)
+        assert (detected.status_code, json.loads(detected.body)["error"]) == (400, "invalid_grant")
+        assert await redis.get(_refresh_family_key(family)) == 1
+        current = mint_session_refresh_token(principal, keys, now, family=family).token.get_secret_value()
+        other_worker = _redis_that(redis.async_increment, redis.get)
+        assert await _introspect(current, cache=other_worker) == (200, {"active": False})
 
 
 @pytest.mark.asyncio

@@ -1857,8 +1857,14 @@ class _ProxyCredentialIssuer:
         minted: Final = await self._mint(principal)
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
+        claimed: Final = await guard.claim(claim_key, claim_ttl_seconds)
+        if inference_grant and family is not None and claimed == "replayed":
+            # One local relay owns refresh, so reuse ends its rotation chain.
+            ended_on_replay: Final = await guard.claim(_refresh_family_key(family), _REFRESH_CLAIM_TTL_SECONDS)
+            if ended_on_replay == "unavailable":
+                return _oauth_error(503, "temporarily_unavailable", _CLAIM_UNAVAILABLE_DESCRIPTION)
         refusal: Final = _claim_refusal(
-            await guard.claim(claim_key, claim_ttl_seconds),
+            claimed,
             replayed=lambda: _oauth_error(400, "invalid_grant", replayed),
         )
         if refusal is not None:
@@ -2151,10 +2157,8 @@ async def _refresh_token_grant(
             )
     # Refresh-token rotation (OAuth 2.0 Security BCP section 4.13): the presented refresh token is
     # single-use, so a captured or replayed refresh token cannot mint a second pair after the
-    # legitimate holder rotated. A replay refuses only itself, never the chain (section 4.13.2's
-    # chain ending): Claude Code renews from its in-memory copy, so a second terminal on the same
-    # machine presents the token the first one already rotated, then recovers from the shared
-    # credential file, and the chain it recovers into has to be alive. Only a revocation ends it.
+    # legitimate holder rotated. The inference-only relay has one refresh owner, so detected reuse
+    # ends its chain. Other clients can recover into the current chain through shared local storage.
     return await issue(
         opened.principal,
         claim_key=_refresh_claim_key(opened.jti),
