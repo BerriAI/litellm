@@ -112,11 +112,11 @@ GATEWAY_BASE = "https://gateway.example/runway"
 SUCCEEDED_TASK = {"id": "task_1", "status": "SUCCEEDED", "output": ["https://cdn.example/image.png"]}
 
 
-def _task_created_through_gateway() -> httpx.Response:
+def _task_created_through_gateway(task_id: str = "task_1") -> httpx.Response:
     config: Final = RunwayMLImageGenerationConfig()
     return httpx.Response(
         200,
-        json={"id": "task_1", "status": "PENDING"},
+        json={"id": task_id, "status": "PENDING"},
         request=httpx.Request(
             "POST",
             config.get_complete_url(
@@ -164,3 +164,36 @@ async def test_async_task_is_polled_on_the_api_base_it_was_created_on(respx_mock
 
     assert gateway_poll.called
     assert [image.url for image in image_response.data] == ["https://cdn.example/image.png"]
+
+
+def _poll_through_gateway(created: httpx.Response) -> ImageResponse:
+    return RunwayMLImageGenerationConfig().transform_image_generation_response(
+        model="gen4_image",
+        raw_response=created,
+        model_response=ImageResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        optional_params={},
+        litellm_params={"api_base": GATEWAY_BASE},
+        encoding=None,
+    )
+
+
+@pytest.mark.respx()
+def test_task_id_with_path_separators_cannot_leave_the_tasks_route(respx_mock):
+    gateway: Final = respx_mock.get(host="gateway.example").respond(json=SUCCEEDED_TASK)
+
+    _poll_through_gateway(_task_created_through_gateway(task_id="../../admin/keys"))
+
+    assert gateway.calls.last.request.url.raw_path == b"/runway/v1/tasks/..%2F..%2Fadmin%2Fkeys"
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_task_poll_does_not_follow_a_redirect_off_the_api_base(respx_mock):
+    respx_mock.get(f"{GATEWAY_BASE}/v1/tasks/task_1").respond(307, headers={"Location": "https://other.example/task"})
+    redirected_poll: Final = respx_mock.get("https://other.example/task").respond(json=SUCCEEDED_TASK)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        _poll_through_gateway(_task_created_through_gateway())
+
+    assert not redirected_poll.called

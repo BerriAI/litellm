@@ -16,7 +16,7 @@ from litellm.constants import (
     RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM,
 )
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
@@ -84,8 +84,15 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         Some providers need `model` in `api_base`
         """
-        base_url: Final = api_base or get_secret_str("RUNWAYML_API_BASE") or self.DEFAULT_BASE_URL
-        return join_api_base(base_url, self.IMAGE_GENERATION_ENDPOINT)
+        return join_api_base(self._base_url(api_base), self.IMAGE_GENERATION_ENDPOINT)
+
+    def _base_url(self, api_base: object) -> str:
+        configured: Final = api_base if isinstance(api_base, str) else None
+        return configured or get_secret_str("RUNWAYML_API_BASE") or self.DEFAULT_BASE_URL
+
+    def _task_url(self, api_base: object, task_id: str) -> str:
+        encoded_task_id: Final = encode_url_path_segment(task_id, field_name="task id")
+        return join_api_base(self._base_url(api_base), f"v1/tasks/{encoded_task_id}")
 
     def validate_environment(
         self,
@@ -216,10 +223,6 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
         else:
             raise ValueError(f"Unknown RunwayML task status: {status}")
 
-    @staticmethod
-    def _task_url(created: httpx.Response, task_id: str) -> str:
-        return str(created.request.url.join(f"tasks/{task_id}"))
-
     def _poll_task_sync(
         self,
         task_url: str,
@@ -251,7 +254,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             self._check_timeout(start_time=start_time, timeout_secs=timeout_secs)
 
             # Poll the task status
-            response = client.get(url=task_url, headers=headers)
+            response = client.get(url=task_url, headers=headers, follow_redirects=False)
             response.raise_for_status()
 
             response_data: _RunwayMLTask = _parse_runway_task(response)
@@ -294,7 +297,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
             self._check_timeout(start_time=start_time, timeout_secs=timeout_secs)
 
             # Poll the task status
-            response = await client.get(url=task_url, headers=headers)
+            response = await client.get(url=task_url, headers=headers, follow_redirects=False)
             response.raise_for_status()
 
             response_data: _RunwayMLTask = _parse_runway_task(response)
@@ -367,7 +370,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         # Poll until task completes
         raw_response = self._poll_task_sync(
-            task_url=self._task_url(created=raw_response, task_id=task_id),
+            task_url=self._task_url(api_base=litellm_params.get("api_base"), task_id=task_id),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
@@ -431,7 +434,7 @@ class RunwayMLImageGenerationConfig(BaseImageGenerationConfig):
 
         # Poll until task completes (async)
         raw_response = await self._poll_task_async(
-            task_url=self._task_url(created=raw_response, task_id=task_id),
+            task_url=self._task_url(api_base=litellm_params.get("api_base"), task_id=task_id),
             headers=poll_headers,
             timeout_secs=RUNWAYML_POLLING_TIMEOUT,
         )
