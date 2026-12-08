@@ -248,17 +248,28 @@ def test_dropping_one_of_two_identical_namespace_members_keeps_the_other_in_its_
     assert merged == ({**namespace, "tools": [member]}, original[1])
 
 
-def test_dropping_one_of_two_namespace_members_that_differ_only_in_hidden_fields_is_refused():
+@pytest.mark.parametrize("dropped", [0, 1], ids=["first_twin_dropped", "second_twin_dropped"])
+@pytest.mark.parametrize(
+    "first_twin,second_twin",
+    [({"output_schema": {"type": "object"}}, {}), ({}, {"strict": False})],
+    ids=["output_schema_on_one_twin", "strict_left_out_on_one_twin"],
+)
+def test_dropping_one_of_two_namespace_members_that_differ_only_in_hidden_fields_keeps_the_first(
+    first_twin, second_twin, dropped
+):
     namespace = {
         "type": "namespace",
         "name": "crm",
-        "tools": [{**_function("lookup"), "x_vendor": "first"}, {**_function("lookup"), "x_vendor": "second"}],
+        "tools": [{**_function("lookup"), **first_twin}, {**_function("lookup"), **second_twin}],
     }
-    groups = _groups([namespace])
+    original = [namespace, _function("other")]
+    groups = _groups(original)
     flat = _flat(groups)
     assert flat[0] == flat[1]
 
-    assert merge_guardrailed_tools([namespace], groups, flat[1:]) is None
+    merged = merge_guardrailed_tools(original, groups, [tool for index, tool in enumerate(flat) if index != dropped])
+
+    assert merged == ({**namespace, "tools": [namespace["tools"][0]]}, original[1])
 
 
 def test_dropping_one_of_two_identical_custom_tools_keeps_the_other_original():
