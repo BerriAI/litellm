@@ -8082,6 +8082,30 @@ async def test_configured_websocket_admission_uses_starlette_trace_header_preced
     )
 
 
+@pytest.mark.parametrize("header", ["x-litellm-trace-id", "x-litellm-session-id"])
+@pytest.mark.asyncio
+async def test_configured_websocket_rejects_session_ids_over_the_byte_limit(header: str) -> None:
+    socket: Final = _client_websocket(_pending_receive)
+    socket.headers = {header: "é" * 513}
+    prepare_session: Final = AsyncMock(return_value=None)
+
+    with _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()) as proxy_logging:
+        await websocket_passthrough_request(
+            websocket=socket,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            model="soniox/stt-rt-v5",
+            accept_websocket=False,
+            prepare_session=prepare_session,
+        )
+
+    socket.close.assert_awaited_once_with(code=1008, reason="Session ID exceeds the 1024-byte limit")
+    proxy_logging.pre_call_hook.assert_not_awaited()
+    prepare_session.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_configured_websocket_closes_at_its_deadline_and_releases_its_slot() -> None:
     from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession

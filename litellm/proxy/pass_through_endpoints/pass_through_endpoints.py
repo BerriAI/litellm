@@ -3169,6 +3169,8 @@ def _upstream_close_to_relay(task_results: Iterable[object], *, relay_normal_clo
 
 _WEBSOCKET_FORWARDED_HEADERS: Final = frozenset(("x-goog-user-project",))
 _CALLER_TAG_HEADERS: Final = frozenset(("tags", "x-litellm-tags"))
+# Leave headroom for the PostgreSQL index on spend log session IDs.
+_WEBSOCKET_SESSION_ID_MAX_BYTES: Final = 1024
 
 
 def _relay_request_headers(
@@ -3772,6 +3774,9 @@ async def websocket_passthrough_request(
         },
     )
     session_id: Final = get_chain_id_from_headers(dummy_request.headers) if prepare_session is not None else None
+    if session_id is not None and websocket_message_exceeds_limit(session_id, _WEBSOCKET_SESSION_ID_MAX_BYTES):
+        await websocket.close(code=1008, reason="Session ID exceeds the 1024-byte limit")
+        return
 
     def new_call_logging(call_start: datetime, call_id: str) -> LiteLLMLoggingObj:
         return Logging(
