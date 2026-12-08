@@ -54,6 +54,11 @@ from litellm.constants import (
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     PASS_THROUGH_HEADER_PREFIX,
 )
+from litellm.cost.image.providers.fal_ai import (
+    fal_ai_passthrough_bills_from_result,
+    fal_ai_passthrough_cost,
+    fal_ai_queue_base,
+)
 from litellm.exceptions import (
     AuthenticationError,
     BlockedPiiEntityError,
@@ -94,11 +99,6 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_speak_registry_key,
     deepgram_speak_requested_model,
     deepgram_speak_websocket_target,
-)
-from litellm.llms.fal_ai.cost_calculator import (
-    fal_ai_passthrough_bills_from_result,
-    fal_ai_passthrough_cost,
-    fal_ai_queue_base,
 )
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
@@ -202,7 +202,7 @@ from litellm.proxy.pass_through_endpoints.vector_store_fallbacks import (
     set_passthrough_fallback_plan,
 )
 from litellm.proxy.utils import ProxyLogging as ProxyLoggingType
-from litellm.proxy.utils import is_known_model, normalize_route_for_root_path
+from litellm.proxy.utils import hash_token, is_known_model, normalize_route_for_root_path
 from litellm.proxy.vector_store_endpoints.endpoints import build_request_data_from_managed_vector_store
 from litellm.proxy.vector_store_endpoints.utils import (
     assert_proxy_admin_for_vector_store_index_management,
@@ -1876,19 +1876,23 @@ async def handle_bedrock_count_tokens(
 async def _bedrock_count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, request_body: dict[str, object], litellm_call_id: str
 ) -> Mapping[str, object]:
-    from litellm.llms.bedrock.common_utils import BedrockError
+    from litellm.llms.bedrock.common_utils import (
+        BedrockError,
+        get_bedrock_base_model,
+        is_bedrock_mantle_model,
+        split_bedrock_region_path,
+    )
     from litellm.llms.bedrock.count_tokens.handler import (
         BedrockCountTokensHandler,
         BedrockCountTokensRequestError,
         is_caller_refusal,
     )
+    from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
+    from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
     from litellm.proxy.litellm_pre_call_utils import request_routing_metadata
     from litellm.proxy.proxy_server import route_count
 
     try:
-        # Initialize the handler
-        handler: Final = BedrockCountTokensHandler()
-
         # Extract model from request body
         model: Final = _optional_str(request_body.get("model"))
         if not model:
@@ -1928,16 +1932,38 @@ async def _bedrock_count_tokens(
         verbose_proxy_logger.debug("Count tokens litellm_params: %s", litellm_params)
         verbose_proxy_logger.debug("Resolved model: %s", resolved_model)
 
-        return await logged_provider_token_count(
-            handler.handle_count_tokens_request(
+        mantle_count: Final = (
+            is_bedrock_mantle_model(resolved_model)
+            and is_mantle_claude_model(resolved_model)
+            and isinstance(request_body.get("messages"), list)
+            and not (litellm_params.get("api_base") or litellm_params.get("aws_bedrock_runtime_endpoint"))
+        )
+        counted_model: Final = resolved_model.removeprefix("bedrock_mantle/") if mantle_count else resolved_model
+        path_region, _ = split_bedrock_region_path(counted_model)
+        mantle_params: Final = (
+            {**litellm_params, "aws_region_name": path_region}
+            if path_region is not None and litellm_params.get("aws_region_name") is None
+            else litellm_params
+        )
+        counted: Final = (
+            BedrockMantleCountTokensHandler().handle_count_tokens_request(
+                request_data=request_body,
+                litellm_params=mantle_params,
+                resolved_model=get_bedrock_base_model(counted_model),
+            )
+            if mantle_count
+            else BedrockCountTokensHandler().handle_count_tokens_request(
                 request_data=request_body,
                 litellm_params=litellm_params,
                 resolved_model=resolved_model,
-            ),
+            )
+        )
+        return await logged_provider_token_count(
+            counted,
             litellm_call_id=litellm_call_id,
             request_model=model,
             model_id=deployment_model_id(deployment),
-            model_used=partial(handler.count_tokens_model_id, resolved_model),
+            model_used=partial(BedrockCountTokensHandler.count_tokens_model_id, counted_model),
         )
 
     except BedrockError as e:
@@ -3107,6 +3133,7 @@ async def azure_proxy_route(
             is_vector_store_index = is_managed_search_index and part == search_index_name
 
             if is_router_model:
+                await _enforce_batch_input_file_ownership(request, f"/{endpoint}", user_api_key_dict)
                 request_body = await get_request_body(request)
                 is_streaming_request = is_passthrough_request_streaming(request_body)
                 return await open_sse_before_first_byte(
@@ -3561,7 +3588,9 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     if authenticated_key is None:
         return False
     stored_representation: Final = UserAPIKeyAuth._safe_hash_litellm_api_key(normalized)  # pyright: ignore[reportPrivateUsage]  # the exact transform auth applied when it stored api_key
-    return hmac.compare_digest(stored_representation.encode(), authenticated_key.encode())
+    return hmac.compare_digest(stored_representation.encode(), authenticated_key.encode()) or hmac.compare_digest(
+        hash_token(normalized).encode(), authenticated_key.encode()
+    )
 
 
 def caller_headers_without_litellm_secrets(

@@ -2,6 +2,7 @@ import base64
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,16 +10,31 @@ import responses
 import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
+from litellm.proxy.utils import hash_token
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
+
+
+def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
+    monkeypatch.setitem(proxy_server.general_settings, "enable_oauth2_auth", True)
+    token = uuid4().hex
+    request = Request(
+        {"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode()), (b"x-api-key", b"provider-key")]}
+    )
+    auth = UserAPIKeyAuth(api_key=hash_token(token))
+
+    assert caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
 
 
 @pytest.fixture
@@ -1525,3 +1541,114 @@ async def test_pass_through_batch_create_forwards_an_input_file_the_caller_may_u
 
     assert response.status_code == 200
     assert json.loads(upstream.calls[0].request.content)["input_file_id"] == input_file_id
+
+
+class _RecordingAzureRouter:
+    def __init__(self) -> None:
+        self.relayed: tuple[Mapping[str, object], ...] = ()
+
+    async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
+        self.relayed = (*self.relayed, kwargs)
+        return httpx.Response(200, json={"id": "batch_1"})
+
+
+async def _create_batch_through_azure_model_group(
+    endpoint: str,
+    caller: UserAPIKeyAuth,
+    monkeypatch: pytest.MonkeyPatch,
+    input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
+) -> tuple[object, _RecordingAzureRouter]:
+    """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
+    from fastapi import Request, Response
+    from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
+
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_ManagedFileTable
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    team_a_file: Final = LiteLLM_ManagedFileTable(
+        unified_file_id=f"managed-{_TEAM_A_BATCH_INPUT_FILE}",
+        model_mappings={"model-azure": _TEAM_A_BATCH_INPUT_FILE},
+        flat_model_file_ids=[_TEAM_A_BATCH_INPUT_FILE],
+        created_by="team-a-uploader",
+        team_id="team-a",
+    )
+    hook: Final = _PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=_ManagedFilesPrismaClient([team_a_file]))
+    router: Final = _RecordingAzureRouter()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(
+        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == "azgroup"
+    )
+    monkeypatch.setattr(llm_passthrough_endpoints, "foreign_azure_deployment", lambda *args: None)
+    body: Final = json.dumps(
+        {"input_file_id": input_file_id, "endpoint": "/v1/chat/completions", "completion_window": "24h"}
+    ).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": f"/azure/{endpoint}",
+        "raw_path": f"/azure/{endpoint}".encode(),
+        "root_path": "",
+        "query_string": b"api-version=2024-10-21",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    response: Final = await llm_passthrough_endpoints.azure_proxy_route(
+        endpoint=endpoint,
+        request=Request(scope, receive),
+        fastapi_response=Response(),
+        user_api_key_dict=caller,
+    )
+    return response, router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    ["azgroup/openai/batches", "openai/deployments/azgroup/batches", "azgroup/openai/%62atches"],
+)
+async def test_azure_model_group_batch_create_refuses_an_input_file_another_team_uploaded(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as refused:
+        await _create_batch_through_azure_model_group(
+            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+        )
+
+    assert refused.value.status_code == 403
+    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_fields", "input_file_id"),
+    [
+        pytest.param({"user_id": "team-a-uploader", "team_id": "team-a"}, _TEAM_A_BATCH_INPUT_FILE, id="uploader"),
+        pytest.param({"user_id": "team-a-teammate", "team_id": "team-a"}, _TEAM_A_BATCH_INPUT_FILE, id="teammate"),
+        pytest.param({"user_id": "admin", "user_role": "proxy_admin"}, _TEAM_A_BATCH_INPUT_FILE, id="proxy admin"),
+        pytest.param({"user_id": "team-b-caller", "team_id": "team-b"}, "file-notTracked", id="no ownership row"),
+    ],
+)
+async def test_azure_model_group_batch_create_relays_an_input_file_the_caller_may_use(
+    caller_fields: Mapping[str, str], input_file_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        "azgroup/openai/batches", UserAPIKeyAuth(**caller_fields), monkeypatch, input_file_id=input_file_id
+    )
+
+    assert response.status_code == 200
+    assert [relayed["json"]["input_file_id"] for relayed in router.relayed] == [input_file_id]
