@@ -843,6 +843,9 @@ async def native_client_authorize(
     )
     if rejected is not None:
         return rejected
+    base_url: Final = get_request_base_url(request)
+    if session_user_id is None:
+        return _login_redirect(base_url, request)
     if (
         not is_loopback_redirect_host(urlparse(redirect_uri))
         and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None
@@ -852,9 +855,6 @@ async def native_client_authorize(
             "invalid_request",
             "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
         )
-    base_url: Final = get_request_base_url(request)
-    if session_user_id is None:
-        return _login_redirect(base_url, request)
     teams: Final = await lookup_consent_teams(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)

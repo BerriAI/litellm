@@ -1950,6 +1950,26 @@ async def test_native_authorize_without_session_redirects_to_login_before_any_lo
 
 
 @pytest.mark.asyncio
+async def test_a_signed_out_caller_is_sent_to_login_before_the_moyai_connection_is_looked_up():
+    """Anyone can register a client, so a request with no session must cost no connection lookup,
+    whether or not a Moyai deployment is connected."""
+    callback = "https://moyai.example/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    looked_up = []
+
+    async def lookup():
+        looked_up.append(1)
+        return "https://moyai.example"
+
+    response = await _native_authorize(
+        client_id, session_user_id=None, redirect_uri=callback, lookup_hosted_redirect_origin=lookup
+    )
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("https://llm.example.com/sso/key/generate?return_to=")
+    assert looked_up == []
+
+
+@pytest.mark.asyncio
 async def test_native_authorize_validation_failures_never_reach_consent():
     client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
     lookup = _ConsentTeams()
