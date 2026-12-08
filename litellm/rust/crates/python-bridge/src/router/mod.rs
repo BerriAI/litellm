@@ -24,6 +24,7 @@ use litellm_router_core::{
     registry::{DeploymentFilter, ResolveKind, ResolveScope},
     strategy::routing_context,
 };
+use litellm_router_types::RoutingStrategy;
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -128,7 +129,7 @@ impl From<&Error> for ErrorKind {
 
 fn config_error_to_pyerr(error: config::Error) -> PyErr {
     let message = Report::new(&error).to_string();
-    if error.declined() {
+    if error.is_declined() {
         RustBridgeDeclined::new_err(message)
     } else {
         PyValueError::new_err(message)
@@ -288,17 +289,18 @@ impl RouterCoreHandle {
     /// `RouterModelInfoQuery` document), driven like `start`: its steps are `model_info`
     /// lookups, and it ends with `done` (`info`: the merged map or None, `user_keys`: the keys
     /// whose values are the deployment's own).
-    fn router_model_info(&self, query: &Bound<'_, PyAny>) -> PyResult<RouterCall> {
+    fn router_model_info(&self, py: Python<'_>, query: &Bound<'_, PyAny>) -> PyResult<RouterCall> {
         let query: litellm_router_core::model_info::RouterModelInfoQuery =
             serde_json::from_value(document(query)?)
                 .map_err(|error| PyValueError::new_err(format!("bad model-info query: {error}")))?;
         let router = self.router.clone();
-        Ok(RouterCall::new(async move {
+        let logger = crate::logger::capture(py);
+        Ok(RouterCall::new(logger.instrument(async move {
             router
                 .router_model_info(&PythonRouterHost, &query)
                 .await
                 .map(Finish::RouterModelInfo)
-        }))
+        })))
     }
 
     /// `get_deployment_model_info` for deployment `model_id` serving `model_name`, driven like
@@ -644,19 +646,24 @@ impl RouterCoreHandle {
         }
     }
 
-    /// Whether the whole list lists any row, and the name of its first row whose litellm model
-    /// is `model_id` (or ends in `/model_id` or `:model_id`); or the row the read raises at.
+    /// The name serving `model_id` in the whole list, or the row the read raises at.
     fn lookup_name_serving<'py>(
         &self,
         py: Python<'py>,
         model_id: &str,
         scope: &Bound<'_, PyAny>,
-    ) -> PyResult<(bool, Option<String>, Option<Bound<'py, PyAny>>)> {
+    ) -> PyResult<(NameServing, Option<Bound<'py, PyAny>>)> {
         let scope = list_scope(scope)?;
         let registry = self.router.registry();
         match Lookup::new(&registry).name_serving(model_id, &scope) {
-            Ok((listed, name)) => Ok((listed, name, None)),
-            Err(raw) => Ok((false, None, Some(row_to_py(py, &raw)?))),
+            Ok((listed, name)) => Ok((NameServing { listed, name }, None)),
+            Err(raw) => Ok((
+                NameServing {
+                    listed: false,
+                    name: None,
+                },
+                Some(row_to_py(py, &raw)?),
+            )),
         }
     }
 
@@ -792,7 +799,7 @@ impl RouterCoreHandle {
         let registry = self.router.registry();
         registry
             .host_indexes()
-            .named(name)
+            .name_entry(name)
             .map(|held| to_py(py, held).map(|value| value.into_bound(py)))
             .transpose()
     }
@@ -953,15 +960,10 @@ impl RouterCoreHandle {
         PyList::new(py, records)
     }
 
-    /// `_get_routing_context` for a pick of `model`: `(strategy, scope, group)`, spelled as a
-    /// strategy select step spells them. A name that resolves to nothing reads its routing group
-    /// membership as is.
+    /// `_get_routing_context` for a pick of `model`, spelled as a strategy select step spells it.
+    /// A name that resolves to nothing reads its routing group membership as is.
     #[pyo3(signature = (model, routing_strategy=None))]
-    fn routing_context(
-        &self,
-        model: &str,
-        routing_strategy: Option<&str>,
-    ) -> (String, &'static str, Option<String>) {
+    fn routing_context(&self, model: &str, routing_strategy: Option<&str>) -> SelectorKey {
         let registry = self.router.registry();
         let settings = self.router.settings();
         let (kind, group) = registry
@@ -969,15 +971,23 @@ impl RouterCoreHandle {
             .map_or((ResolveKind::Group, model.to_owned()), |resolution| {
                 (resolution.kind, resolution.group)
             });
+        let routing_strategy = routing_strategy.map(|raw| {
+            raw.parse()
+                .unwrap_or_else(|_| RoutingStrategy::Other(raw.to_owned()))
+        });
         let (strategy, scope) = routing_context(
             &registry,
             &settings.routing_strategy,
-            routing_strategy,
+            routing_strategy.as_ref(),
             &kind,
             &group,
         );
         let (scope, group) = scope.wire();
-        (strategy.to_string(), scope, group.map(str::to_owned))
+        SelectorKey {
+            strategy: strategy.to_string(),
+            scope,
+            group: group.map(str::to_owned),
+        }
     }
 
     fn retire(&self) {
@@ -1186,8 +1196,8 @@ fn host_call_response(
                     )),
                 };
             }
-            if let Ok(answer) = outcome.cast::<PyTuple>() {
-                return Ok(HostCallResponse::Filtered(Ok(answer.extract()?)));
+            if let Ok(filtered) = outcome.cast::<PyTuple>() {
+                return Ok(HostCallResponse::Filtered(Ok(filtered.extract()?)));
             }
             Ok(HostCallResponse::Filtered(Ok((outcome.extract()?, None))))
         }
@@ -1365,7 +1375,7 @@ fn tokens_key(window: UsageWindow) -> String {
 /// and `"tracks_usage": bool`) or `{"ok": False, "kind": str, "status": int | None,
 /// "retry_after": float | None, "num_retries": int | None, "detail": str | None,
 /// "outside_deployment": bool, "caller_scoped": bool, "status_absent": bool,
-/// "uncounted_request": bool}`.
+/// "uncounted_request": bool, "billed_response_tokens": int}`.
 pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u64, AttemptError>> {
     fn item<'py, T: FromPyObjectOwned<'py>>(
         outcome: &Bound<'py, PyDict>,
@@ -1400,9 +1410,11 @@ pub(crate) fn attempt_outcome(outcome: &Bound<'_, PyDict>) -> PyResult<Result<u6
     failure.recorded = item::<bool>(outcome, "recorded")?.unwrap_or(false);
     failure.names_provider = item::<bool>(outcome, "llm_provider")?.unwrap_or(false);
     failure.agentic_followup = item::<bool>(outcome, "agentic_followup")?.unwrap_or(false);
+    failure.create_may_exist = item::<bool>(outcome, "create_may_exist")?.unwrap_or(false);
     failure.outside_deployment = item::<bool>(outcome, "outside_deployment")?.unwrap_or(false);
     failure.status_absent = item::<bool>(outcome, "status_absent")?.unwrap_or(false);
     failure.uncounted_request = item::<bool>(outcome, "uncounted_request")?.unwrap_or(false);
+    failure.billed_response_tokens = item::<u32>(outcome, "billed_response_tokens")?.unwrap_or(0);
     failure.caller_scoped = item::<bool>(outcome, "caller_scoped")?.unwrap_or(false);
     failure.classes = item::<Vec<String>>(outcome, "classes")?
         .unwrap_or_default()
@@ -1606,6 +1618,16 @@ fn events_list(py: Python<'_>, events: Vec<RouterEvent>) -> PyResult<Bound<'_, P
                 dict.set_item("model", model)?;
                 cause_items(&dict, cause)?;
             }
+            RouterEvent::ContextWindowRaised {
+                level,
+                deployment_id,
+                stream_origin,
+            } => {
+                dict.set_item("kind", "context_window_raised")?;
+                dict.set_item("level", level)?;
+                dict.set_item("deployment_id", deployment_id)?;
+                dict.set_item("stream_origin", stream_origin)?;
+            }
             RouterEvent::RetryCountRaised {
                 level,
                 model,
@@ -1739,6 +1761,23 @@ impl From<litellm_router_core::shape::AttemptShape> for AttemptShape {
     }
 }
 
+/// Which selector a pick uses: the routing strategy, whether its settings come from the router,
+/// the model group or a per-call override, and the group when they come from the group.
+#[pyclass(frozen, get_all, name = "SelectorKey")]
+pub(crate) struct SelectorKey {
+    strategy: String,
+    scope: &'static str,
+    group: Option<String>,
+}
+
+/// Whether the whole list lists any row, and the name of its first row whose litellm model is the
+/// model id asked about (or ends in `/<id>` or `:<id>`).
+#[pyclass(frozen, get_all, name = "NameServing")]
+pub(crate) struct NameServing {
+    listed: bool,
+    name: Option<String>,
+}
+
 fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> PyResult<()> {
     match call {
         HostCall::Attempt {
@@ -1758,8 +1797,12 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             max_retries,
             model_group_size,
             shape,
+            refused_ids,
+            provider_refused_window,
         } => {
             dict.set_item("shape", AttemptShape::from(shape))?;
+            dict.set_item("refused_ids", PyList::new(py, refused_ids)?)?;
+            dict.set_item("provider_refused_window", provider_refused_window)?;
             dict.set_item("routed", routed)?;
             dict.set_item("scope", scope)?;
             dict.set_item("max_retries", max_retries)?;
@@ -1992,7 +2035,7 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let locals = PyDict::new(py);
-            locals.set_item("native", crate::native_module(py)).unwrap();
+            locals.set_item("rust", crate::rust_module(py)).unwrap();
             locals.set_item("config", CONFIG).unwrap();
             locals.set_item("pair", PAIR).unwrap();
             py.run(
@@ -2047,7 +2090,7 @@ def drive(call, outcome):
         step = call.next(answer_cache(step))
     return step
 
-handle = native.RouterCoreHandle(config, {"num_retries": 1})
+handle = rust.RouterCoreHandle(config, {"num_retries": 1})
 picked = drive(handle.select("primary", {}), None)
 assert (picked["kind"], picked["deployment_id"], picked["model_group"]) == ("done", "a1", "primary"), picked
 assert [step["op"] for step in asked] == ["cooldowns"]
@@ -2062,7 +2105,7 @@ steps.append(drive(call, None))
 steps.append(drive(call, {"ok": True, "total_tokens": 5}))
 kinds = [step["kind"] for step in steps]
 
-cooled = native.RouterCoreHandle(pair, {"num_retries": 0})
+cooled = rust.RouterCoreHandle(pair, {"num_retries": 0})
 call = cooled.start("acompletion", {"model": "primary"})
 attempt = drive(call, None)
 tried = attempt["deployment_id"]
@@ -2115,7 +2158,7 @@ assert drive(call, [None])["kind"] == "done"
     ) {
         Python::initialize();
         Python::attach(|py| {
-            let error = crate::native_module(py)
+            let error = crate::rust_module(py)
                 .getattr("RouterCoreHandle")
                 .and_then(|handle| handle.call1((config, "{}")))
                 .unwrap_err();

@@ -11,7 +11,7 @@ bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
 litellm-host.workspace = true
-litellm-host-native.workspace = true
+litellm-host-rust.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

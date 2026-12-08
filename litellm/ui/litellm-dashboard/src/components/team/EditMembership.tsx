@@ -49,6 +49,7 @@ interface MemberModalProps<T extends BaseMember> {
   initialData?: T | null;
   mode: "add" | "edit";
   config: ModalConfig;
+  perToolLimits?: React.ReactNode;
 }
 
 const isEmailish = (value: string): boolean =>
@@ -82,6 +83,7 @@ const MemberModal = <T extends BaseMember>({
   initialData,
   mode,
   config,
+  perToolLimits,
 }: MemberModalProps<T>) => {
   const { t } = useTranslation();
   const schema = useMemo(() => buildMemberSchema(config, t), [config, t]);
@@ -286,7 +288,12 @@ const MemberModal = <T extends BaseMember>({
               )}
             </FormField>
 
-            {config.additionalFields?.map((field) => renderField(field, field.name))}
+            {config.additionalFields?.map((field) => (
+              <React.Fragment key={field.name}>
+                {renderField(field, field.name)}
+                {field.name === "budget_duration" && perToolLimits}
+              </React.Fragment>
+            ))}
           </FieldGroup>
 
           <div className="mt-6 text-right">

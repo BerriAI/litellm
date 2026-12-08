@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final, TypeAlias
+from typing import Any, ClassVar, Final, TypeAlias
 
 import httpx
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # SDK parser internals
@@ -62,6 +62,9 @@ def optional_str(value: object) -> str | None:
 
 
 class BaseTokenCounter(ABC):
+    includes_framing: ClassVar[bool] = True
+    estimates_on_any_failure: ClassVar[bool] = False
+
     @abstractmethod
     async def count_tokens(
         self,
@@ -694,7 +697,7 @@ def _merged_system_runs(messages: Sequence[AllMessageValues]) -> Iterator[AllMes
 _INSTRUCTION_ROLES: Final = frozenset(("system", "developer"))
 
 
-def _leading_instruction_block_length(roles: Sequence[str | None]) -> int:
+def leading_instruction_block_length(roles: Sequence[str | None]) -> int:
     return next((index for index, role in enumerate(roles) if role not in _INSTRUCTION_ROLES), len(roles))
 
 
@@ -715,14 +718,14 @@ def hoisted_instruction_indices(roles: Sequence[str | None]) -> tuple[int, ...]:
     stays in place so the request does not end on the assistant's turn. Items without a
     role (tool calls and their outputs) count as conversation.
     """
-    leading_length: Final = _leading_instruction_block_length(roles)
+    leading_length: Final = leading_instruction_block_length(roles)
     closing_start: Final = _closing_instruction_block_start(roles, leading_length)
     moved: Final = tuple(index for index in range(leading_length, closing_start) if roles[index] == "developer")
     return (*range(leading_length), *moved)
 
 
 def closing_instruction_indices(roles: Sequence[str | None]) -> frozenset[int]:
-    closing_start: Final = _closing_instruction_block_start(roles, _leading_instruction_block_length(roles))
+    closing_start: Final = _closing_instruction_block_start(roles, leading_instruction_block_length(roles))
     return frozenset(range(closing_start, len(roles)))
 
 

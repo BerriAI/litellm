@@ -48,6 +48,7 @@ from litellm.router_rust.invoke.shaping import (
     stamp_retry_skip_deployment_id,
     update_kwargs_with_deployment,
 )
+from litellm.router_rust.steps.precall import EmbeddingText
 from litellm.router_strategy.complexity_router.context_compaction import (
     Surface,
     compact_to_fit,
@@ -64,7 +65,7 @@ if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
     from litellm.router_rust.core import RustCore
     from litellm.router_rust.steps.selection import StrategySelectors
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
     from litellm.types.router import Deployment
 
 
@@ -282,7 +283,7 @@ class Plan:
         """``function_with_fallbacks`` runs these sync endpoints' whole walk on a private event loop."""
         return self.sync and self.kind in ("chat", "embedding", "image")
 
-    def pick_input(self, request: Mapping[str, object]) -> tuple[object, object]:
+    def pick_input(self, request: Mapping[str, object], *, for_context_window: bool = False) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
         selection stage reads: the pre-call checks run when either is set."""
         match self.kind:
@@ -291,7 +292,8 @@ class Plan:
             case "text":
                 return _user_message(request.get("prompt")), None
             case "embedding":
-                return None, request.get("input")
+                value: Final = request.get("input")
+                return None, EmbeddingText(value) if for_context_window and isinstance(value, str) else value
             case "rerank" | "moderation" | "search":
                 return None, None
             case "generic" | "generic_sync":
@@ -879,6 +881,17 @@ def clean_realtime_session_deployment(call: AttemptCall) -> str | None:
     return None if deployment_id is None else str(deployment_id)
 
 
+def realtime_session_refusal(call: AttemptCall) -> BaseException | None:
+    from litellm.constants import REALTIME_SESSION_REFUSAL_KEY
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    session_logging: Final = call.kwargs.get("litellm_logging_obj")
+    if not reports_own_success(call) or not isinstance(session_logging, LiteLLMLogging):
+        return None
+    refusal: Final = session_logging.model_call_details.get(REALTIME_SESSION_REFUSAL_KEY)
+    return refusal if isinstance(refusal, BaseException) else None
+
+
 # `_scheduler` once `del router.scheduler` ran (None is a scheduler not built yet).
 _NO_SCHEDULER: Final = object()
 
@@ -1131,6 +1144,42 @@ def _deployment_call_params(
     return without(params, *caller_only_keys) if caller_only_keys else params
 
 
+def _passthrough_route_model_id(
+    core: EndpointCore, model_name: str, provider: str | None, kwargs: Mapping[str, object]
+) -> str:
+    from litellm.types.utils import LlmProviders
+
+    if provider == LlmProviders.BEDROCK.value:
+        return _bedrock_model_id(model_name)
+    try:
+        stripped, _, _, _ = core.host.invoke("get_llm_provider")(
+            model=model_name,
+            custom_llm_provider=kwargs.get("custom_llm_provider"),
+            api_base=kwargs.get("api_base"),
+        )
+    except Exception:  # noqa: BLE001  # as the Python router: an unresolvable model is used as is
+        return model_name
+    return str(stripped)
+
+
+def _bedrock_model_id(model_name: str) -> str:
+    from urllib.parse import unquote
+
+    from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+    from litellm.llms.bedrock.common_utils import split_bedrock_region_path
+    from litellm.passthrough.utils import CommonUtils
+    from litellm.types.utils import LlmProviders
+
+    _, model_id = split_bedrock_region_path(model_name)
+    resolved: Final = resolve_model_latest_alias(model_id, LlmProviders.BEDROCK.value)
+    aws_model_id: Final = BaseAWSLLM.get_bedrock_model_id(
+        {}, BaseAWSLLM.get_bedrock_invoke_provider(resolved), resolved
+    )
+    arn: Final = unquote(aws_model_id)
+    return CommonUtils.encode_bedrock_runtime_modelid_arn(arn) if arn.startswith("arn:") else aws_model_id
+
+
 def _generic_attempt(
     core: EndpointCore,
     plan: Plan,
@@ -1157,21 +1206,14 @@ def _generic_attempt(
         caller_only_keys=_caller_only_keys(plan.endpoint),
     )
     model_name: Final = str(data.get("model"))
+    provider: Final = _generic_provider(data)
     endpoint: Final = kwargs.get("endpoint")
     if endpoint:
-        try:
-            stripped, _, _, _ = core.host.invoke("get_llm_provider")(
-                model=model_name,
-                custom_llm_provider=kwargs.get("custom_llm_provider"),
-                api_base=kwargs.get("api_base"),
-            )
-            replacement = str(stripped)  # rebind-ok: rebound as the Python router rebinds it
-        except Exception:  # noqa: BLE001  # as the Python router: an unresolvable model is used as is
-            replacement = model_name  # rebind-ok: rebound as the Python router rebinds it
         kwargs["endpoint"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
-            replace_path_segment(str(endpoint), requested, replacement)
+            replace_path_segment(
+                str(endpoint), requested, _passthrough_route_model_id(core, model_name, provider, kwargs)
+            )
         )
-    provider: Final = _generic_provider(data)
     final: Final = {
         **_deployment_call_params(plan.endpoint, data, kwargs),
         "caching": core.shaping.cache_responses,
@@ -1192,7 +1234,7 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, final, kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
 
 
 def _search_attempt(
@@ -1222,6 +1264,7 @@ def _search_attempt(
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
+        "search_tool_name": params.get("search_tool_name"),
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -1241,6 +1284,11 @@ def failover_fields(plan: Plan) -> Mapping[str, object]:
 _PYTHON_HANDLER_NAMES: Final[Mapping[str, str]] = MappingProxyType({"acreate_file": "_acreate_file"})
 
 
+def python_handler_name(plan: Plan) -> str:
+    function_name: Final = plan.function_name or plan.host_op
+    return _PYTHON_HANDLER_NAMES.get(function_name, function_name)
+
+
 def scoped_fallback_fields(plan: Plan, request: Mapping[str, object]) -> Mapping[str, object]:
     """A request that creates or names a resource only one provider holds (a file upload, a batch
     on an uploaded file, a fine-tuning job) falls back within its own model group only
@@ -1250,9 +1298,8 @@ def scoped_fallback_fields(plan: Plan, request: Mapping[str, object]) -> Mapping
         references_provider_scoped_resource,
     )
 
-    function_name: Final = plan.function_name or plan.host_op
     handlers: Final = {
-        "original_function": _Handler(_PYTHON_HANDLER_NAMES.get(function_name, function_name)),
+        "original_function": _Handler(python_handler_name(plan)),
         "original_generic_function": _Handler(plan.host_op),
     }
     kwargs: Final = {**request, **handlers}
@@ -1684,6 +1731,7 @@ class RustEndpoints:
             request_timeout=self._request_timeout,
             stream_timeout=self._stream_timeout,
             cache_responses=self._cache_responses,
+            host=self._core.host,
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:
@@ -2494,6 +2542,7 @@ class RustEndpoints:
         from litellm.litellm_core_utils.routing_common_utils import (
             add_model_file_id_mappings,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
         )
+        from litellm.llms.openai.common_utils import CreatedOnSomeDeployments, create_may_already_exist
         from litellm.types.utils import LlmProviders
 
         target_model_names: Final = _TARGET_MODEL_NAMES.validate_python(kwargs.get(_TARGET_MODEL_NAMES_KEY, ()))
@@ -2573,7 +2622,14 @@ class RustEndpoints:
             self.counters.success_calls[model_name] += 1
             return response
 
-        responses: Final = await asyncio.gather(*(create_for(as_dict(d)) for d in deployments))
+        outcomes: Final = await asyncio.gather(*(create_for(as_dict(d)) for d in deployments), return_exceptions=True)
+        failures: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, BaseException))
+        if failures:
+            failure: Final = next((each for each in failures if create_may_already_exist(each)), failures[0])
+            if len(failures) < len(outcomes):
+                raise failure from CreatedOnSomeDeployments(failure)
+            raise failure
+        responses: Final = [outcome for outcome in outcomes if not isinstance(outcome, BaseException)]
         if len(responses) == 0:
             raise Exception("No healthy deployments found.")  # noqa: TRY002  # as the Python router
         mapping: Final = add_model_file_id_mappings(healthy_deployments=deployments, responses=responses)  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # deployment records
@@ -2800,6 +2856,7 @@ __all__ = [
     "pinned_video_deployment",
     "plan_for",
     "prepare_request",
+    "realtime_session_refusal",
     "reports_own_success",
     "selection_endpoint",
     "stamp_error",

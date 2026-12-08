@@ -70,7 +70,7 @@ impl ResponseEncoder for Adapter {
     }
 }
 
-impl litellm_host_native::services::HostCallHandler<TestProtocol> for Adapter {
+impl litellm_host_rust::services::HostCallHandler<TestProtocol> for Adapter {
     async fn handle_host_call(&self, reply: Reply<&'static str>) -> Result<(), TestError> {
         if self.0 == Rejection::Custom {
             return Err(TestError::Adapter);
@@ -781,7 +781,7 @@ impl ResponseEncoder for CustomUnaryAdapter {
 
 struct Credentials(bool);
 
-impl litellm_host_native::services::HostCallHandler<CustomUnaryProtocol> for Credentials {
+impl litellm_host_rust::services::HostCallHandler<CustomUnaryProtocol> for Credentials {
     async fn handle_host_call(&self, reply: Reply<&'static str>) -> Result<(), TestError> {
         if self.0 {
             return Err(TestError::Adapter);

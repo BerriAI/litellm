@@ -1,6 +1,6 @@
 # The router reads every shape a fallback list takes and says where a request for each group can
 # be served, so no shape sends every request to Python. A bare name is a chain for every group. A
-# fallback written as a dict overrides request params through a host step the native host does not
+# fallback written as a dict overrides request params through a host step the Rust host does not
 # answer, so only the group whose chain holds one goes to Python.
 config:
   model_list:

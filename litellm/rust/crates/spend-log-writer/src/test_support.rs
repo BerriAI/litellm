@@ -1,8 +1,8 @@
 use std::{borrow::Cow, sync::Mutex};
 
-use litellm_callbacks_spend_log::SpendLogRow;
 use litellm_db::Error;
 use litellm_repositories::SpendLogWrite;
+use litellm_spend_log_row::SpendLogRow;
 use serde_json::{Map, Value, json};
 
 use crate::{LedgerStore, QueuedSpendLog};

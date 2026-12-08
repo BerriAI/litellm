@@ -1,4 +1,3 @@
-use litellm_config::RbacRole;
 use serde_json::Value;
 
 use super::{
@@ -45,7 +44,7 @@ pub(crate) async fn resolve_user<H: AuthHost>(
         email_verified,
     };
     let read = host.resolve_user_identity(&lookup, team_id).await?;
-    let Some(user) = read.user.found() else {
+    let Some(user) = read.user.into_user() else {
         return Err(JwtDenial::UserNotFound {
             user_id: user_id.to_owned(),
         }
@@ -70,12 +69,11 @@ pub(crate) async fn claim_identity<H: AuthHost>(
     settings: &JwtSettings,
 ) -> Result<(ClaimIdentity<UserRow<H>>, Option<HostUser<H>>), Error> {
     let info = claims::user_info(claims, settings);
-    let user_id = match claims::rbac_role(claims, settings)? {
-        Some(RbacRole::InternalUser) => claims::object_id(claims, settings)
-            .filter(|text| !text.is_empty())
-            .or(info.user_id),
-        _ => info.user_id,
-    };
+    let user_id = claims::effective_user_id(
+        claims::rbac_role(claims, settings)?,
+        claims::object_id(claims, settings).as_deref(),
+        info.user_id,
+    );
     let agent_id = caller::resolve_agent_id(host, claims, settings).await?;
     let is_admin = claims::is_admin(&claims::scopes(claims)?, settings);
     match resolve_user(
@@ -90,6 +88,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
     {
         Ok(resolved) => Ok((
             ClaimIdentity {
+                is_proxy_admin: is_admin,
                 user_id: if is_admin { user_id } else { resolved.user_id },
                 agent_id,
                 user: resolved.user.as_ref().map(|user| user.row.clone()),
@@ -98,6 +97,7 @@ pub(crate) async fn claim_identity<H: AuthHost>(
         )),
         Err(Error::Jwt(JwtDenial::UserNotFound { .. })) if is_admin => Ok((
             ClaimIdentity {
+                is_proxy_admin: is_admin,
                 user_id,
                 agent_id,
                 user: None,
@@ -208,7 +208,7 @@ pub(crate) async fn admin_user<H: AuthHost>(
                 upsert: false,
                 email_verified: claims::email_verified(claims),
             };
-            Ok(host.user(&lookup).await?.found())
+            Ok(host.find_user(&lookup).await?.into_user())
         }
     }
 }

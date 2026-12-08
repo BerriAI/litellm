@@ -17,6 +17,7 @@ mod access_group;
 mod agent_identity;
 mod audit_log;
 mod budget;
+mod budget_scope;
 mod config;
 mod credential;
 mod database;
@@ -26,6 +27,7 @@ mod inserted;
 mod jwt_key_mapping;
 mod key;
 mod key_owners;
+mod mcp_server;
 mod model_access_group;
 mod object_permission;
 mod organization;
@@ -47,6 +49,7 @@ pub use access_group::{AccessGroup, AccessGroupRepository};
 pub use agent_identity::AgentIdentityRepository;
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use budget::{Budget, BudgetRepository};
+pub use budget_scope::{BudgetScopeRepository, NewScope, ScopeLimit, ScopeSpend, SpendFilter};
 pub use config::{ConfigParam, ConfigRepository};
 pub use credential::{Credential, CredentialRepository};
 pub use database::{Database, Side};
@@ -56,6 +59,7 @@ pub use inserted::Inserted;
 pub use jwt_key_mapping::{JwtKeyMappingRepository, MappedClaim, NewKeyMapping};
 pub use key::{FetchedKey, KeyRepository, KeyView};
 pub use key_owners::{KeyOwnerIds, KeyOwners, KeyOwnersRepository};
+pub use mcp_server::McpServerRepository;
 pub use model_access_group::{ModelAccessGroupBudget, ModelAccessGroupRepository};
 pub use object_permission::{ObjectPermission, ObjectPermissionRepository};
 pub use organization::{Organization, OrganizationRepository};
@@ -67,9 +71,13 @@ pub use spend_log::{
 };
 pub use stored_objects::{StoredObjects, StoredObjectsRepository};
 pub use tag::{Tag, TagRepository};
-pub use team::{Team, TeamRepository};
+pub use team::{InsertedTeam, NewTeam, Team, TeamRepository};
 pub use team_membership::{
-    AddedMember, MemberAdd, MemberBudget, NewMemberBudget, TeamMembership, TeamMembershipRepository,
+    AddedMember, JoinBudget, MemberAdd, MemberBudget, MemberRemove, NewCappedMemberBudget,
+    NewMemberBudget, RefusedRoster, RemovedMember, RosterRole, TeamMembership,
+    TeamMembershipRepository,
 };
 pub use ui_settings::UiSettingsRepository;
-pub use user::{NewUserDefaults, SignIn, User, UserRepository};
+pub use user::{
+    NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User, UserRepository,
+};

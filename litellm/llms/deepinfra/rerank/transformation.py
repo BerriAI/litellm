@@ -24,6 +24,7 @@ from litellm.types.rerank import (
     RerankResponseResult,
     RerankTokens,
 )
+from litellm.types.utils import ModelInfo
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -98,30 +99,24 @@ class DeepinfraRerankConfig(BaseRerankConfig):
 
     def validate_environment(
         self,
-        headers: Mapping[str, str],
+        headers: Mapping[str, object],
         model: str,
         api_key: str | None = None,
         optional_params: Mapping[str, object] | None = None,
         litellm_params: Mapping[str, object] | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         if api_key is None:
             api_key = get_secret_str("DEEPINFRA_API_KEY")
 
         if api_key is None:
             raise ValueError("Deepinfra API key is required. Please set 'DEEPINFRA_API_KEY' environment variable")
 
-        default_headers: Final = {
+        return {
             "Authorization": f"Bearer {api_key}",
             "accept": "application/json",
             "content-type": "application/json",
+            **headers,
         }
-
-        # If 'Authorization' is provided in headers, it overrides the default.
-        if "Authorization" in headers:
-            default_headers["Authorization"] = headers["Authorization"]
-
-        # Merge other headers, overriding any default ones except Authorization
-        return {**default_headers, **headers}
 
     def map_cohere_rerank_params(
         self,
@@ -242,6 +237,28 @@ class DeepinfraRerankConfig(BaseRerankConfig):
 
             rerank_response.hidden_params["model"] = model
             return rerank_response
+
+    def calculate_rerank_cost(
+        self,
+        model: str,
+        custom_llm_provider: str | None = None,
+        billed_units: RerankBilledUnits | None = None,
+        model_info: ModelInfo | None = None,
+    ) -> tuple[float, float]:
+        if model_info is None or billed_units is None:
+            return 0.0, 0.0
+        if model_info.get("input_cost_per_query") is not None and billed_units.get("search_units") is not None:
+            return super().calculate_rerank_cost(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                billed_units=billed_units,
+                model_info=model_info,
+            )
+        input_cost_per_token: Final = model_info.get("input_cost_per_token")
+        total_tokens: Final = billed_units.get("total_tokens")
+        if input_cost_per_token is None or total_tokens is None:
+            return 0.0, 0.0
+        return input_cost_per_token * total_tokens, 0.0
 
     def get_supported_cohere_rerank_params(self, model: str) -> list[str]:
         return ["query", "documents"]

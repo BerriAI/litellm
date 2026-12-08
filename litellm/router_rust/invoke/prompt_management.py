@@ -9,7 +9,7 @@ object, and the rendered model called directly, or routed when it names a group.
 from collections.abc import Mapping
 from typing import Final
 
-from litellm.litellm_core_utils.core_helpers import without
+from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names, without
 from litellm.router_rust.invoke.cache_controls import report_ignored_cache_controls, with_model_cache_controls
 from litellm.router_rust.invoke.endpoints import PLANS, EndpointCore
 from litellm.router_rust.invoke.shaping import as_dict, update_kwargs_with_deployment
@@ -29,7 +29,7 @@ def is_prompt_management_model(core: EndpointCore, model: str) -> bool:
     if not isinstance(litellm_model, str) or "/" not in litellm_model:
         return False
     known: Final = core.host.dynamic().known_custom_logger_compatible_callbacks
-    return litellm_model.split("/")[0] in known
+    return litellm_model.split("/", 1)[0] in prompt_management_callback_names(known)
 
 
 def _logging_and_kwargs(

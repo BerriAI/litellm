@@ -6,7 +6,7 @@ and lives in `litellm.integrations.lens.exporter` and `tracing_endpoints`; none 
 """
 
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote
@@ -46,12 +46,13 @@ _REQUEST_HEADERS: Final = frozenset({"content-type", "x-lens-contract", "idempot
 _RESPONSE_HEADERS: Final = frozenset({"content-type", "content-disposition", "retry-after", "x-lens-contract"})
 _PRIVATE: Final = MappingProxyType({"cache-control": "private, no-store"})
 _UI_MOUNT_HEADER: Final = "x-lens-ui-mount"
-_UI_RESPONSE_HEADERS: Final = frozenset({"content-type", "cache-control", "x-content-type-options"})
+_UI_RESPONSE_HEADERS: Final = frozenset({"content-type", "cache-control", "x-content-type-options", "x-lens-ui-auth"})
 _UI_FRAME: Final = "frame-ancestors 'self'"
 
 
-def _framed_policy(upstream: str | None) -> str:
+def _framed_policy(upstream_headers: Mapping[str, str]) -> str:
     """Lens's own content policy with its framing rule replaced by one that lets only the dashboard frame it."""
+    upstream: Final = upstream_headers.get("content-security-policy")
     kept: Final = tuple(
         directive.strip()
         for directive in (upstream or "").split(";")
@@ -114,7 +115,7 @@ async def lens_ui_asset(
                 headers={
                     **{name: value for name, value in response.headers.items() if name in _UI_RESPONSE_HEADERS},
                     "x-frame-options": "SAMEORIGIN",
-                    "content-security-policy": _framed_policy(response.headers.get("content-security-policy")),
+                    "content-security-policy": _framed_policy(response.headers),
                 },
                 reservation=reservation,
             )
@@ -202,6 +203,10 @@ async def dashboard_session(
     return auth if auth.user_id == user_id else None
 
 
+def has_key_header(request: Request) -> bool:
+    return any(request.headers.get(name) for name in (*_KEY_HEADERS, *_configured_key_header()))
+
+
 async def page_auth(
     request: Request,
     *,
@@ -209,7 +214,7 @@ async def page_auth(
     key: Callable[[Request, str], Awaitable[UserAPIKeyAuth]] = _key_auth,
 ) -> UserAPIKeyAuth:
     """A key when the caller sends one (the CLI, MCP clients), otherwise the dashboard login the browser holds."""
-    if any(request.headers.get(name) for name in (*_KEY_HEADERS, *_configured_key_header())):
+    if has_key_header(request):
         return await key(request, request.headers.get(SpecialHeaders.openai_authorization.value, ""))
     auth: Final = await session(request)
     if auth is None:
