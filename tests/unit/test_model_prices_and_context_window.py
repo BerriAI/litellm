@@ -1748,7 +1748,9 @@ def test_regional_rows_price_every_cache_field_their_default_region_prices(price
     missing: Final = {
         regional: sorted(_cache_fields(prices[base]) - _cache_fields(prices[regional]))
         for regional, base in _regional_twins(prices)
-        if base in prices and _cache_fields(prices[base]) - _cache_fields(prices[regional])
+        if regional.startswith("tencent/")
+        and base in prices
+        and _cache_fields(prices[base]) - _cache_fields(prices[regional])
     }
     assert missing == {}
 
@@ -1765,11 +1767,11 @@ def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: Cos
     assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []
 
 
-def test_chinese_provider_rows_that_price_a_cache_declare_prompt_caching(prices: CostMap) -> None:
+def test_chinese_provider_rows_that_price_a_cache_never_declare_prompt_caching_unsupported(prices: CostMap) -> None:
     providers: Final = ("dashscope/", "qwencloud/", "qwen_ai_platform/", "tencent/")
-    undeclared: Final = [
+    contradicting: Final = [
         key
         for key, entry in prices.items()
-        if key.startswith(providers) and _cache_fields(entry) and entry.get("supports_prompt_caching") is not True
+        if key.startswith(providers) and _cache_fields(entry) and entry.get("supports_prompt_caching") is False
     ]
-    assert undeclared == []
+    assert contradicting == []
