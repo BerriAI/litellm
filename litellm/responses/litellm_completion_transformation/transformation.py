@@ -1346,9 +1346,10 @@ class ChatCompletionSession(TypedDict, total=False):
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
     replayed_replies: ReadOnly[int]
-    previous_response_ids: ReadOnly[tuple[str, ...]]
+    previous_response_ids: ReadOnly[tuple[str, ...] | None]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
-    rebuilds exactly this path instead of the whole session."""
+    rebuilds exactly this path instead of the whole session. None when the lookup found no turns, so the new turn
+    stores no path and its follow-ups fall back to the whole session."""
 
 
 ########### End of Initialize Classes used for Responses API  ###########

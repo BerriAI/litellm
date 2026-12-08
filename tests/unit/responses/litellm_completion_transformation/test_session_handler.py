@@ -1518,6 +1518,44 @@ async def test_the_replayed_turns_become_the_next_turns_path_to_the_root():
 
 
 @pytest.mark.asyncio
+async def test_a_turn_whose_lookup_finds_no_turns_stores_no_path_so_its_follow_ups_read_the_whole_session(
+    instant_session_lookup_retries: None,
+):
+    """An empty path would cut every later turn off from the turns this one continued once their rows are written."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB([])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "not-written-yet"
+        )
+
+    assert session["messages"] == []
+    assert session.get("previous_response_ids") is None
+
+
+@pytest.mark.asyncio
+async def test_a_turn_continued_along_a_stored_path_takes_the_session_of_the_turn_it_continues():
+    """The root of the path may belong to another session, and a follow-up without its own stays in its parent's."""
+    fake_prisma_client: Final = _FakePrismaClient(results=[])
+    fake_prisma_client.db = _SqliteBackedPrismaDB(
+        [
+            ("root", "key", "first-session", "2026-01-01T00:00:01", "", ""),
+            ("child", "key", "second-session", "2026-01-01T00:00:02", "", ""),
+        ],
+        metadata={"root": _stored_path(), "child": _stored_path("root")},
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            "child"
+        )
+
+    assert session["previous_response_ids"] == ("root", "child")
+    assert session["litellm_session_id"] == "second-session"
+
+
+@pytest.mark.asyncio
 async def test_a_turn_continuing_a_session_stored_before_paths_existed_records_every_turn_it_replayed():
     """The legacy replay feeds the whole session to the model, so the new turn's path must name all of it."""
     fake_prisma_client: Final = _FakePrismaClient(

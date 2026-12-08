@@ -675,14 +675,11 @@ class ResponsesSessionHandler:
         all_spend_logs: Final = turns.spend_logs
         verbose_proxy_logger.debug("found %s spend logs for this response id", len(all_spend_logs))
 
-        litellm_session_id: object = None
-        if len(all_spend_logs) > 0:
-            litellm_session_id = all_spend_logs[0].get("session_id")
-
         proxy_server_requests: Final = turns.proxy_server_requests
         replayable_turns: Final = _turns_through_referenced_response(
             all_spend_logs, _referenced_request_ids(previous_response_id, client_response_ids)
         )
+        referenced_turn: Final = all_spend_logs[replayable_turns - 1] if all_spend_logs else None
         start: Final = _replay_start(
             all_spend_logs[:replayable_turns], proxy_server_requests[:replayable_turns], resent_reply_count
         )
@@ -724,14 +721,18 @@ class ResponsesSessionHandler:
         )
         return ChatCompletionSession(
             messages=chat_completion_message_history,
-            litellm_session_id=litellm_session_id,
+            litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
             replayed_replies=_replies_through(start, replayed_turns),
-            previous_response_ids=tuple(
-                _REQUEST_IDS_ADAPTER.validate_python(
-                    [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+            previous_response_ids=(
+                tuple(
+                    _REQUEST_IDS_ADAPTER.validate_python(
+                        [spend_log["request_id"] for spend_log in all_spend_logs[:replayed_turns]]
+                    )
                 )
+                if all_spend_logs
+                else None
             ),
         )
 
