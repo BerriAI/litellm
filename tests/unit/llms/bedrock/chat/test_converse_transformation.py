@@ -9481,7 +9481,9 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
         )
 
 
-@pytest.mark.parametrize(("sampling", "sent"), [({"temperature": 0.5}, {"temperature": 0.5}), ({"top_p": 0.9}, {"topP": 0.9})])
+@pytest.mark.parametrize(
+    ("sampling", "sent"), [({"temperature": 0.5}, {"temperature": 0.5}), ({"top_p": 0.9}, {"topP": 0.9})]
+)
 def test_converse_sampling_params_forwarded_on_models_that_accept_them(sampling, sent):
     config = AmazonConverseConfig()
 
@@ -10962,7 +10964,9 @@ def test_map_openai_params_retains_sampling_params_for_supported_models():
     assert result.get("topP") == 0.8
 
 
-@pytest.mark.parametrize("model", ["bedrock/converse/us.anthropic.claude-pair-9-v1:0", "us.anthropic.claude-pair-9-v1:0"])
+@pytest.mark.parametrize(
+    "model", ["bedrock/converse/us.anthropic.claude-pair-9-v1:0", "us.anthropic.claude-pair-9-v1:0"]
+)
 def test_drop_params_sends_only_temperature_to_claude_that_rejects_temperature_with_top_p(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
