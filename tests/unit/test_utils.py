@@ -1151,7 +1151,6 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
                 "supports_pdf_input": {"type": "boolean"},
                 "supports_part_media_resolution": {"type": "boolean"},
                 "supports_media_in_tool_response": {"type": "boolean"},
-                "supports_media_resolution_in_tool_response": {"type": "boolean"},
                 "prompt_cache_min_tokens": {"type": "number"},
                 "supports_prompt_cache_breakpoint": {"type": "boolean"},
                 "supports_thinking_cache_preservation": {"type": "boolean"},

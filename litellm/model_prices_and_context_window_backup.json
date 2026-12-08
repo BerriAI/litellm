@@ -30505,7 +30505,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "input_cost_per_token_priority": 3.6e-06,
         "input_cost_per_token_above_200k_tokens_priority": 7.2e-06,
         "output_cost_per_token_priority": 2.16e-05,
@@ -30583,7 +30582,6 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "supports_media_resolution_in_tool_response": false,
         "web_search_billing_unit": "per_query",
         "input_cost_per_audio_token_above_200k_tokens_priority": 1.8e-06,
         "input_cost_per_audio_token_above_200k_tokens_flex": 5e-07,
@@ -30637,7 +30635,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "input_cost_per_token_priority": 2.7e-06,
         "input_cost_per_audio_token_priority": 2.7e-06,
         "output_cost_per_token_priority": 1.62e-05,
@@ -30709,7 +30706,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "input_cost_per_token_priority": 1.35e-06,
         "output_cost_per_token_priority": 6.75e-06,
         "cache_read_input_token_cost_priority": 1.35e-07,
@@ -30777,7 +30773,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "input_cost_per_token_priority": 1.35e-06,
         "output_cost_per_token_priority": 6.75e-06,
         "cache_read_input_token_cost_priority": 1.35e-07,
@@ -30859,7 +30854,6 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "supports_media_resolution_in_tool_response": false,
         "web_search_billing_unit": "per_query"
     },
     "vertex_ai/gemini-3.8-flash-cyber": {
@@ -30910,8 +30904,7 @@
         "supports_video_input": true,
         "supports_vision": true,
         "supports_web_search": false,
-        "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false
+        "supports_native_streaming": true
     },
     "vertex_ai/gemini-3.8-live": {
         "gemini_audio_only_live": true,
@@ -31015,7 +31008,6 @@
         "supports_vision": true,
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
-        "supports_media_resolution_in_tool_response": false,
         "web_search_billing_unit": "per_query",
         "input_cost_per_token_above_200k_tokens_flex": 2e-06,
         "output_cost_per_token_above_200k_tokens_flex": 9e-06
@@ -31066,7 +31058,6 @@
         "supports_search_tools_with_functions": true,
         "supports_url_context": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "input_cost_per_token_priority": 3.6e-06,
         "input_cost_per_token_above_200k_tokens_priority": 7.2e-06,
         "output_cost_per_token_priority": 2.16e-05,
@@ -53641,7 +53632,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "search_context_cost_per_query": {
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014,
@@ -53710,7 +53700,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "search_context_cost_per_query": {
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014,
@@ -53786,7 +53775,6 @@
         "supports_web_search": true,
         "supports_search_tools_with_functions": true,
         "supports_native_streaming": true,
-        "supports_media_resolution_in_tool_response": false,
         "search_context_cost_per_query": {
             "search_context_size_low": 0.014,
             "search_context_size_medium": 0.014,

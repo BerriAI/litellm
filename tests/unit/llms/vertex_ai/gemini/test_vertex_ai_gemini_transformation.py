@@ -499,47 +499,23 @@ _VIEW_IMAGE_RESPONSE: Final = {"id": "call_shot", "name": "view_image", "respons
 
 
 @pytest.mark.parametrize(
-    ("file", "nests_resolution", "expected"),
+    ("file", "resolution"),
     [
-        (
-            {"file_data": _PNG_URL, "detail": "original"},
-            True,
-            [{"function_response": {**_VIEW_IMAGE_RESPONSE, "parts": [{**_PNG_PART, **_ULTRA_HIGH}]}}],
-        ),
-        (
-            {"file_data": _PNG_URL, "detail": "original"},
-            False,
-            [{"function_response": _VIEW_IMAGE_RESPONSE}, {**_PNG_PART, **_ULTRA_HIGH}],
-        ),
-        (
-            {"file_data": _PNG_URL, "detail": "low"},
-            True,
-            [
-                {
-                    "function_response": {
-                        **_VIEW_IMAGE_RESPONSE,
-                        "parts": [{**_PNG_PART, "media_resolution": {"level": "MEDIA_RESOLUTION_LOW"}}],
-                    }
-                }
-            ],
-        ),
-        ({"file_data": _PNG_URL}, False, [{"function_response": {**_VIEW_IMAGE_RESPONSE, "parts": [_PNG_PART]}}]),
+        ({"file_data": _PNG_URL, "detail": "original"}, _ULTRA_HIGH),
+        ({"file_data": _PNG_URL, "detail": "low"}, {"media_resolution": {"level": "MEDIA_RESOLUTION_LOW"}}),
+        ({"file_data": _PNG_URL}, {}),
     ],
 )
-def test_vertex_tool_result_file_image_moves_out_only_when_its_resolution_would_be_ignored(
-    monkeypatch: pytest.MonkeyPatch, file: Mapping[str, str], nests_resolution: bool, expected: list[object]
+def test_vertex_tool_result_file_image_keeps_its_detail(
+    monkeypatch: pytest.MonkeyPatch, file: Mapping[str, str], resolution: Mapping[str, object]
 ) -> None:
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    model: Final = "gemini-3.5-flash"
+    model: Final = "gemini-4-neon"
     monkeypatch.setitem(
         litellm.model_cost,
         f"vertex_ai/{model}",
-        {
-            "supports_part_media_resolution": True,
-            "supports_media_in_tool_response": True,
-            "supports_media_resolution_in_tool_response": nests_resolution,
-        },
+        {"supports_part_media_resolution": True, "supports_media_in_tool_response": True},
     )
     messages: Final[list[AllMessageValues]] = [
         {
@@ -551,7 +527,7 @@ def test_vertex_tool_result_file_image_moves_out_only_when_its_resolution_would_
 
     result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
 
-    assert result[-1]["parts"] == expected
+    assert result[-1]["parts"] == [{"function_response": {**_VIEW_IMAGE_RESPONSE, "parts": [{**_PNG_PART, **resolution}]}}]
 
 
 

@@ -1722,7 +1722,6 @@ def convert_to_gemini_tool_call_result(
     *,
     allow_gemini_file_references: bool = False,
     supports_media_in_tool_response: bool = True,
-    nests_media_resolution: bool = True,
     drop_params: bool = False,
     model: str | None = None,
     custom_llm_provider: str | None = None,
@@ -1916,9 +1915,7 @@ def convert_to_gemini_tool_call_result(
     # For multimodal function responses, Gemini expects media parts nested
     # inside functionResponse.parts instead of sibling content parts.
     if media_parts:
-        if not supports_media_in_tool_response or (
-            not nests_media_resolution and any("media_resolution" in part for part in media_parts)
-        ):
+        if not supports_media_in_tool_response:
             return [_part, *(VertexPartType(**part) for part in media_parts)]
         _function_response["parts"] = media_parts
         return [_part]

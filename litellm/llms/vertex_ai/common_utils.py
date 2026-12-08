@@ -81,11 +81,7 @@ def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) 
 
 def gemini_media_capability(
     model: str,
-    key: Literal[
-        "supports_part_media_resolution",
-        "supports_media_in_tool_response",
-        "supports_media_resolution_in_tool_response",
-    ],
+    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
     *,
     custom_llm_provider: str | None = None,
 ) -> bool:

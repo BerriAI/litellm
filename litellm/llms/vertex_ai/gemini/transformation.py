@@ -1485,10 +1485,6 @@ def gemini_convert_messages_with_history(
                     or gemini_media_capability(
                         model, "supports_media_in_tool_response", custom_llm_provider=custom_llm_provider
                     ),
-                    nests_media_resolution=model is None
-                    or gemini_media_capability(
-                        model, "supports_media_resolution_in_tool_response", custom_llm_provider=custom_llm_provider
-                    ),
                     drop_params=drop_params,
                     model=model,
                     custom_llm_provider=custom_llm_provider,
