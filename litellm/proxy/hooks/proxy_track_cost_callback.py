@@ -693,13 +693,13 @@ class _ProxyDBLogger(CustomLogger):
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
-        callback_kwargs: Final = dict(kwargs)
-        if self.spend_event_producer is None or not is_offloadable_success(response_obj, kwargs):
-            await self._PROXY_track_cost_callback(callback_kwargs, response_obj, start_time, end_time)
-            return
-        metadata: Final[object] = get_litellm_metadata_from_kwargs(kwargs=callback_kwargs)
-        if _has_assigned_pattern_budget(metadata):
-            await self._PROXY_track_cost_callback(callback_kwargs, response_obj, start_time, end_time)
+        params: Final = _str_keyed_fields(kwargs.get("litellm_params"))
+        if (
+            self.spend_event_producer is None
+            or not is_offloadable_success(response_obj, kwargs)
+            or any(has_assigned_pattern_budget(params.get(slot)) for slot in ("metadata", "litellm_metadata"))
+        ):
+            await self._PROXY_track_cost_callback(dict(kwargs), response_obj, start_time, end_time)
             return
         event: Final = build_spend_event(
             kwargs,
@@ -1133,10 +1133,11 @@ class _ProxyDBLogger(CustomLogger):
                 else priced_cost
             )
             margin_payload: Final = cast(StandardLoggingPayload | None, sl_object)  # cast-ok: callback payload contract
+            call_metadata: Final = _BATCH_CALLBACK_FIELDS.validate_python(metadata)
             response_cost: Final = apply_callback_customer_cost_margin(
                 margin_payload,
                 allowance_adjusted_cost,
-                request_customer_cost_margin(_BATCH_CALLBACK_FIELDS.validate_python(metadata)),
+                request_customer_cost_margin(call_metadata),
             )
             tags: Final = _get_request_tags_for_cost_tracking(
                 sl_object=sl_object,
@@ -1168,7 +1169,7 @@ class _ProxyDBLogger(CustomLogger):
                     app_id=_tracked_app_id(
                         metadata,  # pyright: ignore[reportUnknownArgumentType]  # validated legacy callback metadata
                     ),
-                    has_pattern_budget=_has_assigned_pattern_budget(metadata),
+                    has_pattern_budget=has_assigned_pattern_budget(call_metadata),
                 ):
                     ## UPDATE DATABASE
                     charged_cost: Final = await _charge_request_cost(
@@ -1501,7 +1502,7 @@ def _tracked_app_id(metadata: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _has_assigned_pattern_budget(metadata: object) -> bool:
+def has_assigned_pattern_budget(metadata: object) -> bool:
     stamp: Final = _str_keyed_fields(metadata).get(BAGGAGE_MAPPED_TAGS_METADATA_KEY)
     return isinstance(stamp, BaggageMappedTagsStamp) and any(
         tag.startswith(PATTERN_BUDGET_TAG_PREFIX) for tag in stamp.tags

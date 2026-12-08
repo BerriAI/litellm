@@ -2799,7 +2799,7 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def add_request_tag_to_metadata(
         llm_router: Router | None,
-        headers: Mapping[str, str],
+        headers: Mapping[str, object],
         data: dict[str, object],
     ) -> list[str] | None:
         _strip_system_tags(data)
@@ -2807,7 +2807,7 @@ class LiteLLMProxyRequestSetup:
         if isinstance(body_tags, list):
             return [tag for tag in _OBJECT_LIST_ADAPTER.validate_python(body_tags) if isinstance(tag, str)]
 
-        header_tags: Final[object] = headers.get("x-litellm-tags")
+        header_tags: Final = headers.get("x-litellm-tags")
         if isinstance(header_tags, str):
             tags: Final = tuple(value.strip() for value in header_tags.split(","))
             return [tag for tag in tags if not is_system_tag(tag)]

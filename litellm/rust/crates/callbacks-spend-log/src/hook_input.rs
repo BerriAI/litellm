@@ -175,6 +175,7 @@ pub struct Success {
     pub settings: Settings,
     pub identity: Identity,
     pub call_type: Option<String>,
+    pub has_pattern_budget: bool,
     pub response: ResponseFacts,
     /// The logging payload's `cache_hit`, which the search free tier skips.
     pub cache_hit: bool,

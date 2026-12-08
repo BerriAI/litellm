@@ -26,6 +26,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _tracked_app_id,  # pyright: ignore[reportPrivateUsage]  # the cost callback's app attribution
     failure_spend_rows,
     failure_spend_start_time,
+    has_assigned_pattern_budget,
     tracks_failure_spend,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
@@ -186,6 +187,7 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
             "app_id": _tracked_app_id(metadata),
         },
         "call_type": _text(kwargs.get("call_type")),
+        "has_pattern_budget": has_assigned_pattern_budget(metadata),
         "response": {
             "defers_batch_cost": defers_batch_cost(kwargs, response),
             "unbilled_interaction": unbilled_interaction,

@@ -65,11 +65,9 @@ def is_baggage_mapped_route(route: str) -> bool:
 
 
 def reject_realtime_pattern_budgets() -> None:
-    from litellm.proxy.proxy_server import general_settings
+    from litellm.proxy.proxy_server import general_settings_view
 
-    raw_settings: Final[object] = general_settings
-    settings: Final = as_str_mapping(raw_settings)
-    if settings is not None and settings.get("request_pattern_tag_mappings"):
+    if general_settings_view().get("request_pattern_tag_mappings"):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Pattern budget assignments require HTTP inference")
 
 

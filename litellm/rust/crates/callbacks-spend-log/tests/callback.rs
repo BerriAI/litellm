@@ -675,22 +675,35 @@ async fn a_responses_turn_the_next_turn_reads_back_requests_a_flush(golden: (Jso
 }
 
 #[rstest]
+#[case::unassigned(false, None)]
+#[case::assigned(true, Some(0.25))]
 #[tokio::test]
-async fn a_request_with_no_identity_is_not_charged(golden: (Json, Json)) {
-    let (config, row) = golden;
+async fn anonymous_requests_only_charge_assigned_pattern_budgets(
+    golden: (Json, Json),
+    #[case] assigned: bool,
+    #[case] expected: Option<f64>,
+) {
+    let (config, mut row) = golden;
+    let tag = "litellm:budget:qa";
+    row["standard_logging_object"]["request_tags"] = json!([tag]);
     let harness = harness(Store::default());
     let mut request = success(&config, row);
     request["identity"] = json!({});
+    request["has_pattern_budget"] = json!(assigned);
 
-    let ran = run(
+    run(
         &harness,
         input(Hook::AttemptEnded, request, priced(0.25), None),
         false,
     )
     .await;
 
-    assert!(ran.calls.is_empty());
-    assert!(queued(&harness).is_empty());
+    assert_eq!(counter(&harness, "spend:tag:litellm:budget:qa"), expected);
+    let charges: Vec<_> = queued(&harness)
+        .iter()
+        .map(|entry| row_json(entry)["spend"].as_f64().unwrap())
+        .collect();
+    assert_eq!(charges, expected.into_iter().collect::<Vec<_>>());
 }
 
 #[rstest]

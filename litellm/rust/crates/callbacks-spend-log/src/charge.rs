@@ -1011,6 +1011,7 @@ fn should_track_cost_callback(success: &Success) -> bool {
         || identity.user_id.is_some()
         || identity.team_id.is_some()
         || identity.end_user_id.is_some()
+        || success.has_pattern_budget
         || policy::tracks_unattributed(success.call_type.as_deref())
 }
 
