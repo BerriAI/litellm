@@ -178,3 +178,12 @@ _SCALAR_DEFAULTS = {
     "api_key": getattr(litellm, "api_key", None),
     "cohere_key": getattr(litellm, "cohere_key", None),
 }
+
+
+def test_get_llm_provider_hyperbolic_non_default_port_requires_explicit_api_key(monkeypatch):
+    monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
+    api_base = "https://api.hyperbolic.ai:8443/inference/v1"
+    with pytest.raises(litellm.exceptions.BadRequestError, match="requires an explicit api_key"):
+        get_llm_provider(model="deepseek-v3", api_base=api_base)
+    _, provider, api_key, _ = get_llm_provider(model="deepseek-v3", api_base=api_base, api_key="caller-key")
+    assert (provider, api_key) == ("hyperbolic", "caller-key")
