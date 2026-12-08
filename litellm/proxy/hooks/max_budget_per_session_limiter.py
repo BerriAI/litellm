@@ -153,7 +153,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             return None
 
         max_budget = float(max_budget)
-        cache_key: Final = self._make_cache_key(session_id)
+        cache_key: Final = self._make_cache_key(session_id, user_api_key_dict)
         current_spend: Final = await self._get_current_spend(cache_key)
 
         verbose_proxy_logger.debug(
@@ -217,7 +217,8 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if defers_batch_cost(callback_fields, response_obj):
                 return
 
-            cache_key: Final = self._make_cache_key(str(session_id))
+            auth: Final = metadata.get("user_api_key_auth")
+            cache_key: Final = self._make_cache_key(str(session_id), auth if isinstance(auth, UserAPIKeyAuth) else None)
             job: Final = job_to_charge_once(callback_fields, response_obj, response_cost)
             if job is None:
                 await self._increment_spend(cache_key, response_cost)
@@ -275,8 +276,8 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             return float(max_budget)
         return None
 
-    def _make_cache_key(self, session_id: str) -> str:
-        return session_limit_cache_key("session_budget", session_id, "spend")
+    def _make_cache_key(self, session_id: str, auth: UserAPIKeyAuth | None = None) -> str:
+        return session_limit_cache_key("session_budget", session_id, "spend", auth)
 
     async def _charge_job_once(self, cache_key: str, job: ChargeOnceJob, response_cost: float) -> None:
         marker_key: Final = job_charged_once_marker_key(spend_key=cache_key, job=job)

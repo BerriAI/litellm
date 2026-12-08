@@ -578,9 +578,17 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             model_value: Final = request.get("model")
             _model: Final = model_value if isinstance(model_value, str) else None
             model_limits: Final = _key_model_limits(user_api_key_dict, _model)
-            scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
             if shared_slot is not None:
-                await self._acquire_shared_key(shared_slot, scopes, _model)
+                await self._acquire_shared_key(
+                    shared_slot, _limit_or_unlimited(user_api_key_dict.max_parallel_requests), _model
+                )
+            scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
+            if shared_slot is not None and websocket_slot is None and request_slots is not None:
+                if not request_slots.accepting_slots:
+                    self.raise_rate_limit_error(
+                        additional_details="Request closed during parallel admission", requested_model=_model
+                    )
+                request_slots.push_async_callback(self._release_shared_key, shared_slot)
             for scope in scopes:
                 await self._admit_scope(
                     user_api_key_dict,
@@ -593,12 +601,6 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                     native_websocket=websocket_slot is not None,
                     shared_parallel=shared_slot is not None,
                 )
-            if shared_slot is not None and websocket_slot is None and request_slots is not None:
-                if not request_slots.accepting_slots:
-                    self.raise_rate_limit_error(
-                        additional_details="Request closed during parallel admission", requested_model=_model
-                    )
-                request_slots.push_async_callback(self._release_shared_key, shared_slot)
             if websocket_slot is not None:
                 key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
                 if key is not None:
@@ -627,22 +629,28 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             await self._release_shared_key(shared_slot)
             raise
 
-    async def _acquire_shared_key(
-        self, shared_slot: _SharedSlot, scopes: tuple[_RateLimitScope, ...], model: str | None
-    ) -> None:
-        scope: Final = next(scope for scope in scopes if scope.rate_limit_type == "key")
+    async def _acquire_shared_key(self, shared_slot: _SharedSlot, max_parallel: int, model: str | None) -> None:
         key, slot = shared_slot
         slots: Final = self._shared_key_slots.setdefault(key, {})
-        if len(slots) >= scope.max_parallel_requests:
+
+        def reject() -> NoReturn:
+            self.raise_rate_limit_error(
+                additional_details=f"Hit key concurrent request limit: {max_parallel}",
+                rate_limit_type=RateLimitType.CONCURRENT_REQUESTS,
+                requested_model=model,
+                descriptor_key="key",
+            )
+
+        if len(slots) >= max_parallel:
             if not slots:
                 del self._shared_key_slots[key]
-            self._raise_limit_reached(scope, RateLimitType.CONCURRENT_REQUESTS, model)
+            reject()
         slots[slot] = True
 
         async def acquire() -> None:
             try:
                 result: Final = await self._shared_rate_limits.parallel_acquire(
-                    ((key, scope.max_parallel_requests),), _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS, slot, batch=Batch.NONE
+                    ((key, max_parallel),), _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS, slot, batch=Batch.NONE
                 )
             except RedisStoreError as error:
                 if error.args[:1] == ("breaker_open",):
@@ -650,7 +658,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 raise
             if isinstance(result, GaugeOverLimit):
                 slots[slot] = False
-                self._raise_limit_reached(scope, RateLimitType.CONCURRENT_REQUESTS, model)
+                reject()
 
         # The caller releases the slot on failure. Wait out a cancelled acquire so Redis sees release last.
         task: Final = asyncio.create_task(acquire())
@@ -695,7 +703,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     def _queue_shared_release(self, shared_slot: _SharedSlot) -> None:
         self._pending_shared_releases[shared_slot] = monotonic() + _NATIVE_WEBSOCKET_SLOT_TTL_SECONDS
         if self._shared_release_retry is None or self._shared_release_retry.done():
-            self._shared_release_retry = asyncio.create_task(self._retry_shared_releases(), context=Context())
+            self._shared_release_retry = Context().run(asyncio.create_task, self._retry_shared_releases())
 
     async def _retry_shared_releases(self) -> None:
         while self._pending_shared_releases:
@@ -811,12 +819,12 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         try:
             await admission.write
         finally:
-            await self._release_shared_key(admission.shared_slot)
             if admission.websocket_slot is None:
                 await self._release_websocket_parallel_slot(user_api_key_dict, admission.has_global_slot)
             else:
                 self._global_websocket_slots.discard(admission.websocket_slot)
                 self._release_native_websocket_key(user_api_key_dict, admission.websocket_slot)
+                await self._release_shared_key(admission.shared_slot)
 
     def _release_native_websocket_key(self, auth: UserAPIKeyAuth, slot: str) -> None:
         api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(auth)

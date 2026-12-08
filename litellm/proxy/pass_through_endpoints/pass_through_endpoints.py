@@ -876,6 +876,8 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
         if websocket_session_id is not None:
             _metadata["session_id"] = websocket_session_id
             _metadata["agent_id"] = user_api_key_dict.agent_id
+        if _metadata.get("session_id") is not None:
+            _metadata["user_api_key_auth"] = LiteLLMProxyRequestSetup.auth_for_request_metadata(user_api_key_dict)
         # The per-model budget counters are keyed off these. get_sanitized_user_information_from_key
         # returns StandardLoggingUserAPIKeyMetadata, which carries no budget field, so without this
         # the post-call increment finds nothing and every passthrough request goes untracked and

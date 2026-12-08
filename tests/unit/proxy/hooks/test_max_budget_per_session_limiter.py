@@ -31,7 +31,6 @@ from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.hooks.max_budget_per_session_limiter import (
     PROXY_MaxBudgetPerSessionHandler,
 )
-from litellm.proxy.hooks.rate_limiter_utils import isolated_session_limits
 from litellm.proxy.utils import InternalUsageCache
 from litellm.types.agents import AgentResponse
 from litellm.types.utils import ModelResponse, Usage
@@ -93,7 +92,7 @@ async def test_budget_per_session_exceeds_budget():
     )
 
     session_id = "session-over-budget"
-    cache_key = handler._make_cache_key(session_id)
+    cache_key = handler._make_cache_key(session_id, user_api_key_dict)
     await handler._increment_spend(cache_key, 1.50)
 
     mock_agent = _make_mock_agent(max_budget_per_session=1.0)
@@ -129,7 +128,7 @@ async def test_budget_per_session_independent_sessions():
         agent_id="agent-budget-123",
     )
 
-    cache_key_a = handler._make_cache_key("session-A")
+    cache_key_a = handler._make_cache_key("session-A", user_api_key_dict)
     await handler._increment_spend(cache_key_a, 3.0)
 
     mock_agent = _make_mock_agent(max_budget_per_session=2.0)
@@ -472,7 +471,12 @@ async def test_every_billed_image_refusal_of_a_fallback_chain_counts_toward_the_
 @pytest.mark.asyncio
 async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
     handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    session_metadata: Final = {"session_id": "session-refused-stream", "agent_id": "agent-budget-123"}
+    caller: Final = UserAPIKeyAuth(api_key="sk-test-key-budget", agent_id="agent-budget-123")
+    session_metadata: Final = {
+        "session_id": "session-refused-stream",
+        "agent_id": caller.agent_id,
+        "user_api_key_auth": caller,
+    }
 
     global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
     try:
@@ -484,7 +488,7 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
         )
         with pytest.raises(HTTPException) as exc_info:
             await handler.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test-key-budget", agent_id="agent-budget-123"),
+                user_api_key_dict=caller,
                 cache=DualCache(),
                 data={"metadata": {"session_id": "session-refused-stream"}},
                 call_type="",
@@ -496,8 +500,17 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "failure"])
-async def test_a_socket_charge_applies_to_the_authenticated_session_owner(outcome: str) -> None:
+@pytest.mark.parametrize(
+    ("charge_type", "next_call_type", "outcome"),
+    [
+        ("acompletion", "pass_through_endpoint", "success"),
+        ("pass_through_endpoint", "acompletion", "success"),
+        ("pass_through_endpoint", "acompletion", "failure"),
+    ],
+)
+async def test_session_spend_follows_the_authenticated_owner_across_transports(
+    charge_type: str, next_call_type: str, outcome: str
+) -> None:
     cache: Final = DualCache()
     handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(cache))
     agent: Final = _make_mock_agent(max_budget_per_session=1.0)
@@ -505,23 +518,22 @@ async def test_a_socket_charge_applies_to_the_authenticated_session_owner(outcom
     other: Final = payer.model_copy(update={"api_key": "other"})
     request: Final = {"metadata": {"session_id": "shared-trace"}}
     charge: Final = {
-        "call_type": "pass_through_endpoint",
+        "call_type": charge_type,
         "response_cost": 1.5,
-        "litellm_params": {"metadata": {**request["metadata"], "agent_id": agent.agent_id}},
+        "litellm_params": {
+            "metadata": {**request["metadata"], "agent_id": agent.agent_id, "user_api_key_auth": payer}
+        },
     }
     global_agent_registry.register_agent(agent)
     try:
-        with isolated_session_limits(payer):
-            if outcome == "success":
-                await handler.async_log_success_event(charge, None, None, None)
-            else:
-                await handler.async_log_failure_event(charge, None, None, None)
+        if outcome == "success":
+            await handler.async_log_success_event(charge, None, None, None)
+        else:
+            await handler.async_log_failure_event(charge, None, None, None)
 
-        with isolated_session_limits(other):
-            assert await handler.async_pre_call_hook(other, cache, request, "pass_through_endpoint") is None
-        assert await handler.async_pre_call_hook(payer, cache, request, "completion") is None
-        with isolated_session_limits(payer), pytest.raises(HTTPException) as exceeded:
-            await handler.async_pre_call_hook(payer, cache, request, "pass_through_endpoint")
+        assert await handler.async_pre_call_hook(other, cache, request, next_call_type) is None
+        with pytest.raises(HTTPException) as exceeded:
+            await handler.async_pre_call_hook(payer, cache, request, next_call_type)
         assert exceeded.value.status_code == 429
     finally:
         global_agent_registry.deregister_agent(agent_name=agent.agent_name)

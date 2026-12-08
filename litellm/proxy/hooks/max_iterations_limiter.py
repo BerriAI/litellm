@@ -116,7 +116,7 @@ class _PROXY_MaxIterationsHandler(CustomLogger):
         )
 
         # Increment and check
-        cache_key: Final = self._make_cache_key(session_id)
+        cache_key: Final = self._make_cache_key(session_id, user_api_key_dict)
         current_count: Final = await self._increment_and_get(cache_key)
 
         if current_count > max_iterations:
@@ -178,14 +178,14 @@ class _PROXY_MaxIterationsHandler(CustomLogger):
             return int(max_iterations)
         return None
 
-    def _make_cache_key(self, session_id: str) -> str:
+    def _make_cache_key(self, session_id: str, auth: UserAPIKeyAuth) -> str:
         """
         Create cache key for session iteration counter.
 
         Uses Redis hash-tag pattern {session_iterations:<session_id>} so all
         keys for a session land on the same Redis Cluster slot.
         """
-        return session_limit_cache_key("session_iterations", session_id, "count")
+        return session_limit_cache_key("session_iterations", session_id, "count", auth)
 
     async def _increment_and_get(self, cache_key: str) -> int:
         """

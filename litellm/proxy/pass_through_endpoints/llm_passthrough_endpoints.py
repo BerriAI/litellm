@@ -186,7 +186,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     ParallelRequestLimiterHook,
 )
-from litellm.proxy.hooks.rate_limiter_utils import isolated_session_limits
 from litellm.proxy.middleware.request_size_limit_middleware import (
     max_request_size_bytes,
     websocket_message_exceeds_limit,
@@ -4835,18 +4834,17 @@ async def soniox_websocket_route(
             )
             return session
 
-        with isolated_session_limits(user_api_key_dict):
-            await relay(
-                websocket=websocket,
-                target=target,
-                custom_headers={},
-                user_api_key_dict=user_api_key_dict,
-                forward_headers=False,
-                endpoint=_SONIOX_WEBSOCKET_ROUTE,
-                accept_websocket=False,
-                model=SONIOX_REALTIME_REGISTRY_KEY,
-                prepare_session=prepare_session,
-            )
+        await relay(
+            websocket=websocket,
+            target=target,
+            custom_headers={},
+            user_api_key_dict=user_api_key_dict,
+            forward_headers=False,
+            endpoint=_SONIOX_WEBSOCKET_ROUTE,
+            accept_websocket=False,
+            model=SONIOX_REALTIME_REGISTRY_KEY,
+            prepare_session=prepare_session,
+        )
     finally:
         if session is None:
             try:

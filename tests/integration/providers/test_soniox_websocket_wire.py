@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.client import Gateway, eventually, gateway_from_environment, string_value
 from integration._support.openai_wire import chat_reply
 from integration._support.process import graceful_stop_seconds, owned_proxy, private_state
 from integration._support.redis_process import owned_redis
@@ -270,6 +270,15 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 assert refused.value.response.status_code == 429
             assert accepted.qsize() == 1
 
+            def chat(request: Request) -> Reply:
+                assert request.target == "/v1/chat/completions"
+                return chat_reply("chatcmpl-session", "gpt-4o-mini", "hello", stream=False)
+
+            with wire_server(chat) as chat_peer:
+                chat_model: Final = scenario.model(api_base=f"{chat_peer.url}/v1")
+                await check_shared_session_iterations(proxy, endpoint, chat_model, setup)
+            assert accepted.qsize() == 2
+
             iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
             other_iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
             iteration_headers: Final = {
@@ -288,7 +297,7 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 async with connect(endpoint, additional_headers=other_headers) as other_session:
                     await other_session.send(setup)
                     assert await other_session.recv() == FINISHED
-            assert accepted.qsize() == 3
+            assert accepted.qsize() == 4
 
             single_connection_key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
             single_connection_headers: Final = {"Authorization": f"Bearer {single_connection_key}"}
@@ -300,11 +309,102 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 await waiting.send('{"model":"stt-rt-v5","context":{"terms":["example"]}}')
                 await waiting.wait_closed()
                 assert waiting.close_code == 1008
-            assert accepted.qsize() == 3
+            assert accepted.qsize() == 4
             async with asyncio.timeout(15), connect(endpoint, additional_headers=single_connection_headers) as capped:
                 await capped.send(setup)
                 assert await capped.recv() == FINISHED
-            assert accepted.qsize() == 4
+            assert accepted.qsize() == 5
+
+
+async def check_shared_session_iterations(proxy: Gateway, endpoint: str, chat_model: str, setup: str) -> None:
+    with proxy.scenario() as scenario:
+        key: Final = scenario.key(models=[MODEL, chat_model], metadata={"max_iterations": 1})
+        http_first: Final = {"Authorization": f"Bearer {key}", "x-litellm-trace-id": uuid4().hex}
+        socket_first: Final = {**http_first, "x-litellm-trace-id": uuid4().hex}
+        request: Final = {"model": chat_model, "messages": [{"role": "user", "content": "hello"}]}
+        async with asyncio.timeout(15), httpx.AsyncClient(base_url=str(proxy.client.base_url)) as client:
+            accepted: Final = await client.post("/v1/chat/completions", json=request, headers=http_first)
+            assert accepted.status_code == 200, accepted.text
+            with pytest.raises(InvalidStatus) as exhausted:
+                async with connect(endpoint, additional_headers=http_first):
+                    pytest.fail("The trace used its single iteration over HTTP")
+            assert exhausted.value.response.status_code == 429
+
+            async with connect(endpoint, additional_headers=socket_first) as socket:
+                await socket.send(setup)
+                assert await socket.recv() == FINISHED
+            refused: Final = await client.post("/v1/chat/completions", json=request, headers=socket_first)
+            assert refused.status_code == 429, refused.text
+
+
+async def test_soniox_and_http_share_recorded_session_spend(tmp_path: Path) -> None:
+    async def soniox(upstream: ServerConnection) -> None:
+        await upstream.recv()
+        await upstream.recv()
+        await upstream.send(FINISHED)
+
+    def chat(request: Request) -> Reply:
+        assert request.target == "/v1/chat/completions"
+        return chat_reply(f"chatcmpl-{uuid4().hex}", "gpt-4o-mini", "hello", stream=False)
+
+    async with serve(soniox, "127.0.0.1", 0) as peer:
+        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
+        provider_env: Final = {
+            "SONIOX_API_KEY": PROVIDER_KEY,
+            "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        }
+        with (
+            gateway_from_environment() as base,
+            wire_server(chat) as chat_peer,
+            owned_proxy(base, tmp_path, provider_env) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            scenario.model(name=MODEL, model=MODEL, api_key=None, api_base=None)
+            chat_model: Final = scenario.model(api_base=f"{chat_peer.url}/v1", input_cost_per_token=0.001)
+            session_budget: Final = 0.000001
+            agent: Final = proxy.post(
+                "/v1/agents",
+                {"agent_name": f"session-spend-{uuid4().hex}", "litellm_params": {"max_budget_per_session": session_budget}},
+            )
+            agent_id: Final = string_value(agent["agent_id"])
+            scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/agents/{agent_id}")
+            key: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
+            other: Final = scenario.key(models=[MODEL, chat_model], agent_id=agent_id)
+            endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+            first_trace: Final = uuid4().hex
+            next_trace: Final = uuid4().hex
+            request: Final = {"model": chat_model, "messages": [{"role": "user", "content": "hello"}]}
+            http_first: Final = {"Authorization": f"Bearer {key}", "x-litellm-trace-id": first_trace}
+            socket_first: Final = {**http_first, "x-litellm-trace-id": next_trace}
+            async with httpx.AsyncClient(base_url=str(proxy.client.base_url)) as client:
+                accepted: Final = await client.post("/v1/chat/completions", json=request, headers=http_first)
+                assert accepted.status_code == 200, accepted.text
+                await wait_for_recorded_session_spend(proxy, first_trace, session_budget)
+                with pytest.raises(InvalidStatus) as exhausted:
+                    async with connect(endpoint, additional_headers=http_first):
+                        pytest.fail("The HTTP charge should cover the session budget")
+                assert exhausted.value.response.status_code == 429
+
+                async with connect(endpoint, additional_headers=socket_first) as socket:
+                    await socket.send('{"model":"stt-rt-v5"}')
+                    await asyncio.sleep(IDLE_SECONDS)
+                    await socket.send(KEEPALIVE)
+                    assert await socket.recv() == FINISHED
+                await wait_for_recorded_session_spend(proxy, next_trace, session_budget)
+                refused: Final = await client.post("/v1/chat/completions", json=request, headers=socket_first)
+                assert refused.status_code == 429, refused.text
+                other_headers: Final = {**socket_first, "Authorization": f"Bearer {other}"}
+                independent: Final = await client.post("/v1/chat/completions", json=request, headers=other_headers)
+                assert independent.status_code == 200, independent.text
+
+
+async def wait_for_recorded_session_spend(proxy: Gateway, trace: str, budget: float) -> None:
+    def spent() -> bool:
+        rows: Final = proxy.rows('SELECT spend FROM "LiteLLM_SpendLogs" WHERE session_id = %s', (trace,))
+        return any(isinstance(row["spend"], (int, float)) and row["spend"] >= budget for row in rows)
+
+    assert await asyncio.to_thread(eventually, spent, bool, seconds=70)
 
 
 async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp_path: Path) -> None:
