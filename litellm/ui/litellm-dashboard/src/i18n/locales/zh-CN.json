@@ -22212,6 +22212,7 @@
     "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",
     "frameTitle": "Lens",
+    "viewSwitcher": "Lens 工作区视图",
     "unsupported": {
       "title": "更新 Lens 以在此使用",
       "body": "Lens 已连接，但此版本不支持在网关内打开。请更新 Lens 部署，以在此使用工作区。",

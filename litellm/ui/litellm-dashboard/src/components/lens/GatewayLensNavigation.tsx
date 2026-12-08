@@ -112,15 +112,20 @@ const tabIcons = new Map([
 
 const viewIcons = { developer: CodeXml, company: ChartNoAxesColumn, settings: Settings2 };
 
-function GatewayWorkspaceView({ view, collapsed, onChange }: {
+function GatewayWorkspaceView({
+  view,
+  collapsed,
+  onChange,
+}: {
   view: z.infer<typeof workspaceView>;
   collapsed: boolean;
   onChange: (value: ViewSelection) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       role="group"
-      aria-label="Lens workspace view"
+      aria-label={t("lensWorkspace.viewSwitcher")}
       className={cn(
         "grid w-full shrink-0 rounded-lg border border-sidebar-border bg-muted/70 p-0.5",
         !collapsed && view.current !== null && "grid-cols-[2fr_3fr]",
@@ -136,7 +141,9 @@ function GatewayWorkspaceView({ view, collapsed, onChange }: {
             className="h-8 min-w-0 whitespace-nowrap px-1 text-xs text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm dark:aria-pressed:bg-background"
             aria-pressed={view.current === null ? undefined : view.current === value}
             title={collapsed ? label : undefined}
-            onClick={() => { if (view.current !== value) onChange(value); }}
+            onClick={() => {
+              if (view.current !== value) onChange(value);
+            }}
           >
             {collapsed && <Icon aria-hidden />}
             <span className={collapsed ? "sr-only" : undefined}>{label}</span>

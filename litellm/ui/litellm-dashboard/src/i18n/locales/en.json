@@ -22358,6 +22358,7 @@
     "reload": "Reload Lens",
     "opening": "Opening Lens…",
     "frameTitle": "Lens",
+    "viewSwitcher": "Lens workspace view",
     "unsupported": {
       "title": "Update Lens to use it here",
       "body": "Lens is connected, but this version does not support opening inside the gateway. Update your Lens deployment to use the workspace here.",
