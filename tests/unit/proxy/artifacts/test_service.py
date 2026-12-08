@@ -1,0 +1,510 @@
+from itertools import product
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from litellm.llms.base_llm.files import s3_storage_backend
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.artifacts import service
+from litellm.proxy.artifacts.service import (
+    Artifact,
+    ArtifactSettings,
+    PublishRequest,
+    Refused,
+    Sharing,
+    SharingUpdate,
+    Viewer,
+    load_artifact_settings,
+)
+from tests.unit.llms.base_llm.files.fake_s3 import fake_s3
+from tests.unit.proxy.artifacts.fakes import UPDATED_AT, db_settings, delete_user, fake_prisma, matches, s3_settings
+
+OWNER = Viewer(user_id="owner", team_ids=frozenset({"team-a", "team-b"}), key_team_id="team-a")
+TEAMMATE = Viewer(user_id="mate", team_ids=frozenset({"team-a"}))
+OUTSIDER = Viewer(user_id="out")
+GUEST = Viewer(user_id="guest")
+ADMIN = Viewer(user_id="root", is_admin=True)
+EVERY_VIEWER = (OWNER, TEAMMATE, OUTSIDER, GUEST, ADMIN, None)
+
+OPEN = Sharing(public_links=False, everyone=True)
+PUBLIC_LINKS = Sharing(public_links=True, everyone=True)
+ORGANIZATIONS_KEPT_APART = Sharing(public_links=False, everyone=False)
+
+
+async def _try_publish(
+    prisma: SimpleNamespace, viewer: Viewer = OWNER, config: ArtifactSettings | None = None, **fields: object
+) -> Artifact | Refused:
+    request = PublishRequest.model_validate({"html": "<p>v1</p>", "title": "Report", **fields})
+    return await service.publish(prisma, config or db_settings(), viewer, request)
+
+
+async def _publish(
+    prisma: SimpleNamespace, viewer: Viewer = OWNER, config: ArtifactSettings | None = None, **fields: object
+) -> Artifact:
+    published = await _try_publish(prisma, viewer, config, **fields)
+    assert not isinstance(published, Refused), published.reason
+    return published
+
+
+def _refusal(result: object) -> str:
+    assert isinstance(result, Refused), f"was not refused: {result}"
+    return result.reason
+
+
+async def _page(
+    prisma: SimpleNamespace, viewer: Viewer | None, artifact_id: str, config: ArtifactSettings | None = None
+) -> str | None:
+    opened = await service.opened(prisma, config or db_settings(), viewer, artifact_id)
+    return None if opened is None else opened.html
+
+
+async def _titles(prisma: SimpleNamespace, viewer: Viewer, **options: object) -> list[str]:
+    return sorted(a.title for a in (await service.list_visible(prisma, db_settings(), viewer, **options)).artifacts)
+
+
+def _keep_organizations_apart(prisma: SimpleNamespace) -> None:
+    prisma.db.litellm_uisettings.ui_settings = {"scope_user_search_to_org": True}
+
+
+def _row(visibility: str, invited: tuple[str, ...] = (), team_id: str | None = "team-a") -> SimpleNamespace:
+    return SimpleNamespace(
+        artifact_id="a",
+        user_id="owner",
+        team_id=team_id,
+        visibility=visibility,
+        shares=[SimpleNamespace(user_id=user_id) for user_id in invited],
+    )
+
+
+EVERY_ROW = tuple(
+    _row(visibility, invited, team_id)
+    for visibility, invited, team_id in product(
+        ("private", "team", "everyone", "public", "unknown"), ((), ("guest",)), ("team-a", "team-c", None)
+    )
+)
+
+
+@pytest.mark.asyncio
+async def test_publish_keeps_the_page_in_the_row_and_takes_owner_and_team_from_the_caller():
+    prisma = fake_prisma()
+
+    published = await _publish(prisma, title="  Q4 report  ")
+
+    assert vars(prisma.db.litellm_artifacttable.rows[published.artifact_id]) == {
+        "artifact_id": published.artifact_id,
+        "user_id": "owner",
+        "team_id": "team-a",
+        "title": "Q4 report",
+        "visibility": "private",
+        "html": "<p>v1</p>",
+        "storage_url": None,
+        "updated_at": UPDATED_AT,
+        "shares": [],
+    }
+    assert published == Artifact(
+        artifact_id=published.artifact_id,
+        title="Q4 report",
+        visibility="private",
+        owner_user_id="owner",
+        team_id="team-a",
+        shared_with=(),
+        updated_at=UPDATED_AT.isoformat(),
+        can_edit=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_republishing_replaces_the_page_under_the_same_id_and_leaves_the_sharing_alone():
+    prisma = fake_prisma()
+    first = await _publish(prisma, visibility="team", share_with=["guest"])
+
+    second = await _publish(prisma, artifact_id=first.artifact_id, html="<p>v2</p>", title="Report v2")
+
+    assert (second.artifact_id, second.title, second.visibility) == (first.artifact_id, "Report v2", "team")
+    assert [invited.user_id for invited in second.shared_with] == ["guest"]
+    assert await _page(prisma, OWNER, first.artifact_id) == "<p>v2</p>"
+    assert len(prisma.db.litellm_artifacttable.rows) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("viewer", [TEAMMATE, OUTSIDER, GUEST])
+async def test_nobody_but_the_owner_or_an_admin_can_replace_share_or_delete_and_all_are_told_it_does_not_exist(viewer):
+    prisma = fake_prisma()
+    published = await _publish(prisma, visibility="team", share_with=["guest"])
+
+    replaced = await _try_publish(prisma, viewer, artifact_id=published.artifact_id, html="<p>theirs</p>")
+    shared = await service.update_sharing(
+        prisma, db_settings(), viewer, published.artifact_id, SharingUpdate(visibility="everyone")
+    )
+    deleted = await service.delete(prisma, db_settings(), viewer, published.artifact_id)
+    missing = await service.delete(prisma, db_settings(), viewer, "no-such-artifact")
+
+    assert (_refusal(replaced), _refusal(shared), _refusal(deleted), _refusal(missing)) == ("Artifact not found",) * 4
+    assert await _page(prisma, OWNER, published.artifact_id) == "<p>v1</p>"
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_admin_can_share_and_delete_someone_elses_artifact():
+    prisma = fake_prisma()
+    published = await _publish(prisma)
+
+    shared = await service.update_sharing(
+        prisma, db_settings(), ADMIN, published.artifact_id, SharingUpdate(visibility="everyone")
+    )
+    opened_by_outsider = await _page(prisma, OUTSIDER, published.artifact_id)
+    deleted = await service.delete(prisma, db_settings(), ADMIN, published.artifact_id)
+
+    assert (shared.visibility, opened_by_outsider, deleted) == ("everyone", "<p>v1</p>", None)
+    assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.parametrize(
+    ("visibility", "sharing", "who_can_open"),
+    [
+        ("private", OPEN, {"owner", "root"}),
+        ("team", OPEN, {"owner", "root", "mate"}),
+        ("everyone", OPEN, {"owner", "root", "mate", "out", "guest"}),
+        ("everyone", ORGANIZATIONS_KEPT_APART, {"owner", "root"}),
+        ("public", OPEN, {"owner", "root"}),
+        ("public", PUBLIC_LINKS, {"owner", "root", "mate", "out", "guest", None}),
+        ("unknown", PUBLIC_LINKS, {"owner", "root"}),
+    ],
+)
+def test_who_can_open_an_artifact_at_each_visibility(visibility, sharing, who_can_open):
+    opened_by = {
+        viewer.user_id if viewer else None
+        for viewer in EVERY_VIEWER
+        if service.can_view(_row(visibility), viewer, sharing)
+    }
+
+    assert opened_by == who_can_open
+
+
+def test_an_invite_opens_a_private_artifact_for_the_invited_user_only():
+    invited_guest = _row("private", invited=("guest",))
+
+    assert [service.can_view(invited_guest, viewer, OPEN) for viewer in (GUEST, OUTSIDER, TEAMMATE, None)] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+
+
+def test_a_team_artifact_that_lost_its_team_opens_for_nobody_but_its_owner_and_admins():
+    orphaned = _row("team", team_id=None)
+
+    assert [service.can_view(orphaned, viewer, OPEN) for viewer in (OWNER, ADMIN, TEAMMATE, Viewer(user_id="x"))] == [
+        True,
+        True,
+        False,
+        False,
+    ]
+
+
+@pytest.mark.parametrize("sharing", [OPEN, PUBLIC_LINKS, ORGANIZATIONS_KEPT_APART])
+@pytest.mark.parametrize("viewer", [OWNER, TEAMMATE, OUTSIDER, GUEST])
+def test_the_listing_holds_exactly_what_the_viewer_can_open_apart_from_link_only_public_pages(viewer, sharing):
+    listed = [matches(row, service._listed_for(viewer, sharing)) for row in EVERY_ROW]
+    opens_without_a_public_link = [
+        service.can_view(row, viewer, Sharing(public_links=False, everyone=sharing.everyone)) for row in EVERY_ROW
+    ]
+
+    assert listed == opens_without_a_public_link
+
+
+@pytest.mark.asyncio
+async def test_listing_shows_own_and_shared_artifacts_and_the_tools_can_ask_for_own_only():
+    prisma = fake_prisma()
+    await _publish(prisma, title="mine")
+    await _publish(prisma, TEAMMATE, title="from a teammate", visibility="everyone")
+    await _publish(prisma, TEAMMATE, title="not shared")
+
+    assert await _titles(prisma, OWNER) == ["from a teammate", "mine"]
+    assert await _titles(prisma, OWNER, mine=True) == ["mine"]
+    assert await _titles(prisma, ADMIN) == ["from a teammate", "mine", "not shared"]
+
+
+@pytest.mark.asyncio
+async def test_listing_pages_through_more_artifacts_than_one_page_holds(monkeypatch):
+    monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
+    prisma = fake_prisma()
+    for title in ("a", "b", "c"):
+        await _publish(prisma, title=title)
+
+    first = await service.list_visible(prisma, db_settings(), OWNER)
+    second = await service.list_visible(prisma, db_settings(), OWNER, offset=2)
+
+    assert ([a.title for a in first.artifacts], first.has_more) == (["a", "b"], True)
+    assert ([a.title for a in second.artifacts], second.has_more) == (["c"], False)
+
+
+@pytest.mark.asyncio
+async def test_invites_are_replaced_as_a_whole_and_never_include_the_owner_or_a_repeat():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest", "owner", "guest"])
+
+    replaced = await service.update_sharing(
+        prisma, db_settings(), OWNER, published.artifact_id, SharingUpdate(share_with=("mate",))
+    )
+    cleared = await service.update_sharing(
+        prisma, db_settings(), OWNER, published.artifact_id, SharingUpdate(share_with=())
+    )
+
+    assert [invited.user_id for invited in published.shared_with] == ["guest"]
+    assert [(invited.user_id, invited.user_email) for invited in replaced.shared_with] == [("mate", "mate@example.com")]
+    assert (cleared.shared_with, await _page(prisma, TEAMMATE, published.artifact_id)) == ((), None)
+
+
+@pytest.mark.asyncio
+async def test_only_someone_who_can_change_the_sharing_sees_who_was_invited():
+    prisma = fake_prisma()
+    published = await _publish(prisma, share_with=["guest", "mate"])
+
+    as_guest = await service.opened(prisma, db_settings(), GUEST, published.artifact_id)
+    as_admin = await service.opened(prisma, db_settings(), ADMIN, published.artifact_id)
+
+    assert (as_guest.shared_with, as_guest.can_edit) == ((), False)
+    assert ([invited.user_id for invited in as_admin.shared_with], as_admin.can_edit) == (["guest", "mate"], True)
+
+
+@pytest.mark.asyncio
+async def test_an_invite_for_a_user_who_does_not_exist_is_refused_and_nothing_is_stored():
+    prisma = fake_prisma()
+
+    refused = await _try_publish(prisma, share_with=["guest", "nobody"])
+
+    assert "you can invite, and these are not: nobody." in _refusal(refused)
+    assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_where_organizations_are_kept_apart_an_invite_outside_the_inviters_own_reads_like_an_unknown_user():
+    users = {"owner": {"orgs": ["org-1"]}, "peer": {"orgs": ["org-1"]}, "stranger": {"orgs": ["org-2"]}, "root": {}}
+    prisma = fake_prisma(users)
+    _keep_organizations_apart(prisma)
+
+    outside = _refusal(await _try_publish(prisma, share_with=["stranger"]))
+    unknown = _refusal(await _try_publish(prisma, share_with=["nobody"]))
+    inside = await _publish(prisma, share_with=["peer"])
+    by_admin = await _publish(prisma, ADMIN, share_with=["stranger"])
+
+    assert outside.replace("stranger", "nobody") == unknown
+    assert [invited.user_id for invited in inside.shared_with] == ["peer"]
+    assert [invited.user_id for invited in by_admin.shared_with] == ["stranger"]
+
+
+@pytest.mark.asyncio
+async def test_where_organizations_are_kept_apart_nobody_can_share_with_everyone_and_such_pages_close():
+    prisma = fake_prisma()
+    shared_before = await _publish(prisma, visibility="everyone")
+    opened_before = await _page(prisma, OUTSIDER, shared_before.artifact_id)
+    _keep_organizations_apart(prisma)
+
+    new = await _try_publish(prisma, visibility="everyone")
+    by_admin = await _try_publish(prisma, ADMIN, visibility="everyone")
+    saved_unchanged = await service.update_sharing(
+        prisma, db_settings(), OWNER, shared_before.artifact_id, SharingUpdate(visibility="everyone", share_with=())
+    )
+
+    assert "cannot be shared with every signed-in user" in _refusal(new)
+    assert _refusal(by_admin) == _refusal(new)
+    assert not isinstance(saved_unchanged, Refused), "saving the dialog with the visibility unchanged must work"
+    assert (opened_before, await _page(prisma, OUTSIDER, shared_before.artifact_id)) == ("<p>v1</p>", None)
+    assert await _titles(prisma, OUTSIDER) == []
+
+
+@pytest.mark.asyncio
+async def test_public_and_team_sharing_are_refused_when_the_gateway_or_the_key_cannot_back_them():
+    prisma = fake_prisma()
+    with_no_team = Viewer(user_id="owner")
+
+    public = await _try_publish(prisma, visibility="public")
+    team = await _try_publish(prisma, with_no_team, visibility="team")
+    allowed = await _publish(prisma, config=db_settings(allow_public_links=True), visibility="public")
+
+    assert _refusal(public) == "Public links are disabled on this gateway"
+    assert _refusal(team) == "Team sharing needs an artifact published with a key that belongs to a team"
+    assert await _page(prisma, None, allowed.artifact_id, db_settings(allow_public_links=True)) == "<p>v1</p>"
+    assert await _page(prisma, None, allowed.artifact_id) is None
+
+
+@pytest.mark.asyncio
+async def test_the_limit_counts_a_users_artifacts_and_an_update_never_counts_against_it():
+    prisma = fake_prisma()
+    limited = db_settings(max_artifacts_per_user=2)
+    first = await _publish(prisma, config=limited)
+    await _publish(prisma, config=limited)
+
+    third = await _try_publish(prisma, config=limited)
+    update = await _try_publish(prisma, config=limited, artifact_id=first.artifact_id, html="<p>v2</p>")
+    by_someone_else = await _try_publish(prisma, TEAMMATE, config=limited)
+
+    assert "You already have 2 artifacts" in _refusal(third)
+    assert not isinstance(update, Refused) and not isinstance(by_someone_else, Refused)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"html": "x" * (service.MAX_ARTIFACT_BYTES + 1)},
+        {"html": "é" * (service.MAX_ARTIFACT_BYTES // 2 + 1)},
+        {"html": "<p>a\x00b</p>"},
+        {"html": ""},
+        {"title": ""},
+        {"title": "t" * 201},
+        {"share_with": ["u"] * 101},
+        {"visibility": "org"},
+        {"owner_user_id": "root"},
+    ],
+)
+def test_a_publish_request_that_cannot_be_stored_as_asked_does_not_validate(fields):
+    with pytest.raises(ValidationError):
+        PublishRequest.model_validate({"html": "<p>v1</p>", "title": "Report", **fields})
+
+
+@pytest.mark.asyncio
+async def test_a_key_whose_user_has_no_row_cannot_publish():
+    prisma = fake_prisma()
+    viewer = await service.viewer_for(prisma, UserAPIKeyAuth(user_id="never-created"))
+
+    refused = await _try_publish(prisma, viewer)
+
+    assert (viewer.has_user_row, _refusal(refused)) == (False, "Artifacts need a key that belongs to a gateway user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "viewer"),
+    [
+        (
+            UserAPIKeyAuth(user_id="owner", team_id="team-b"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"}), "team-b"),
+        ),
+        (
+            UserAPIKeyAuth(user_id="owner", team_id="litellm-dashboard"),
+            Viewer("owner", False, frozenset({"team-a", "team-b"})),
+        ),
+        (UserAPIKeyAuth(user_id="out", user_role=LitellmUserRoles.PROXY_ADMIN), Viewer("out", True)),
+        (UserAPIKeyAuth(team_id="team-a"), None),
+    ],
+)
+async def test_the_viewer_is_the_keys_user_with_that_users_teams_and_the_keys_own_team(key, viewer):
+    assert await service.viewer_for(fake_prisma(), key) == viewer
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_user_between_the_checks_and_the_write_refuses_the_publish(monkeypatch):
+    """The foreign keys refuse a row that names a user who is gone, so a deleted user's id keeps no access."""
+    prisma = fake_prisma()
+    invited_then_deleted = service._invited
+
+    async def invited_then_the_guest_is_deleted(*args: object) -> object:
+        checked = await invited_then_deleted(*args)
+        delete_user(prisma, "guest")
+        return checked
+
+    monkeypatch.setattr(service, "_invited", invited_then_the_guest_is_deleted)
+
+    refused = await _try_publish(prisma, share_with=["guest"])
+
+    assert "no longer exists" in _refusal(refused)
+    assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_with_s3_the_page_goes_to_the_bucket_and_the_row_only_names_it(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        published = await _publish(prisma, config=s3_settings())
+        row = prisma.db.litellm_artifacttable.rows[published.artifact_id]
+        ((key, stored),) = objects.items()
+
+        assert (row.html, row.storage_url, stored) == (None, f"s3://{key}", b"<p>v1</p>")
+        assert key.startswith(f"pages/artifacts/{published.artifact_id}/")
+        assert await _page(prisma, OWNER, published.artifact_id, s3_settings()) == "<p>v1</p>"
+
+
+@pytest.mark.asyncio
+async def test_with_s3_a_replaced_or_deleted_page_is_removed_from_the_bucket(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        published = await _publish(prisma, config=s3_settings())
+        await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, html="<p>v2</p>")
+        after_replacing = list(objects.values())
+        await service.delete(prisma, s3_settings(), OWNER, published.artifact_id)
+
+        assert (after_replacing, objects) == ([b"<p>v2</p>"], {})
+
+
+@pytest.mark.asyncio
+async def test_a_page_stored_as_opaque_bytes_so_a_bucket_opened_to_the_web_would_not_render_it(monkeypatch):
+    stored_as = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        stored_as.append(request.headers["content-type"])
+        return httpx.Response(200)
+
+    with fake_s3(monkeypatch):
+        handler = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(record)))
+        monkeypatch.setattr(s3_storage_backend, "get_async_httpx_client", lambda **_: handler)
+        await _publish(fake_prisma(), config=s3_settings())
+
+    assert stored_as == ["application/octet-stream"]
+
+
+@pytest.mark.asyncio
+async def test_a_storage_failure_refuses_the_publish_without_naming_the_bucket_and_stores_no_row(monkeypatch):
+    prisma = fake_prisma()
+    failing = SimpleNamespace(
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(500, text="secret-bucket"))
+        )
+    )
+    with fake_s3(monkeypatch):
+        monkeypatch.setattr(s3_storage_backend, "get_async_httpx_client", lambda **_: failing)
+        refused = _refusal(await _try_publish(prisma, config=s3_settings()))
+
+    assert refused == "The page could not be stored. Ask the gateway admin to check artifact storage."
+    assert prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_cannot_be_saved_takes_its_uploaded_page_back_out_of_the_bucket(monkeypatch):
+    prisma = fake_prisma()
+    with fake_s3(monkeypatch) as objects:
+        delete_user(prisma, "owner")
+        refused = await _try_publish(prisma, config=s3_settings())
+
+        assert ("no longer exists" in _refusal(refused), objects) == (True, {})
+
+
+@pytest.mark.asyncio
+async def test_pages_survive_a_move_from_postgres_to_a_bucket_and_a_page_left_in_another_store_is_refused(monkeypatch):
+    prisma = fake_prisma()
+    in_postgres = await _publish(prisma)
+    with fake_s3(monkeypatch):
+        in_bucket = await _publish(prisma, config=s3_settings())
+
+        assert await _page(prisma, OWNER, in_postgres.artifact_id, s3_settings()) == "<p>v1</p>"
+        with pytest.raises(ValueError, match="no longer configured for"):
+            await _page(prisma, OWNER, in_bucket.artifact_id, db_settings())
+        assert await service.delete(prisma, db_settings(), OWNER, in_bucket.artifact_id) is None
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "loaded"),
+    [
+        ({}, None),
+        ({"artifact_settings": {}}, ArtifactSettings()),
+        ({"artifact_settings": {"storage_backend": "s3"}}, None),
+        ({"artifact_settings": {"storage_backnd": "s3"}}, None),
+        ({"artifact_settings": {"max_artifacts_per_user": 0}}, None),
+        ({"artifact_settings": {"allow_public_links": True}}, ArtifactSettings(allow_public_links=True)),
+    ],
+)
+def test_artifacts_are_on_only_with_settings_that_validate(general_settings, loaded):
+    assert load_artifact_settings(general_settings) == loaded
+    assert ArtifactSettings().max_artifacts_per_user == 200

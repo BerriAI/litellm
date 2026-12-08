@@ -403,7 +403,9 @@ async def _saved(
         if existing is None:
             invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
             return await _table(prisma_client).create(data={**fields, **invites}, include=_WITH_SHARES)
-        replaced: Final = {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
+        replaced: Final[Mapping[str, object]] = (
+            {} if invited is None else {"shares": {"deleteMany": {}, "create": _share_rows(invited)}}
+        )
         updated: Final = await _table(prisma_client).update(
             where={"artifact_id": existing.artifact_id}, data={**fields, **replaced}, include=_WITH_SHARES
         )
@@ -505,7 +507,7 @@ async def opened(
     row: Final = await _table(prisma_client).find_unique(where={"artifact_id": artifact_id}, include=_WITH_SHARES)
     if row is None or not can_view(row, viewer, await sharing_for(prisma_client, settings)):
         return None
-    return OpenedArtifact(**_as_artifact(row, viewer).model_dump(), html=await _page(row, settings))
+    return OpenedArtifact.model_validate({**_as_artifact(row, viewer).model_dump(), "html": await _page(row, settings)})
 
 
 async def update_sharing(
