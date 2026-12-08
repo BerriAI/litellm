@@ -794,6 +794,7 @@ PROVISIONAL_CACHE_ORDER: Final = "_litellm_provisional_cache_order"
 class ProvisionalCacheOrder:
     visible_count: int
     omitted_messages: tuple[tuple[int, AllMessageValues], ...]
+    normalize_content: Callable[[object], object]
 
     def with_omitted_messages(self, messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
         if len(messages) != self.visible_count:
@@ -802,6 +803,14 @@ class ProvisionalCacheOrder:
         provisional: Final = iter(messages)
         return tuple(
             omitted[index] if index in omitted else next(provisional) for index in range(len(messages) + len(omitted))
+        )
+
+    def normalized_for_placement(self, message: AllMessageValues) -> AllMessageValues:
+        content: Final = _attribute_or_key(message, "content")
+        if not isinstance(content, list):
+            return message
+        return cast(  # cast-ok: the bridge translates the same message's content to chat parts
+            AllMessageValues, {**message, "content": self.normalize_content(content)}
         )
 
 
@@ -871,8 +880,14 @@ def _messages_in_cache_order(
         return complete
     from litellm.utils import supports_mid_conversation_system
 
-    return anthropic_cache_message_order(
-        complete, supports_mid_conversation_system=supports_mid_conversation_system(model, provider)
+    supports_reminders: Final = supports_mid_conversation_system(model, provider)
+    if provisional_order is None:
+        return anthropic_cache_message_order(complete, supports_mid_conversation_system=supports_reminders)
+    normalized: Final = tuple(map(provisional_order.normalized_for_placement, complete))
+    originals_by_id: Final = {id(message): original for message, original in zip(normalized, complete, strict=True)}
+    return tuple(
+        originals_by_id[id(message)]
+        for message in anthropic_cache_message_order(normalized, supports_mid_conversation_system=supports_reminders)
     )
 
 

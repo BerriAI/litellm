@@ -89,6 +89,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
+    LiteLLMCompletionResponsesConfig,
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
@@ -1129,7 +1130,11 @@ def _provisional_cache_order(input: str | ResponseInputParam | None) -> Provisio
     omitted: Final = tuple(
         (index, _tool_item_in_cache_order(item)) for index, item in enumerate(visible_or_tool) if "role" not in item
     )
-    return ProvisionalCacheOrder(len(visible_or_tool) - len(omitted), omitted) if omitted else None
+    return ProvisionalCacheOrder(
+        len(visible_or_tool) - len(omitted),
+        omitted,
+        LiteLLMCompletionResponsesConfig.transform_responses_api_content_to_chat_completion_content,
+    )
 
 
 def _cache_control_marks_outside_the_provisional_messages(

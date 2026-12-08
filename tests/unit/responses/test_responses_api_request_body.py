@@ -1176,6 +1176,28 @@ async def test_positional_points_address_the_input_item_the_caller_indexed(instr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["input_text", "output_text"])
+async def test_positional_point_on_system_reminder_inherits_later_user_ttl(content_type):
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    mock_post = AsyncMock(return_value=MockResponse(_ANTHROPIC_MESSAGES_PAYLOAD, 200))
+    body = await _bridged_body(
+        mock_post,
+        points=[{"location": "message", "index": 1}],
+        input=[
+            {"role": "user", "content": "Read the reminder."},
+            {"role": "system", "content": [{"type": content_type, "text": "Reply briefly."}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Say OK.", "cache_control": one_hour}]},
+        ],
+        instructions=None,
+    )
+
+    assert [part for message in body["messages"] for part in message["content"] if "cache_control" in part] == [
+        {"type": "text", "text": "Reply briefly.", "cache_control": one_hour},
+        {"type": "text", "text": "Say OK.", "cache_control": one_hour},
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("index", [0, 1])
 async def test_positional_point_inherits_a_later_tool_output_ttl_but_not_an_earlier_one(index):
     one_hour = {"type": "ephemeral", "ttl": "1h"}

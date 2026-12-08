@@ -3334,6 +3334,10 @@ class LiteLLMCompletionResponsesConfig:
         else:
             raise ValueError(f"Invalid content type: {type(content)}")
 
+    transform_responses_api_content_to_chat_completion_content = (
+        _transform_responses_api_content_to_chat_completion_content
+    )
+
     @staticmethod
     def _transform_responses_api_content_part_to_chat_completion_part(
         fields: dict[str, object],
