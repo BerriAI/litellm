@@ -49,6 +49,7 @@ struct ScheduledPriceChange {
     /// Where the provider announced the change.
     source: Option<String>,
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
+    web_search_tool_cost_per_query: Option<SearchContextCostPerQuery>,
     tiered_pricing: Option<Vec<TieredRate>>,
 }
 
@@ -199,7 +200,11 @@ fn decorate_model_entry(schema: &mut Value) {
     }
     definitions["ScheduledPriceChange"]["patternProperties"] =
         json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
-    for block in ["tiered_pricing", "search_context_cost_per_query"] {
+    for block in [
+        "tiered_pricing",
+        "search_context_cost_per_query",
+        "web_search_tool_cost_per_query",
+    ] {
         let written = definitions["ScheduledPriceChange"]["properties"][block].take();
         definitions["ScheduledPriceChange"]["properties"][block] =
             json!({"anyOf": [written, {"type": "null"}]});
@@ -257,6 +262,24 @@ mod tests {
     #[case::a_removed_search_block(
         serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "search_context_cost_per_query": null}),
         true
+    )]
+    #[case::a_web_search_tool_price(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "web_search_tool_cost_per_query": {"search_context_size_medium": 0.01}
+        }),
+        true
+    )]
+    #[case::a_removed_web_search_tool_block(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "web_search_tool_cost_per_query": null}),
+        true
+    )]
+    #[case::a_web_search_tool_price_for_an_unknown_size(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "web_search_tool_cost_per_query": {"search_context_size_huge": 0.01}
+        }),
+        false
     )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z"}), false)]
     #[case::a_source_and_no_price(

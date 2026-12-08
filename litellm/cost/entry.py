@@ -100,6 +100,7 @@ from litellm.cost.video.calculator import (
 )
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, require_attributes
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
+from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
@@ -109,6 +110,7 @@ from litellm.types.utils import (
     CallTypesLiteral,
     LiteLLMRealtimeStreamLoggingObject,
     ModelInfo,
+    PromptTokensDetailsWrapper,
     StandardBuiltInToolsParams,
     Usage,
 )
@@ -514,10 +516,14 @@ def completion_cost(
         route: Final = cost_route(call_type)
         match route:
             case A2ARoute():
+                if response_carries_usage:
+                    response_token_counts(completion_response)
                 if not has_model_candidate and not response_carries_usage:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 return A2ACostCalculator.calculate_a2a_cost(litellm_logging_obj=litellm_logging_obj)
             case McpRoute():
+                if response_carries_usage:
+                    response_token_counts(completion_response)
                 if not has_model_candidate:
                     raise model_is_none_error(f"{completion_response}", litellm_logging_obj)
                 return MCPCostCalculator.calculate_mcp_tool_call_cost(litellm_logging_obj=litellm_logging_obj)
@@ -769,7 +775,9 @@ def completion_cost(
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
                     cache_read_input_tokens=cache_read_input_tokens,
-                    usage_object=cost_per_token_usage_object,
+                    usage_object=cost_per_token_usage_object
+                    if completion_response is not None
+                    else _estimated_prompt_usage(candidate_model, messages, prompt_tokens or 0, completion_tokens or 0),
                     call_type=call_type,
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,
@@ -857,6 +865,22 @@ def completion_cost(
         raise Exception(f"Unable to calculate cost for received potential model names - {potential_model_names}")
     except Exception as e:
         raise e
+
+
+def _estimated_prompt_usage(
+    model: str | None, messages: Sequence[object], prompt_tokens: int, completion_tokens: int
+) -> Usage | None:
+    audio_tokens: Final = input_audio_tokens(model, messages)
+    if audio_tokens == 0:
+        return None
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
+        ),
+    )
 
 
 _ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[str, object])
