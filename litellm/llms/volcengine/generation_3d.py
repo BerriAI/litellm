@@ -1,12 +1,15 @@
-from asyncio import to_thread
+from asyncio import wrap_future
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import islice
 from json import dumps
 from tempfile import TemporaryFile
+from threading import BoundedSemaphore, Event
 from time import time
 from typing import BinaryIO, Final, Literal
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -41,6 +44,9 @@ _HYPER3D_COMMANDS: Final = frozenset(
         "hd_texture",
     }
 )
+_MAX_CONCURRENT_DOWNLOADS: Final = 4
+_downloads: Final = BoundedSemaphore(_MAX_CONCURRENT_DOWNLOADS)
+_extractors: Final = ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_DOWNLOADS, thread_name_prefix="3d-extract")
 
 
 class _Created(BaseModel):
@@ -204,6 +210,21 @@ class Ark3DConfig:
         message: Final = f"{error.code}: {error.message}" if error else "Ark rejected the 3D task request"
         raise self.upstream_error(model, message, response.status_code)
 
+    def payload(
+        self,
+        model: str,
+        image: str | None,
+        prompt: str | None,
+        output_format: OutputFormat3D,
+        detail: Detail3D,
+        provider_options: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        build: Final = _hyper3d_payload if model.startswith("hyper3d-") else _seed3d_payload
+        try:
+            return build(model, image, prompt, output_format, detail, provider_options)
+        except ValueError as exc:
+            raise self.bad_request(model, str(exc)) from exc
+
     async def create(
         self,
         client: httpx.AsyncClient,
@@ -216,11 +237,7 @@ class Ark3DConfig:
         api_key: str | None,
         provider_options: Mapping[str, object],
     ) -> Generation3D:
-        build: Final = _hyper3d_payload if model.startswith("hyper3d-") else _seed3d_payload
-        try:
-            payload: Final = build(model, image, prompt, output_format, detail, provider_options)
-        except ValueError as exc:
-            raise self.bad_request(model, str(exc)) from exc
+        payload: Final = self.payload(model, image, prompt, output_format, detail, provider_options)
         url, key = self.credentials(api_base, api_key, model)
         raw: Final = await self._request(client, "POST", url, key, model, payload)
         try:
@@ -303,6 +320,12 @@ class Ark3DConfig:
             raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
         if download_url.port not in (None, 443):
             raise self.upstream_error(job.model, "Ark returned an untrusted 3D content URL")
+        if not _downloads.acquire(blocking=False):
+            raise self.upstream_error(job.model, "Too many 3D downloads are in progress, retry shortly", 429)
+        return await self._download_model(client, download_url, job)
+
+    async def _download_model(self, client: httpx.AsyncClient, download_url: httpx.URL, job: Generation3DId) -> bytes:
+        handed_to_worker: Final = Event()
         try:
             async with client.stream("GET", download_url, follow_redirects=False) as response:
                 response.raise_for_status()
@@ -311,9 +334,15 @@ class Ark3DConfig:
                         if archive.tell() + len(chunk) > _MAX_ASSET_BYTES:
                             raise self.upstream_error(job.model, "Ark's 3D archive is too large")
                         _ = archive.write(chunk)
-                    return await to_thread(_model_from_archive, archive, job.output_format)
+                    extraction: Final = _extractors.submit(_model_from_archive, archive, job.output_format)
+                    extraction.add_done_callback(lambda _: _downloads.release())
+                    handed_to_worker.set()
+                    return await wrap_future(extraction)
         except (httpx.HTTPError, OSError, BadZipFile, ValueError, RuntimeError) as exc:
             raise self.upstream_error(job.model, "Could not read Ark's 3D output archive") from exc
+        finally:
+            if not handed_to_worker.is_set():
+                _downloads.release()
 
 
 def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> bytes:
@@ -321,11 +350,15 @@ def _model_from_archive(archive: BinaryIO, output_format: OutputFormat3D) -> byt
         assets: Final = tuple(info for info in files.infolist() if info.filename.lower().endswith(f".{output_format}"))
         if len(assets) != 1 or assets[0].file_size > _MAX_ASSET_BYTES:
             raise ValueError("Expected one 3D model of the requested format")
+        if assets[0].compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+            raise ValueError("The 3D archive uses an unsupported compression method")
         with files.open(assets[0]) as model, BytesIO() as data:
-            for chunk in iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""):
-                if data.tell() + len(chunk) > _MAX_ASSET_BYTES:
-                    raise ValueError("The 3D model is too large")
+            for chunk in islice(
+                iter(lambda: model.read(_ASSET_CHUNK_BYTES), b""), _MAX_ASSET_BYTES // _ASSET_CHUNK_BYTES + 1
+            ):
                 _ = data.write(chunk)
+            if data.tell() > _MAX_ASSET_BYTES or model.read(1):
+                raise ValueError("The 3D model is too large")
             return data.getvalue()
 
 

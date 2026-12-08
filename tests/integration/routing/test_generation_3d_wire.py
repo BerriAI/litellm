@@ -1,4 +1,5 @@
 from typing import Final
+from urllib.parse import quote
 
 import pytest
 from integration._support.client import JSON_OBJECT, gateway_from_environment, string_value
@@ -38,6 +39,7 @@ def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) 
         reserved: Final = scenario.model(
             model=f"{provider}/{_MODEL}",
             api_base=f"{wire.url}/reserved",
+            output_cost_per_token=0.003,
             model_info={
                 "access_windows": [
                     {"start": "00:00", "end": "12:00", "timezone": "UTC", "team_ids": ["reserved-team"]},
@@ -45,7 +47,9 @@ def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) 
                 ]
             },
         )
-        model: Final = scenario.model(name=reserved, model=f"{provider}/{_MODEL}", api_base=f"{wire.url}/api/v3")
+        model: Final = scenario.model(
+            name=reserved, model=f"{provider}/{_MODEL}", api_base=f"{wire.url}/api/v3", output_cost_per_token=0.003
+        )
         owner: Final = scenario.key(models=[model])
         other_key: Final = scenario.key(models=[model])
         created: Final = gateway.post(
@@ -53,7 +57,7 @@ def test_3d_task_lifecycle_keeps_the_creating_key_and_deployment(provider: str) 
             {"model": model, "image": _IMAGE, "output_format": "obj", "detail": "high"},
             key=owner,
         )
-        task: Final = f"{_ROUTE}/{string_value(created['id'])}"
+        task: Final = f"{_ROUTE}/{quote(string_value(created['id']), safe='')}"
         assert gateway.request("GET", task, key=other_key).status_code == 404
         status: Final = gateway.request("GET", task, key=owner)
         assert status.status_code == 200, status.text
