@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Final
 
 import httpx
@@ -10,7 +11,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.lens import TraceReceiver
 from litellm.integrations.lens.exporter import LensExporter
-from litellm.integrations.lens.gateway_callback import GatewayLensLogger
+from litellm.integrations.lens.gateway_callback import GatewayLensLogger, captures_messages
 from litellm.integrations.lens.policy import CollectionState
 from litellm.integrations.lens.remote import LensConnection, RemoteTraceStore
 from litellm.integrations.lens.storage import LensTraceStorage
@@ -58,7 +59,10 @@ async def manage_tracing(
             if receiver_factory
             else TraceReceiver(storage=LensTraceStorage(RemoteTraceStore(client)))
         )
-        async with _manage_collection(client), _export_requests(LensExporter(client)):
+        spend_logger: Final = LensExporter(
+            client, captures_messages=partial(captures_messages, gateway_logger_settings())
+        )
+        async with _manage_collection(client), _export_requests(spend_logger):
             yield tracing
 
 

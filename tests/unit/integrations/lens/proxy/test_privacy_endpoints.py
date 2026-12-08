@@ -80,6 +80,22 @@ def test_view_only_admin_has_the_same_personal_rule_scope_as_a_member() -> None:
     assert response.status_code == 403
 
 
+@pytest.mark.parametrize(
+    ("path", "body"),
+    (
+        ("/lens/collection", {"mode": "paused"}),
+        ("/lens/collection/content", {"enabled": False}),
+        ("/lens/collection/rules/team/team-id", {"enabled": False}),
+    ),
+)
+def test_collection_cannot_be_changed_on_a_gateway_that_does_not_enforce_it(path: str, body: dict[str, object]) -> None:
+    response: Final = _client(LitellmUserRoles.PROXY_ADMIN).put(path, json=body)
+    assert (response.status_code, response.json()["detail"]) == (
+        409,
+        "Connect this gateway to Lens to manage collection.",
+    )
+
+
 @pytest.mark.parametrize("path", ("/lens/collection/me", "/lens/collection/rules?kind=key"))
 def test_personal_collection_details_require_a_dashboard_session(path: str) -> None:
     response: Final = _client(LitellmUserRoles.INTERNAL_USER).get(path)

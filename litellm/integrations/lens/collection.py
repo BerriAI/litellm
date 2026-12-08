@@ -31,6 +31,8 @@ class LensSubject:
     key_setting: bool | None = None
     team_setting: bool | None = None
     billing_team_id: str | None = None
+    key_rule: bool | None = None
+    team_rule: bool | None = None
 
 
 class CollectionDecision(BaseModel):
@@ -117,15 +119,16 @@ def _boolean(table: str, key: str = "lens_collection_enabled") -> str:
 
 _DECISIONS: Final = f"""
 SELECT s.idx, o.organization_id, c.param_value->>'mode' AS mode, (c.param_value->>'message_content')::boolean AS message_content,
- CASE WHEN c.param_value->>'mode' IS NOT NULL THEN {_boolean("k")}
-      WHEN k.token IS NULL THEN s.key_setting ELSE {_boolean("k", "lens_enabled")} END AS key_setting,
+ CASE WHEN k.token IS NULL THEN CASE WHEN c.param_value->>'mode' IS NOT NULL THEN s.key_rule ELSE s.key_setting END
+      WHEN c.param_value->>'mode' IS NOT NULL THEN {_boolean("k")} ELSE {_boolean("k", "lens_enabled")} END AS key_setting,
  u.lens_collection_rule AS user_setting,
- CASE WHEN c.param_value->>'mode' IS NOT NULL THEN {_boolean("t")}
-      WHEN t.team_id IS NULL THEN s.team_setting ELSE {_boolean("t", "lens_enabled")} END AS team_setting,
+ CASE WHEN t.team_id IS NULL THEN CASE WHEN c.param_value->>'mode' IS NOT NULL THEN s.team_rule ELSE s.team_setting END
+      WHEN c.param_value->>'mode' IS NOT NULL THEN {_boolean("t")} ELSE {_boolean("t", "lens_enabled")} END AS team_setting,
  o.lens_collection_rule AS org_setting,
  COALESCE(u.lens_admin_excluded, false) AS excluded, COALESCE(u.lens_self_opted_out, false) AS opted_out
 FROM jsonb_to_recordset($1::jsonb) AS s(idx int, key_id text, user_id text, team_id text, org_id text,
-                                         key_setting boolean, team_setting boolean, billing_team_id text)
+                                         key_setting boolean, team_setting boolean, billing_team_id text,
+                                         key_rule boolean, team_rule boolean)
 LEFT JOIN "LiteLLM_Config" c ON c.param_name='lens_gateway_collection'
 LEFT JOIN "LiteLLM_VerificationToken" k ON k.token=s.key_id
 LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(k.user_id,s.user_id)

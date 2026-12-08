@@ -3,7 +3,7 @@ import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from functools import cache
 from io import BytesIO
@@ -119,6 +119,15 @@ def _encoded(raw: object, kwargs: Mapping[str, object]) -> bytes | ExportFailure
     return encode_record(spend_log_row_from_payload(payload, kwargs))
 
 
+def _without_error_text(raw: object, kwargs: Mapping[str, object]) -> bytes | None:
+    """The same record without the provider's error text, which can quote the prompt it rejected."""
+    payload: Final = _PAYLOAD.validate_python(raw)
+    if not payload.get("error_str"):
+        return None
+    record: Final = encode_record({**spend_log_row_from_payload(payload, kwargs), "error_str": ""})
+    return record if isinstance(record, bytes) else None
+
+
 def _exported_fields(raw: object) -> object:
     """Only what the cost record is built from: Lens reads the conversation from the trace, and nothing else in the
     logging payload is sent, so none of it may outgrow the export budget and cost a request its cost record."""
@@ -164,6 +173,11 @@ class _QueuedRecord:
     data: bytes
     owner: str | None
     subject: LensSubject | None = None
+    without_error_text: bytes | None = None
+
+
+def _withholds_messages(_stored: bool | None) -> bool:
+    return False
 
 
 def _may_collect(policy: LensLoggingPolicy) -> bool:
@@ -180,10 +194,12 @@ class LensExporter(CustomLogger):
         client: httpx.AsyncClient,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         counters: ExportCounters | None = None,
+        captures_messages: Callable[[bool | None], bool] = _withholds_messages,
     ) -> None:
         super().__init__()
         self.client: Final = client
         self.sleep: Final = sleep
+        self.captures_messages: Final = captures_messages
         self.counters: Final = counters if counters is not None else lens_export_counters()
         self.queue: Final[deque[_QueuedRecord]] = deque()  # mutable-ok: bounded producer-consumer queue
         self.wake: Final = asyncio.Event()
@@ -207,7 +223,13 @@ class LensExporter(CustomLogger):
         self.rows_dropped += count
         self.counters.add_dropped(count)
 
-    def enqueue(self, record: bytes, owner: str | None = None, subject: LensSubject | None = None) -> bool:
+    def enqueue(
+        self,
+        record: bytes,
+        owner: str | None = None,
+        subject: LensSubject | None = None,
+        without_error_text: bytes | None = None,
+    ) -> bool:
         if (
             self.closed
             or len(record) > MAX_EVENT_BYTES
@@ -216,7 +238,9 @@ class LensExporter(CustomLogger):
         ):
             self._drop(1)
             return False
-        self.queue.append(_QueuedRecord(data=record, owner=owner, subject=subject))
+        self.queue.append(
+            _QueuedRecord(data=record, owner=owner, subject=subject, without_error_text=without_error_text)
+        )
         self.buffered_events += 1
         self.buffered_bytes += len(record)
         self.wake.set()
@@ -241,14 +265,20 @@ class LensExporter(CustomLogger):
             self._drop(1)
             return
         try:
-            record: Final = _encoded(_exported_fields(raw), kwargs)
+            exported: Final = _exported_fields(raw)
+            record: Final = _encoded(exported, kwargs)
             if record is None:
                 return
             if isinstance(record, ExportFailure):
                 self._drop(1)
                 self._log_failure(record.value)
                 return
-            self.enqueue(record, policy.owner_id, policy.subject)
+            self.enqueue(
+                record,
+                policy.owner_id,
+                policy.subject,
+                _without_error_text(exported, kwargs) if managed_collection_active() else None,
+            )
         except ValidationError as error:
             self._drop(1)
             fields: Final = tuple(
@@ -298,6 +328,8 @@ class LensExporter(CustomLogger):
             self._log_failure("collection policy unavailable")
         return tuple(
             record
+            if record.without_error_text is None or self.captures_messages(decision.message_content)
+            else replace(record, data=record.without_error_text)
             for record, subject in zip(batch, subjects, strict=True)
             if (decision := decisions.get(subject)) is not None and decision.enabled
         )

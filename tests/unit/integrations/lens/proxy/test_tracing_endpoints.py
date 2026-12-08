@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from httpx import Response
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
@@ -34,6 +34,7 @@ from litellm.constants import (
 )
 from litellm.integrations.lens import TraceReceiver
 from litellm.integrations.lens.collection import CollectionMode
+from litellm.integrations.lens.policy import collection_state
 from litellm.integrations.lens.errors import TraceChanged
 from litellm.integrations.lens.generated.models import TraceQueryHelp
 from litellm.integrations.lens.generated.responses import TraceSQLResponse
@@ -1550,3 +1551,42 @@ async def test_connected_gateway_sends_lens_no_spans_of_its_own_for_a_model_call
         assert not any(isinstance(callback, OpenTelemetryV2) for callback in litellm.callbacks)
 
     assert tuple(path for path, _, _ in lens_uploads if path in ("/v1/traces", "/v1/logs")) == ()
+
+
+@pytest.mark.asyncio
+async def test_an_upload_still_arriving_when_the_first_pause_is_saved_is_not_forwarded(
+    monkeypatch: pytest.MonkeyPatch, collection_database: Callable[..., CollectionDatabase]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+    database: Final = collection_database(None)
+    forwarded: Final = Queue[bytes]()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        forwarded.put_nowait(request.content)
+        return httpx.Response(200, content=b"stored")
+
+    async def body_arrives_after_the_pause() -> dict[str, object]:
+        database.mode = "paused"
+        state: Final = collection_state()
+        assert state is not None
+        await state.refresh()
+        return {"type": "http.request", "body": AGENT_SPANS, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/traces",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/x-protobuf")],
+        },
+        body_arrives_after_the_pause,
+    )
+    tracing: Final = TraceReceiver(
+        storage=LensTraceStorage(
+            RemoteTraceStore(httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)))
+        )
+    )
+    response: Final = await tracing_endpoints.forward_otlp_traces(request, UserAPIKeyAuth(user_id="owner"), tracing)
+    assert (response.status_code, response.body, forwarded.qsize()) == (200, b"", 0)

@@ -339,3 +339,18 @@ def test_a_stale_read_cannot_return_a_configured_gateway_to_its_unconfigured_pat
     assert state.settings == CollectionSettings(mode="paused")
     state.apply(CollectionSettings(mode="everyone"))
     assert state.settings == CollectionSettings(mode="everyone")
+
+
+@pytest.mark.parametrize(
+    ("key_metadata", "team_metadata", "expected"),
+    (
+        ({"lens_collection_enabled": False}, {"lens_collection_enabled": True}, (False, True)),
+        ({"lens_collection_enabled": "off"}, None, (None, None)),
+        ({"lens_enabled": False}, {}, (None, None)),
+    ),
+)
+def test_a_request_carries_the_rules_its_key_and_team_had_when_it_was_authenticated(
+    key_metadata: dict[str, object], team_metadata: dict[str, object] | None, expected: tuple[bool | None, bool | None]
+) -> None:
+    subject: Final = lens_policy_for_auth(UserAPIKeyAuth(metadata=key_metadata, team_metadata=team_metadata)).subject
+    assert subject is not None and (subject.key_rule, subject.team_rule) == expected

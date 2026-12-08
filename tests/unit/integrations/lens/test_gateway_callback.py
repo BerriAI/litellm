@@ -73,13 +73,16 @@ class Lens:
         self.statuses: Final = list(statuses)
         self.posts = 0
         self.spans: Final[list[Span]] = []
+        self.attempts: Final[list[tuple[tuple[bytes, bytes], ...]]] = []
 
     def receive(self, request: httpx.Request) -> httpx.Response:
         self.posts += 1
         status: Final = self.statuses.pop(0) if self.statuses else 200
+        batch: Final = ExportTraceServiceRequest.FromString(request.content)
+        sent: Final = [span for resource in batch.resource_spans for span in resource.scope_spans[0].spans]
+        self.attempts.append(tuple((span.trace_id, span.span_id) for span in sent))
         if status == 200:
-            batch: Final = ExportTraceServiceRequest.FromString(request.content)
-            self.spans.extend(span for resource in batch.resource_spans for span in resource.scope_spans[0].spans)
+            self.spans.extend(sent)
         return httpx.Response(status, content=ExportTraceServiceResponse().SerializeToString())
 
     def attributes(self) -> list[dict[str, str]]:
@@ -355,3 +358,11 @@ async def test_a_record_that_cannot_be_read_is_counted_and_does_not_stop_later_t
     )
     assert (len(lens.spans), logger.spans_sent, logger.spans_dropped) == (1, 1, 1)
     assert lens.attributes()[0]["litellm.call_id"] == "readable"
+
+
+@pytest.mark.asyncio
+async def test_a_retried_delivery_reuses_each_calls_identity_so_lens_can_recognize_the_repeat() -> None:
+    lens: Final = Lens((503, 200))
+    await _delivered([_call("first"), _call("second")], lens=lens, database=CollectionDatabase("everyone", {}))
+    first_try, second_try = lens.attempts
+    assert first_try == second_try and len(set(first_try)) == 2

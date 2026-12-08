@@ -7,7 +7,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from functools import cache
+from typing import TYPE_CHECKING, Final
 
 import httpx
 
@@ -46,6 +47,9 @@ from litellm.integrations.otel.mappers.utils import output_messages, serialize_m
 from litellm.integrations.otel.model.metadata import LLMCallEvent
 from litellm.integrations.otel.model.payloads import LLMCallSpanData
 
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+
 SERVICE_NAME: Final = "litellm-gateway-lens"
 RECEIPT_SECONDS: Final = 5.0
 _CONTENT_ATTRIBUTES: Final = frozenset(("gen_ai.input.messages", "gen_ai.output.messages"))
@@ -63,6 +67,12 @@ def gateway_content_locked(settings: Mapping[str, object]) -> bool:
     if litellm.turn_off_message_logging or settings.get("turn_off_message_logging") is True:
         return True
     return explicit_capture_mode() not in (None, CAPTURE_MODE_SPAN_ONLY, CAPTURE_MODE_SPAN_AND_EVENT)
+
+
+def captures_messages(settings: Mapping[str, object], stored: bool | None) -> bool:
+    return (default_gateway_message_content(settings) if stored is None else stored) and not (
+        gateway_content_locked(settings)
+    )
 
 
 def _timestamp_ns(value: datetime | float | None) -> int:
@@ -106,9 +116,18 @@ def _without_content(attributes: Mapping[str, str | int]) -> Mapping[str, str | 
     return {key: value for key, value in attributes.items() if key not in _CONTENT_ATTRIBUTES}
 
 
+@cache
+def _ids() -> "RandomIdGenerator":
+    from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+
+    return RandomIdGenerator()
+
+
 @dataclass(frozen=True, slots=True)
 class _PendingSpan:
     subject: LensSubject
+    trace_id: int
+    span_id: int
     attributes: Mapping[str, str | int]
     size: int
     start_ns: int
@@ -183,9 +202,7 @@ class GatewayLensLogger(CustomLogger):
             self.last_error = reason
 
     def _captures(self, stored: bool | None) -> bool:
-        return (default_gateway_message_content(self.settings) if stored is None else stored) and not (
-            gateway_content_locked(self.settings)
-        )
+        return captures_messages(self.settings, stored)
 
     def _captured_since_start(self, admission: CollectionSnapshot | None, current: CollectionSettings) -> bool:
         return self._captures(current.message_content) and (
@@ -243,6 +260,8 @@ class GatewayLensLogger(CustomLogger):
         self.queue.append(
             _PendingSpan(
                 policy.subject,
+                _ids().generate_trace_id(),
+                _ids().generate_span_id(),
                 attributes,
                 size,
                 _timestamp_ns(start_time),
@@ -277,16 +296,13 @@ class GatewayLensLogger(CustomLogger):
         from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import ReadableSpan
-        from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
         from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode, TraceFlags
 
-        ids: Final = RandomIdGenerator()
         resource: Final = Resource({"service.name": SERVICE_NAME})
-        identified: Final = tuple((ids.generate_span_id(), pending, decision) for pending, decision in allowed)
         spans: Final = tuple(
             ReadableSpan(
                 name="litellm_request",
-                context=SpanContext(ids.generate_trace_id(), span_id, False, TraceFlags(TraceFlags.SAMPLED)),
+                context=SpanContext(pending.trace_id, pending.span_id, False, TraceFlags(TraceFlags.SAMPLED)),
                 resource=resource,
                 kind=SpanKind.CLIENT,
                 start_time=pending.start_ns,
@@ -294,11 +310,11 @@ class GatewayLensLogger(CustomLogger):
                 attributes=pending.export_attributes(decision, self._captures(decision.message_content)),
                 status=Status(StatusCode.ERROR if pending.failed else StatusCode.OK),
             )
-            for span_id, pending, decision in identified
+            for pending, decision in allowed
         )
-        latest_id, latest, _ = max(identified, key=lambda entry: entry[1].start_ns)
+        latest, _ = max(allowed, key=lambda entry: entry[0].start_ns)
         return encode_spans(spans).SerializeToString(), GatewayReceipt(
-            span_id=f"{latest_id:016x}", start_ms=latest.start_ns // 1_000_000
+            span_id=f"{latest.span_id:016x}", start_ms=latest.start_ns // 1_000_000
         )
 
     async def _record(self, receipt: GatewayReceipt) -> None:

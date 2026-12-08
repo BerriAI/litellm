@@ -53,6 +53,12 @@ class LensLoggingSettings(BaseModel):
     lens_enabled: StrictBool | None = None
 
 
+class _ManagedRule(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    lens_collection_enabled: StrictBool | None = None
+
+
 class _AuthMetadata(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, from_attributes=True)
 
@@ -71,6 +77,13 @@ def lens_logging_metadata_error(metadata: Mapping[str, object] | None) -> str | 
 def _enabled_override(metadata: Mapping[str, object] | None) -> bool | None:
     try:
         return LensLoggingSettings.model_validate(metadata or {}).lens_enabled
+    except ValidationError:
+        return None
+
+
+def _managed_rule(metadata: Mapping[str, object] | None) -> bool | None:
+    try:
+        return _ManagedRule.model_validate(metadata or {}).lens_collection_enabled
     except ValidationError:
         return None
 
@@ -109,6 +122,8 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
         org_id=auth.org_id,
         key_setting=_enabled_override(metadata.metadata),
         team_setting=_enabled_override(metadata.team_metadata),
+        key_rule=_managed_rule(metadata.metadata),
+        team_rule=_managed_rule(metadata.team_metadata),
     )
     return LensLoggingPolicy(
         enabled=_legacy_enabled(subject.key_setting, subject.team_setting),

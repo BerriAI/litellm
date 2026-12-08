@@ -23,7 +23,7 @@ from litellm.integrations.lens.collection import (
     write_rule,
 )
 from litellm.integrations.lens.gateway_callback import default_gateway_message_content, gateway_content_locked
-from litellm.integrations.lens.policy import collection_state
+from litellm.integrations.lens.policy import CollectionState, collection_state
 from litellm.integrations.lens.proxy.tracing_endpoints import (
     TraceQueryAccess,
     provide_trace_query_access,
@@ -91,10 +91,15 @@ async def _collection_edit(*, activating: bool) -> AsyncGenerator[Writer, None]:
             return
 
 
-def _saved(stored: CollectionSettings) -> GatewayCollection:
+def _enforced() -> CollectionState:
     state: Final = collection_state()
-    if state is not None:
-        state.apply(stored)
+    if state is None:
+        raise HTTPException(409, "Connect this gateway to Lens to manage collection.")
+    return state
+
+
+def _saved(stored: CollectionSettings, state: CollectionState) -> GatewayCollection:
+    state.apply(stored)
     return _status(stored)
 
 
@@ -120,9 +125,10 @@ async def read_collection() -> GatewayCollection:
 
 @router.put("", dependencies=[Depends(_admin)])
 async def set_collection(change: ModeChange) -> GatewayCollection:
+    state: Final = _enforced()
     async with _collection_edit(activating=True) as tx:
         stored: Final = await update_collection(tx, CollectionSettings(mode=change.mode))
-    return _saved(stored)
+    return _saved(stored, state)
 
 
 class ContentChange(BaseModel):
@@ -132,9 +138,10 @@ class ContentChange(BaseModel):
 
 @router.put("/content", dependencies=[Depends(_admin)])
 async def set_message_content(change: ContentChange) -> GatewayCollection:
+    state: Final = _enforced()
     if _status(CollectionSettings()).content_locked:
         raise HTTPException(409, "Message capture is managed by the deployment configuration.")
-    return _saved(await update_collection(_db().writer_db, CollectionSettings(message_content=change.enabled)))
+    return _saved(await update_collection(_db().writer_db, CollectionSettings(message_content=change.enabled)), state)
 
 
 @router.get("/rules")
@@ -185,15 +192,14 @@ async def collection_rules(
 
 @router.put("/rules/{kind}/{entity_id}", dependencies=[Depends(_admin)])
 async def set_collection_rule(kind: Scope, entity_id: str, change: RuleChange) -> CollectionEntity:
+    state: Final = _enforced()
     writer: Final = _db().writer_db
     async with _collection_edit(activating=change.enabled is not None) as tx:
         if change.enabled is not None:
             await activate_collection(tx, "selected")
         if not await write_rule(tx, kind, entity_id, change.enabled):
             raise HTTPException(404, "This collection scope no longer exists.")
-    state: Final = collection_state()
-    if state is not None:
-        await state.refresh()
+    await state.refresh()
     entities: Final = await find_entities(
         writer, "", rules_only=False, offset=0, limit=1, kind=kind, entity_id=entity_id
     )

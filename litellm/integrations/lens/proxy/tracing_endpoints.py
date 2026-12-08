@@ -178,7 +178,7 @@ async def _forward_to_lens(
     reservation: Final = BodyReservation(FORWARD_BUFFER_BUDGET)
     try:
         upload: Final = await request_body(request, reservation=reservation)
-        refusal: Final = await _managed_upload_refusal(auth, content_type) if managed else None
+        refusal: Final = await _managed_upload_refusal(auth, content_type) if managed_collection_active() else None
         if refusal is not None:
             return refusal
         forwarded: Final = await tracing.storage.forward(

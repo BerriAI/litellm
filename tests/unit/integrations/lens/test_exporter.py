@@ -742,3 +742,45 @@ async def test_a_call_whose_server_policy_is_off_stays_off_on_a_configured_gatew
         ]
     )
     assert (received, exporter.buffered_events) == ([], 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "capture", "error_text"),
+    (
+        ("everyone", False, ""),
+        ("everyone", True, "provider rejected: please summarize my medical history"),
+        (None, False, "provider rejected: please summarize my medical history"),
+    ),
+    ids=("capture-off", "capture-on", "never-configured"),
+)
+async def test_provider_error_text_reaches_lens_only_when_message_capture_allows_it(
+    mode: CollectionMode | None,
+    capture: bool,
+    error_text: str,
+    collection_database: Callable[..., CollectionDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+    collection_database(mode).message_content = capture
+    received: Final[list[dict[str, object]]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.extend(json.loads(request.content))
+        return httpx.Response(204)
+
+    failed: Final = _request_by("owner", "failed-request")
+    failed["standard_logging_object"] = {
+        "id": "failed-request",
+        "status": "failure",
+        "error_str": "provider rejected: please summarize my medical history",
+    }
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client, sleep=_no_wait, captures_messages=lambda stored: stored is True)
+        exporter.start()
+        await exporter.async_log_failure_event(failed, None, None, None)
+        await exporter.aclose()
+    assert [(row["request_id"], row["status"], row["error_str"]) for row in received] == [
+        ("failed-request", "failure", error_text)
+    ]
