@@ -240,6 +240,49 @@ def _cache_link_type(cache_inlines: Callable[[RemoteMedia], bool], media: Remote
     return vertex_link_mime_type(media) if cache_inlines(media) else None
 
 
+def _cache_downloads(
+    cache_inlines: Callable[[RemoteMedia], bool], request_inlines: Callable[[RemoteMedia], bool], media: RemoteMedia
+) -> bool:
+    return cache_inlines(media) and not request_inlines(media)
+
+
+def _through_last_cache_download(
+    cached_messages: Sequence[AllMessageValues],
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    cache_inlines: Callable[[RemoteMedia], bool],
+) -> Sequence[AllMessageValues]:
+    downloads: Final = partial(_cache_downloads, cache_inlines, should_inline_remote_media(custom_llm_provider))
+    last_download: Final = max(
+        (index for index, message in enumerate(cached_messages) if has_remote_media((message,), downloads)),
+        default=len(cached_messages) - 1,
+    )
+    return cached_messages[: last_download + 1]
+
+
+def _cache_and_fallback_keys(
+    cached_messages: Sequence[AllMessageValues],
+    ttl: str | None,
+    tools: object,
+    tool_choice: object,
+    model: str,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    cache_inlines: Callable[[RemoteMedia], bool],
+) -> tuple[str, str]:
+    cache_key: Final = _cache_key(cached_messages, ttl, tools, tool_choice, model)
+    through_last_download: Final = _through_last_cache_download(cached_messages, custom_llm_provider, cache_inlines)
+    if len(through_last_download) == len(cached_messages):
+        return cache_key, cache_key
+    return cache_key, _cache_key(through_last_download, ttl, tools, tool_choice, model)
+
+
+def _warn_cache_fallback(error: _CacheCannotDownloadWebMediaError) -> None:
+    verbose_logger.warning(
+        "Vertex AI context caching could not download the web media before the cache mark, so it caches only the "
+        "system prompt and sends the media link uncached. Debug logs give the reason."
+    )
+    verbose_logger.debug("Vertex AI context caching: %s", error)
+
+
 def _fallback_seconds(ttl: str | None) -> float:
     return (
         _VERTEX_DEFAULT_CACHE_TTL_SECONDS
@@ -343,14 +386,25 @@ def _clears_the_cache_floor(
     )
 
 
+def _fits_the_cache(
+    cached_messages: Sequence[AllMessageValues],
+    tools: object,
+    custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+) -> bool:
+    return custom_llm_provider == "gemini" or _cache_bytes_left(cached_messages, (), tools) >= 0
+
+
 def _cached_contents_accepts(
     cached_messages: Sequence[AllMessageValues],
     model: str,
     custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
     cache_inlines: Callable[[RemoteMedia], bool],
+    tools: object,
 ) -> bool:
-    return cached_messages_end_on_supported_turn(cached_messages) and not _links_web_media_gemini_fetches(
-        cached_messages, model, custom_llm_provider, cache_inlines
+    return (
+        cached_messages_end_on_supported_turn(cached_messages)
+        and _fits_the_cache(cached_messages, tools, custom_llm_provider)
+        and not _links_web_media_gemini_fetches(cached_messages, model, custom_llm_provider, cache_inlines)
     )
 
 
@@ -702,6 +756,7 @@ class ContextCachingEndpoints(VertexBase):
                 model=target.model,
                 custom_llm_provider=custom_llm_provider,
                 cache_inlines=cache_inlines,
+                tools=tools,
             ),
             supports_system_message=supports_system_message,
         )
@@ -757,13 +812,13 @@ class ContextCachingEndpoints(VertexBase):
 
         ## CHECK IF CACHED ALREADY
         ttl: Final = cached_block_ttl(messages)
-        generated_cache_key: Final = _cache_key(cached_messages, ttl, tools, tool_choice, target.model)
+        generated_cache_key, fallback_key = _cache_and_fallback_keys(
+            cached_messages, ttl, tools, tool_choice, target.model, custom_llm_provider, cache_inlines
+        )
         scope: Final = KnownCachedContents.scope(
             url, custom_llm_provider, headers, vertex_project=target.project, vertex_location=target.location
         )
-        if downloads_web_media_gemini_fetches and not self._known_caches.claims_cache_lookup(
-            scope, generated_cache_key
-        ):
+        if downloads_web_media_gemini_fetches and not self._known_caches.claims_cache_lookup(scope, fallback_key):
             return without_web_media_downloads()
         try:
             google_cache_name: Final = self.check_cache(
@@ -785,7 +840,7 @@ class ContextCachingEndpoints(VertexBase):
         if (
             not google_cache_name
             and downloads_web_media_gemini_fetches
-            and self._known_caches.falls_back(scope, generated_cache_key)
+            and self._known_caches.falls_back(scope, fallback_key)
         ):
             return without_web_media_downloads()
         try:
@@ -802,10 +857,8 @@ class ContextCachingEndpoints(VertexBase):
                 )
             )
         except _CacheCannotDownloadWebMediaError as error:
-            verbose_logger.debug(
-                "Vertex AI context caching: %s So the cache stops before the web media Gemini fetches itself.", error
-            )
-            self._known_caches.remember_fallback(scope, generated_cache_key, _fallback_seconds(ttl))
+            _warn_cache_fallback(error)
+            self._known_caches.remember_fallback(scope, fallback_key, _fallback_seconds(ttl))
             return without_web_media_downloads()
         for tool_param in _TOOL_PARAMS:
             optional_params.pop(tool_param, None)
@@ -912,6 +965,7 @@ class ContextCachingEndpoints(VertexBase):
                 model=target.model,
                 custom_llm_provider=custom_llm_provider,
                 cache_inlines=cache_inlines,
+                tools=tools,
             ),
             supports_system_message=supports_system_message,
         )
@@ -951,15 +1005,15 @@ class ContextCachingEndpoints(VertexBase):
 
         ## CHECK IF CACHED ALREADY
         ttl: Final = cached_block_ttl(messages)
-        generated_cache_key: Final = _cache_key(cached_messages, ttl, tools, tool_choice, target.model)
+        generated_cache_key, fallback_key = _cache_and_fallback_keys(
+            cached_messages, ttl, tools, tool_choice, target.model, custom_llm_provider, cache_inlines
+        )
         scope: Final = KnownCachedContents.scope(
             url, custom_llm_provider, headers, vertex_project=target.project, vertex_location=target.location
         )
 
         async def lookup_or_create() -> str | None:
-            if downloads_web_media_gemini_fetches and not self._known_caches.claims_cache_lookup(
-                scope, generated_cache_key
-            ):
+            if downloads_web_media_gemini_fetches and not self._known_caches.claims_cache_lookup(scope, fallback_key):
                 raise _CacheCannotDownloadWebMediaError("An earlier request could not download this web media.")
             google_cache_name: Final = await self.async_check_cache(
                 cache_key=generated_cache_key,
@@ -977,7 +1031,7 @@ class ContextCachingEndpoints(VertexBase):
 
             if google_cache_name:
                 return google_cache_name
-            if downloads_web_media_gemini_fetches and self._known_caches.falls_back(scope, generated_cache_key):
+            if downloads_web_media_gemini_fetches and self._known_caches.falls_back(scope, fallback_key):
                 raise _CacheCannotDownloadWebMediaError("An earlier request could not download this web media.")
 
             ## TRANSFORM REQUEST
@@ -992,8 +1046,9 @@ class ContextCachingEndpoints(VertexBase):
                         timeout,
                     )
                 )
-            except _CacheCannotDownloadWebMediaError:
-                self._known_caches.remember_fallback(scope, generated_cache_key, _fallback_seconds(ttl))
+            except _CacheCannotDownloadWebMediaError as error:
+                _warn_cache_fallback(error)
+                self._known_caches.remember_fallback(scope, fallback_key, _fallback_seconds(ttl))
                 raise
             transform: Final = partial(
                 transform_openai_messages_to_gemini_context_caching,
@@ -1055,10 +1110,7 @@ class ContextCachingEndpoints(VertexBase):
         except _CachedContentsNotServedError:
             verbose_logger.debug("Gemini context caching: %s answers 404. Skipping context caching.", url)
             return messages, optional_params, None
-        except _CacheCannotDownloadWebMediaError as error:
-            verbose_logger.debug(
-                "Vertex AI context caching: %s So the cache stops before the web media Gemini fetches itself.", error
-            )
+        except _CacheCannotDownloadWebMediaError:
             return await self.async_check_and_create_cache(
                 messages=messages,
                 optional_params=optional_params,
