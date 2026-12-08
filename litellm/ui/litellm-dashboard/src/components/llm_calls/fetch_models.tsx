@@ -74,4 +74,8 @@ export const fetchAutoRouterModels = async (
   accessToken: string,
   teamId: string | null | undefined,
 ): Promise<ModelGroup[]> =>
-  teamId ? (await fetchAvailableModels(accessToken, teamId)).filter((model) => !model.providers?.includes("a2a")) : [];
+  teamId
+    ? (await fetchAvailableModels(accessToken, teamId)).filter(
+        (model) => model.model_group !== "all-proxy-models" && !model.providers?.includes("a2a"),
+      )
+    : [];

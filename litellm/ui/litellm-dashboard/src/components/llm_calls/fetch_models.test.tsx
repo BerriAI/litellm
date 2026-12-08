@@ -130,9 +130,10 @@ describe("fetchAutoRouterModels", () => {
     expect(modelAvailableCallMock).not.toHaveBeenCalled();
   });
 
-  it("leaves out A2A agents, which cannot be saved as tier models", async () => {
+  it("leaves out A2A agents and the proxy-wide sentinel, which cannot be saved as tier models", async () => {
     modelHubCallMock.mockResolvedValue({
       data: [
+        { model_group: "all-proxy-models" },
         { model_group: "team-byok", providers: ["anthropic"] },
         { model_group: "a2a/support-agent", mode: "chat", providers: ["a2a"] },
       ],

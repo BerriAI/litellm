@@ -2167,8 +2167,17 @@ def byok_team_listing(monkeypatch, mock_prisma):
         ("proxy_admin", "admin", {"team_id": _BYOK_TEAM_ID}, {_BYOK_PUBLIC_NAME: ["low", "high", "max"]}),
         ("internal_user", "member", {}, {"proxy-model": []}),
         ("proxy_admin", "admin", {}, {"proxy-model": []}),
+        ("internal_user", "member", {"team_id": ""}, {"proxy-model": []}),
+        ("proxy_admin", "admin", {"team_id": ""}, {"proxy-model": []}),
     ],
-    ids=["member-scoped-to-team", "admin-scoped-to-team", "member-unscoped", "admin-unscoped"],
+    ids=[
+        "member-scoped-to-team",
+        "admin-scoped-to-team",
+        "member-unscoped",
+        "admin-unscoped",
+        "member-empty-team-id",
+        "admin-empty-team-id",
+    ],
 )
 def test_model_group_info_scoped_to_a_team_lists_what_that_team_can_call(
     client, auth_as, byok_team_listing, role: str, user_id: str, params: dict[str, str], expected: dict
