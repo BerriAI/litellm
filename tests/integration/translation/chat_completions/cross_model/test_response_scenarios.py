@@ -1,12 +1,12 @@
 import json
 from dataclasses import replace
-from typing import Final
+from typing import Final, Literal
 
 import pytest
 from integration._support.client import JSON_OBJECT, Gateway, object_value
 from integration._support.provider import SharedProvider
 from integration._support.wire import Reply
-from integration.translation.case import SSEFrame, StreamingTranslationTestCase
+from integration.translation.case import SSEFrame, StreamingTranslationTestCase, TranslationTestCase
 from integration.translation.chat_completions.bases.openai_responses import GPT_6_1_SOL_TEST_CASE
 from integration.translation.chat_completions.cross_model.contracts import (
     Message,
@@ -71,6 +71,54 @@ GPT_6_1_SOL_STRING_TOOL_OUTPUT_TEST_CASE: Final = replace(
         ],
     },
 )
+UNSIGNED_SUMMARY: Final = (
+    "**Locating the quantity check**\n\nThe user wants the file that rejects a zero quantity, so I will name "
+    "shop/validation.py."
+)
+SUMMARY_ANSWER: Final = "shop/validation.py rejects it in validate_quantity."
+
+
+def _unsigned_summary_replay(location: Literal["content", "thinking_blocks"]) -> TranslationTestCase:
+    thinking: Final[JsonValue] = {"type": "thinking", "thinking": UNSIGNED_SUMMARY}
+    answer: Final[JsonValue] = {"type": "text", "text": SUMMARY_ANSWER}
+    assistant: Final[JsonValue] = (
+        {"role": "assistant", "content": [thinking, answer]}
+        if location == "content"
+        else {"role": "assistant", "content": [answer], "thinking_blocks": [thinking]}
+    )
+    return replace(
+        GPT_6_1_SOL_TEST_CASE,
+        scenario=f"unsigned_summary_in_{location}",
+        litellm_request={
+            **GPT_6_1_SOL_TEST_CASE.litellm_request,
+            "messages": [
+                {"role": "user", "content": "Which file rejects a quantity of zero?"},
+                assistant,
+                {"role": "user", "content": "Does it reject negative quantities too?"},
+            ],
+        },
+        expected_provider_request={
+            **GPT_6_1_SOL_TEST_CASE.expected_provider_request,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Which file rejects a quantity of zero?"}],
+                },
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": UNSIGNED_SUMMARY}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": SUMMARY_ANSWER}]},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Does it reject negative quantities too?"}],
+                },
+            ],
+        },
+    )
+
+
+GPT_6_1_SOL_UNSIGNED_SUMMARY_IN_THINKING_BLOCKS_TEST_CASE: Final = _unsigned_summary_replay("thinking_blocks")
+GPT_6_1_SOL_UNSIGNED_SUMMARY_IN_CONTENT_TEST_CASE: Final = _unsigned_summary_replay("content")
 
 
 def test_multiple_responses_messages_and_tools_produce_one_complete_choice(
@@ -85,6 +133,21 @@ def test_chat_to_responses_keeps_plain_string_tool_outputs_as_strings(
 ) -> None:
     pytest.skip("BUG: LIT-9038 plain-string tool outputs are wrapped in a list that strict Responses backends reject")
     body: Final = assert_translation(GPT_6_1_SOL_STRING_TOOL_OUTPUT_TEST_CASE, gateway, provider)
+    assert_completion(body)
+
+
+def test_chat_to_responses_replays_unsigned_thinking_blocks_as_a_summary_reasoning_item(
+    gateway: Gateway, provider: SharedProvider
+) -> None:
+    body: Final = assert_translation(GPT_6_1_SOL_UNSIGNED_SUMMARY_IN_THINKING_BLOCKS_TEST_CASE, gateway, provider)
+    assert_completion(body)
+
+
+def test_chat_to_responses_replays_unsigned_thinking_in_assistant_content_as_a_summary_reasoning_item(
+    gateway: Gateway, provider: SharedProvider
+) -> None:
+    pytest.skip("BUG: #57282 unsigned thinking in assistant content reaches the Responses API as stringified text")
+    body: Final = assert_translation(GPT_6_1_SOL_UNSIGNED_SUMMARY_IN_CONTENT_TEST_CASE, gateway, provider)
     assert_completion(body)
 
 
