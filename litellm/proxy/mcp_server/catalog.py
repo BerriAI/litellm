@@ -1275,19 +1275,16 @@ async def list_gateway_catalog(
 
             try:
                 await verify_profile_token(server, caller)
-                page: Final = await fetch_optional_catalog_page(context, request, server, allowed, cursor)
+                page: Final = await fetch_optional_catalog_page(context, request, server, all_allowed, cursor)
                 page_meta: Final[Mapping[str, object]] = page.meta or {}
                 return page.model_copy(
                     update={"meta": {key: value for key, value in page_meta.items() if key != SERVER_OUTCOMES_META_KEY}}
                 )
-            except ProfileUnavailable as error:
+            except ProfileUnavailable as profile_error:
                 if cursor is not None:
                     raise
-                token_failures.append(error)
-                token_outcome: Final = ServerListFault(
-                    status="internal" if error.status_code == 500 else "unavailable",
-                    http_status=error.status_code,
-                )
+                token_failures.append(profile_error)
+                token_outcome: Final = ServerListFault(tag="internal", status_code=profile_error.status_code)
                 return combine_optional_catalog(
                     request,
                     (),

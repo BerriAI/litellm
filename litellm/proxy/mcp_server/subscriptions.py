@@ -207,6 +207,7 @@ async def _targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
         resolutions: Final = await resolve_effective_servers(
             await operations._get_allowed_mcp_servers(auth, servers, ip),
             auth,
+            preflight_token=False,
         )
         if resolutions.left_out:
             raise_unusable_profile(resolutions.left_out[0][1])
