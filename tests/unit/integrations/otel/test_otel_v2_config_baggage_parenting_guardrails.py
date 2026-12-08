@@ -125,7 +125,7 @@ def test_exclusion_scope_reads_only_the_namespaced_env_and_logs_invalid_values(
     assert OpenTelemetryV2Config().excluded_services_scope == "operator"
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant,operator")
     with caplog.at_level(logging.ERROR, logger="LiteLLM"):
-        config = OpenTelemetryV2Config()
+        config: Final = OpenTelemetryV2Config()
     assert config.excluded_services_scope == "tenant"
     assert "Invalid excluded_services_scope 'tenant,operator'; using tenant" in caplog.text
     assert config.excluded_services == frozenset({"redis"})

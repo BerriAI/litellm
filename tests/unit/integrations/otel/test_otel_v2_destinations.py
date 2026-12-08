@@ -3720,7 +3720,7 @@ def test_shared_exclusion_scope_routes_the_same_list(
     monkeypatch.setenv("LITELLM_OTEL_TENANT_DESTINATION_MODE", "additive")
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis" if source == "env" else "postgres")
     monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
-    settings: dict[str, str | list[str] | None] = {}
+    settings: Final[dict[str, str | list[str] | None]] = {}
     if source != "env":
         settings["excluded_services"] = {"yaml": ["redis"], "yaml-null": None, "yaml-empty": []}[source]
         if scope is not None:
@@ -3735,26 +3735,28 @@ def test_shared_exclusion_scope_routes_the_same_list(
     monkeypatch.setenv("ARIZE_SPACE_ID", "space")
     monkeypatch.setenv("ARIZE_API_KEY", "local")
     monkeypatch.setenv("ARIZE_HTTP_ENDPOINT", "https://arize.example/v1/traces")
-    capture = _ExporterCapture()
+    capture: Final = _ExporterCapture()
     for kind in ("console", "in_memory", "otlp_http", "otlp_grpc"):
         monkeypatch.setitem(otel_providers._EXPORTER_FACTORIES, kind, capture.build)
-    loggers: list[CustomLogger] = []
+    loggers: Final[list[CustomLogger]] = []
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", loggers)
-    logger = litellm_logging._init_custom_logger_compatible_class(vendor, internal_usage_cache=None, llm_router=None)
+    logger: Final = litellm_logging._init_custom_logger_compatible_class(
+        vendor, internal_usage_cache=None, llm_router=None
+    )
     assert isinstance(logger, OpenTelemetryV2)
     publish_global_otel_v2_provider(loggers, lambda _: None, registered=logger)
-    destination = OtelDestination(
+    destination: Final = OtelDestination(
         endpoint="https://tenant.example",
         headers={"x-probe": "tenant"},
         callback_name="weave",
     )
-    token = set_request_destinations((destination,))
+    token: Final = set_request_destinations((destination,))
     try:
         with logger.tracer.start_as_current_span("request"):
             logger._emitter.emit(SpanRole.DB_CALL, ServiceSpanData("redis"))
             logger._emitter.emit(SpanRole.DB_CALL, ServiceSpanData("postgres"))
         assert logger.tracer_provider.force_flush()
-        received = capture.received()
+        received: Final = capture.received()
         assert tuple(spans for headers, spans in received.items() if headers != "x-probe=tenant") == (
             (*operator_spans, "request"),
         )
