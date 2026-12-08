@@ -31,10 +31,16 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     get_thought_signature_from_tool,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.vertex_ai.gemini.transformation import _gemini_convert_messages_with_history
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VertexGeminiConfig,
 )
-from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
+from litellm.responses.litellm_completion_transformation.transformation import (
+    SIGNED_TOOL_IDS_BY_CALL_ID,
+    ChatCompletionSession,
+    LiteLLMCompletionResponsesConfig,
+)
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.llms.vertex_ai import HttpxPartType
 
@@ -109,10 +115,7 @@ def test_tool_call_id_includes_signature_in_response(enable_preview_features):
     tool_call_id = tools[0]["id"]
 
     # Verify signature is always in provider_specific_fields
-    assert (
-        tools[0].get("provider_specific_fields", {}).get("thought_signature")
-        == test_signature
-    )
+    assert tools[0].get("provider_specific_fields", {}).get("thought_signature") == test_signature
 
     # When preview features enabled, signature should be embedded in ID
     assert THOUGHT_SIGNATURE_SEPARATOR in tool_call_id
@@ -249,9 +252,7 @@ def test_openai_client_e2e_flow(enable_preview_features):
         ],
     }
     # Step 4: LiteLLM converts back to Gemini format, extracting signature
-    gemini_parts_converted = convert_to_gemini_tool_call_invoke(
-        openai_assistant_message
-    )
+    gemini_parts_converted = convert_to_gemini_tool_call_invoke(openai_assistant_message)
 
     # Verify signature is preserved through the round trip
     assert len(gemini_parts_converted) == 1
@@ -286,10 +287,7 @@ def test_parallel_tool_calls_with_signatures(enable_preview_features):
     assert len(tools) == 2
 
     # First tool call should have signature in provider_specific_fields
-    assert (
-        tools[0].get("provider_specific_fields", {}).get("thought_signature")
-        == signature1
-    )
+    assert tools[0].get("provider_specific_fields", {}).get("thought_signature") == signature1
 
     # When preview features enabled, first tool call has signature in ID
     assert THOUGHT_SIGNATURE_SEPARATOR in tools[0]["id"]
@@ -560,7 +558,9 @@ async def _messages_tool_use_blocks(stream: bool) -> list[Mapping[str, object]]:
             return [block for block in response["content"] if block["type"] == "tool_use"]
         assert isinstance(response, AsyncIterator)
         relayed: Final = b"".join([chunk async for chunk in response])
-    events: Final = [json.loads(line.removeprefix(b"data: ")) for line in relayed.splitlines() if line.startswith(b"data:")]
+    events: Final = [
+        json.loads(line.removeprefix(b"data: ")) for line in relayed.splitlines() if line.startswith(b"data:")
+    ]
     return [event["content_block"] for event in events if _is_tool_use_start(event)]
 
 
@@ -659,7 +659,9 @@ def test_responses_function_call_provider_fields_reach_the_provider_only_with_sh
         )
         sent_body: Final = json.loads(route.calls.last.request.content)
 
-    sent_tool_calls: Final = list(chain.from_iterable(message.get("tool_calls") or () for message in sent_body["messages"]))
+    sent_tool_calls: Final = list(
+        chain.from_iterable(message.get("tool_calls") or () for message in sent_body["messages"])
+    )
     assert len(sent_tool_calls) == 1
     assert ("provider_specific_fields" in sent_tool_calls[0]) is bool(request_params)
 
@@ -673,9 +675,7 @@ def test_responses_function_call_replays_its_thought_signature_to_gemini(client_
         "name": function_call.name,
         "arguments": function_call.arguments,
         **(
-            {"provider_specific_fields": function_call.provider_specific_fields}
-            if client_keeps_provider_fields
-            else {}
+            {"provider_specific_fields": function_call.provider_specific_fields} if client_keeps_provider_fields else {}
         ),
     }
 
@@ -702,10 +702,13 @@ def test_responses_function_call_replays_its_thought_signature_to_gemini(client_
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("client_keeps_item_id", [True, False])
+@pytest.mark.parametrize("answered_by_the_worker_that_made_the_call", [True, False])
 def test_responses_function_call_sent_back_by_default_replays_its_thought_signature_to_gemini(
-    stream: bool, client_keeps_item_id: bool
+    stream: bool, client_keeps_item_id: bool, answered_by_the_worker_that_made_the_call: bool
 ):
     function_call: Final = _responses_function_call_items(stream, {})[0]
+    if not answered_by_the_worker_that_made_the_call:
+        SIGNED_TOOL_IDS_BY_CALL_ID.flush_cache()
     replayed_item: Final = {
         "type": "function_call",
         "call_id": function_call.call_id,
@@ -732,7 +735,9 @@ def test_responses_function_call_sent_back_by_default_replays_its_thought_signat
     sent_parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
     function_responses: Final = [part["function_response"] for part in sent_parts if "function_response" in part]
     assert len(replayed_signatures) == 1
-    assert (replayed_signatures[0] == LONG_SIGNATURE) is client_keeps_item_id
+    assert (replayed_signatures[0] == LONG_SIGNATURE) is (
+        client_keeps_item_id or answered_by_the_worker_that_made_the_call
+    )
     assert replayed_signatures[0]
     assert [response["name"] for response in function_responses] == ["get_weather"]
 
@@ -764,9 +769,124 @@ def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_ou
     assert [LONG_SIGNATURE in output_id for output_id in output_ids] == [True, False, False, False]
 
 
+def _stored_spend_log(function_call: object) -> dict[str, object]:
+    return {
+        "request_id": "resp_stored",
+        "call_type": "aresponses",
+        "response": {"object": "response", "output": [function_call.model_dump(exclude_none=True)]},
+    }
+
+
+@pytest.mark.asyncio
+async def test_tool_output_sent_with_previous_response_id_answers_the_stored_signed_call():
+    function_call: Final = _responses_function_call_items(False, {})[0]
+    SIGNED_TOOL_IDS_BY_CALL_ID.flush_cache()
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        _stored_spend_log(function_call), {"input": USER_TURN["content"]}, []
+    )
+    new_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input=[{"type": "function_call_output", "call_id": function_call.call_id, "output": '{"temp_c": 21}'}],
+        responses_api_request={},
+    )
+
+    async def stored_session(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(messages=history, litellm_session_id=None)
+
+    request: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+        previous_response_id="resp_stored",
+        litellm_completion_request={"model": "gemini-3.5-flash", "messages": new_messages},
+        instructions=None,
+        session_lookup=stored_session,
+    )
+    contents: Final = _gemini_convert_messages_with_history(messages=request["messages"], model="gemini-3.5-flash")
+
+    parts: Final = list(chain.from_iterable(content["parts"] for content in contents))
+    calls: Final = [part for part in parts if "function_call" in part]
+    responses: Final = [part["function_response"] for part in parts if "function_response" in part]
+    assert [call["thoughtSignature"] for call in calls] == [LONG_SIGNATURE]
+    assert [response["name"] for response in responses] == ["get_weather"]
+    assert responses[0]["id"] == calls[0]["function_call"]["id"]
+
+
+def _gemini_tool_search_call() -> httpx.Response:
+    function_call: Final = {"name": "tool_search", "args": {"query": "deploy"}}
+    return httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [{"functionCall": function_call, "thoughtSignature": LONG_SIGNATURE}],
+                    },
+                    "finishReason": "STOP",
+                    "index": 0,
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12},
+        },
+    )
+
+
+CLIENT_TOOL_SEARCH_TOOLS: Final = [
+    {"type": "tool_search", "execution": "client"},
+    {**RESPONSES_WEATHER_TOOL, "defer_loading": True},
+]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_client_tool_search_call_gets_a_bounded_call_id_and_replays_its_signature(stream: bool):
+    with respx.mock:
+        respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_tool_search_call())
+        response: Final = litellm.responses(
+            model="gemini/gemini-3.5-flash",
+            input=USER_TURN["content"],
+            tools=CLIENT_TOOL_SEARCH_TOOLS,
+            stream=stream,
+            api_key="test-gemini-key",
+        )
+        items: Final = (
+            [event.item for event in response if event.type == "response.output_item.done"]
+            if isinstance(response, Iterator) and not isinstance(response, ResponsesAPIResponse)
+            else response.output
+        )
+    search_calls: Final = [item for item in items if item.type == "tool_search_call"]
+    assert len(search_calls) == 1
+    assert _is_bounded(search_calls[0].call_id)
+    SIGNED_TOOL_IDS_BY_CALL_ID.flush_cache()
+
+    with respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        litellm.responses(
+            model="gemini/gemini-3.5-flash",
+            input=[
+                {"role": "user", "content": USER_TURN["content"]},
+                search_calls[0].model_dump(exclude_none=True),
+                {
+                    "type": "tool_search_output",
+                    "call_id": search_calls[0].call_id,
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [RESPONSES_WEATHER_TOOL],
+                },
+            ],
+            tools=CLIENT_TOOL_SEARCH_TOOLS,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    sent_parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
+    function_responses: Final = [part["function_response"] for part in sent_parts if "function_response" in part]
+    assert _replayed_signatures(sent_body) == [LONG_SIGNATURE]
+    assert [response["name"] for response in function_responses] == ["tool_search"]
+
+
 def _gemini_calls_sharing_a_native_id(stream: bool) -> httpx.Response:
     function_call: Final = {"name": "get_weather", "args": {"city": "Paris"}, "id": "kq1z0x7p"}
-    call_parts: Final = [{"functionCall": function_call, "thoughtSignature": LONG_SIGNATURE}, {"functionCall": function_call}]
+    call_parts: Final = [
+        {"functionCall": function_call, "thoughtSignature": LONG_SIGNATURE},
+        {"functionCall": function_call},
+    ]
     text_part: Final = {"text": "Checking Paris."}
     usage: Final = {"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12}
     calls_chunk: Final = {"candidates": [{"content": {"role": "model", "parts": call_parts}, "index": 0}]}
@@ -880,7 +1000,10 @@ def test_deployment_setting_rejects_a_value_that_is_not_a_boolean():
             model_list=[
                 {
                     "model_name": "gemini-agentcore",
-                    "litellm_params": {"model": "gemini/gemini-3.5-flash", "thought_signature_in_tool_call_id": "maybe"},
+                    "litellm_params": {
+                        "model": "gemini/gemini-3.5-flash",
+                        "thought_signature_in_tool_call_id": "maybe",
+                    },
                 }
             ]
         )
@@ -1005,11 +1128,18 @@ def test_tool_results_keep_their_own_names_when_tool_call_ids_share_a_prefix(too
                     "role": "assistant",
                     "content": None,
                     "tool_calls": [
-                        {"id": call_id, "type": "function", "function": {"name": name, "arguments": '{"city": "Paris"}'}}
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": '{"city": "Paris"}'},
+                        }
                         for name, call_id in called_tools
                     ],
                 },
-                *({"role": "tool", "tool_call_id": call_id, "content": f'{{"{name}": 1}}'} for name, call_id in called_tools),
+                *(
+                    {"role": "tool", "tool_call_id": call_id, "content": f'{{"{name}": 1}}'}
+                    for name, call_id in called_tools
+                ),
             ],
             tools=[WEATHER_TOOL, TIME_TOOL],
             api_key="test-gemini-key",

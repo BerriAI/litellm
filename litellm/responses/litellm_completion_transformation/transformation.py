@@ -81,6 +81,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
     EMPTY_TEXT_PLACEHOLDER,
+    THOUGHT_SIGNATURE_SEPARATOR,
     continues_empty_user_turns,
     is_empty_user_message,
 )
@@ -339,6 +340,21 @@ if TYPE_CHECKING:
 
 ########### Initialize Classes used for Responses API  ###########
 TOOL_CALLS_CACHE: Final = InMemoryCache()
+
+
+class _StrKeyedCache(Protocol):
+    def set_cache(self, key: str, value: object) -> None: ...
+
+    def get_cache(self, key: str) -> object: ...
+
+    def flush_cache(self) -> None: ...
+
+
+def _str_keyed_cache() -> _StrKeyedCache:
+    return InMemoryCache()
+
+
+SIGNED_TOOL_IDS_BY_CALL_ID: Final = _str_keyed_cache()
 
 _ANY_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[object, object])
 _STR_KEY_DICT_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -1109,8 +1125,31 @@ def _output_item_call_id(item: object) -> str | None:
     return call_id
 
 
+def _remember_signed_tool_id(tool_id: str) -> None:
+    call_id: Final = responses_call_id(tool_id)
+    if call_id != tool_id:
+        SIGNED_TOOL_IDS_BY_CALL_ID.set_cache(key=call_id, value=tool_id)
+
+
+def _remembered_signed_tool_id(call_id: str) -> str | None:
+    tool_id: Final = SIGNED_TOOL_IDS_BY_CALL_ID.get_cache(key=call_id)
+    return tool_id if isinstance(tool_id, str) and responses_call_id(tool_id) == call_id else None
+
+
+def _call_id_without_signed_item_id(item: object) -> str | None:
+    fields: Final = as_str_mapping(item)
+    call_id: Final = fields.get("call_id") if fields is not None else None
+    if fields is None or fields.get("type") not in _TOOL_CALL_ITEM_TYPES or not isinstance(call_id, str):
+        return None
+    return None if _signed_tool_call_id_of(item) is not None else call_id
+
+
 def _with_signed_call_id(
-    position: int, item: object, signed_ids: Mapping[str, str], signed_output_positions: Mapping[str, int]
+    position: int,
+    item: object,
+    signed_ids: Mapping[str, str],
+    remembered_call_positions: Mapping[str, int],
+    signed_output_positions: Mapping[str, int],
 ) -> object:
     fields: Final = as_str_mapping(item)
     own_signed_id: Final = _signed_tool_call_id_of(item)
@@ -1118,33 +1157,60 @@ def _with_signed_call_id(
         return item
     if own_signed_id is not None:
         return {**fields, "call_id": own_signed_id[1]}
+    unsigned_call_id: Final = _call_id_without_signed_item_id(item)
+    if unsigned_call_id is not None and remembered_call_positions.get(unsigned_call_id) == position:
+        return {**fields, "call_id": signed_ids[unsigned_call_id]}
     output_call_id: Final = _output_item_call_id(item)
     if output_call_id is None or signed_output_positions.get(output_call_id) != position:
         return item
     return {**fields, "call_id": signed_ids[output_call_id]}
 
 
-def _with_signed_call_ids(input: str | ResponseInputParam) -> str | ResponseInputParam:
-    """Gives each signed call, and its first output, back the thought-signed id the call was made with."""
-    if not isinstance(input, list):
-        return input
-    signed_ids: Final = MappingProxyType(dict(pair for pair in map(_signed_tool_call_id_of, input) if pair is not None))
-    if not signed_ids:
-        return input
-    output_call_ids: Final = tuple(enumerate(map(_output_item_call_id, input)))
-    signed_output_positions: Final = MappingProxyType(
+def _first_positions(call_ids: Sequence[str | None], wanted: Container[str]) -> Mapping[str, int]:
+    return MappingProxyType(
         {
             call_id: position
-            for position, call_id in reversed(output_call_ids)
-            if call_id is not None and call_id in signed_ids
+            for position, call_id in reversed(tuple(enumerate(call_ids)))
+            if call_id is not None and call_id in wanted
         }
     )
+
+
+def _with_signed_call_ids(input: str | ResponseInputParam) -> str | ResponseInputParam:
+    """Gives each signed call, and its first output, back the thought-signed id the call was made with,
+    read from the call's item id, or else from this worker's memory of the calls it answered."""
+    if not isinstance(input, list):
+        return input
+    signed_by_item_id: Final = dict(pair for pair in map(_signed_tool_call_id_of, input) if pair is not None)
+    unsigned_call_ids: Final = tuple(map(_call_id_without_signed_item_id, input))
+    remembered: Final = {
+        call_id: tool_id
+        for call_id in frozenset(filter(None, unsigned_call_ids)) - signed_by_item_id.keys()
+        if (tool_id := _remembered_signed_tool_id(call_id)) is not None
+    }
+    signed_ids: Final = MappingProxyType({**signed_by_item_id, **remembered})
+    if not signed_ids:
+        return input
+    remembered_call_positions: Final = _first_positions(unsigned_call_ids, remembered)
+    signed_output_positions: Final = _first_positions(tuple(map(_output_item_call_id, input)), signed_ids)
     return cast(  # cast-ok: the same input items, signed calls and their first outputs carrying their signed call ids
         ResponseInputParam,
         [
-            _with_signed_call_id(position, item, signed_ids, signed_output_positions)
+            _with_signed_call_id(position, item, signed_ids, remembered_call_positions, signed_output_positions)
             for position, item in enumerate(input)
         ],
+    )
+
+
+def _signed_call_id_answered_by(tool_calls: Sequence[object], call_id: str) -> str | None:
+    """The thought-signed id of the call a tool output names by the short call_id a Responses client saw."""
+    return next(
+        (
+            tool_id
+            for tool_id in map(partial(_str_field, key="id"), tool_calls)
+            if tool_id is not None and THOUGHT_SIGNATURE_SEPARATOR in tool_id and responses_call_id(tool_id) == call_id
+        ),
+        None,
     )
 
 
@@ -2919,6 +2985,15 @@ class LiteLLMCompletionResponsesConfig:
                 tool_calls = LiteLLMCompletionResponsesConfig._get_tool_calls_list(prev_assistant)
 
                 if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
+                    if (
+                        isinstance(message, dict)
+                        and (signed_call_id := _signed_call_id_answered_by(tool_calls, tool_call_id)) is not None
+                    ):
+                        cast(  # cast-ok: a tool message dict, renamed to the call it answers
+                            dict[str, object], message
+                        )["tool_call_id"] = signed_call_id
+                        continue
+
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)
 
                     if not _tool_use_definition and tools:
@@ -3883,6 +3958,7 @@ class LiteLLMCompletionResponsesConfig:
                         key=tool_call.id,
                         value=tool_call,
                     )
+                    _remember_signed_tool_id(tool_call.id)
 
         request_tools: Final = LiteLLMCompletionResponsesConfig.request_tools(responses_api_request)
         custom_tool_names: Final = extract_custom_tool_names(request_tools)
