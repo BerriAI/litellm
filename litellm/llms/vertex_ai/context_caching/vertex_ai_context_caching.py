@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
     async_inline_remote_media,
+    inline_media_bytes,
     inline_remote_media,
     with_inlined_media_placeholders,
 )
@@ -184,6 +185,14 @@ def _cached_turns_link_web_media(
     return True
 
 
+# https://docs.cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-create
+_VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES: Final = 10_000_000
+
+
+def _inline_bytes_left(system_messages: Sequence[AllMessageValues], turns: Sequence[AllMessageValues]) -> int:
+    return _VERTEX_CACHED_INLINE_MEDIA_MAX_BYTES - inline_media_bytes((*system_messages, *turns))
+
+
 def _inline_cached_turns(
     cached_messages: Sequence[AllMessageValues],
     model: str,
@@ -195,7 +204,9 @@ def _inline_cached_turns(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
     try:
-        cache_turns: Final = inline_remote_media(turns, should_inline=cache_inlines)
+        cache_turns: Final = inline_remote_media(
+            turns, should_inline=cache_inlines, max_total_bytes=_inline_bytes_left(cached_messages[:turns_start], turns)
+        )
     except litellm.ImageFetchError as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
     return (*cached_messages[:turns_start], *cache_turns)
@@ -212,7 +223,9 @@ async def _async_inline_cached_turns(
         list(cached_messages[turns_start:]), should_inline=should_inline_remote_media(custom_llm_provider)
     )
     try:
-        cache_turns: Final = await async_inline_remote_media(turns, should_inline=cache_inlines)
+        cache_turns: Final = await async_inline_remote_media(
+            turns, should_inline=cache_inlines, max_total_bytes=_inline_bytes_left(cached_messages[:turns_start], turns)
+        )
     except litellm.ImageFetchError as error:
         raise _CacheCannotDownloadWebMediaError(error) from error
     return (*cached_messages[:turns_start], *cache_turns)

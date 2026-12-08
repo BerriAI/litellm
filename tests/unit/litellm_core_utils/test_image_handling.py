@@ -3,9 +3,10 @@ import base64
 import copy
 import time
 import uuid
+from typing import Final
 
 import pytest
-from httpx import Request, Response
+from httpx import Client, MockTransport, Request, Response
 
 import litellm
 from litellm.litellm_core_utils.prompt_templates import image_handling
@@ -15,9 +16,11 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     async_inline_remote_media,
     convert_url_to_base64,
+    inline_media_bytes,
     inline_remote_media,
 )
 from litellm.litellm_core_utils.url_utils import SSRFError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 
 @pytest.fixture(autouse=True)
@@ -695,3 +698,63 @@ async def test_async_inline_remote_media_raises_image_fetch_error_when_the_fetch
 
     with pytest.raises(litellm.ImageFetchError, match="Status code: 404"):
         await async_inline_remote_media([{"role": "user", "content": [{"type": "image_url", "image_url": url}]}])
+
+
+def test_inline_media_bytes_counts_the_decoded_bytes_of_every_inline_part_and_none_of_the_links():
+    def data_url(decoded: bytes) -> str:
+        return f"data:image/png;base64,{base64.b64encode(decoded).decode()}"
+
+    messages = [
+        {"role": "system", "content": "house rules"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "data:image/png;base64,AAAA"},
+                {"type": "image_url", "image_url": data_url(b"a")},
+                {"type": "image_url", "image_url": {"url": data_url(b"bb")}},
+                {"type": "file", "file": {"file_data": data_url(b"ccc"), "format": "application/pdf"}},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "ZGRkZA=="}},
+                {"type": "image_url", "image_url": {"url": "https://img.example/w_64,h_64/remote.png"}},
+                {"type": "file", "file": {"file_id": "https://files.example/remote.pdf"}},
+                {"type": "image", "source": {"type": "url", "url": "https://img.example/remote.png"}},
+            ],
+        },
+    ]
+
+    assert inline_media_bytes(messages) == 1 + 2 + 3 + 4
+
+
+PNG_BODY: Final = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+
+@pytest.fixture
+def two_png_links(monkeypatch):
+    transport: Final = MockTransport(
+        lambda request: Response(200, content=PNG_BODY, headers={"content-type": "image/png"})
+    )
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=Client(transport=transport)))
+    monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(transport=transport))
+    urls: Final = tuple(f"http://img.example/{uuid.uuid4()}.png" for _ in range(2))
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}} for url in urls]}]
+
+
+async def _inline_remote_media(mode, messages, **kwargs):
+    if mode == "sync":
+        return inline_remote_media(messages, **kwargs)
+    return await async_inline_remote_media(messages, **kwargs)
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_downloads_every_link_when_their_total_fits_the_budget(two_png_links, mode):
+    inlined: Final = await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * len(PNG_BODY))
+
+    assert [part["image_url"]["url"] for part in inlined[0]["content"]] == [
+        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
+    ] * 2
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+async def test_inline_remote_media_fails_when_the_links_together_pass_the_budget(two_png_links, mode):
+    with pytest.raises(litellm.ImageFetchError, match="remaining request budget"):
+        await _inline_remote_media(mode, two_png_links, max_total_bytes=2 * len(PNG_BODY) - 1)
