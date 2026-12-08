@@ -2107,6 +2107,43 @@ def test_logprobs_params_mistral_would_refuse_are_rejected_or_dropped(
     assert dropped.get("logprobs") in (None, False)
 
 
+@pytest.mark.parametrize(
+    ("requested", "kept"),
+    [
+        # api.mistral.ai answered 200 for top_logprobs 0 to 20 and 500 for 21 on 2026-12-08
+        ({"logprobs": True, "top_logprobs": 21}, {"logprobs": True}),
+        ({"logprobs": True, "top_logprobs": -1}, {"logprobs": True}),
+        ({"logprobs": True, "top_logprobs": "2"}, {"logprobs": True}),
+        ({"logprobs": True, "top_logprobs": True}, {"logprobs": True}),
+        ({"logprobs": 2}, {}),
+        ({"logprobs": 2, "top_logprobs": 2}, {}),
+    ],
+)
+def test_logprobs_values_mistral_cannot_take_are_rejected_or_dropped(
+    logprobs_capabilities: None, requested: Mapping[str, object], kept: Mapping[str, object]
+) -> None:
+    import litellm
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.get_optional_params(model="with-logprobs", custom_llm_provider="mistral", **requested)
+
+    sent: Final = litellm.get_optional_params(
+        model="with-logprobs", custom_llm_provider="mistral", drop_params=True, **requested
+    )
+    assert {param: sent[param] for param in _LOGPROBS if param in sent} == kept
+
+
+@pytest.mark.parametrize("top_logprobs", [0, 20])
+def test_top_logprobs_within_the_mistral_range_is_sent(logprobs_capabilities: None, top_logprobs: int) -> None:
+    import litellm
+
+    sent: Final = litellm.get_optional_params(
+        model="with-logprobs", custom_llm_provider="mistral", logprobs=True, top_logprobs=top_logprobs
+    )
+
+    assert sent["top_logprobs"] == top_logprobs
+
+
 @pytest.mark.parametrize("requested", [_LOGPROBS, {"prediction": _PREDICTION}])
 def test_logprobs_and_prediction_stay_unsupported_for_vertex_hosted_mistral(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, requested: Mapping[str, object]

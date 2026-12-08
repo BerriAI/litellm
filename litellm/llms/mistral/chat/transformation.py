@@ -108,6 +108,7 @@ _SENT_AS_IS: Final = frozenset(
 )
 _MISTRAL_API_ONLY_PARAMS: Final = ("prompt_cache_key", "prediction")
 _LOGPROBS_PARAMS: Final = ("logprobs", "top_logprobs")
+_MAX_TOP_LOGPROBS: Final = 20
 _SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(
     ("presence_penalty", "frequency_penalty", "n", "logprobs", "top_logprobs", "prediction")
 )
@@ -152,6 +153,21 @@ def _returns_logprobs(model: str) -> bool:
     bare_model: Final = model.removeprefix("mistral/")
     row: Final = as_str_mapping(catalog.get(f"mistral/{bare_model}")) or as_str_mapping(catalog.get(bare_model))
     return row is not None and row.get("litellm_provider") == "mistral" and row.get("supports_logprobs") is True
+
+
+def _unusable_logprobs_params(params: Mapping[str, object]) -> tuple[str, ...]:
+    logprobs: Final = params.get("logprobs")
+    top_logprobs: Final = params.get("top_logprobs")
+    is_top_logprobs_usable: Final = (
+        logprobs is True
+        and isinstance(top_logprobs, int)
+        and not isinstance(top_logprobs, bool)
+        and 0 <= top_logprobs <= _MAX_TOP_LOGPROBS
+    )
+    return (
+        *(("logprobs",) if "logprobs" in params and not isinstance(logprobs, bool) else ()),
+        *(("top_logprobs",) if "top_logprobs" in params and not is_top_logprobs_usable else ()),
+    )
 
 
 class MistralConfig(OpenAIGPTConfig):
@@ -291,17 +307,15 @@ class MistralConfig(OpenAIGPTConfig):
     ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
         params: Final = cast(Mapping[str, object], non_default_params)  # cast-ok: untyped request params
-        has_orphan_top_logprobs: Final = (
-            self.custom_llm_provider == "mistral" and "top_logprobs" in params and params.get("logprobs") is not True
-        )
-        if has_orphan_top_logprobs and not drops_unsupported_params(drop_params):
-            raise self._orphan_top_logprobs_error(model)
+        unusable_logprobs: Final = _unusable_logprobs_params(params) if self.custom_llm_provider == "mistral" else ()
+        if unusable_logprobs and not drops_unsupported_params(drop_params):
+            raise self._unusable_logprobs_error(model, unusable_logprobs)
         supported_params: Final = frozenset(
             (
                 *self.get_supported_openai_params(model),
                 *(_LOGPROBS_PARAMS if self.custom_llm_provider == "mistral" else ()),
             )
-        ) - ({"top_logprobs"} if has_orphan_top_logprobs else frozenset())
+        ).difference(unusable_logprobs)
         reasoning_level: Final = (
             _public_reasoning_level(self._reasoning_level_to_send(model, requested, drop_params))
             if "reasoning_effort" in requested
@@ -350,12 +364,13 @@ class MistralConfig(OpenAIGPTConfig):
                 optional_params[param] = value
         return optional_params
 
-    def _orphan_top_logprobs_error(self, model: str) -> UnsupportedParamsError:
+    def _unusable_logprobs_error(self, model: str, unusable: tuple[str, ...]) -> UnsupportedParamsError:
         return UnsupportedParamsError(
             message=(
-                f"{self.custom_llm_provider} does not support parameters: ['top_logprobs'], for model={model}, "
-                "since Mistral returns top_logprobs only with logprobs=true. "
-                "To drop it, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+                f"{self.custom_llm_provider} does not support parameters: {list(unusable)}, for model={model}, "
+                "since Mistral takes a boolean logprobs, and a top_logprobs from 0 to "
+                f"{_MAX_TOP_LOGPROBS} only with logprobs=true. "
+                "To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
             ),
             llm_provider=self.custom_llm_provider,
             model=model,
