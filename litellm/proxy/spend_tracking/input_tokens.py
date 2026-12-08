@@ -55,6 +55,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     billable_input_since_newest_compaction,
     holds_compaction_summary,
 )
+from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
 from litellm.rust_bridge import runtime
 from litellm.rust_bridge.catalog import Route, RouteContext
 from litellm.rust_bridge.token_counter import (
@@ -71,6 +72,8 @@ if TYPE_CHECKING:
     from litellm.router import Router
 
 TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
+
+_PDF_MIME_TYPE: Final = "application/pdf"
 
 _OPENAI_PREFIX: Final = "openai/"
 
@@ -140,6 +143,14 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
 
 
+def _counts_on_event_loop(request_body: Mapping[str, object]) -> bool:
+    """Whether counting is cheap enough for the event loop: short input text and no PDF, whose page parsing time
+    no input size bounds."""
+    return _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS and not any(
+        _PDF_MIME_TYPE in str(request_body.get(field, "")).lower() for field in _INPUT_SIZE_FIELDS
+    )
+
+
 async def count_input_tokens(
     request_body: dict[str, object],
     raw_body: bytes | None,
@@ -177,7 +188,7 @@ async def _count_group(
     served_models: Sequence[str],
 ) -> Mapping[str, int]:
     async def python() -> Mapping[str, int]:
-        if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+        if _counts_on_event_loop(request_body):
             return _count_input_tokens_for_models(request_body=request_body, models=models, served_models=served_models)
         return await asyncio.to_thread(
             _count_input_tokens_for_models,
@@ -245,7 +256,7 @@ async def count_input_token_bounds(
     if not models:
         return MappingProxyType({})
     count: Final = partial(_count_input_token_bounds, request_body=request_body, models=models)
-    if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+    if _counts_on_event_loop(request_body):
         return count(served_models=served_models)
     return await asyncio.to_thread(count, served_models=served_models)
 
@@ -270,7 +281,7 @@ async def count_unread_input_tokens(request_body: Mapping[str, object], models: 
     if not unread:
         return MappingProxyType({})
     count: Final = partial(_count_input_tokens_for_models, request_body={"prompt": unread}, models=models)
-    if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+    if _counts_on_event_loop(request_body):
         return count()
     return await asyncio.to_thread(count)
 
@@ -567,7 +578,14 @@ def _without_media_parts(value: object) -> object:
 
 
 def _is_media(part: Mapping[str, object]) -> bool:
-    return _is_input_image(part) or _is_inline_pdf_input_file(part)
+    return (_is_input_image(part) or _is_inline_pdf_input_file(part)) and _adapter_reads_as_media(part)
+
+
+def _adapter_reads_as_media(part: Mapping[str, object]) -> bool:
+    try:
+        return decode_responses_media(part) is not None
+    except litellm.BadRequestError:
+        return False
 
 
 def _is_input_image(part: Mapping[str, object]) -> bool:

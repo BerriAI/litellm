@@ -25,6 +25,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     count_unread_input_tokens,
     models_counted_for,
 )
+from litellm.responses.litellm_completion_transformation.transformation import tool_output_to_chat_content
 from litellm.router import Router
 
 CL100K_MODEL: Final = "gpt-4"
@@ -414,6 +415,41 @@ async def test_a_responses_pdf_upload_adds_what_the_same_pdf_adds_to_a_chat_comp
         return counted[model] - counted_without[model], bound[model] - bound_without[model]
 
     assert await added_by_pdf(responses_with, responses_without) == await added_by_pdf(chat_with, chat_without)
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.parametrize("surface", [0, 1], ids=["responses", "chat"])
+@pytest.mark.asyncio
+async def test_a_small_request_with_an_inline_pdf_is_counted_off_the_event_loop(model: str, surface: int) -> None:
+    body: Final = _pdf_upload_bodies(with_pdf=True)[surface]
+    assert len(json.dumps(body)) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS
+    counting: Final = asyncio.create_task(count_input_tokens(request_body=body, raw_body=None, models=(model,)))
+    bounding: Final = asyncio.create_task(count_input_token_bounds(body, (model,)))
+    await asyncio.sleep(0)
+
+    assert not counting.done() and not bounding.done()
+    assert (await counting)[model] > 0 and (await bounding)[model] > 0
+
+
+@pytest.mark.parametrize("model", [CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_a_tool_output_image_part_without_an_image_is_held_at_the_text_it_is_sent_as(model: str) -> None:
+    output: Final = [{"type": "input_image", "detail": "auto", "caption": "Quarterly revenue by region. " * 20_000}]
+    body: Final = {
+        "input": [
+            {"type": "function_call", "call_id": "call_1", "name": "chart", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": output},
+        ]
+    }
+    sent_as: Final = tool_output_to_chat_content(output)
+    assert isinstance(sent_as, str)
+    sent_tokens: Final = _count_text_tokens(model=model, text=sent_as)
+
+    counted: Final = await count_input_tokens(request_body=body, raw_body=None, models=(model,))
+    bound: Final = await count_input_token_bounds(body, (model,))
+
+    assert counted[model] >= sent_tokens
+    assert bound[model] >= sent_tokens
 
 
 def _compaction_item_carrying(extra_block_fields: dict[str, str]) -> dict[str, str]:
