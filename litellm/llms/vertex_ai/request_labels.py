@@ -2,8 +2,9 @@
 Vertex AI forwards request ``labels`` to Cloud Billing, so proxy identity becomes labels only when the operator sets
 ``litellm.vertex_request_label_fields``. Identity resolves first and the ``user_api_key_`` prefix is reserved, so a
 caller can neither evict nor forge it. Identity and ``spend_logs_metadata`` text is lowercased, every character Google's
-label rules disallow becomes ``_``, and it is cut to 63 characters, so an alias like ``AI Platform`` still bills under a
-compliant ``ai_platform`` label. Caller labels pass through verbatim, as they do with the setting off.
+label rules disallow becomes ``_``, and it is cut to 63 characters and 128 UTF-8 bytes, so an alias like
+``AI Platform`` still bills under a compliant ``ai_platform`` label. An explicit ``labels`` param passes through
+verbatim, while partner models get ``requester_metadata`` labels rewritten the same way and capped at 32.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import litellm
 VERTEX_REQUEST_LABELS_MAX: Final = 64
 VERTEX_PARTNER_REQUEST_LABELS_MAX: Final = 32
 VERTEX_REQUEST_LABEL_MAX_CHARS: Final = 63
+VERTEX_REQUEST_LABEL_MAX_BYTES: Final = 128
 VERTEX_REQUEST_LABEL_IDENTITY_PREFIX: Final = "user_api_key_"
 VERTEX_REQUEST_LABEL_CLIENT_FIELD: Final = "spend_logs_metadata"
 VERTEX_LABELS_HEADER: Final = "X-Vertex-AI-Labels"
@@ -52,7 +54,8 @@ def _is_label_character(character: str) -> bool:
 
 def _normalized(text: str) -> str:
     compliant: Final = (character if _is_label_character(character) else "_" for character in text.lower())
-    return "".join(compliant)[:VERTEX_REQUEST_LABEL_MAX_CHARS]
+    within_chars: Final = "".join(compliant)[:VERTEX_REQUEST_LABEL_MAX_CHARS]
+    return within_chars.encode()[:VERTEX_REQUEST_LABEL_MAX_BYTES].decode(errors="ignore")
 
 
 def _normalized_label(key: str, value: str) -> Label | None:
