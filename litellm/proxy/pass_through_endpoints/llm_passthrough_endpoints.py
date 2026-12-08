@@ -3609,7 +3609,7 @@ def caller_headers_without_litellm_secrets(
     return MappingProxyType(
         {
             name: value
-            for name, value in request.headers.items()
+            for name, value in dict(request.headers).items()
             if name not in dropped_by_name
             and not _is_presented_caller_credential(value, presented)
             and not _is_authenticated_caller_secret(value, user_api_key_dict)

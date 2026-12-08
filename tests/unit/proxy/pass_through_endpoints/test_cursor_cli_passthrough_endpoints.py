@@ -103,6 +103,18 @@ def test_native_bytes_and_credentials_reach_only_cursor(
     assert not any(name.startswith("x-pass-") for name in sent.headers)
 
 
+def test_cursor_forwards_the_first_authorization_header(client: TestClient, respx_mock: respx.MockRouter) -> None:
+    upstream: Final = respx_mock.post(f"{_BASE}/{_RUN}").respond(content=b"\x08\x01")
+    bearer: Final = _HEADERS["authorization"]
+    response: Final = client.post(
+        f"/cursor-cli/{_RUN}",
+        headers=[*_HEADERS.items(), ("authorization", "Basic ignored-duplicate")],
+        content=b"\xff",
+    )
+    assert response.status_code == 200, response.text
+    assert upstream.calls.last.request.headers.get_list("authorization") == [bearer]
+
+
 def test_upstream_compression_keeps_native_frames_and_response_headers_consistent(
     client: TestClient, respx_mock: respx.MockRouter
 ) -> None:
