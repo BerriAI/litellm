@@ -904,7 +904,11 @@ async def _find_file_row_just_created(
     is_managed_id: Final = bool(_is_base64_encoded_unified_file_id(unified_file_id))
     if row is not None or writer is database or writer_is_down or not is_managed_id:
         return row
-    return await writer.litellm_managedfiletable.find_first(where=where)
+    try:
+        return await writer.litellm_managedfiletable.find_first(where=where)
+    except Exception as e:
+        verbose_logger.warning(f"Managed file lookup on the primary failed, using the replica's answer: {type(e).__name__}")
+        return row
 
 
 _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)

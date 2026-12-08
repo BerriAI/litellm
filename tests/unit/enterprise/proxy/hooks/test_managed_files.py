@@ -2878,6 +2878,21 @@ async def test_a_missing_file_is_not_looked_up_on_a_primary_that_is_down():
     assert (found, writer.find_first_calls) == (None, [])
 
 
+class _UnreachableManagedFileTable(_InMemoryManagedFileTable):
+    async def find_first(self, where: Mapping[str, object]) -> LiteLLM_ManagedFileTable | None:
+        raise ConnectionError("primary went away after startup")
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_read_replica_lacks_is_reported_missing_when_the_primary_stops_answering():
+    row: Final = _just_uploaded_batch_input_row()
+    proxy_managed_files: Final = _managed_files_behind_a_lagging_replica(
+        _ReplicaRoutedPrismaClient(_InMemoryManagedFileTable(), _UnreachableManagedFileTable(row))
+    )
+
+    assert await proxy_managed_files.get_unified_file_id(row.unified_file_id) is None
+
+
 @pytest.mark.asyncio
 async def test_a_provider_format_file_id_the_read_replica_lacks_is_not_read_from_the_primary():
     row: Final = _marked_fallback_file_row().model_copy(update={"unified_file_id": TEAM_BUCKET_FILE_ID})
