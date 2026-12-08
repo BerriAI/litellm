@@ -1555,7 +1555,8 @@ class MCPRequestHandler:
         # several teams under its own identity, so without this a cross-team user outruns every team's
         # limit. Resolved from the same roster-checked sources as the grant union, so a team throttles
         # only what it granted.
-        admitted.mcp_source_team_rpm_limits = await MCPRequestHandler._admitted_subject_team_rpm_limits(admitted)
+        with CatalogEntitlements().bind() if _catalog_entitlements.get() is not None else nullcontext():
+            admitted.mcp_source_team_rpm_limits = await MCPRequestHandler._admitted_subject_team_rpm_limits(admitted)
         return admitted
 
     @staticmethod
