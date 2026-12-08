@@ -16076,18 +16076,24 @@ async def test_a_late_passthrough_block_on_a_route_without_a_block_stream_still_
 
 
 @pytest.mark.asyncio
-async def test_a_late_passthrough_block_whose_block_stream_fails_still_ends_the_stream():
+async def test_a_late_passthrough_block_whose_block_stream_fails_ends_the_stream_without_a_second_audit():
     release: Final = asyncio.Event()
     broken_block_stream: Final = AsyncMock(side_effect=RuntimeError("block stream unavailable"))
+    record_failure: Final = AsyncMock(return_value=None)
 
     response: Final = await open_sse_before_first_byte(
-        _block_once_released(release), ping_interval_seconds=0.05, on_passthrough_block=broken_block_stream
+        _block_once_released(release),
+        ping_interval_seconds=0.05,
+        on_late_failure=record_failure,
+        on_passthrough_block=broken_block_stream,
     )
     collected: Final = await _drain_releasing(response, release)
 
     assert collected[0] == TTFT_PING
     assert "error" in json.loads(collected[-2].decode().removeprefix("data: ").strip())
+    assert "block stream unavailable" not in collected[-2].decode()
     assert collected[-1] == b"data: [DONE]\n\n"
+    record_failure.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -2242,12 +2242,20 @@ async def _relay_late_response(produced: object, framing: LateSseFraming) -> Asy
 async def _late_block_or_failure(
     exc: Exception,
     on_passthrough_block: Callable[[ModifyResponseException], Awaitable[Response]] | None,
+    on_late_failure: "Callable[[Exception], Awaitable[HTTPException | None]] | None",
 ) -> Response | Exception:
     if not isinstance(exc, ModifyResponseException) or on_passthrough_block is None:
-        return exc
+        verbose_proxy_logger.exception("request failed after its SSE keepalive had opened the response: %s", exc)
+        # The caller's own `except` never sees this, so its failure hook would
+        # never fire and the failure would go unaudited.
+        return await _sanitized_late_failure(exc, on_late_failure)
     try:
         return await on_passthrough_block(exc)
-    except Exception as block_failure:  # noqa: BLE001  # the client still needs a frame that ends the stream
+    except Exception as block_failure:  # noqa: BLE001  # the route already audited the block, and the client still needs a frame that ends the stream
+        verbose_proxy_logger.exception(
+            "the guardrail block could not be streamed after its SSE keepalive had opened the response: %s",
+            block_failure,
+        )
         return block_failure
 
 
@@ -2299,7 +2307,9 @@ async def open_sse_before_first_byte(
     as an HTTP error status, and LiteLLM's own `x-litellm-*` response headers are
     not yet known. Both are why this stays off until an operator sets an interval.
     A passthrough guardrail block is not a failure: when the route passes
-    `on_passthrough_block`, the stream it builds for the block is relayed.
+    `on_passthrough_block`, the stream it builds for the block is relayed. That
+    builder audits the block itself, so a builder that raises ends the stream
+    with an error frame without a second `on_late_failure` audit.
     """
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
@@ -2334,19 +2344,12 @@ async def open_sse_before_first_byte(
             try:
                 produced: Final = produce_task.result()
             except Exception as exc:  # noqa: BLE001  # the status line is already sent; surface it as a frame
-                late: Final = await _late_block_or_failure(exc, on_passthrough_block)
+                late: Final = await _late_block_or_failure(exc, on_passthrough_block, on_late_failure)
                 if isinstance(late, Response):
                     async for chunk in _relay_late_response(late, late_framing):
                         yield chunk
                     return
-                verbose_proxy_logger.exception(
-                    "request failed after its SSE keepalive had opened the response: %s", late
-                )
-                # The caller's own `except` never sees this, so its failure hook
-                # would never fire and the failure would go unaudited. The hook
-                # also gets to sanitize what reaches the client, by returning or
-                # raising a replacement, so its answer decides the frame.
-                for frame in late_framing.failure(await _sanitized_late_failure(late, on_late_failure)):
+                for frame in late_framing.failure(late):
                     yield frame.encode()
                 return
             async for chunk in _relay_late_response(produced, late_framing):

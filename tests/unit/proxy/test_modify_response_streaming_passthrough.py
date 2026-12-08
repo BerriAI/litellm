@@ -149,6 +149,17 @@ class _BlockEveryRequestOnceReleased(CustomGuardrail):
         self.failures = (*self.failures, original_exception)
 
 
+class _BlockWithRequestDataTheChatStreamCannotBeBuiltFrom(_BlockEveryRequestOnceReleased):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        await self.released.wait()
+        self.raise_passthrough_exception(
+            violation_message=_BLOCK_TEXT,
+            request_data={key: value for key, value in data.items() if key != "litellm_logging_obj"},
+        )
+
+
 class _BlockEveryRequestAskingToBeLogged(CustomGuardrail):
     """Blocks the prompt with a reply and asks for the block to be logged. Records the logging events it is sent."""
 
@@ -295,6 +306,21 @@ async def test_a_blocked_text_completion_stream_gets_the_block_message(keepalive
     assert not any('"error"' in frame for frame in frames)
     assert "".join(chunk.choices[0].text or "" for chunk in chunks) == _BLOCK_TEXT
     assert chunks[-1].choices[0].finish_reason == "content_filter"
+    assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_stream_blocked_after_a_keepalive_ping_is_audited_once_when_its_block_stream_fails() -> None:
+    released: Final = asyncio.Event()
+    blocker: Final = _BlockWithRequestDataTheChatStreamCannotBeBuiltFrom(released)
+
+    _, frames = await _reply(
+        "/v1/chat/completions", {"model": "gpt-4o", "messages": [], "stream": True}, blocker, released, 0.05
+    )
+
+    assert frames[0] == _PING
+    assert '"error"' in frames[-2]
+    assert frames[-1] == "data: [DONE]"
     assert [type(failure) for failure in blocker.failures] == [ModifyResponseException]
 
 
