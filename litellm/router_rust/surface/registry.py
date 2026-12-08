@@ -607,6 +607,70 @@ def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple
     return (backend_key,)
 
 
+def _live_landing_row(key: str) -> Mapping[str, object] | None:
+    landing_key: Final = model_cost_registration_key(key)
+    row: Final = model_cost_table.published().get(landing_key)
+    return row if isinstance(row, Mapping) else None
+
+
+def _limits_the_shared_row_already_owns(row: Mapping[str, object]) -> frozenset[str]:
+    """Token limits on ``row`` that a deployment must not overwrite.
+
+    A limit a router registration wrote is that deployment's own shared value and a later
+    registration of the same backend may replace it. A limit the row already had, from the
+    catalog or a published map, belongs to every sibling.
+    """
+    registered: Final = row.registered_fields if isinstance(row, model_cost_table.AliasedCostEntry) else frozenset()
+    return frozenset(
+        field
+        for field in DEPLOYMENT_SCOPED_TOKEN_LIMIT_FIELDS
+        if field not in registered and _catalog_entry_has_token_limit(row, field)
+    )
+
+
+def _without_shared_row_limits(key: str, payload: Mapping[str, object]) -> Mapping[str, object]:
+    row: Final = _live_landing_row(key)
+    if row is None:
+        return payload
+    owned: Final = _limits_the_shared_row_already_owns(row)
+    return {field: value for field, value in payload.items() if field not in owned}
+
+
+def _backend_registration(
+    key: str, shared_model_info: Mapping[str, object], *, protect_existing_limits: bool
+) -> Mapping[str, object] | None:
+    """The shared-row write for ``key``.
+
+    Repeating the provider used to land on a private key, so a deployment's token limits stayed
+    off the row its siblings read. With the prefix written once, those limits are dropped when
+    that row already owns them. An empty payload still registers a name the map does not have,
+    which is the row ``supports_native_streaming`` looks up, and it does not rewrite a row that
+    is already there.
+    """
+    registered: Final = keep_registered_mode(key, shared_model_info)
+    if not protect_existing_limits:
+        return registered
+    payload: Final = _without_shared_row_limits(key, registered)
+    if payload or _live_landing_row(key) is None:
+        return payload
+    return None
+
+
+def _registrations_for_backend_keys(
+    backend_keys: tuple[str, ...], shared_model_info: Mapping[str, object], *, protect_existing_limits: bool
+) -> Mapping[str, Mapping[str, object]]:
+    return {
+        key: registration
+        for key in backend_keys
+        if (
+            registration := _backend_registration(
+                key, shared_model_info, protect_existing_limits=protect_existing_limits
+            )
+        )
+        is not None
+    }
+
+
 def _catalog_entry_has_token_limit(catalog_entry: Mapping[str, object], field: str) -> bool:
     return catalog_entry.get(field) is not None or (
         field == "max_tokens" and catalog_entry.get("max_output_tokens") is not None
@@ -692,10 +756,13 @@ def register_deployment_in_model_cost(
         backend_keys=_catalog_backend_keys(model, custom_llm_provider, backend_keys),
         shared_model_info=shared_backend_model_info(registered),
     )
-    register_model(
-        model_cost={key: keep_registered_mode(key, shared_model_info) for key in backend_keys},
-        persist_across_reloads=False,
+    registrations: Final = _registrations_for_backend_keys(
+        backend_keys,
+        shared_model_info,
+        protect_existing_limits=custom_llm_provider is not None and model.startswith(f"{custom_llm_provider}/"),
     )
+    if registrations:
+        register_model(model_cost=dict(registrations), persist_across_reloads=False)
 
 
 def register_deployment_pricing(host: "PythonHost", deployment: Deployment) -> None:
