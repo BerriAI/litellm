@@ -11,6 +11,12 @@ Database integration tests are ignored by default, but still compile in workspac
 DATABASE_URL=postgresql://... cargo test -p litellm-db --locked -- --include-ignored
 ```
 
+A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/repositories/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`. Run it after a sqlx bump or a change to `connect_options`:
+
+```sh
+cargo test -p litellm-repositories --test pooler --locked
+```
+
 # Boundary with the hosts
 
 The Python gateway and the Rust gateway both host this crate during the migration, so it takes only what both can hand it:

@@ -198,7 +198,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     TokenLimitCallback,
-    with_token_limit_checks,
+    responses_ws_token_limits,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.containers.main import (
@@ -7639,11 +7639,8 @@ class BaseLLMHTTPHandler:
         - Forwards events over the websocket connection
         """
         _ws_quota_callbacks: Final = _collect_ws_project_quota_callbacks()
-        _ws_turn_admission: Final = with_token_limit_checks(
-            turn_admission,
-            _collect_ws_token_limit_callbacks(),
-            user_api_key_dict,
-            _ws_model_group(litellm_metadata, model),
+        _ws_token_limits: Final = responses_ws_token_limits(
+            _collect_ws_token_limit_callbacks(), user_api_key_dict, _ws_model_group(litellm_metadata, model)
         )
 
         _ws_guardrail_callbacks: list = []
@@ -7692,7 +7689,8 @@ class BaseLLMHTTPHandler:
                 custom_llm_provider=custom_llm_provider,
                 first_message=first_message,
                 quota_callbacks=_ws_quota_callbacks,
-                turn_admission=_ws_turn_admission,
+                turn_admission=turn_admission,
+                token_limits=_ws_token_limits,
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
@@ -7787,7 +7785,8 @@ class BaseLLMHTTPHandler:
                     authorized_model=model,
                     custom_llm_provider=custom_llm_provider,
                     request_defaults=request_defaults,
-                    turn_admission=_ws_turn_admission,
+                    turn_admission=turn_admission,
+                    token_limits=_ws_token_limits,
                     turn_usage_recorder=turn_usage_recorder,
                     frame_guard=frame_guard,
                     on_unfinished_turn=on_unfinished_turn,

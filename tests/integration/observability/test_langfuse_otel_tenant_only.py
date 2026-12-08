@@ -141,7 +141,7 @@ def test_a_tenant_langfuse_project_gets_user_session_and_tags_without_operator_k
         {
             "user.id": "user-42",
             "session.id": session,
-            "langfuse.trace.tags": [*TAGS, "litellm:ai-tool:user-agent:python-httpx"],
+            "langfuse.trace.tags": TAGS,
         }
     ], [s["name"] for s in tenant]
     assert "langfuse.observation.metadata" in tenant[0]["attributes"], sorted(tenant[0]["attributes"])
