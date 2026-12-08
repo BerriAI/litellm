@@ -4,17 +4,41 @@
      Drop every section you have nothing to put in, heading included: a bare "## Relevant issues" or
      "## Affected release" with nothing under it must not appear in the final description -->
 
-## Handwritten 1-3 sentence description
+## Description
 
-<!-- The author writes this in their own words, and it can be left empty. AI agents never write here and leave the
-     placeholder line below as is, and when updating an existing PR they keep whatever the author wrote. Keep this heading
-     Say what the PR does for users and why, then anything that keeps it working over time (a sync job, a config someone owns)
-     No bullets, tables, or code names here. Everything else goes inside the Details block below
-     One exception for agents: when the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
-     add one sentence here starting "Breaking change:" naming who is affected and what to change before upgrading, and put `!`
-     after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add either one to a PR that does not meet that bar -->
+<!-- AI agents may write this section. In 1-3 sentences of plain English, explain what the PR does for users and why,
+     as if explaining the change to a teammate. When updating an existing PR, keep whatever the author wrote. Keep this heading
+     No bullets, tables, or code names here. Caveats come right below this section, and everything else goes inside the Details block
+     When the PR breaks a supported public contract (see the conventional commits rule in AGENTS.md),
+     add one sentence here, on its own line with a blank line before it, starting "Breaking change:" naming who is affected and what to change before upgrading, then on the next line one sentence starting "Compatibility plan:"
+     naming the opt-out setting that keeps the old behavior, a link to migration docs, or the maintainer who reviewed the break (an @ mention), and put `!`
+     after the type or scope in the title, e.g. `refactor(proxy)!: ...`. Never add any of these to a PR that does not meet that bar. The advisory "Breaking change advisory" check warns when a `!` title lacks either line -->
 
-[insert handwritten description here]
+[insert 1-3 sentence description here]
+
+## Caveats
+
+<!-- Group caveats under severity subheadings (### Severe, ### High, ### Medium, ### Low), with
+     short bullet points inside each, just like the TLDR: one line per bullet, roughly 10 words max
+     Call out known limitations, follow-up work, or anything a reviewer should watch out for
+     Include only the tiers that have caveats; drop the empty ones
+     - Severe: an evidenced rollout hazard inherent to the intended change, requiring operator planning,
+       such as downtime, destructive data changes or a supported workflow requiring migration.
+       A changed value or auth implementation alone is not such a hazard. For compatibility breaks,
+       name the previously valid request/config, before/after behavior and required migration, and
+       still add the `!` title and the "Breaking change:" and "Compatibility plan:" sentences, which this caveat does not replace.
+       Provider price refreshes and fixes restoring intended behavior are not breaking by themselves.
+       Keep billing and security risks assessed separately (2026-11-03, price correction false positive)
+     - High: an unintended hole: a correctness, security, data-loss, or backward-compatibility bug,
+       unsafe to ship as is
+     - Medium: a real gap someone can hit, but with a workaround or a narrow blast radius
+     - Low: anything else worth noting: naming, cleanup, an edge case nobody hits
+     Nest bullets as deep as helps: hierarchy beats one long line when it makes things clearer to a
+     human reader
+     If you assumed something instead of testing it, e.g. "only reproduces with X on" or "no
+     user-observable behavior difference", list it here too with what breaks if it is wrong
+     Keep this section here, top-level and right below the Description section, never inside the Details block
+     Drop this section if there are none -->
 
 <details>
 <summary>Details</summary>
@@ -23,7 +47,7 @@
 
 <!-- Fill in the bullets below and keep each one short and concrete: one line per bullet, roughly 10 words max
      If the PR intentionally changes what existing users see or how a screen behaves, add a line under the bullets that starts "Intentional product change:" describing what changes, why, and what users lose. Reviewers must never have to infer a deliberate UX change from the diff
-     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" sentence described in the handwritten section -->
+     That line does not mark the PR as breaking. A change that breaks a supported public contract also needs the `!` title and the "Breaking change:" and "Compatibility plan:" sentences specified in the Description section -->
 
 Problem this solves:
 
@@ -130,6 +154,29 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
      For UI changes: before/after screenshots under the same headings
      If the main use case runs through a coding tool like Claude Code or Codex, drive that tool interactively the way the user does (never `claude -p`, `codex exec`, or curl on its own) and embed before/after screenshots of its pane under the same headings; curl replays and headless runs can follow as extra cases, never as the only proof -->
 
+## Validation Suite
+
+This section is for internal LiteLLM contributors only. If you're an external contributor, remove this section from your PR and share your test results under Screenshots / Proof of Fix
+
+<!-- Keep one checkbox per skill. Replace the row when a new run finishes.
+     Example: - [x] /qa PASSED on <full tested SHA>
+     Put each finished skill's proof immediately below its checkbox in a
+     plain <details> block with GitHub's default Details label.
+     Use the commit the run tested. A passing pre-merge run must cover the latest
+     production-code-changing commit or later. Leave the box unchecked until the skill passes.
+     Self-stamp fills the Bugbot and Veria rows at the current PR head and links their clean GitHub verdicts:
+     - [x] Bugbot NO CONCERNS on <full PR head SHA> [Details](<Bugbot GitHub review URL>)
+     - [x] Veria NO CONCERNS on <full PR head SHA> [Details](<Veria GitHub summary comment URL>)
+     The post-merge audit records the tested merge commit. The nightly gauntlet records the tested PR head -->
+
+- [ ] /live-pr-risk Pending
+- [ ] /qa Pending
+- [ ] /caveats Pending
+- [ ] Bugbot Pending
+- [ ] Veria Pending
+- [ ] /audit Pending after merge
+- [ ] /gauntlet Pending nightly review
+
 ## Type
 
 <!-- Select the type of Pull Request -->
@@ -141,29 +188,6 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
 📖 Documentation
 🚄 Infrastructure
 ✅ Test
-
-## Caveats (if any)
-
-<!-- Group caveats under severity subheadings (### Severe, ### High, ### Medium, ### Low), with
-     short bullet points inside each, just like the TLDR: one line per bullet, roughly 10 words max
-     Call out known limitations, follow-up work, or anything a reviewer should watch out for
-     Include only the tiers that have caveats; drop the empty ones
-     - Severe: an evidenced rollout hazard inherent to the intended change, requiring operator planning,
-       such as downtime, destructive data changes or a supported workflow requiring migration.
-       A changed value or auth implementation alone is not such a hazard. For compatibility breaks,
-       name the previously valid request/config, before/after behavior and required migration, and
-       still add the `!` title and "Breaking change:" sentence, which this caveat does not replace.
-       Provider price refreshes and fixes restoring intended behavior are not breaking by themselves.
-       Keep billing and security risks assessed separately (2026-11-03, price correction false positive)
-     - High: an unintended hole: a correctness, security, data-loss, or backward-compatibility bug,
-       unsafe to ship as is
-     - Medium: a real gap someone can hit, but with a workaround or a narrow blast radius
-     - Low: anything else worth noting: naming, cleanup, an edge case nobody hits
-     Nest bullets as deep as helps: hierarchy beats one long line when it makes things clearer to a
-     human reader
-     If you assumed something instead of testing it, e.g. "only reproduces with X on" or "no
-     user-observable behavior difference", list it here too with what breaks if it is wrong
-     Drop this section if there are none -->
 
 ## QA runbook
 

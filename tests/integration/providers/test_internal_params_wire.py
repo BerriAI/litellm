@@ -251,7 +251,7 @@ def _at(value: object, *path: str) -> object:
 def _custom_key(body: Mapping[str, object], provider: str) -> object:
     match provider:
         case "converse":
-            return _at(body, "additionalModelRequestFields", "extra_body", "custom_provider_key")
+            return _at(body, "additionalModelRequestFields", "custom_provider_key")
     return _at(body, "custom_provider_key")
 
 
@@ -357,6 +357,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "tpd": 7,
         "daily_reset_time": "00:00",
         "kubernetes_pod_discovery": True,
+        "check_provider_endpoint": True,
         "default_api_key_rpm_limit": 7,
         "default_api_key_tpm_limit": 7,
         "max_parallel_requests": 1,
@@ -445,6 +446,10 @@ OWNED_NAMES_NOT_SEEDED: Final = MappingProxyType(
         "attempted_targets": "holds the router's fallback bookkeeping, not request input",
     }
 )
+VECTOR_STORE_ROUTING_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
+    {"vector_store_id": "vs_wire", "vector_store_ids": ["vs_wire"]}
+)
+CHAT_WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType({**WALK_SEEDS, **VECTOR_STORE_ROUTING_SEEDS})
 EMBEDDING_WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
     {
         **WALK_SEEDS,
@@ -520,6 +525,8 @@ BEDROCK_ROUTES: Final = MappingProxyType(
         "agent": _bedrock("agent/AGENTID/ALIASID"),
         "agentcore": _bedrock("agentcore/arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/wire"),
         **{f"invoke/{family}": _bedrock(f"invoke/{model}") for family, model in BEDROCK_INVOKE_MODELS.items()},
+        "invoke/qwen_openai_chat_body": _bedrock("invoke/qwen.qwen3-32b-v1:0"),
+        "invoke/mistral_openai_chat_body": _bedrock("invoke/mistral.mistral-large-3-675b-instruct"),
     }
 )
 BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts an async job instead of a chat call"})
@@ -531,11 +538,12 @@ API_BASE_CHAT_PROVIDERS: Final = (
     "cometapi", "compactifai", "coralbricks", "cortecs", "custom", "custom_openai", "darkbloom", "dashscope",
     "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek", "docker_model_runner", "edenai",
     "empiriolabs", "empower", "featherless_ai", "fireworks_ai", "friendliai", "galadriel", "gemini", "github",
-    "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huggingface", "hyperbolic", "inception",
-    "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
-    "llamafile", "lm_studio", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope", "moonshot",
-    "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama", "ollama_chat",
-    "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail", "perplexity", "petals",
+    "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huawei_maas", "huggingface", "hyperbolic",
+    "inception", "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
+    "llamafile", "lm_studio", "lyceum", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope",
+    "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama",
+    "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
+    "perplexity", "perplexity_orchestrator", "petals",
     "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
     "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",
     "text-completion-codestral", "text-completion-inception", "text-completion-openai", "together_ai", "v0",
@@ -568,6 +576,7 @@ CHAT_ROUTES: Final = MappingProxyType(
             streams=False,
         ),
         "gradient_ai": Route("gradient_ai/wire-model"),
+        "litellm_proxy": Route("litellm_proxy/wire-model", protocol_fields=frozenset(VECTOR_STORE_ROUTING_SEEDS)),
         "nlp_cloud": Route("nlp_cloud/chatdolphin", base_suffix="/"),
         "predibase": Route("predibase/wire-model", MappingProxyType({**SYNTHETIC_KEY, "predibase_tenant_id": "wire"})),
         "ragflow": Route("ragflow/chat/wire-chat/wire-model"),
@@ -600,7 +609,7 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
             for provider in (
                 "azure_ai", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai", "empiriolabs",
                 "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
-                "llamafile", "lm_studio", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
+                "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
                 "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
                 "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
                 "xinference",
@@ -725,10 +734,10 @@ def test_every_chat_route_keeps_internal_params_out_of_the_provider_body(
         pytest.skip(CHAT_ROUTE_BUGS[route_id])
 
     bodies: Final = _walked_bodies(
-        CHAT_ROUTES[route_id], WALK_SEEDS, lambda parameters: _complete({**parameters, "stream": stream})
+        CHAT_ROUTES[route_id], CHAT_WALK_SEEDS, lambda parameters: _complete({**parameters, "stream": stream})
     )
 
-    _assert_only_provider_fields(bodies, WALK_SEEDS, CHAT_ROUTES[route_id])
+    _assert_only_provider_fields(bodies, CHAT_WALK_SEEDS, CHAT_ROUTES[route_id])
 
 
 @pytest.mark.allow_hosts(["127.0.0.1"])

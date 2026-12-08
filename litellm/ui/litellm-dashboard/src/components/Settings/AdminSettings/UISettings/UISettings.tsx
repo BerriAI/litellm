@@ -1,6 +1,7 @@
 "use client";
 
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { useUpdateUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUpdateUISettings";
@@ -19,6 +20,7 @@ import { Label } from "@/components/ui/label";
 import PageVisibilitySettings from "./PageVisibilitySettings";
 import BackgroundChatSettings from "./BackgroundChatSettings";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const ariaAccessValues = ["none", "own_usage", "own_and_team_usage"] as const;
 
@@ -56,10 +58,16 @@ function SettingRow({
   );
 }
 
+function moyaiStatusLabel(t: TFunction, isEnabled: boolean, url: string | null): string {
+  if (!isEnabled) return t("adminPanel.uiSettings.moyai.disabled");
+  if (url) return t("adminPanel.uiSettings.moyai.connectedTo", { url });
+  return t("adminPanel.uiSettings.moyai.notConnected");
+}
+
 export default function UISettings() {
   const { t } = useTranslation();
   const term = useTerminology();
-  const { accessToken } = useAuthorized();
+  const { accessToken, userRole, isViewOnly } = useAuthorized();
   const { data, isLoading, isError, error } = useUISettings();
   const { mutate: updateSettings, isPending: isUpdating, error: updateError } = useUpdateUISettings(accessToken);
 
@@ -70,6 +78,7 @@ export default function UISettings() {
   const forwardClientHeadersProperty = schema?.properties?.forward_client_headers_to_llm_api;
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
+  const enableMoyaiUIProperty = schema?.properties?.enable_moyai_ui;
   const enabledPagesProperty = schema?.properties?.enabled_ui_pages_internal_users;
   const disableAgentsProperty = schema?.properties?.disable_agents_for_internal_users;
   const allowAgentsTeamAdminsProperty = schema?.properties?.allow_agents_for_team_admins;
@@ -83,6 +92,9 @@ export default function UISettings() {
   const ariaConfigOwned = data?.source?.disable_aria === "config";
   const ariaAccessConfigOwned = data?.source?.aria_internal_user_access === "config";
   const moyaiUrl = (values.moyai_url as string | undefined) ?? null;
+  const isMoyaiEnabled = values.enable_moyai_ui !== false;
+  const moyaiConfigOwned = data?.source?.enable_moyai_ui === "config";
+  const moyaiStatus = moyaiStatusLabel(t, isMoyaiEnabled, moyaiUrl);
   const isDisabledForInternalUsers = Boolean(values.disable_model_add_for_internal_users);
   const isDisabledTeamAdminDeleteTeamUser = Boolean(values.disable_team_admin_delete_team_user);
   const isAgentsDisabled = Boolean(values.disable_agents_for_internal_users);
@@ -162,6 +174,20 @@ export default function UISettings() {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updatedRefreshing"));
           setTimeout(() => window.location.reload(), 1000);
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
+  const handleToggleEnableMoyaiUI = (checked: boolean) => {
+    updateSettings(
+      { enable_moyai_ui: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
         },
         onError: (error) => {
           toast.fromError(error);
@@ -309,6 +335,25 @@ export default function UISettings() {
                 <AlertTitle>{t("adminPanel.uiSettings.errors.updateFailed")}</AlertTitle>
                 {updateError instanceof Error && <AlertDescription>{updateError.message}</AlertDescription>}
               </Alert>
+            )}
+
+            {isProxyAdminRole(userRole) && !isViewOnly && (
+              <SettingRow
+                ariaLabel={t("lensPrivacy.allowSelfOptOut")}
+                label={t("lensPrivacy.allowSelfOptOut")}
+                description={t("lensPrivacy.allowSelfOptOutDescription")}
+                checked={values.allow_lens_self_opt_out === true}
+                disabled={isUpdating}
+                onCheckedChange={(checked) =>
+                  updateSettings(
+                    { allow_lens_self_opt_out: checked },
+                    {
+                      onSuccess: () => toast.success(t("adminPanel.uiSettings.toasts.updated")),
+                      onError: (error) => toast.fromError(error),
+                    },
+                  )
+                }
+              />
             )}
 
             <div className="space-y-2">
@@ -484,6 +529,23 @@ export default function UISettings() {
                 enableChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableChat.description")
               }
             />
+            <div className="space-y-1">
+              <SettingRow
+                checked={isMoyaiEnabled}
+                disabled={isUpdating || moyaiConfigOwned}
+                onCheckedChange={handleToggleEnableMoyaiUI}
+                ariaLabel={t("adminPanel.uiSettings.settings.enableMoyai.ariaLabel")}
+                label={t("adminPanel.uiSettings.settings.enableMoyai.label")}
+                description={
+                  enableMoyaiUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableMoyai.description")
+                }
+              />
+              {moyaiConfigOwned && (
+                <p className="ml-11 text-sm text-muted-foreground">
+                  {t("adminPanel.uiSettings.settings.enableMoyai.managedByConfig")}
+                </p>
+              )}
+            </div>
 
             <BackgroundChatSettings />
 
@@ -491,17 +553,14 @@ export default function UISettings() {
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-1">
                 <p className="text-sm font-medium text-foreground">{productNames.moyai}</p>
-                <p className="text-sm text-muted-foreground">
-                  {moyaiUrl
-                    ? t("adminPanel.uiSettings.moyai.connectedTo", { url: moyaiUrl })
-                    : t("adminPanel.uiSettings.moyai.notConnected")}
-                </p>
+                <p className="text-sm text-muted-foreground">{moyaiStatus}</p>
               </div>
-              {moyaiUrl ? (
+              {moyaiUrl && (
                 <Button variant="outline" size="sm" disabled={isUpdating} onClick={handleDisconnectMoyai}>
                   {t("adminPanel.uiSettings.moyai.disconnect")}
                 </Button>
-              ) : (
+              )}
+              {!moyaiUrl && isMoyaiEnabled && (
                 <a href={uiHref("moyai")} className="text-sm text-primary underline underline-offset-4">
                   {t("adminPanel.uiSettings.moyai.connectLink")}
                 </a>

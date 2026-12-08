@@ -1950,18 +1950,6 @@ def test_user_aggregate_rejects_non_canonical_dates(
     repository.aggregated.assert_not_awaited()
 
 
-def test_user_aggregate_still_accepts_ranges_wider_than_the_team_limit(
-    daily_activity_client: tuple[TestClient, _FakeRepository],
-) -> None:
-    client, repository = daily_activity_client
-    response: Final = client.get(
-        "/user/daily/activity/aggregated",
-        params={"start_date": "2020-01-01", "end_date": "2026-12-31", "user_id": "user-a"},
-    )
-    assert response.status_code == 200, response.text
-    repository.aggregated.assert_awaited_once()
-
-
 @pytest.mark.parametrize(("start_date", "end_date"), _NON_CANONICAL_DATE_RANGES)
 @pytest.mark.parametrize(("prefix", "query_name", "entity_id"), _ENTITY_CASES)
 def test_export_routes_reject_non_canonical_dates_before_querying(

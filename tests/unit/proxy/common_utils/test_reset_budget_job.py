@@ -253,7 +253,7 @@ def _raw_reset_write(query: str, args: Sequence[object]) -> dict[str, object] | 
         "LiteLLM_UserTable": ("user", "user_id"),
         "LiteLLM_TeamTable": ("team", "team_id"),
     }[query.split('"')[1]]
-    identity, reset_at, decrement, expected_reset_at, _ = args
+    identity, reset_at, decrement, expected_reset_at, *_ = args
     assert isinstance(identity, str) and isinstance(reset_at, str) and isinstance(decrement, str)
     assert expected_reset_at is None or isinstance(expected_reset_at, str)
     return {
@@ -359,6 +359,29 @@ class MockDB:
         self.litellm_customerorganizationtable = MockTable()
         self.batch_calls: List[Dict[str, Any]] = []
         self.batchers: List[MockBatcher] = []
+        self.key_default_tiers: List[str] = []
+        self.key_tiers_spent_through: Dict[str, List[str]] = {}
+        self.key_customer_lookups_that_succeed: int | None = None
+        self.key_customer_lookups = 0
+
+    async def query_raw(self, query: str, *args: Any) -> List[Dict[str, Any]]:
+        """Answers which expiring tiers a key names as its ``end_user_budget_id``, and which of them
+        each customer spent through a key of."""
+        assert "metadata->>'end_user_budget_id'" in query, f"Unexpected query_raw call: {query}"
+        if "LiteLLM_DailyEndUserSpend" not in query:
+            return [{"budget_id": tier} for tier in self.key_default_tiers if tier in args[0]]
+        user_ids, closing_tiers = args
+        self.key_customer_lookups += 1
+        if (
+            self.key_customer_lookups_that_succeed is not None
+            and self.key_customer_lookups > self.key_customer_lookups_that_succeed
+        ):
+            raise RuntimeError("daily end user spend is unreadable")
+        return [
+            {"user_id": user_id, "budget_id": min(tiers)}
+            for user_id in user_ids
+            if (tiers := [tier for tier in self.key_tiers_spent_through.get(user_id, []) if tier in closing_tiers])
+        ]
 
     def batch_(self):
         batcher = MockBatcher()
@@ -542,7 +565,7 @@ def test_write_key_reset_updates_skips_none_token_and_still_writes_the_rest(rese
         {
             "table": "key",
             "op": "update_many",
-            "where": {"token": "tok-ok", "budget_reset_at": reset_at},
+            "where": {"token": "tok-ok", "budget_reset_at": reset_at, "budget_duration": None},
             "data": {"spend": {"decrement": 0.0}, "budget_reset_at": reset_at},
         }
     ]
@@ -728,6 +751,176 @@ def test_reset_budget_for_enduser(reset_budget_job, mock_prisma_client):
     assert budget_writes[0]["data"]["budget_reset_at"] > now
     assert budget_writes[0]["data"]["budget_reset_count"] == {"increment": 1}
     assert set(budget_writes[0]["data"].keys()) == {"budget_reset_at", "budget_reset_count"}
+
+
+def _unlinked_enduser(user_id: str) -> types.SimpleNamespace:
+    return types.SimpleNamespace(user_id=user_id, budget_id=None, spend=3.0)
+
+
+def test_a_key_default_tier_expiring_resets_only_the_unlinked_customers_that_spent_through_its_keys(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.key_tiers_spent_through = {
+        "customer-spruce": ["key-tier"],
+        "customer-of-another-key": ["other-key-tier"],
+    }
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            _unlinked_enduser("customer-of-another-key"),
+            _unlinked_enduser("customer-of-no-key-tier"),
+            _unlinked_enduser("customer-spruce"),
+        ]
+    )
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert mock_prisma_client.db.litellm_endusertable.find_many_calls[0]["where"] == {
+        "OR": [{"budget_id": {"in": ["key-tier"]}}, {"budget_id": None}],
+        "spend": {"gt": 0},
+        "user_id": {"gt": ""},
+    }
+    assert _enduser_writes(mock_prisma_client) == [
+        {
+            "table": "enduser",
+            "op": "update_many",
+            "where": {"user_id": {"in": ["customer-spruce"]}, "spend": {"gt": 0}},
+            "data": {"spend": 0},
+        }
+    ]
+    assert counter_cache.deleted() == {"spend:end_user:customer-spruce", "spend:committed:end_user:customer-spruce"}
+
+
+def test_a_key_default_tier_expiring_writes_nothing_when_no_unlinked_customer_spent_through_its_keys(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results([_unlinked_enduser("customer-of-another-key")])
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _enduser_writes(mock_prisma_client) == []
+
+
+def test_a_failed_key_default_lookup_after_the_commit_still_invalidates_the_linked_customers_of_the_page(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = ["key-tier"]
+    mock_prisma_client.db.key_tiers_spent_through = {"customer-spruce": ["key-tier"]}
+    mock_prisma_client.db.key_customer_lookups_that_succeed = 1
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            types.SimpleNamespace(user_id="customer-linked", budget_id="key-tier", spend=3.0),
+            _unlinked_enduser("customer-spruce"),
+        ]
+    )
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert mock_prisma_client.db.key_customer_lookups == 2
+    assert [set(deleted) for deleted in counter_cache.deletes] == [
+        {
+            "spend:end_user:customer-linked",
+            "spend:committed:end_user:customer-linked",
+            "spend:end_user:customer-spruce",
+            "spend:committed:end_user:customer-spruce",
+        },
+        {"spend:end_user:customer-linked", "spend:committed:end_user:customer-linked"},
+    ]
+
+
+def test_an_expiring_proxy_wide_default_tier_resets_every_unlinked_customer(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", "proxy-tier")
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="proxy-tier", budget_duration="1d")]
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [_unlinked_enduser("customer-birch"), _unlinked_enduser("customer-spruce")]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert [write["where"]["user_id"] for write in _enduser_writes(mock_prisma_client)] == [
+        {"in": ["customer-birch", "customer-spruce"]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "proxy_default, key_default_tiers",
+    [("other-tier", ["key-tier"]), (None, [])],
+    ids=["different-proxy-wide-default", "no-key-names-the-tier"],
+)
+def test_an_expiring_tier_leaves_unlinked_customers_alone(
+    reset_budget_job,
+    mock_prisma_client,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_default: str | None,
+    key_default_tiers: list[str],
+) -> None:
+    monkeypatch.setattr("litellm.max_end_user_budget_id", proxy_default)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    mock_prisma_client.db.key_default_tiers = key_default_tiers
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert mock_prisma_client.db.litellm_endusertable.find_many_calls[0]["where"] == {
+        "budget_id": {"in": ["key-tier"]},
+        "spend": {"gt": 0},
+        "user_id": {"gt": ""},
+    }
+
+
+def test_key_default_tiers_are_read_from_the_writer_not_the_replica(
+    reset_budget_job, mock_prisma_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A replica that has not yet seen a new key would report no key default, and the tier would
+    advance past the customers it should have reset."""
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="key-tier", budget_duration="1d")]
+    writer: Final = MockDB()
+    writer.key_default_tiers = ["key-tier"]
+    mock_prisma_client.writer_db = writer
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert mock_prisma_client.db.litellm_endusertable.find_many_calls[0]["where"]["OR"] == [
+        {"budget_id": {"in": ["key-tier"]}},
+        {"budget_id": None},
+    ]
+
+
+@pytest.mark.parametrize("fetch_order", [("tier-a", "tier-b"), ("tier-b", "tier-a")])
+def test_unlinked_customers_ride_the_same_key_default_tier_whatever_order_the_tiers_are_fetched_in(
+    rollover_enabled,
+    reset_budget_job,
+    mock_prisma_client,
+    monkeypatch: pytest.MonkeyPatch,
+    fetch_order: tuple[str, str],
+) -> None:
+    """A retried sweep that picked another tier would stamp another window and reset the same customers twice."""
+    monkeypatch.setattr("litellm.max_end_user_budget_id", None)
+    caps: Final = {"tier-a": 10.0, "tier-b": 20.0}
+    mock_prisma_client.data["budget"] = [
+        _budget_row(budget_id=tier, budget_duration="1d", max_budget=caps[tier]) for tier in fetch_order
+    ]
+    mock_prisma_client.db.key_default_tiers = ["tier-a", "tier-b"]
+    mock_prisma_client.db.key_tiers_spent_through = {"customer-spruce": ["tier-b", "tier-a"]}
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results([_unlinked_enduser("customer-spruce")])
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert [write["where"]["spend"] for write in _enduser_writes(mock_prisma_client)] == [
+        {"gt": 0, "lte": 10.0},
+        {"gt": 10.0},
+    ]
 
 
 def test_enduser_reset_commits_in_pages_before_the_window_advances(reset_budget_job, mock_prisma_client):
@@ -4671,6 +4864,7 @@ class _EndUserLedger:
                 litellm_customerteamtable=MockTable(),
                 litellm_customermembertable=types.SimpleNamespace(find_many=self._find_members),
                 batch_=self._batch,
+                query_raw=lambda _query, _budget_ids: _async_value([]),
             ),
             get_data=self._due_budgets,
         )
@@ -5651,6 +5845,7 @@ async def test_reset_budget_endusers_are_zeroed_with_the_budget_window_advance(f
     )
 
     prisma_client: Final = MagicMock()
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
 
     async def get_data_mock(
         *, table_name: str, query_type: str, reset_at: datetime, limit: int, expires: datetime | None = None
@@ -5713,6 +5908,7 @@ async def test_reset_budget_continues_other_categories_on_failure(frozen_reset_c
     )
 
     prisma_client: Final = MagicMock()
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
 
     async def fake_get_data(
         *, table_name: str, query_type: str, reset_at: datetime, limit: int, expires: datetime | None = None
@@ -6170,6 +6366,7 @@ async def test_service_logger_endusers_success():
         return []
 
     prisma_client = MagicMock()
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     batch_calls = _wire_batcher_for_test(prisma_client)
@@ -6233,6 +6430,7 @@ async def test_service_logger_endusers_failure():
         return []
 
     prisma_client = MagicMock()
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     _wire_batcher_for_test(prisma_client, fail_commit=True)
@@ -6299,6 +6497,7 @@ async def test_reset_budget_for_litellm_team_members_called():
     prisma_client.get_data = AsyncMock(side_effect=fake_get_data)
     prisma_client.update_data = AsyncMock()
     prisma_client.db = MagicMock()
+    prisma_client.writer_db.query_raw = AsyncMock(return_value=[])
     batch_calls = _wire_batcher_for_test(prisma_client)
     _wire_cascade_reads_for_test(prisma_client)
 
