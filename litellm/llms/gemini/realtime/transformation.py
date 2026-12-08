@@ -194,10 +194,6 @@ def _parse_setup(session_configuration_request: str) -> BidiGenerateContentSetup
     return envelope.get("setup", empty_setup)
 
 
-def _has_function_call_item(item_chunks: Sequence[OpenAIRealtimeOutputItemDone] | None) -> bool:
-    return any(chunk.get("item", {}).get("type") == "function_call" for chunk in item_chunks or ())
-
-
 def _grounding_metadata_from_frame(frame: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     """Read ``serverContent.groundingMetadata`` off the frame that carries the turn's usage.
 
@@ -306,7 +302,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._cancelled_response_id: str | None = None
         self._discarding_cancelled_turn: bool = False
         self._awaiting_response: bool = False
-        self._tool_call_turn_closed: bool = False
         self._carried_grounding_metadata: tuple[Mapping[str, object], ...] = ()
         self._closed_output_item_id: str | None = None
         self._output_index: int = 0
@@ -1511,14 +1506,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             }
         )
 
-    @staticmethod
-    def _ends_turn_without_answer(server_content: Mapping[str, object]) -> bool:
-        return (
-            "turnComplete" in server_content
-            and "modelTurn" not in server_content
-            and server_content.get("interactionStatus") != "IN_PROGRESS"
-        )
-
     def _note_user_turn(self) -> None:
         if self._in_progress_response_id is not None and not self._held_answer_started:
             self._user_turn_in_thinking_pause = True
@@ -1962,16 +1949,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         )
         current_delta_chunks = realtime_response_transform_input["current_delta_chunks"]
         current_item_chunks = realtime_response_transform_input["current_item_chunks"]
-        if "toolCall" in server_frame:
-            self._tool_call_turn_closed = False
-        elif current_response_id is None and self._ends_turn_without_answer(
-            as_str_mapping(server_frame.get("serverContent")) or {}
-        ):
-            closes_tool_call_turn: Final = (
-                _has_function_call_item(current_item_chunks) and not self._tool_call_turn_closed
-            )
-            self._tool_call_turn_closed = True
-            self._awaiting_response = self._awaiting_response and closes_tool_call_turn
         current_delta_type: ALL_DELTA_TYPES | None = realtime_response_transform_input["current_delta_type"]
         returned_message: Final[list[OpenAIRealtimeEvents]] = [] if held_response_done is None else [held_response_done]
 
@@ -2309,7 +2286,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                         self._pending_usage_metadata = json_message["usageMetadata"]
                     server_content_handled = True
                     continue
-                _has_pending_function_call = _has_function_call_item(current_item_chunks)
+                _has_pending_function_call = current_item_chunks and any(
+                    chunk.get("item", {}).get("type") == "function_call" for chunk in current_item_chunks
+                )
                 # A trailing bare turnComplete after a toolCall gets no empty response.done, so
                 # collect_until("response.done") clients don't stop prematurely. Like an IN_PROGRESS
                 # turn, its usage is billed on the next response.done.
