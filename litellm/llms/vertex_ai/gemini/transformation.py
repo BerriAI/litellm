@@ -155,18 +155,23 @@ def _convert_detail_to_media_resolution_enum(
     return None
 
 
-def _may_be_image_part(part: PartType) -> bool:
+def _is_image_part(part: PartType, sent_as_image: bool) -> bool:
     media: Final = part.get("inline_data") or part.get("file_data")
     if media is None:
         return False
     mime_type: Final = media.get("mime_type")
-    return not mime_type or mime_type.startswith("image/")
+    return mime_type.startswith("image/") if mime_type else sent_as_image
 
 
 def _sized_for_original_detail(
-    part: PartType, detail: str | None, model: str | None, custom_llm_provider: str | None
+    part: PartType,
+    detail: str | None,
+    model: str | None,
+    custom_llm_provider: str | None,
+    *,
+    sent_as_image: bool,
 ) -> PartType:
-    if detail != "original" or not _may_be_image_part(part):
+    if detail != "original" or not _is_image_part(part, sent_as_image):
         return part
     return _apply_gemini_metadata(part, model, {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}, None, custom_llm_provider)
 
@@ -1031,7 +1036,9 @@ def _assistant_image_part(
         vertex_credentials=vertex_credentials,
         custom_llm_provider=target.custom_llm_provider,
     )
-    sized_part: Final = _sized_for_original_detail(part, source.detail, target.model, target.custom_llm_provider)
+    sized_part: Final = _sized_for_original_detail(
+        part, source.detail, target.model, target.custom_llm_provider, sent_as_image=True
+    )
     return sized_part if thought_signature is None else {**sized_part, "thoughtSignature": thought_signature}
 
 
@@ -1209,6 +1216,7 @@ def gemini_convert_messages_with_history(
                                     raw_image_url.get("detail") if isinstance(raw_image_url, dict) else None,
                                     model,
                                     custom_llm_provider,
+                                    sent_as_image=True,
                                 )
                             )
                         elif element["type"] == "video_url":
@@ -1283,6 +1291,7 @@ def gemini_convert_messages_with_history(
                                             detail if isinstance(detail, str) else None,
                                             model,
                                             custom_llm_provider,
+                                            sent_as_image=False,
                                         ),
                                         **encode_gemini_file_inspection_metadata(file_dict),
                                     }
