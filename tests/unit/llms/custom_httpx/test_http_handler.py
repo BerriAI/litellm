@@ -2887,20 +2887,38 @@ def test_sync_streamed_error_body_is_text_like_the_unstreamed_one():
     assert streamed.value.text == unstreamed.value.text
 
 
+def _echoing_error_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": f"quota exceeded calling {request.url} with {request.headers['x-goog-api-key']} today",
+                }
+            },
+        )
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before_key", ["", '"', "'", " ", "<", '\\"'])
-async def test_streamed_error_body_hides_an_echoed_key_and_keeps_the_text_after_it(before_key: str):
-    echoed_key: Final = "abc" + "123"
-    body: Final = "failed calling /v1?key=" + before_key + echoed_key + before_key.strip("<") + " then quota exceeded"
+async def test_streamed_error_body_hides_the_credentials_it_was_sent_and_keeps_the_rest():
+    query_key: Final = "query" + '"key\\with quotes'
+    header_key: Final = "header" + "key"
+    url: Final = httpx.URL("https://upstream.test/v1", params={"key": query_key, "alt": "sse"})
+    headers: Final = {"x-goog-api-key": header_key}
     sync_handler: Final = HTTPHandler()
-    sync_handler.client._transport = _streamed_error_transport(body)
+    sync_handler.client._transport = _echoing_error_transport()
     async_handler: Final = AsyncHTTPHandler()
-    async_handler.client._transport = _streamed_error_transport(body)
+    async_handler.client._transport = _echoing_error_transport()
     with pytest.raises(MaskedHTTPStatusError) as sync_streamed:
-        sync_handler.post("https://upstream.test", stream=True)
+        sync_handler.post(str(url), headers=headers, stream=True)
     with pytest.raises(MaskedHTTPStatusError) as async_streamed:
-        await async_handler.post("https://upstream.test", stream=True)
+        await async_handler.post(str(url), headers=headers, stream=True)
     assert sync_streamed.value.text == async_streamed.value.text == sync_streamed.value.message
-    assert echoed_key not in sync_streamed.value.text
-    assert sync_streamed.value.text.startswith("failed calling /v1?key=[REDACTED_API_KEY]")
-    assert sync_streamed.value.text.endswith(" then quota exceeded")
+    assert json.loads(sync_streamed.value.text)["error"] == {
+        "code": 429,
+        "message": "quota exceeded calling https://upstream.test/v1?key=[REDACTED_API_KEY]&alt=sse"
+        " with [REDACTED_API_KEY] today",
+    }

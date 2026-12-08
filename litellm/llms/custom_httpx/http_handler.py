@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import inspect
+import json
 import os
 import re
 import socket
@@ -10,10 +11,13 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from functools import reduce
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NoReturn, Optional, TypeAlias, TypedDict, TypeVar
+from urllib.parse import quote, quote_plus
 
 import anyio
 import certifi
@@ -679,11 +683,28 @@ def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
     return error_message
 
 
-_KEY_VALUE_IN_BODY: Final = re.compile(r"""key=["'\\\s<]*[^&\s"'\\<>]*""")
+_CREDENTIAL_HEADERS: Final = ("authorization", "x-goog-api-key", "x-api-key", "api-key")
 
 
-def mask_key_in_error_body(body: bytes) -> str:
-    return _KEY_VALUE_IN_BODY.sub("key=[REDACTED_API_KEY]", body.decode("utf-8", errors="replace"))
+def _written_forms(credential: str) -> tuple[str, ...]:
+    return (credential, json.dumps(credential)[1:-1], quote(credential, safe=""), quote_plus(credential))
+
+
+def mask_request_credentials_in_error_body(body: bytes, request: httpx.Request) -> str:
+    sent: Final = (
+        *request.url.params.get_list("key"),
+        *((header_value(request.headers, name) or "").rpartition(" ")[2] for name in _CREDENTIAL_HEADERS),
+    )
+    forms: Final = sorted(
+        frozenset(chain.from_iterable(_written_forms(credential) for credential in filter(None, sent))),
+        key=len,
+        reverse=True,
+    )
+    return reduce(
+        lambda text, form: text.replace(form, "[REDACTED_API_KEY]"),
+        forms,
+        body.decode("utf-8", errors="replace"),
+    )
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:
@@ -728,11 +749,12 @@ def _raise_masked_sync_error(e: httpx.HTTPStatusError, stream: bool) -> NoReturn
     """Raise a MaskedHTTPStatusError for sync HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_key_in_error_body(
+            _body: Final = mask_request_credentials_in_error_body(
                 _safe_read_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                )
+                ),
+                e.request,
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:
@@ -780,11 +802,12 @@ async def _raise_masked_async_error(e: httpx.HTTPStatusError, stream: bool) -> N
     """Raise a MaskedHTTPStatusError for async HTTP handlers."""
     if stream:
         try:
-            _body: Final = mask_key_in_error_body(
+            _body: Final = mask_request_credentials_in_error_body(
                 await _safe_aread_response(
                     e.response,
                     timeout=_STREAMING_ERROR_BODY_READ_TIMEOUT_SECONDS,
-                )
+                ),
+                e.request,
             )
             raise MaskedHTTPStatusError(e, message=_body, text=_body) from None
         finally:

@@ -14919,38 +14919,34 @@ async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unst
     assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
 
 
-@pytest.mark.asyncio
-async def test_gemini_streamed_error_body_does_not_echo_a_key_from_the_upstream_body():
-    echoed_key: Final = "abc" + "123"
-    body: Final = "upstream gateway failed calling /v1beta/models?key=" + echoed_key
-    sync_client: Final = HTTPHandler()
-    sync_client.client._transport = _gemini_503_transport(body)
-    async_client: Final = AsyncHTTPHandler()
-    async_client.client._transport = _gemini_503_transport(body)
-    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as sync_streamed:
-        list(litellm.completion(client=sync_client, **_gemini_call(stream=True)))
-    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as async_streamed:
-        _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **_gemini_call(stream=True))]
-    assert echoed_key not in str(sync_streamed.value) + str(async_streamed.value)
-    assert "upstream gateway failed" in str(sync_streamed.value) and "upstream gateway failed" in str(async_streamed.value)
-
-
-@pytest.mark.asyncio
-async def test_gemini_streamed_error_keeps_its_inner_429_after_a_key_is_masked():
-    echoed_key: Final = "abc" + "123"
-    body: Final = (
-        '{"error": {"code": 429, "message": "quota exceeded calling /v1beta/models?key='
-        + echoed_key
-        + ' for this project", "status": "RESOURCE_EXHAUSTED"}}'
+def _gemini_503_echoing_its_key_transport() -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            503,
+            request=request,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": f"quota exceeded for {request.headers['x-goog-api-key']} in this project",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
     )
+
+
+@pytest.mark.asyncio
+async def test_gemini_streamed_error_hides_its_own_key_and_keeps_the_inner_429():
+    sent_key: Final = "sent" + "key"
+    call: Final = {**_gemini_call(stream=True), "api_key": sent_key}
     sync_client: Final = HTTPHandler()
-    sync_client.client._transport = _gemini_503_transport(body)
+    sync_client.client._transport = _gemini_503_echoing_its_key_transport()
     async_client: Final = AsyncHTTPHandler()
-    async_client.client._transport = _gemini_503_transport(body)
+    async_client.client._transport = _gemini_503_echoing_its_key_transport()
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as sync_streamed:
-        list(litellm.completion(client=sync_client, **_gemini_call(stream=True)))
+        list(litellm.completion(client=sync_client, **call))
     with pytest.raises(litellm.exceptions.MidStreamFallbackError) as async_streamed:
-        _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **_gemini_call(stream=True))]
+        _ = [chunk async for chunk in await litellm.acompletion(client=async_client, **call)]
     assert (sync_streamed.value.status_code, async_streamed.value.status_code) == (429, 429)
-    assert echoed_key not in str(sync_streamed.value) + str(async_streamed.value)
-    assert "for this project" in str(sync_streamed.value) and "for this project" in str(async_streamed.value)
+    assert sent_key not in str(sync_streamed.value) + str(async_streamed.value)
+    assert "in this project" in str(sync_streamed.value) and "in this project" in str(async_streamed.value)
