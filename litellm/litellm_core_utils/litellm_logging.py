@@ -4220,7 +4220,7 @@ class Logging(LiteLLMLoggingBaseClass):
             except Exception:  # noqa: BLE001  # one failing hook must not skip the failure log
                 verbose_logger.error("LiteLLM.LoggingError: Refusal logging guardrail failed, redacting logged content")
                 self._handle_callback_failure(callback=callback)
-                masking_failed = True  # rebind-ok: retain any failed masking result until all hooks run
+                masking_failed = True
         if masking_failed:
             perform_redaction(self.model_call_details, result=None)
             self.model_call_details.pop("optional_params", None)
