@@ -67829,8 +67829,6 @@
         "mode": "3d_generation",
         "source": "https://ark.volcengine.com/region:cn-beijing/docs/model-pricing.md",
         "supported_modalities": ["image"],
-        "supported_output_modalities": ["3d"],
-        "supported_endpoints": ["/v1/3d/generations"],
         "input_cost_per_token": 0,
         "output_cost_per_token": 0.000011428571428571429
     },
