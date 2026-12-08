@@ -132,7 +132,9 @@ impl SpendReader {
     /// The spend of a counter about to refuse once its row names a budget period later than `kept`,
     /// seeded from the spend the same row read found. The copy is dropped and seeded under the
     /// counter's seed lock, which a memory-only charge also takes, so a charge landing meanwhile
-    /// adds to the seeded copy instead of starting a new copy without the row's spend. `None` leaves the refusal: `kept` has not
+    /// adds to the seeded copy instead of starting a new copy without the row's spend. The answer
+    /// is never below that spend, which the row holds for the period it names, since another pod's
+    /// charge can recreate the Redis counter the reset job deleted holding only that charge. `None` leaves the refusal: `kept` has not
     /// passed, the row was read for this counter within [`FLOOR_TTL`], every read slot is taken,
     /// the read failed, or the period is the same.
     async fn roll_over(&self, counter: &SpendCounter, kept: IsoDateTime) -> Option<f64> {
@@ -150,14 +152,15 @@ impl SpendReader {
             })
             .inspect_err(|error| tracing::debug!(%error, "rolling a spend counter over to its row's budget period failed"))
             .ok()?;
-        Some(match self.read_cached_spend(counter).await {
+        let current = match self.read_cached_spend(counter).await {
             Some(current) => current,
             None => self
                 .store
                 .seed(counter, Number::Float(row.spend), LostSeed::ReturnSeed)
                 .await
                 .map_or(row.spend, Number::as_f64),
-        })
+        };
+        Some(current.max(row.spend))
     }
 
     async fn read_cached_spend(&self, counter: &SpendCounter) -> Option<f64> {
@@ -257,6 +260,7 @@ mod tests {
         period_reads: AtomicUsize,
         clock: Option<Arc<AtomicU64>>,
         stalled: Option<Arc<Semaphore>>,
+        charged_elsewhere: Option<(Arc<SpendCounters>, f64)>,
     }
 
     impl Rows {
@@ -342,6 +346,12 @@ mod tests {
                 self.period_reads.fetch_add(1, Ordering::SeqCst);
                 if let Some(release) = &self.stalled {
                     drop(release.acquire().await);
+                }
+                if let Some((other_pod, charge)) = &self.charged_elsewhere {
+                    other_pod
+                        .set(counter, Number::Float(*charge), None)
+                        .await
+                        .unwrap();
                 }
                 let spend = self.spend.lock().unwrap().get(&counter.key()).copied()?;
                 Some(RowPeriod {
@@ -987,6 +997,29 @@ mod tests {
         let read = reader.current(&key(), 0.0, Some(10.0), Some(day(31))).await;
 
         assert_eq!((read, in_redis(&server, &key()).await), (12.5, Some(12.5)));
+    }
+
+    /// The reset job deletes the shared counter, and another pod's charge recreates it holding only
+    /// that charge, while a refusal here reads the rolled row. The rollover answers no less than the
+    /// spend the row carried into its new period, even when the caller's cached spend is lower.
+    #[rstest]
+    #[tokio::test]
+    async fn with_redis_a_rollover_answers_no_less_than_the_rows_carried_spend(
+        #[future] server: RedisServer,
+    ) {
+        let server = server.await;
+        let rows = Arc::new(Rows {
+            charged_elsewhere: Some((store(&server), 1.0)),
+            ..Rows::default()
+        });
+        rows.roll(&key(), 11.0, day(31));
+        let store = store(&server);
+        held(&store, &key(), 12.5).await;
+        let reader = SpendReader::new(store, rows);
+
+        let read = reader.current(&key(), 0.5, Some(10.0), Some(day(1))).await;
+
+        assert_eq!(read, 11.0);
     }
 
     #[rstest]
