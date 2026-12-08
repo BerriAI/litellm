@@ -66,7 +66,7 @@ async def test_each_revision_is_a_new_object_so_the_old_page_is_served_until_the
         (first_key,) = objects
         seen_before_the_row_changes = []
         table = prisma.db.litellm_artifacttable
-        update = table.update
+        update = table.update_many
 
         async def update_after_reading_as_the_public(where, data):
             seen_before_the_row_changes.append(
@@ -76,7 +76,7 @@ async def test_each_revision_is_a_new_object_so_the_old_page_is_served_until_the
             )
             return await update(where, data)
 
-        monkeypatch.setattr(table, "update", update_after_reading_as_the_public)
+        monkeypatch.setattr(table, "update_many", update_after_reading_as_the_public)
         await _publish(
             prisma,
             config=settings(allow_public_links=True),
@@ -417,6 +417,26 @@ def test_artifact_limit_defaults_to_200_and_is_configurable():
 
 
 @pytest.mark.asyncio
+async def test_a_republish_that_lost_a_race_discards_its_own_page_and_leaves_the_winner(monkeypatch):
+    prisma = fake_prisma()
+    table = prisma.db.litellm_artifacttable
+    with fake_s3(monkeypatch) as objects:
+        first = await _publish(prisma)
+        update = table.update_many
+
+        async def update_after_a_rival_republished(where, data):
+            monkeypatch.setattr(table, "update_many", update)
+            _ = await _publish(prisma, artifact_id=first.artifact_id, html="<p>rival</p>")
+            return await update(where, data)
+
+        monkeypatch.setattr(table, "update_many", update_after_a_rival_republished)
+        with pytest.raises(ArtifactError, match="republished at the same time"):
+            await _publish(prisma, artifact_id=first.artifact_id, html="<p>loser</p>")
+
+        assert list(objects.values()) == [b"<p>rival</p>"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_update_removes_the_page_it_just_uploaded(monkeypatch):
     prisma = fake_prisma()
     with fake_s3(monkeypatch) as objects:
@@ -569,7 +589,7 @@ async def test_republish_without_visibility_does_not_write_visibility_back(monke
     prisma = fake_prisma()
     table = prisma.db.litellm_artifacttable
     written = []
-    update = table.update
+    update = table.update_many
 
     async def recording_update(where, data):
         written.append(data)
@@ -577,7 +597,7 @@ async def test_republish_without_visibility_does_not_write_visibility_back(monke
 
     with fake_s3(monkeypatch):
         first = await _publish(prisma, visibility="org")
-        monkeypatch.setattr(table, "update", recording_update)
+        monkeypatch.setattr(table, "update_many", recording_update)
         _ = await _publish(prisma, artifact_id=first.artifact_id, html="<p>v2</p>")
         _ = await _publish(prisma, artifact_id=first.artifact_id, visibility="private")
 
@@ -597,6 +617,7 @@ async def test_deleting_a_user_deletes_their_artifacts_and_withdraws_their_invit
         rows = prisma.db.litellm_artifacttable.rows
         assert list(rows) == [shared.artifact_id]
         assert rows[shared.artifact_id].shared_with_user_ids == ["mate"]
+        assert rows[shared.artifact_id].shared_with == ["mate@example.com"]
         assert len(objects) == 1
         assert await service.read_artifact_html(prisma, settings(), Viewer(user_id="out"), owned.artifact_id) is None
         assert await service.read_artifact_html(prisma, settings(), Viewer(user_id="out"), shared.artifact_id) is None

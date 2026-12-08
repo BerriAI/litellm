@@ -43,7 +43,8 @@ ARTIFACT_PAGE_HEADERS: Final = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "private, no-store",
 }
-DASHBOARD_ARTIFACTS_PATH: Final = "/ui/?page=artifacts"
+DASHBOARD_PATH: Final = "/ui/"
+DASHBOARD_ARTIFACTS_PATH: Final = f"{DASHBOARD_PATH}?page=artifacts"
 
 
 def _enabled() -> "tuple[PrismaClient, ArtifactSettings]":
@@ -55,14 +56,38 @@ def _enabled() -> "tuple[PrismaClient, ArtifactSettings]":
     return proxy_server.prisma_client, settings
 
 
-async def _viewer(request: Request, prisma_client: "PrismaClient") -> Viewer:
+async def _viewer(request: Request, prisma_client: "PrismaClient") -> tuple[Viewer, bool]:
+    """The viewer a browser session stands for, and whether that session must change its password first. Such a
+    session is held to the password routes everywhere else, so here it sees only what an anonymous visitor does."""
     from litellm.proxy.mcp_server.byok_oauth_endpoints import live_browser_session_key
 
     session: Final = await live_browser_session_key(request)
-    # A session that must change its password first is held to the password routes everywhere else too.
-    if session is None or RouteChecks.password_reset_required(session[1]):
-        return ANONYMOUS
-    return await service.viewer_for_user(prisma_client, session[0])
+    if session is None:
+        return ANONYMOUS, False
+    if RouteChecks.password_reset_required(session[1]):
+        return ANONYMOUS, True
+    return await service.viewer_for_user(prisma_client, session[0]), False
+
+
+class _IpLimits(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    allowed_ips: list[str] | None = None
+    use_x_forwarded_for: bool | None = False
+
+
+def _refuse_disallowed_ip(request: Request) -> None:
+    """The page route reads the session cookie itself, so it applies the gateway's ``allowed_ips`` list that
+    ``user_api_key_auth`` applies to every other route."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_utils import (
+        _check_valid_ip,  # pyright: ignore[reportPrivateUsage]  # the check the shared auth path runs
+    )
+
+    limits: Final = _IpLimits.model_validate(proxy_server.general_settings_view())
+    allowed, client_ip = _check_valid_ip(limits.allowed_ips, request, limits.use_x_forwarded_for)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=f"Access forbidden: IP address {client_ip} not allowed.")
 
 
 def _root_path() -> str:
@@ -176,10 +201,14 @@ async def view_artifact(artifact_id: str, request: Request) -> Response:
     """An artifact that does not exist and one the viewer may not open both answer 404. A browser with no
     session is sent to sign in for every id, so the redirect says nothing about whether the id exists."""
     prisma_client, settings = _enabled()
-    viewer: Final = await _viewer(request, prisma_client)
+    _refuse_disallowed_ip(request)
+    viewer, must_change_password = await _viewer(request, prisma_client)
     html: Final = await service.read_artifact_html(prisma_client, settings, viewer, artifact_id)
     if html is not None:
         return Response(content=html, media_type="text/html; charset=utf-8", headers=ARTIFACT_PAGE_HEADERS)
+    if must_change_password:
+        # Signing in again would resume the same held session and loop; the dashboard asks for the new password.
+        return RedirectResponse(url=f"{_root_path()}{DASHBOARD_PATH}", status_code=303)
     if viewer.user_id is None:
         return _sign_in_redirect(f"/artifacts/{artifact_id}")
     raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)

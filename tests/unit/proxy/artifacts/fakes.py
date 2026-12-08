@@ -86,6 +86,15 @@ class FakeArtifactTable:
         self.rows[row.artifact_id] = row
         return row
 
+    async def update_many(self, where, data):
+        if self.fail_next_update:
+            self.fail_next_update = False
+            raise RuntimeError("database unavailable")
+        found = [row for row in self.rows.values() if matches(row, where)]
+        for row in found:
+            self.rows[row.artifact_id] = SimpleNamespace(**{**vars(row), **data})
+        return len(found)
+
     async def delete(self, where):
         return self.rows.pop(where["artifact_id"])
 
@@ -135,6 +144,8 @@ class FakeTransaction:
     async def execute_raw(self, _query, user_ids):
         for row in self.litellm_artifacttable.rows.values():
             row.shared_with_user_ids = [kept for kept in row.shared_with_user_ids if kept not in user_ids]
+            held = {str(self.users[kept].get("user_email", "")).lower() for kept in row.shared_with_user_ids}
+            row.shared_with = [email for email in row.shared_with if email in held]
         return 0
 
 

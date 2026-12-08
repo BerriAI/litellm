@@ -392,6 +392,21 @@ async def _create(prisma_client: "PrismaClient", data: Mapping[str, object]) -> 
         return await ArtifactRepository(_WithinTransaction(tx), use_writer=True).table.create(data=data)
 
 
+async def _swap_page(
+    table: TableActions["prisma_models.LiteLLM_ArtifactTable"],
+    existing: "prisma_models.LiteLLM_ArtifactTable",
+    data: Mapping[str, object],
+) -> "prisma_models.LiteLLM_ArtifactTable | None":
+    """Point the artifact at its new page only while it still holds the page this publish read. Two publishes
+    that raced would otherwise both discard that one old page and leave the loser's upload behind for good."""
+    swapped: Final = await table.update_many(
+        where={"artifact_id": existing.artifact_id, "storage_url": existing.storage_url}, data=data
+    )
+    if not swapped and await table.find_unique(where={"artifact_id": existing.artifact_id}) is not None:
+        raise ArtifactError("This artifact was republished at the same time. Publish again to replace that version.")
+    return await table.find_unique(where={"artifact_id": existing.artifact_id})
+
+
 async def publish_artifact(
     prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, request: PublishRequest
 ) -> ArtifactSummary:
@@ -436,7 +451,7 @@ async def publish_artifact(
     )
     try:
         saved: Final = (
-            await table.update(where={"artifact_id": artifact_id}, data={**fields, "storage_url": storage_url})
+            await _swap_page(table, existing, {**fields, "storage_url": storage_url})
             if existing
             else await _create(
                 prisma_client,
@@ -551,6 +566,15 @@ SET shared_with_user_ids = ARRAY(
     SELECT kept.user_id FROM unnest(shared_with_user_ids) WITH ORDINALITY AS kept(user_id, position)
     WHERE kept.user_id <> ALL($1::text[])
     ORDER BY kept.position
+), shared_with = ARRAY(
+    SELECT listed.email FROM unnest(shared_with) WITH ORDINALITY AS listed(email, position)
+    WHERE EXISTS (
+        SELECT 1 FROM "LiteLLM_UserTable" AS holder
+        WHERE lower(holder.user_email) = listed.email
+          AND holder.user_id = ANY(shared_with_user_ids)
+          AND holder.user_id <> ALL($1::text[])
+    )
+    ORDER BY listed.position
 )
 WHERE shared_with_user_ids && $1::text[]
 """
@@ -575,7 +599,8 @@ async def forget_users(
             for row in owned:
                 if settings is not None or row.storage_url.startswith(LITELLM_DB_STORAGE_URL_PREFIX):
                     await _discard(row.storage_url, settings or ArtifactSettings(), prisma_client)
-    # One statement filters each array in place, so an invite the owner withdraws meanwhile is not written back.
+    # One statement filters both lists in place, so an invite the owner withdraws meanwhile is not written back
+    # and the address of a deleted user does not stay behind to fail the next save of the share list.
     async with prisma_client.tx() as tx:
         _ = await tx.execute_raw(_WITHDRAW_INVITES_SQL, list(user_ids))
 

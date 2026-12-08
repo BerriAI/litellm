@@ -90,7 +90,7 @@ async def test_browser_without_a_session_is_sent_to_sign_in_for_existing_and_mis
 
 
 @pytest.mark.asyncio
-async def test_session_that_must_change_its_password_is_sent_to_sign_in_for_its_own_artifact(gateway):
+async def test_session_that_must_change_its_password_is_sent_to_the_dashboard_for_its_own_artifact(gateway):
     published = await _publish(gateway.prisma)
     gateway.sign_in("owner", password_reset_required=True)
 
@@ -98,7 +98,7 @@ async def test_session_that_must_change_its_password_is_sent_to_sign_in_for_its_
     gateway.sign_in("owner")
     opened = gateway.get(f"/artifacts/{published.artifact_id}")
 
-    assert (held.status_code, opened.status_code) == (303, 200)
+    assert (held.status_code, held.headers["location"], opened.status_code) == (303, "/ui/", 200)
     assert PAGE not in held.text
 
 
@@ -247,3 +247,17 @@ async def test_owner_changes_sharing_and_deletes_through_the_api_and_others_get_
     assert (row.visibility, row.shared_with_user_ids) == ("org", ["guest"])
     assert (deleted.status_code, deleted.json()) == (200, {"artifact_id": published.artifact_id})
     assert gateway.prisma.db.litellm_artifacttable.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_owner_outside_the_gateway_ip_allowlist_is_refused_their_own_artifact(gateway, monkeypatch):
+    published = await _publish(gateway.prisma)
+    gateway.sign_in("owner")
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}, "allowed_ips": ["10.0.0.9"]})
+
+    refused = gateway.get(f"/artifacts/{published.artifact_id}")
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifact_settings": {}, "allowed_ips": ["testclient"]})
+    opened = gateway.get(f"/artifacts/{published.artifact_id}")
+
+    assert (refused.status_code, opened.status_code) == (403, 200)
+    assert PAGE not in refused.text
