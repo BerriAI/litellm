@@ -23,7 +23,6 @@ import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from concurrent import futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
@@ -250,6 +249,7 @@ from litellm.utils import (
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
     pre_process_non_default_params,
+    prompt_template_request_settings,
     read_config_args,
     should_run_mock_completion,
     supports_httpx_timeout,
@@ -6338,19 +6338,8 @@ def completion(
         model_info=routed_model_info(cast(object, model_info)),  # cast-ok: untyped kwargs
     )
 
-    prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
-        and not prompt_applied_elsewhere
-        and litellm_logging_obj.should_run_prompt_management_hooks(
-            prompt_id=prompt_id, non_default_params=non_default_params
-        )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
+    prompt_hook_result: Final = (
+        litellm_logging_obj.get_chat_completion_prompt(
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -6361,6 +6350,21 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
+        and not prompt_management_applied(routing_kwargs)
+        and fallbacks is None
+        and litellm_logging_obj.should_run_prompt_management_hooks(
+            prompt_id=prompt_id, non_default_params=non_default_params
+        )
+        else None
+    )
+    template_settings: Final = (
+        prompt_template_request_settings(non_default_params, prompt_hook_result[2])
+        if prompt_hook_result is not None
+        else MappingProxyType({})
+    )
+    if prompt_hook_result is not None:
+        model, messages, _ = prompt_hook_result
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -6638,6 +6642,7 @@ def completion(
             "prompt_cache_retention": prompt_cache_retention,
             "allowed_openai_params": allowed_openai_params,
             "base_model": base_model,
+            **template_settings,
         }
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,

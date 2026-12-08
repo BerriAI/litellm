@@ -262,6 +262,7 @@ def _get_cached_audio_utils():
 
 
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper as _TextCompletionStreamWrapper
+from litellm.types.litellm_params import params_the_prompt_hook_changed
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -10748,6 +10749,47 @@ def validate_chat_completion_tool_choice(
         model=model,
         llm_provider="",
     )
+
+
+_PROMPT_TEMPLATE_REQUEST_SETTINGS: Final = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "n",
+        "stop",
+        "max_tokens",
+        "max_completion_tokens",
+        "modalities",
+        "prediction",
+        "audio",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "response_format",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "parallel_tool_calls",
+        "verbosity",
+        "safety_identifier",
+        "service_tier",
+        "store",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+    }
+)
+_STOP_SEQUENCES_ADAPTER: Final = TypeAdapter[str | list[str] | None](str | list[str] | None)
+
+
+def prompt_template_request_settings(
+    params_the_hook_saw: Mapping[str, object], params_it_returned: Mapping[str, object]
+) -> Mapping[str, object]:
+    changed: Final = params_the_prompt_hook_changed(params_the_hook_saw, params_it_returned)
+    settings: Final = {key: value for key, value in changed.items() if key in _PROMPT_TEMPLATE_REQUEST_SETTINGS}
+    if "stop" not in settings:
+        return MappingProxyType(settings)
+    stop: Final = validate_openai_optional_params(stop=_STOP_SEQUENCES_ADAPTER.validate_python(settings["stop"]))
+    return MappingProxyType({**settings, "stop": stop})
 
 
 def validate_openai_optional_params(stop: str | list[str] | None = None, **kwargs: object) -> str | list[str] | None:
