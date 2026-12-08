@@ -17,7 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.collection import LensSubject
+from litellm.integrations.lens.collection import CollectionDecision, LensSubject
 from litellm.integrations.lens.policy import (
     LensLoggingPolicy,
     lens_owner_restrictions,
@@ -37,6 +37,8 @@ SHUTDOWN_SECONDS: Final = 3.0
 MANAGED_BATCH_SECONDS: Final = 0.25
 _PAYLOAD: Final = TypeAdapter(SpendLogPayload)
 _EXPORTED_FIELDS: Final = frozenset(SpendLogPayload.__annotations__) - {"messages", "response"}
+_ROW: Final = TypeAdapter(dict[str, object])
+_NO_ERROR_TEXT: Final = b'"error_str":""'
 
 
 class ExportFailure(Enum):
@@ -119,13 +121,12 @@ def _encoded(raw: object, kwargs: Mapping[str, object]) -> bytes | ExportFailure
     return encode_record(spend_log_row_from_payload(payload, kwargs))
 
 
-def _without_error_text(raw: object, kwargs: Mapping[str, object]) -> bytes | None:
+def _without_error_text(record: bytes) -> bytes | None:
     """The same record without the provider's error text, which can quote the prompt it rejected."""
-    payload: Final = _PAYLOAD.validate_python(raw)
-    if not payload.get("error_str"):
-        return None
-    record: Final = encode_record({**spend_log_row_from_payload(payload, kwargs), "error_str": ""})
-    return record if isinstance(record, bytes) else None
+    if _NO_ERROR_TEXT in record:
+        return record
+    redacted: Final = encode_record({**_ROW.validate_json(record), "error_str": ""})
+    return redacted if isinstance(redacted, bytes) else None
 
 
 def _exported_fields(raw: object) -> object:
@@ -173,7 +174,6 @@ class _QueuedRecord:
     data: bytes
     owner: str | None
     subject: LensSubject | None = None
-    without_error_text: bytes | None = None
 
 
 def _withholds_messages(_stored: bool | None) -> bool:
@@ -223,13 +223,7 @@ class LensExporter(CustomLogger):
         self.rows_dropped += count
         self.counters.add_dropped(count)
 
-    def enqueue(
-        self,
-        record: bytes,
-        owner: str | None = None,
-        subject: LensSubject | None = None,
-        without_error_text: bytes | None = None,
-    ) -> bool:
+    def enqueue(self, record: bytes, owner: str | None = None, subject: LensSubject | None = None) -> bool:
         if (
             self.closed
             or len(record) > MAX_EVENT_BYTES
@@ -238,9 +232,7 @@ class LensExporter(CustomLogger):
         ):
             self._drop(1)
             return False
-        self.queue.append(
-            _QueuedRecord(data=record, owner=owner, subject=subject, without_error_text=without_error_text)
-        )
+        self.queue.append(_QueuedRecord(data=record, owner=owner, subject=subject))
         self.buffered_events += 1
         self.buffered_bytes += len(record)
         self.wake.set()
@@ -273,16 +265,15 @@ class LensExporter(CustomLogger):
                 self._drop(1)
                 self._log_failure(record.value)
                 return
-            redacted: Final = _without_error_text(exported, kwargs) if managed_collection_active() else None
             started_without_capture: Final = policy.admission is not None and not self.captures_messages(
                 policy.admission.message_content
             )
-            self.enqueue(
-                redacted if redacted is not None and started_without_capture else record,
-                policy.owner_id,
-                policy.subject,
-                redacted,
-            )
+            queued: Final = _without_error_text(record) if started_without_capture else record
+            if queued is None:
+                self._drop(1)
+                self._log_failure(ExportFailure.INVALID.value)
+                return
+            self.enqueue(queued, policy.owner_id, policy.subject)
         except ValidationError as error:
             self._drop(1)
             fields: Final = tuple(
@@ -330,13 +321,22 @@ class LensExporter(CustomLogger):
         if unknown:
             self._drop(unknown)
             self._log_failure("collection policy unavailable")
-        return tuple(
-            record
-            if record.without_error_text is None or self.captures_messages(decision.message_content)
-            else replace(record, data=record.without_error_text)
+        allowed: Final = tuple(
+            self._within_capture(record, decision)
             for record, subject in zip(batch, subjects, strict=True)
             if (decision := decisions.get(subject)) is not None and decision.enabled
         )
+        unreadable: Final = allowed.count(None)
+        if unreadable:
+            self._drop(unreadable)
+            self._log_failure(ExportFailure.INVALID.value)
+        return tuple(record for record in allowed if record is not None)
+
+    def _within_capture(self, record: _QueuedRecord, decision: CollectionDecision) -> _QueuedRecord | None:
+        if self.captures_messages(decision.message_content):
+            return record
+        redacted: Final = _without_error_text(record.data)
+        return replace(record, data=redacted) if redacted is not None else None
 
     async def _send(self, batch: tuple[_QueuedRecord, ...]) -> None:
         remaining = batch  # rebind-ok: a retry must discard any records newly excluded since the last attempt
