@@ -1,3 +1,4 @@
+import json
 import traceback
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -12,8 +13,10 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import Unpack
 
+from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
     GatewayTool,
@@ -52,6 +55,8 @@ from litellm.types.llms.openai import ToolParam as ResponsesToolParam
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     CallTypes,
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
     Choices,
     ModelResponse,
     StandardLoggingMCPToolCall,
@@ -434,17 +439,13 @@ class LiteLLM_Proxy_MCP_Handler:
             return tuple(server for server in servers if server is not None)
 
         def server_names(servers: Sequence[MCPServer]) -> Sequence[str]:
-            names: Final = (
-                getattr(server, "server_name", None) or getattr(server, "alias", None) or getattr(server, "name", None)
-                for server in servers
-            )
-            return tuple(dict.fromkeys(name for name in names if isinstance(name, str)))
+            return tuple(dict.fromkeys(server.server_name or server.alias or server.name for server in servers))
 
         async def list_scope(
             auth: "UserAPIKeyAuth | None", server_filter: Sequence[str] | None
         ) -> tuple[Sequence[MCPTool], Sequence[str]]:
             listing: Final = await _get_tools_from_mcp_servers(
-                user_api_key_auth=auth,
+                user_api_key_auth=None if auth is None else auth.model_copy(update={"budget_reservation": None}),
                 mcp_auth_header=mcp_auth_header,
                 mcp_servers=list(server_filter) if server_filter is not None else None,
                 mcp_server_auth_headers=mcp_server_auth_headers,
@@ -810,12 +811,33 @@ class LiteLLM_Proxy_MCP_Handler:
         return next((choice for choice in choices if choice.message.tool_calls), next(iter(choices), None))
 
     @staticmethod
+    def _arguments_stop_partway(
+        tool_call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, finish_reason: str | None
+    ) -> bool:
+        if not isinstance(tool_call, ChatCompletionMessageToolCall):
+            return False
+        arguments: Final = tool_call.function.arguments
+        if arguments == "" and finish_reason not in ("length", "content_filter"):
+            return False
+        try:
+            json.loads(arguments)
+        except json.JSONDecodeError:
+            return True
+        return False
+
+    @staticmethod
     def extract_tool_calls_from_chat_response(response: ModelResponse) -> list[object]:
-        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone."""
+        """Extract the tool calls of the first choice that made any, since the follow-up turn continues it alone,
+        and none from a choice where a call's arguments stop partway, whatever finish reason it reports."""
         continued_choice: Final = LiteLLM_Proxy_MCP_Handler._continued_choice(response)
         if continued_choice is None:
             return []
-        return [tool_call.model_dump() for tool_call in continued_choice.message.tool_calls or ()]
+        tool_calls: Final = continued_choice.message.tool_calls or ()
+        cut_off: Final = any(
+            LiteLLM_Proxy_MCP_Handler._arguments_stop_partway(tool_call, continued_choice.finish_reason)
+            for tool_call in tool_calls
+        )
+        return [] if cut_off else [tool_call.model_dump() for tool_call in tool_calls]
 
     _extract_tool_calls_from_chat_response = extract_tool_calls_from_chat_response
 
@@ -926,11 +948,13 @@ class LiteLLM_Proxy_MCP_Handler:
 
         from litellm._uuid import uuid
         from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import mark_parallel_slot_reused_by_tool_calls
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
         from litellm.proxy.proxy_server import proxy_logging_obj
 
+        mark_parallel_slot_reused_by_tool_calls()
         tool_results: Final[list[MCPToolResult]] = []
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
@@ -1008,7 +1032,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
                     LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
                         data=logging_request_data,
-                        user_api_key_dict=typed_user_api_key_auth,
+                        user_api_key_dict=typed_user_api_key_auth.model_copy(update={"budget_reservation": None}),
                         _metadata_variable_name="metadata",
                     )
                     user_identifier = getattr(typed_user_api_key_auth, "end_user_id", None) or getattr(
@@ -1074,6 +1098,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     litellm_logging_obj.model = f"MCP: {tool_name}"
                     litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
 
+                server_guardrails = list(
+                    global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
+                )
                 result = await url_elicitation_as_error_result(
                     global_mcp_server_manager.call_tool(
                         server_name=server_name,
@@ -1095,6 +1122,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 )
 
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
+
                 if proxy_logging_obj:
                     result = await proxy_logging_obj.post_mcp_call_hook(
                         response=result,
@@ -1102,7 +1132,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             **(
                                 litellm_logging_obj.model_call_details
                                 if litellm_logging_obj
-                                else {"mcp_tool_name": tool_name}
+                                else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
                             ),
                             "metadata": logging_metadata,
                         },
@@ -1388,13 +1418,14 @@ class LiteLLM_Proxy_MCP_Handler:
 
         try:
             traceback_str: Final = traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG)
-            await proxy_logging_obj.post_call_failure_hook(
-                request_data=request_data,
-                original_exception=error,
-                user_api_key_dict=user_api_key_auth,
-                route="/responses/mcp/call_tool",
-                traceback_str=traceback_str,
-            )
+            with nested_tool_call_failure():
+                await proxy_logging_obj.post_call_failure_hook(
+                    request_data=request_data,
+                    original_exception=error,
+                    user_api_key_dict=user_api_key_auth,
+                    route="/responses/mcp/call_tool",
+                    traceback_str=traceback_str,
+                )
         except Exception:
             verbose_logger.exception("Failed to log MCP tool call failure")
 

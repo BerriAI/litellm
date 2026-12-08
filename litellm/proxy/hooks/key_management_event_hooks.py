@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attributes
 from litellm.proxy._types import (
     GenerateKeyRequest,
@@ -27,6 +28,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     _hash_token_if_needed,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     hash_token_if_needed,
 )
+from litellm.repositories.table_repositories import DeletedVerificationTokenRepository
 from litellm.secret_managers.base_secret_manager import BaseSecretManager
 
 if TYPE_CHECKING:
@@ -91,7 +93,7 @@ class KeyManagementEventHooks:
         # Send email notification - non-blocking, independent operation
         if data.send_invite_email is True:
             try:
-                await KeyManagementEventHooks._send_key_created_email(response.model_dump(exclude_none=True))
+                await KeyManagementEventHooks.send_key_created_email(response)
             except Exception as e:
                 verbose_proxy_logger.warning("Failed to send key created email: %s", e)
 
@@ -161,7 +163,7 @@ class KeyManagementEventHooks:
         if data.key_alias is not None and data.key_alias != existing_key_row.key_alias:
             try:
                 await KeyManagementEventHooks._rename_virtual_key_in_secret_manager(
-                    current_secret_name=existing_key_row.key_alias or f"virtual-key-{existing_key_row.token}",
+                    current_secret_name=await KeyManagementEventHooks._existing_secret_name(existing_key_row),
                     new_secret_name=data.key_alias,
                     team_id=existing_key_row.team_id,
                 )
@@ -211,7 +213,7 @@ class KeyManagementEventHooks:
         # Store the generated key in the secret manager - non-blocking, independent operation
         if response.token_id is not None:
             try:
-                initial_secret_name: Final = existing_key_row.key_alias or f"virtual-key-{existing_key_row.token}"
+                initial_secret_name: Final = await KeyManagementEventHooks._existing_secret_name(existing_key_row)
                 requested_alias: Final = data.key_alias if data is not None else None
                 new_secret_name: Final = response.key_alias or requested_alias or initial_secret_name
                 verbose_proxy_logger.info(
@@ -360,7 +362,7 @@ class KeyManagementEventHooks:
             new_secret_value: New value of the virtual key (example: $LITELLM_API_KEY)
             team_id: Optional team ID to get team-specific secret manager settings
         """
-        secret_manager: Final = KeyManagementEventHooks._stored_virtual_key_secret_manager()
+        secret_manager: Final = KeyManagementEventHooks.stored_virtual_key_secret_manager()
         if secret_manager is None:
             return
         optional_params: Final = await KeyManagementEventHooks._get_secret_manager_optional_params(team_id)
@@ -372,7 +374,7 @@ class KeyManagementEventHooks:
         )
 
     @staticmethod
-    def _stored_virtual_key_secret_manager() -> BaseSecretManager | None:
+    def stored_virtual_key_secret_manager() -> BaseSecretManager | None:
         """
         The secret manager client that stores virtual keys, or None when virtual keys are not stored in one
         """
@@ -396,7 +398,7 @@ class KeyManagementEventHooks:
             new_secret_name: New name of the virtual key
             team_id: Optional team ID to get team-specific secret manager settings
         """
-        secret_manager: Final = KeyManagementEventHooks._stored_virtual_key_secret_manager()
+        secret_manager: Final = KeyManagementEventHooks.stored_virtual_key_secret_manager()
         if secret_manager is None:
             return
         optional_params: Final = await KeyManagementEventHooks._get_secret_manager_optional_params(team_id)
@@ -429,6 +431,22 @@ class KeyManagementEventHooks:
             return f"{litellm._key_management_settings.prefix_for_stored_virtual_keys}/{secret_name}"
 
     @staticmethod
+    async def _existing_secret_name(key: LiteLLM_VerificationToken) -> str:
+        if key.key_alias:
+            return key.key_alias
+        key_id: Final = attribute_or_none(key, "key_id")
+        if isinstance(key_id, str) and KeyManagementEventHooks.stored_virtual_key_secret_manager() is not None:
+            from litellm.proxy.proxy_server import prisma_client
+
+            if prisma_client is not None:
+                initial: Final = await DeletedVerificationTokenRepository(
+                    prisma_client, use_writer=True
+                ).table.find_first(where={"key_id": key_id}, order={"deleted_at": "asc"})
+                if initial is not None:
+                    return f"virtual-key-{initial.token}"
+        return f"virtual-key-{key.token}"
+
+    @staticmethod
     async def _delete_virtual_keys_from_secret_manager(
         keys_being_deleted: list[LiteLLM_VerificationToken],
     ):
@@ -447,22 +465,23 @@ class KeyManagementEventHooks:
                 if isinstance(litellm.secret_manager_client, BaseSecretManager):
                     team_settings_cache: Final[dict[str | None, dict[object, object] | None]] = {}
                     for key in keys_being_deleted:
-                        if key.key_alias is not None:
-                            team_id = getattr(key, "team_id", None)
-                            if team_id not in team_settings_cache:
-                                team_settings_cache[
-                                    team_id
-                                ] = await KeyManagementEventHooks._get_secret_manager_optional_params(team_id)
-                            optional_params = team_settings_cache[team_id]
-                            await litellm.secret_manager_client.async_delete_secret(
-                                secret_name=KeyManagementEventHooks._get_secret_name(key.key_alias),
-                                optional_params=optional_params,
-                            )
-                        else:
+                        if not key.key_alias and not key.token:
                             verbose_proxy_logger.warning(
-                                "KeyManagementEventHooks._delete_virtual_key_from_secret_manager: Key alias not found for key %s. Skipping deletion from secret manager.",
-                                key.token,
+                                "Skipping deletion from secret manager because the key has no alias or token ID."
                             )
+                            continue
+                        team_id = getattr(key, "team_id", None)
+                        if team_id not in team_settings_cache:
+                            team_settings_cache[
+                                team_id
+                            ] = await KeyManagementEventHooks._get_secret_manager_optional_params(team_id)
+                        optional_params = team_settings_cache[team_id]
+                        await litellm.secret_manager_client.async_delete_secret(
+                            secret_name=KeyManagementEventHooks._get_secret_name(
+                                await KeyManagementEventHooks._existing_secret_name(key)
+                            ),
+                            optional_params=optional_params,
+                        )
 
     @staticmethod
     async def _get_secret_manager_optional_params(
@@ -544,17 +563,22 @@ class KeyManagementEventHooks:
         return False
 
     @staticmethod
-    async def _send_key_created_email(response: dict):
+    async def send_key_created_email(response: GenerateKeyResponse, *, await_delivery: bool = False) -> bool:
+        return await KeyManagementEventHooks._send_key_created_email(
+            response.model_dump(exclude_none=True), await_delivery=await_delivery
+        )
+
+    @staticmethod
+    async def _send_key_created_email(response: dict, *, await_delivery: bool = False) -> bool:
         """
         Send key created email if email sending is enabled.
 
-        This method is non-blocking - it will return silently if email is not
-        configured, and will log warnings instead of raising exceptions on failure.
+        Returns whether an email integration took the email. Raises when that integration fails to send it.
         """
         # Early exit if email is not enabled
         if not KeyManagementEventHooks._is_email_sending_enabled():
             verbose_proxy_logger.debug("Email sending not enabled, skipping key created email")
-            return
+            return False
 
         from litellm.proxy.proxy_server import general_settings, proxy_logging_obj
 
@@ -585,12 +609,24 @@ class KeyManagementEventHooks:
                     team_id=response.get("team_id", "Default Team"),
                     key_alias=response.get("key_alias", None),
                 )
-                for email_logger in initialized_email_loggers:
-                    if isinstance(email_logger, BaseEmailLogger):
+
+                async def _failure(email_logger: CustomLogger) -> Exception | None:
+                    if not isinstance(email_logger, BaseEmailLogger):
+                        return None
+                    try:
                         await email_logger.send_key_created_email(
                             send_key_created_email_event=event,
+                            await_delivery=await_delivery,
                         )
-                return
+                    except Exception as e:  # noqa: BLE001  # one provider failing must not stop the others
+                        return e
+                    return None
+
+                failures: Final = tuple([await _failure(email_logger) for email_logger in initialized_email_loggers])
+                undelivered: Final = tuple(failure for failure in failures if failure is not None)
+                if undelivered and len(undelivered) == len(failures):
+                    raise undelivered[0]
+                return True
         except ImportError:
             pass
 
@@ -612,11 +648,15 @@ class KeyManagementEventHooks:
                 key_alias=response.get("key_alias", None),
             )
             # If user configured email alerting - send an Email letting their end-user know the key was created
-            asyncio.create_task(
-                proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
-                    webhook_event=event,
-                )
+            delivery: Final = proxy_logging_obj.slack_alerting_instance.send_key_created_or_user_invited_email(
+                webhook_event=event,
             )
+            if not await_delivery:
+                asyncio.create_task(delivery)
+            elif not await delivery:
+                raise ValueError("The email alerting integration could not deliver the email, see the proxy logs")
+            return True
+        return False
 
     @staticmethod
     async def _send_key_rotated_email(response: dict[str, object], existing_key_alias: str | None):

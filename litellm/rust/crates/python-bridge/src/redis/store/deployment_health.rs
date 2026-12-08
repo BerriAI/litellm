@@ -9,17 +9,17 @@ use pyo3::prelude::*;
 use super::{
     PyData, duration, kind_error, policy::router_tier_policies, redis_async, redis_sync, remote,
 };
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
 /// The background health checks' states behind `DeploymentHealthCache`. The `_sync` methods block
 /// with the GIL released, for the health check writer and the router's sync calls.
-#[pyclass(frozen, name = "NativeDeploymentHealth")]
-pub(crate) struct NativeDeploymentHealth(Arc<DeploymentHealth>);
+#[pyclass(frozen, name = "DeploymentHealth")]
+pub(crate) struct PyDeploymentHealth(Arc<DeploymentHealth>);
 
 #[pymethods]
-impl NativeDeploymentHealth {
+impl PyDeploymentHealth {
     #[new]
-    fn new(py: Python<'_>, client: Option<PyRef<'_, NativeRedisClient>>) -> PyResult<Self> {
+    fn new(py: Python<'_>, client: Option<PyRef<'_, PyRedisClient>>) -> PyResult<Self> {
         Ok(Self(Arc::new(DeploymentHealth::new(
             client.map(|client| remote(&client)),
             router_tier_policies(py)?.default_in_memory_ttl,
@@ -27,7 +27,7 @@ impl NativeDeploymentHealth {
     }
 
     /// Adds the Redis tier and keeps memory; `false` when one was already attached.
-    fn attach(&self, client: PyRef<'_, NativeRedisClient>) -> bool {
+    fn attach(&self, client: PyRef<'_, PyRedisClient>) -> bool {
         self.0.attach(remote(&client))
     }
 
@@ -68,5 +68,9 @@ impl NativeDeploymentHealth {
         redis_sync(py, "set_cache", kind_error, async move {
             store.set(states.0, ttl).await
         })
+    }
+
+    fn flush_local(&self) -> PyResult<()> {
+        self.0.flush_local().map_err(kind_error)
     }
 }

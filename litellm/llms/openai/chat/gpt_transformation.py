@@ -25,12 +25,14 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
+    decoded_json,
     extract_reasoning_content,
     handle_invalid_parallel_tool_calls,
     should_convert_tool_call_to_json_mode,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
+    fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
     system_messages_first,
@@ -57,6 +59,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     without_prompt_cache_breakpoints,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import (
     BaseLLMModelInfo,
@@ -208,6 +211,62 @@ def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | Non
     except ValidationError:
         return None
     return extra_body.get("prompt_cache_options")
+
+
+def _models_url(api_base: str | None) -> str:
+    base_url: Final = httpx.URL((api_base.strip() if api_base else None) or "https://api.openai.com/v1")
+    path: Final = base_url.path.rstrip("/").removesuffix("/chat/completions")
+    models_path: Final = path if path.endswith("/models") else f"{path}/models" if path else "/v1/models"
+    return str(base_url.copy_with(path=models_path))
+
+
+def _litellm_params_mapping(litellm_params: Mapping[str, object] | None, key: str) -> Mapping[str, object] | None:
+    if litellm_params is None:
+        return None
+    value: Final = litellm_params.get(key)
+    if value is None:
+        return None
+    try:
+        return _OBJECT_MAPPING.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _litellm_params_ssl_verify(litellm_params: Mapping[str, object] | None) -> bool | str | None:
+    value: Final = litellm_params.get("ssl_verify") if litellm_params is not None else None
+    return value if isinstance(value, (bool, str)) else None
+
+
+def _deployment_headers(litellm_params: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    headers: Final = _litellm_params_mapping(litellm_params, "headers") or {}
+    extra_headers: Final = _litellm_params_mapping(litellm_params, "extra_headers") or {}
+    if not headers and not extra_headers:
+        return _OBJECT_MAPPING.validate_python(litellm.headers) if litellm.headers else None
+    overridden: Final = frozenset(name.lower() for name in extra_headers)
+    kept: Final = {name: value for name, value in headers.items() if name.lower() not in overridden}
+    return MappingProxyType({**kept, **extra_headers})
+
+
+def _without_authorization(headers: Mapping[str, object] | None) -> Mapping[str, object]:
+    return MappingProxyType({name: value for name, value in (headers or {}).items() if name.lower() != "authorization"})
+
+
+def _discovery_headers(
+    bearer_token: str | None, extra_headers: Mapping[str, object] | None = None
+) -> MappingProxyType[str, str]:
+    custom: Final = {key: value for key, value in (extra_headers or {}).items() if isinstance(value, str)}
+    if any(key.lower() == "authorization" for key in custom):
+        return MappingProxyType(custom)
+    return MappingProxyType({**custom, "Authorization": f"Bearer {bearer_token}"})
+
+
+def _http_get_with_ssl_verify(url: str, headers: Mapping[str, str], ssl_verify: bool | str) -> httpx.Response:
+    from litellm.llms.custom_httpx.http_handler import (
+        get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # legacy dict param lacks type args
+    )
+
+    client: Final = get_httpx_client(params={"ssl_verify": ssl_verify})
+    return client.client.get(url=url, headers=headers, timeout=litellm.request_timeout)
 
 
 class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
@@ -490,7 +549,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
-        hoisted_messages: Final = hoist_images_from_tool_messages(stripped_messages)
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
+        hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
         async def _async_transform():
             return [await self._async_user_message_for_openai(message) for message in hoisted_messages]
@@ -921,7 +981,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
         ## RESPONSE OBJECT
         try:
-            completion_response: Final[dict[str, object]] = raw_response.json()
+            completion_response: Final = decoded_json(raw_response)
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise OpenAIError(
@@ -1008,24 +1068,45 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return super().discover_models(litellm_params)
         api_key: Final = _litellm_params_str(litellm_params, "api_key")
         api_base: Final = _litellm_params_str(litellm_params, "api_base")
+        resolved_api_base: Final = self.get_api_base(api_base)
+        extra_headers: Final = _deployment_headers(litellm_params)
+        ssl_verify: Final = _litellm_params_ssl_verify(litellm_params)
         workload_identity_config: Final = resolve_openai_workload_identity_config(
             api_key=api_key, api_base=api_base, litellm_params=litellm_params
         )
-        if workload_identity_config is None:
-            return self.get_models(api_key=api_key, api_base=api_base)
+        if workload_identity_config is not None:
+            return self._fetch_model_ids(
+                api_base=resolved_api_base,
+                bearer_token=get_workload_identity_bearer_token(workload_identity_config),
+                extra_headers=_without_authorization(extra_headers),
+                ssl_verify=ssl_verify,
+            )
+        oauth_token: Final = provider_oauth_token(
+            litellm_params or {},
+            api_base=api_base,
+            provider="openai",
+            model=_litellm_params_str(litellm_params, "model") or "openai",
+        )
         return self._fetch_model_ids(
-            api_base=api_base, bearer_token=get_workload_identity_bearer_token(workload_identity_config)
+            api_base=resolved_api_base,
+            bearer_token=oauth_token or self.get_api_key(api_key),
+            extra_headers=extra_headers if oauth_token is None else oauth_credential_free_headers(extra_headers),
+            ssl_verify=ssl_verify,
         )
 
     @staticmethod
     def _fetch_model_ids(
-        api_base: str | None, bearer_token: str | None
+        api_base: str | None,
+        bearer_token: str | None,
+        extra_headers: Mapping[str, object] | None = None,
+        ssl_verify: bool | str | None = None,
     ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
-        parsed_url: Final = httpx.URL(api_base or "https://api.openai.com")
-        port_suffix: Final = f":{parsed_url.port}" if parsed_url.port else ""
-        response: Final = litellm.module_level_client.get(
-            url=f"{parsed_url.scheme}://{parsed_url.host}{port_suffix}/v1/models",
-            headers={"Authorization": f"Bearer {bearer_token}"},
+        headers: Final = _discovery_headers(bearer_token=bearer_token, extra_headers=extra_headers)
+        url: Final = _models_url(api_base)
+        response: Final = (
+            _http_get_with_ssl_verify(url=url, headers=headers, ssl_verify=ssl_verify)
+            if ssl_verify is not None
+            else litellm.module_level_client.get(url=url, headers=headers)
         )
         if response.status_code != 200:
             raise Exception(f"Failed to get models: {response.text}")

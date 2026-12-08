@@ -5301,6 +5301,65 @@ async def test_anthropic_chat_drops_thinking_like_the_merge_base_when_no_thinkin
     ]
 
 
+_CLEAR_THINKING_CONTEXT_MANAGEMENT: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+
+
+def _sent_thinking_and_context_management(request: httpx.Request) -> tuple[object, object]:
+    body: Final = json.loads(request.content)
+    return body.get("thinking"), body.get("context_management")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("modify_params", "resent_thinking_and_context_management"),
+    [
+        pytest.param(True, (None, None), id="thinking-dropped"),
+        pytest.param(False, (_ENABLED_THINKING, _CLEAR_THINKING_CONTEXT_MANAGEMENT), id="thinking-kept"),
+    ],
+)
+async def test_anthropic_chat_drops_the_clear_thinking_edit_with_the_thinking_the_unsigned_thinking_resend_drops(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    modify_params: bool,
+    resent_thinking_and_context_management: tuple[object, object],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    request: Final = {
+        "model": "anthropic/house-model",
+        "messages": tool_round,
+        "tools": [_BASH_TOOL],
+        "thinking": _ENABLED_THINKING,
+        "context_management": _CLEAR_THINKING_CONTEXT_MANAGEMENT,
+        "allowed_openai_params": ["thinking"],
+        "max_tokens": 4096,
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+    }
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection(_MISSING_SIGNATURE_REJECTION),
+                *(httpx.Response(200, json=_DONE_MESSAGE) for _ in range(2)),
+            ]
+        )
+        outcomes: Final = [await _completion_outcome(request, is_async=is_async, stream=False) for _ in range(2)]
+
+    assert outcomes == ["answered", "answered"]
+    assert [_sent_thinking_and_context_management(call.request) for call in route.calls] == [
+        (_ENABLED_THINKING, _CLEAR_THINKING_CONTEXT_MANAGEMENT),
+        resent_thinking_and_context_management,
+        resent_thinking_and_context_management,
+    ]
+
+
 def test_anthropic_chat_keeps_sending_unsigned_thinking_after_a_rejection_that_does_not_name_it(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
 ) -> None:

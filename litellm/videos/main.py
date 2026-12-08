@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.main import base_llm_http_handler
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import CustomPricingLiteLLMParams, GenericLiteLLMParams
 from litellm.types.utils import CallTypes, FileTypes
 from litellm.types.videos.main import (
     CharacterObject,
@@ -264,6 +264,7 @@ def video_generation(
             litellm_params={
                 "litellm_call_id": litellm_call_id,
                 **video_generation_request_params,
+                **litellm_params.model_dump(include=set(CustomPricingLiteLLMParams.model_fields), exclude_none=True),
             },
             custom_llm_provider=custom_llm_provider,
         )

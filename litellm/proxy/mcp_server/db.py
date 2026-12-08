@@ -61,7 +61,7 @@ from litellm.repositories.verification_token_repository import (
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProtocol, validate_mcp_protocol_transport
-from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool
+from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool, resolve_configured_oauth2_flow
 
 if TYPE_CHECKING:
     from prisma import models as prisma_db_models
@@ -103,6 +103,20 @@ class McpIdentifierConflict:
     field: Literal["server_name", "alias"]
     value: str
     server_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class McpInvalidIdentityBinding:
+    detail: str
+
+
+McpServerWriteFailure: TypeAlias = McpIdentifierConflict | McpInvalidIdentityBinding
+
+
+class _RollbackInvalidBinding(Exception):
+    def __init__(self, failure: McpInvalidIdentityBinding) -> None:
+        super().__init__(failure.detail)
+        self.failure = failure
 
 
 _AUTH_FLOW_SCOPED_FIELDS: Final["frozenset[str]"] = frozenset(
@@ -256,6 +270,7 @@ class OAuthCredentialPayload(_OAuthCredentialAccessToken, total=False):
     refresh_token: str
     expires_at: str
     connected_at: str
+    grant_id: ReadOnly[str]
     scopes: list[str]
     server_id: str
     needs_scopes: ReadOnly[Sequence[str]]
@@ -543,6 +558,8 @@ def _prepare_mcp_server_data(
     if not exclude_unset:
         data_dict["is_byok"] = getattr(data, "is_byok", False)
 
+    if "oauth_identity_binding" in data_dict:
+        data_dict["oauth_identity_binding"] = safe_dumps(data_dict["oauth_identity_binding"])
     if "events" in data_dict:
         return {**data_dict, "events": safe_dumps(_DECODED_JSON.validate_python(data_dict["events"]))}
     return data_dict
@@ -743,7 +760,8 @@ async def _mcp_server_write_if_identifier_free(
     exclude_server_id: str | None,
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
-) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+    validate_binding: bool = False,
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
     The conflict check and the write share a transaction guarded by per-identifier
@@ -751,22 +769,28 @@ async def _mcp_server_write_if_identifier_free(
     pass the check and both insert.
     """
     lock_keys: Final = _mcp_identifier_lock_keys(server_name, alias)
-    async with _db_transaction_manager(prisma_client) as tx:
-        for lock_key in lock_keys:
-            await tx.execute_raw("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
-        conflict: Final = await _find_mcp_server_identifier_conflict(
-            tx.litellm_mcpservertable,
-            server_name=server_name,
-            alias=alias,
-            exclude_server_id=exclude_server_id,
-        )
-        if conflict is not None:
-            return conflict
-        if lock_server_id is not None:
-            await tx.execute_raw(
-                'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
+    try:
+        async with _db_transaction_manager(prisma_client) as tx:
+            for lock_key in lock_keys:
+                await tx.execute_raw("SELECT pg_advisory_xact_lock($1::bigint)", lock_key)
+            conflict: Final = await _find_mcp_server_identifier_conflict(
+                tx.litellm_mcpservertable,
+                server_name=server_name,
+                alias=alias,
+                exclude_server_id=exclude_server_id,
             )
-        return await write(tx.litellm_mcpservertable)
+            if conflict is not None:
+                return conflict
+            if lock_server_id is not None:
+                await tx.execute_raw(
+                    'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', lock_server_id
+                )
+            row: Final = await write(tx.litellm_mcpservertable)
+            if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
+                raise _RollbackInvalidBinding(failure)
+            return row
+    except _RollbackInvalidBinding as exc:
+        return exc.failure
 
 
 async def _db_find_mcp_server_rows(
@@ -938,11 +962,15 @@ async def get_runtime_mcp_server_rows(
     return await MCPServerRepository(prisma_client, use_writer=True).table.find_many(where=where)
 
 
-async def get_mcp_server(prisma_client: PrismaClient, server_id: str) -> LiteLLM_MCPServerTable | None:
+async def get_mcp_server(
+    prisma_client: PrismaClient, server_id: str, *, use_writer: bool = False
+) -> LiteLLM_MCPServerTable | None:
     """
     Returns the matching mcp server from the db iff exists
     """
-    mcp_server: Final = await _db_find_mcp_server_row(prisma_client, server_id)
+    mcp_server: Final = await MCPServerRepository(prisma_client, use_writer=use_writer).table.find_unique(
+        where={"server_id": server_id}
+    )
     if mcp_server is None:
         return None
     table: Final = LiteLLM_MCPServerTable.model_validate(mcp_server.model_dump())
@@ -1146,9 +1174,48 @@ async def create_mcp_server(
     return LiteLLM_MCPServerTable.model_validate(new_mcp_server.model_dump())
 
 
+_BINDING_FLOW_FIELDS: Final = frozenset(
+    (
+        "oauth_identity_binding",
+        "auth_type",
+        "oauth2_flow",
+        "delegate_auth_to_upstream",
+        "authorization_url",
+        "token_url",
+        "credentials",
+    )
+)
+
+
+def _stored_binding_failure(row: "prisma_db_models.LiteLLM_MCPServerTable") -> McpInvalidIdentityBinding | None:
+    if row.oauth_identity_binding is None:
+        return None
+    server: Final = LiteLLM_MCPServerTable.model_validate(row.model_dump())
+    binding: Final = server.oauth_identity_binding
+    if binding is None or binding.mode == "disabled":
+        return None
+    credentials: Final[MCPCredentials] = (
+        decrypt_credentials(server.credentials.copy()) if server.credentials and server.oauth2_flow is None else {}
+    )
+    flow: Final = resolve_configured_oauth2_flow(
+        auth_type=server.auth_type,
+        oauth2_flow=server.oauth2_flow,
+        token_url=server.token_url,
+        authorization_url=server.authorization_url,
+        client_id=credentials.get("client_id"),
+        client_secret=credentials.get("client_secret"),
+    )
+    if error := binding.flow_error(
+        per_user=server.auth_type == "oauth2" and flow != "client_credentials",
+        delegated=server.delegate_auth_to_upstream,
+    ):
+        return McpInvalidIdentityBinding(error)
+    return None
+
+
 async def create_mcp_server_if_identifier_free(
     prisma_client: PrismaClient, data: NewMCPServerRequest, touched_by: str
-) -> LiteLLM_MCPServerTable | McpIdentifierConflict:
+) -> LiteLLM_MCPServerTable | McpServerWriteFailure:
     """Create the row only when no other live server owns ``server_name``/``alias``.
 
     Returns the McpIdentifierConflict instead of inserting when the collision
@@ -1173,8 +1240,9 @@ async def create_mcp_server_if_identifier_free(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=None,
         write=_create,
+        validate_binding=True,
     )
-    if isinstance(written, McpIdentifierConflict):
+    if isinstance(written, McpServerWriteFailure):
         return written
     if written is None:
         raise RuntimeError("inserted MCP server row missing")
@@ -1300,7 +1368,7 @@ async def _update_mcp_server_row(
     server_id: str,
     data_dict: Mapping[str, object],
     expected_updated_at: datetime | None = None,
-) -> "prisma_db_models.LiteLLM_MCPServerTable | McpIdentifierConflict | None":
+) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = bool({"transport", "mcp_info"}.intersection(data_dict))
 
@@ -1322,7 +1390,9 @@ async def _update_mcp_server_row(
             data=data_dict,
         )
 
-    if not identifier_write and not protocol_write:
+    binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
+
+    if not identifier_write and not protocol_write and not binding_write:
         return await _update(_mcp_server_table_actions(prisma_client))
     if "alias" in data_dict and not data_dict["alias"] and "server_name" not in data_dict:
         # Clearing the alias drops the prefix to the stored server_name, which
@@ -1336,7 +1406,8 @@ async def _update_mcp_server_row(
             alias=None,
             exclude_server_id=server_id,
             write=_update,
-            lock_server_id=server_id if protocol_write else None,
+            lock_server_id=server_id if protocol_write or binding_write else None,
+            validate_binding=binding_write,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1344,7 +1415,8 @@ async def _update_mcp_server_row(
         alias=_identifier_field(data_dict, "alias"),
         exclude_server_id=server_id,
         write=_update,
-        lock_server_id=server_id if protocol_write else None,
+        lock_server_id=server_id if protocol_write or binding_write else None,
+        validate_binding=binding_write,
     )
 
 
@@ -1354,7 +1426,7 @@ async def update_mcp_server(
     touched_by: str,
     fields_set: set[str] | None = None,
     expected_updated_at: datetime | None = None,
-) -> LiteLLM_MCPServerTable | McpIdentifierConflict | None:
+) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
     Update a new mcp server record in the db
 
@@ -1511,7 +1583,7 @@ async def update_mcp_server(
         expected_updated_at=expected_updated_at,
     )
 
-    if isinstance(updated_mcp_server, McpIdentifierConflict):
+    if isinstance(updated_mcp_server, McpServerWriteFailure):
         return updated_mcp_server
     _decrypt_env_vars_on_returned_row(updated_mcp_server)
     return LiteLLM_MCPServerTable.model_validate(updated_mcp_server.model_dump()) if updated_mcp_server else None
@@ -1534,7 +1606,9 @@ async def get_mcp_server_oauth_client_credentials(prisma_client: PrismaClient, s
 async def get_mcp_server_oauth_client_credentials_by_id(
     prisma_client: PrismaClient, server_ids: Sequence[str]
 ) -> Mapping[str, object]:
-    rows: Final = await find_many_in(_oauth_client_table_actions(prisma_client), "server_id", server_ids)
+    """Read credentials from the writer so hydration sees the catalog revision's writes."""
+    table: Final = MCPServerOAuthClientRepository(prisma_client, use_writer=True).table
+    rows: Final = await find_many_in(table, "server_id", server_ids)
     return {row.server_id: row.credentials for row in rows}
 
 
@@ -1869,13 +1943,16 @@ async def store_user_oauth_credential(
     if expires_in is not None:
         expires_at = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).isoformat()
 
-    payload: Final[OAuthCredentialPayload] = {
-        "type": "oauth2",
-        "access_token": access_token,
-        "connected_at": datetime.now(timezone.utc).isoformat(),
-        **({"identity_binding_proof": identity_binding_proof} if identity_binding_proof else {}),
-        **({"cimd_client_id": cimd_client_id} if cimd_client_id else {}),
-    }
+    payload: Final[OAuthCredentialPayload] = _OAUTH_CREDENTIAL_PAYLOAD_ADAPTER.validate_python(
+        {
+            "type": "oauth2",
+            "access_token": access_token,
+            "connected_at": datetime.now(timezone.utc).isoformat(),
+            "grant_id": str(uuid.uuid4()),
+            **({"identity_binding_proof": identity_binding_proof} if identity_binding_proof else {}),
+            **({"cimd_client_id": cimd_client_id} if cimd_client_id else {}),
+        }
+    )
     if refresh_token:
         payload["refresh_token"] = refresh_token
     if expires_at:
@@ -1929,10 +2006,15 @@ async def _store_refreshed_oauth_credential(
         return False
     refreshed: Final[OAuthCredentialPayload] = _OAUTH_CREDENTIAL_PAYLOAD_ADAPTER.validate_python(
         {
-            **payload,
-            "refresh_token": payload.get("refresh_token") or refreshed_from,
-            **({"connected_at": grant["connected_at"]} if "connected_at" in grant else {}),
-            **({"needs_scopes": grant["needs_scopes"]} if "needs_scopes" in grant else {}),
+            key: value
+            for key, value in {
+                **payload,
+                "refresh_token": payload.get("refresh_token") or refreshed_from,
+                **({"connected_at": grant["connected_at"]} if "connected_at" in grant else {}),
+                **({"grant_id": grant["grant_id"]} if "grant_id" in grant else {}),
+                **({"needs_scopes": grant["needs_scopes"]} if "needs_scopes" in grant else {}),
+            }.items()
+            if key not in ("connected_at", "grant_id") or key in grant
         }
     )
     written: Final = await _user_credential_actions(prisma_client).update_many(
@@ -1949,7 +2031,7 @@ async def _store_refreshed_oauth_credential(
         return False
     if latest.credential_b64 == row.credential_b64:
         return False
-    if latest_grant.get("connected_at") != grant.get("connected_at"):
+    if _oauth_grant_generation(latest_grant) != _oauth_grant_generation(grant):
         return False
     return await _store_refreshed_oauth_credential(prisma_client, latest, payload, refreshed_from)
 
@@ -1990,8 +2072,9 @@ async def get_user_oauth_credential(
     server_id: str,
     *,
     use_writer: bool = False,
+    include_invalidated: bool = False,
 ) -> OAuthCredentialPayload | None:
-    """Return the decoded OAuth2 payload dict for a user+server pair, or None."""
+    """Return the decoded OAuth2 payload for a user+server pair, hiding invalidated grants by default."""
 
     row: Final = await _db_find_user_credential_row(prisma_client, user_id, server_id, use_writer=use_writer)
     if row is None:
@@ -1999,7 +2082,90 @@ async def get_user_oauth_credential(
     decoded: Final = _decode_user_credential(row.credential_b64)
     if decoded is None:
         _warn_undecryptable_credential(user_id, server_id)
-    return _parse_oauth_payload(decoded)
+    payload: Final = _parse_oauth_payload(decoded)
+    if payload is not None and not include_invalidated and not payload.get("access_token"):
+        return None
+    return payload
+
+
+def _oauth_grant_generation(grant: OAuthCredentialPayload) -> str | None:
+    return grant.get("grant_id") or grant.get("connected_at")
+
+
+_INVALIDATE_COMPARE_AND_SWAP_ATTEMPTS: Final = 3
+
+
+async def invalidate_user_oauth_credential_if_grant_matches(
+    prisma_client: PrismaClient,
+    user_id: str,
+    server_id: str,
+    access_token: str,
+    refresh_token: str | None,
+) -> bool:
+    for _attempt in range(_INVALIDATE_COMPARE_AND_SWAP_ATTEMPTS):
+        invalidated = await _compare_and_invalidate_user_oauth_credential(
+            prisma_client, user_id, server_id, access_token, refresh_token
+        )
+        if invalidated is not None:
+            return invalidated
+    return False
+
+
+async def _compare_and_invalidate_user_oauth_credential(
+    prisma_client: PrismaClient,
+    user_id: str,
+    server_id: str,
+    access_token: str,
+    refresh_token: str | None,
+) -> bool | None:
+    """``None`` when the row was rewritten between the read and the write, so the caller reads it again."""
+    row: Final = await _db_find_user_credential_row(prisma_client, user_id, server_id, use_writer=True)
+    grant: Final = None if row is None else decode_oauth_payload(row.credential_b64)
+    if row is None or grant is None:
+        return False
+    if grant.get("access_token") != access_token or grant.get("refresh_token") != refresh_token:
+        return False
+    invalidated: Final = _OAUTH_CREDENTIAL_PAYLOAD_ADAPTER.validate_python({**grant, "access_token": ""})
+    written: Final = await _user_credential_actions(prisma_client).update_many(
+        where={"user_id": user_id, "server_id": server_id, "credential_b64": row.credential_b64},
+        data={"credential_b64": encrypt_value_helper(json.dumps(invalidated))},
+    )
+    return True if written > 0 else None
+
+
+# A refresh can rewrite the row between the read and the guarded delete; reread and try again.
+_REVOKE_COMPARE_AND_DELETE_ATTEMPTS: Final = 3
+
+
+async def delete_user_oauth_credential_if_grant_matches(
+    prisma_client: PrismaClient,
+    user_id: str,
+    server_id: str,
+    grant_generation: str | None,
+) -> Literal["deleted", "missing", "changed"]:
+    for _attempt in range(_REVOKE_COMPARE_AND_DELETE_ATTEMPTS):
+        outcome = await _compare_and_delete_user_oauth_credential(prisma_client, user_id, server_id, grant_generation)
+        if outcome != "rewritten":
+            return outcome
+    return "changed"
+
+
+async def _compare_and_delete_user_oauth_credential(
+    prisma_client: PrismaClient,
+    user_id: str,
+    server_id: str,
+    grant_generation: str | None,
+) -> Literal["deleted", "missing", "changed", "rewritten"]:
+    row: Final = await _db_find_user_credential_row(prisma_client, user_id, server_id, use_writer=True)
+    grant: Final = None if row is None else decode_oauth_payload(row.credential_b64)
+    if row is None or grant is None:
+        return "missing"
+    if _oauth_grant_generation(grant) != grant_generation:
+        return "changed"
+    deleted: Final = await _user_credential_actions(prisma_client).delete_many(
+        where={"user_id": user_id, "server_id": server_id, "credential_b64": row.credential_b64}
+    )
+    return "deleted" if deleted > 0 else "rewritten"
 
 
 async def record_oauth_scope_refusal(prisma_client: PrismaClient, user_id: str, server_id: str, scope: str) -> None:
@@ -2034,21 +2200,16 @@ async def _record_oauth_scope_refusal(
     latest_grant: Final = None if latest is None else decode_oauth_payload(latest.credential_b64)
     if latest is None or latest_grant is None or latest.credential_b64 == row.credential_b64:
         return
-    connected_at: Final = grant.get("connected_at")
-    same_grant: Final = (
-        latest_grant.get("connected_at") == connected_at
-        if connected_at
-        else {key: value for key, value in latest_grant.items() if key != "needs_scopes"}
-        == {key: value for key, value in grant.items() if key != "needs_scopes"}
-    )
-    if same_grant:
+    if _oauth_grant_generation(latest_grant) == _oauth_grant_generation(grant):
         await _record_oauth_scope_refusal(prisma_client, latest, scope)
 
 
 def _server_user_credential_item(
     row: "prisma_db_models.LiteLLM_MCPUserCredentials",
-) -> MCPServerUserCredentialListItem:
+) -> MCPServerUserCredentialListItem | None:
     oauth_payload: Final = decode_oauth_payload(row.credential_b64)
+    if oauth_payload is not None and not oauth_payload.get("access_token"):
+        return None
     if oauth_payload is None:
         return MCPServerUserCredentialListItem(
             user_id=row.user_id,
@@ -2073,7 +2234,7 @@ async def list_server_user_credentials(
         prisma_client,
         {"server_id": server_id},
     )
-    return tuple(_server_user_credential_item(row) for row in rows)
+    return tuple(item for row in rows if (item := _server_user_credential_item(row)) is not None)
 
 
 async def list_user_oauth_credentials(
@@ -2089,7 +2250,7 @@ async def list_user_oauth_credentials(
         if decoded is None:
             _warn_undecryptable_credential(user_id, row.server_id)
         payload = _parse_oauth_payload(decoded)
-        if payload is None:
+        if payload is None or not payload.get("access_token"):
             continue
         payload["server_id"] = row.server_id
         results.append(payload)
@@ -2327,6 +2488,13 @@ async def refresh_user_oauth_token(
     return await get_user_oauth_credential(prisma_client, user_id, server_id, use_writer=True)
 
 
+async def credential_satisfies_binding(user_id: str, server: "MCPServer", cred: OAuthCredentialPayload) -> bool:
+    binding: Final = server.oauth_identity_binding
+    if binding is None or binding.mode != "enforce":
+        return True
+    return await credential_binding_matches(binding, user_id, server.server_id, cred)
+
+
 async def resolve_valid_user_oauth_token(
     user_id: str,
     server: "MCPServer",
@@ -2349,10 +2517,8 @@ async def resolve_valid_user_oauth_token(
     grant: Final = oauth_grant_state(cred)
     if cred is None or grant == "absent":
         return None
-    binding: Final = server.oauth_identity_binding
-    if binding is not None and binding.mode == "enforce":
-        if not await credential_binding_matches(binding, user_id, server.server_id, cred):
-            return None
+    if not await credential_satisfies_binding(user_id, server, cred):
+        return None
     if grant == "valid":
         return cred
     if prisma_client is None:

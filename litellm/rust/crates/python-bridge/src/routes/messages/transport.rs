@@ -65,7 +65,7 @@ pub(super) struct HostedTransport {
 
 impl HostedTransport {
     /// Whether the call sends through Python's client, and the secrets the host read to decide it,
-    /// which the native route reuses rather than reading again.
+    /// which the Rust route reuses rather than reading again.
     pub(super) fn select(
         &mut self,
         py: Python<'_>,
@@ -150,7 +150,7 @@ impl HostedTransport {
         match self.pending.take() {
             Some(Pending::Send(reply)) => {
                 reply.send(match result {
-                    Ok(sent) => self.sent(py, sent.bind(py))?,
+                    Ok(sent) => self.read_sent(py, sent.bind(py))?,
                     Err(error) => Err(self.send_failure(py, error)?),
                 });
             }
@@ -183,7 +183,11 @@ impl HostedTransport {
         Ok(failed(py, error, false))
     }
 
-    fn sent(&mut self, py: Python<'_>, sent: &Bound<'_, PyAny>) -> PyResult<Result<Sent, Error>> {
+    fn read_sent(
+        &mut self,
+        py: Python<'_>,
+        sent: &Bound<'_, PyAny>,
+    ) -> PyResult<Result<Sent, Error>> {
         let status: u16 = sent.getattr("status")?.extract()?;
         let headers: Vec<(String, String)> = sent.getattr("headers")?.extract()?;
         let text: Option<String> = sent.getattr("text")?.extract()?;
