@@ -18,6 +18,7 @@ from litellm.cost.shared.utils import (
     call_context,
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
+    unbilled_minimum_input_tokens,
 )
 from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import CacheCreationTokenDetails, Usage
@@ -96,4 +97,5 @@ def cost_per_token(
     completion_cost: Final = (breakdown.completion_tokens * quote.output) + (
         breakdown.reasoning_tokens * quote.reasoning
     )
-    return prompt_cost, completion_cost
+    minimum_cost: Final = unbilled_minimum_input_tokens(model_info, usage.prompt_tokens) * quote.input
+    return prompt_cost + minimum_cost, completion_cost

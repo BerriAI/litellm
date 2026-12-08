@@ -8538,6 +8538,8 @@ def _look_up_model_info(
             for cost_key, cost_value in cost_entries.items():
                 if cost_key not in returned_model_info and _ABOVE_THRESHOLD_COST_KEY.search(cost_key) is not None:
                     returned_model_info[cost_key] = cost_value
+            if (minimum := _model_info.get("min_billed_input_tokens")) is not None:
+                return {**returned_model_info, "min_billed_input_tokens": minimum}
             return returned_model_info
     except ModelNotMappedError:
         raise

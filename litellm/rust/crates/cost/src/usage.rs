@@ -23,6 +23,21 @@ pub struct Usage {
     pub text_messages: u64,
 }
 
+impl Usage {
+    /// Bills a short prompt as `minimum` text input tokens. `prompt_tokens` stays as reported, so the tier and bands
+    /// still come from the real prompt, and an empty prompt is never raised
+    pub fn with_billed_input_minimum(mut self, minimum: u64) -> Self {
+        let unbilled = match self.prompt_tokens {
+            0 => 0,
+            counted => minimum.saturating_sub(counted),
+        };
+        if unbilled > 0 {
+            *self.tokens.input.entry(TokenKind::Text).or_default() += unbilled;
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tokens {
     /// Uncached prompt tokens by modality

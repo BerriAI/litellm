@@ -19,6 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.utils import billed_input_token_minimum
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -1347,10 +1348,19 @@ class _CostShape(TypedDict):
     deployments: ReadOnly[Sequence[int]]
 
 
+class _BilledInputMinimum(TypedDict):
+    hold: ReadOnly[int]
+    floor: ReadOnly[int]
+
+
+_NO_BILLED_INPUT_MINIMUM: Final = _BilledInputMinimum(hold=0, floor=0)
+
+
 class _BoundModel(TypedDict):
     counted_input: ReadOnly[int | None]
     requested_output: ReadOnly[int]
     output_multiplier: ReadOnly[int]
+    billed_input_minimum: ReadOnly[_BilledInputMinimum]
     shapes: ReadOnly[Sequence[_CostShape]]
 
 
@@ -1380,9 +1390,10 @@ class _ModelShapes:
     shapes: tuple[_CostShape, ...]
     rows: tuple[Mapping[str, object], ...]
     serving: tuple[_ServingDeployment, ...]
+    billed_input_minimum: _BilledInputMinimum
 
 
-_NO_SHAPES: Final = _ModelShapes(shapes=(), rows=(), serving=())
+_NO_SHAPES: Final = _ModelShapes(shapes=(), rows=(), serving=(), billed_input_minimum=_NO_BILLED_INPUT_MINIMUM)
 
 
 def _bound(
@@ -1405,6 +1416,7 @@ def _bound(
             _BoundModel(
                 counted_input=_model_input_tokens(request_body, model, input_token_counts),
                 **_output_caps(body, route, shapes.serving, llm_router),
+                billed_input_minimum=shapes.billed_input_minimum,
                 shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
             )
             for model, shapes, offset in zip(models, per_model, offsets)
@@ -1456,11 +1468,13 @@ def _hold_for_row(
     input_tokens: int | None,
 ) -> tuple[float | None, float | None]:
     deployment_rows: Final = _deployment_price_rows(model_info)
+    minimum: Final = billed_input_token_minimum(model_info)
     document: Final = _BoundDocument(
         models=(
             _BoundModel(
                 counted_input=input_tokens,
                 **caps,
+                billed_input_minimum=_BilledInputMinimum(hold=minimum, floor=minimum),
                 shapes=(
                     _CostShape(
                         flat=_InfoRow({"from": "row", "row": 0}),
@@ -1527,7 +1541,9 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
     is unknown. Rather than guess, we estimate the cost against every eligible
     pricing shape in the group (the group's flat rates plus each deployment's
     tiered table) and let the caller reserve the maximum, so a cheaper sibling
-    deployment can never leave the request under-reserved.
+    deployment can never leave the request under-reserved. The deployments'
+    billed input minimums fold into the largest for admission and the smallest
+    for the input cost a disconnect is charged.
     """
     try:
         base: Final = _get_model_cost_info(model=model, llm_router=llm_router)
@@ -1575,7 +1591,18 @@ def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
             _ServingDeployment(model_info=info)
             for info in (base_info, *({**base_info, "tiered_pricing": table} for table in tiered_tables))
         ),
+        billed_input_minimum=_group_billed_input_minimum(base_info, deployments),
     )
+
+
+def _group_billed_input_minimum(
+    base_info: Mapping[str, object], deployments: Sequence[_ServingDeployment]
+) -> _BilledInputMinimum:
+    deployment_minimums: Final = tuple(billed_input_token_minimum(deployment.model_info) for deployment in deployments)
+    if any(deployment_minimums):
+        return _BilledInputMinimum(hold=max(deployment_minimums), floor=min(deployment_minimums))
+    own_minimum: Final = billed_input_token_minimum(base_info)
+    return _BilledInputMinimum(hold=own_minimum, floor=own_minimum)
 
 
 _DEPLOYMENT_PRICES: Final = TypeAdapter(tuple[DeploymentPricing, ...])

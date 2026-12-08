@@ -68,6 +68,8 @@ pub struct RowFacts {
     pub mode: RowMode,
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
+    /// `min_billed_input_tokens`, `0` when the row bills every prompt as counted
+    pub min_billed_input_tokens: u64,
     /// How Python's `float()` read `provider_specific_entry` for the speed and geo uplifts
     pub provider_entry: ProviderEntry,
     pub declared: Declared,

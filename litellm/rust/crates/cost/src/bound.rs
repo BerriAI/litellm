@@ -58,7 +58,19 @@ pub struct BoundModel {
     /// How many outputs each serving deployment may return, `_output_multiplier`
     #[cfg_attr(feature = "serde", serde(default = "one"))]
     pub output_multiplier: i64,
+    /// The fewest input tokens the model bills, `min_billed_input_tokens`
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub billed_input_minimum: BilledInputMinimum,
     pub candidates: Vec<CostShape>,
+}
+
+/// A short prompt is billed as this many input tokens, at the rates its counted size picks. Reservation runs before
+/// routing, so the hold reads the largest minimum a serving deployment bills and the floor the smallest
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
+pub struct BilledInputMinimum {
+    pub hold: i64,
+    pub floor: i64,
 }
 
 #[cfg(feature = "serde")]
@@ -159,6 +171,7 @@ struct Held {
     counted: Option<i64>,
     requested_output: i64,
     output_multiplier: i64,
+    billed_input_minimum: BilledInputMinimum,
 }
 
 pub fn estimate_cost_bound(source: &impl RowSource, query: &BoundQuery) -> Bound {
@@ -170,6 +183,7 @@ pub fn estimate_cost_bound(source: &impl RowSource, query: &BoundQuery) -> Bound
                 counted: model.counted_input,
                 requested_output: model.requested_output,
                 output_multiplier: model.output_multiplier,
+                billed_input_minimum: model.billed_input_minimum,
             };
             highest(
                 model
@@ -182,7 +196,7 @@ pub fn estimate_cost_bound(source: &impl RowSource, query: &BoundQuery) -> Bound
     };
     Bound {
         max: per_model(&|shape, held| shape.max_cost(request, held)),
-        input_floor: per_model(&|shape, held| shape.input_cost(request, held.counted)),
+        input_floor: per_model(&|shape, held| shape.input_cost(request, held)),
     }
 }
 
@@ -252,7 +266,7 @@ impl<'a> Shape<'a> {
         };
         let cached = self.cached_content_tokens(request, input);
         let rates = self.hold_rates(request, input + cached, held.counted.is_some());
-        let prompt = prompt_cost(&rates, input, cached)?;
+        let prompt = prompt_cost(&rates, input.max(held.billed_input_minimum.hold), cached)?;
         if rates.output.is_none() && output > 0 {
             return None;
         }
@@ -260,11 +274,11 @@ impl<'a> Shape<'a> {
     }
 
     /// `input_cost_for_cost_info`
-    fn input_cost(&self, request: &RequestCaps, counted: Option<i64>) -> Option<f64> {
-        let input = counted.or(self.max_input_tokens)?;
+    fn input_cost(&self, request: &RequestCaps, held: &Held) -> Option<f64> {
+        let input = held.counted.or(self.max_input_tokens)?;
         let cached = self.cached_content_tokens(request, input);
-        let rates = self.hold_rates(request, input + cached, counted.is_some());
-        prompt_cost(&rates, input, cached)
+        let rates = self.hold_rates(request, input + cached, held.counted.is_some());
+        prompt_cost(&rates, input.max(held.billed_input_minimum.floor), cached)
     }
 
     /// `_cached_content_tokens`: a body naming a cached content holds the rest of the row's input window as cached
@@ -611,6 +625,7 @@ mod parity {
                     counted_input: case["counted"].as_i64(),
                     requested_output,
                     output_multiplier,
+                    billed_input_minimum: BilledInputMinimum::default(),
                     candidates: vec![shape],
                 }],
                 request,
@@ -673,6 +688,7 @@ mod tests {
             counted_input: counted,
             requested_output: requested.output,
             output_multiplier: requested.multiplier,
+            billed_input_minimum: BilledInputMinimum::default(),
             candidates: shapes,
         }
     }
@@ -1102,6 +1118,31 @@ mod tests {
     ) {
         let source = TestSource::with_row("tiered", tiered());
         let bound = estimate_cost_bound(&source, &query(counted, vec![row("tiered")], capped(5)));
+        assert_eq!((bound.max, bound.input_floor), (max, floor));
+    }
+
+    #[rstest]
+    #[case::a_short_prompt_bills_the_minimum_at_its_own_tier(Some(10), Some(300.0 * 1.0 + 5.0 * 4.0), Some(200.0))]
+    #[case::a_prompt_past_the_minimum_bills_its_count(Some(350), Some(350.0 * 2.0 + 5.0 * 9.0), Some(700.0))]
+    #[case::an_uncounted_prompt_reads_the_input_window(None, Some(400.0 * 2.0 + 5.0 * 9.0), Some(800.0))]
+    fn a_billed_input_minimum_raises_the_input_tokens_but_not_the_tier(
+        #[case] counted: Option<i64>,
+        #[case] max: Option<f64>,
+        #[case] floor: Option<f64>,
+    ) {
+        let source = TestSource::with_row("tiered", tiered());
+        let query = BoundQuery {
+            models: vec![BoundModel {
+                billed_input_minimum: BilledInputMinimum {
+                    hold: 300,
+                    floor: 200,
+                },
+                ..model(counted, vec![row("tiered")], capped(5))
+            }],
+            request: RequestCaps::default(),
+            policy: BoundPolicy::Legacy,
+        };
+        let bound = estimate_cost_bound(&source, &query);
         assert_eq!((bound.max, bound.input_floor), (max, floor));
     }
 

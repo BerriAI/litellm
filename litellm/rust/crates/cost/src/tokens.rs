@@ -76,7 +76,10 @@ fn attempt<S: RowSource>(
     };
     let basis = &query.header.basis;
     let call = rule.call(basis, &query.usage, &row.facts().provider_entry)?;
-    let usage = query.usage.to_billed_usage();
+    let usage = query
+        .usage
+        .to_billed_usage()
+        .with_billed_input_minimum(row.facts().min_billed_input_tokens);
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
     let (lines, defaulted_to_zero, prompt, completion) =
@@ -515,6 +518,36 @@ mod tests {
                 .map(|line| line.amount.get())
                 .sum::<f64>()
         );
+    }
+
+    #[rstest]
+    #[case::a_short_prompt_bills_the_minimum(100, 600.0)]
+    #[case::a_prompt_past_the_minimum_bills_its_count(700, 700.0)]
+    #[case::an_empty_prompt_is_not_raised(0, 0.0)]
+    fn a_billed_input_minimum_bills_short_prompts_at_the_input_rate_with_every_uplift(
+        #[case] prompt_tokens: u64,
+        #[case] billed_input_tokens: f64,
+    ) {
+        let row = TestRow {
+            facts: RowFacts {
+                min_billed_input_tokens: 600,
+                ..RowFacts::default()
+            },
+            ..uplifted_row()
+        };
+        let source = TestSource::with_row("claude-opus-4-8", row);
+        let fast_us_prompt = TokenUsage {
+            speed: Some(Speed::Fast),
+            inference_geo: Some(InferenceGeo::new("US")),
+            ..usage(prompt_tokens, 10)
+        };
+        let receipt = priced(price(
+            &source,
+            &tokens_query(Provider::Anthropic, "claude-opus-4-8", fast_us_prompt),
+        ));
+
+        assert_eq!(receipt.prompt.get(), billed_input_tokens * 3.0);
+        assert_eq!(receipt.total, billed_input_tokens * 3.0 + 120.0);
     }
 
     #[rstest]

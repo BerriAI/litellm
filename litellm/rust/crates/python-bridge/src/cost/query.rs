@@ -9,7 +9,8 @@ use litellm_callbacks_legacy_python::RustReceipt;
 use litellm_cost::adjust::CostConfig;
 use litellm_cost::adjust::{AdjustmentKey, Discounts, MarginRule, Margins, adjust as adjusted};
 use litellm_cost::bound::{
-    BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates, RequestCaps,
+    BilledInputMinimum, BoundModel, BoundPolicy, BoundQuery, CostShape, FlatSource, GroupRates,
+    RequestCaps,
 };
 use litellm_cost::candidates::{
     PricingRows, PricingTable, TokenCall, price_token_call, priced_ref, pricing_rows,
@@ -40,6 +41,8 @@ struct BoundModelFacts {
     counted_input: Option<i64>,
     requested_output: i64,
     output_multiplier: i64,
+    #[serde(default)]
+    billed_input_minimum: BilledInputMinimum,
     shapes: Vec<ShapeFacts>,
 }
 
@@ -185,6 +188,7 @@ pub(crate) fn bound<V: CatalogView + ?Sized>(
                 counted_input: model.counted_input,
                 requested_output: model.requested_output,
                 output_multiplier: model.output_multiplier,
+                billed_input_minimum: model.billed_input_minimum,
                 candidates: model
                     .shapes
                     .into_iter()

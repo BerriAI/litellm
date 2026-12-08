@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final, Literal, SupportsFloat, SupportsIndex, TypedDict, cast
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import NonNegativeInt, TypeAdapter, ValidationError
 from typing_extensions import Buffer, ReadOnly
 
 import litellm
@@ -37,6 +37,7 @@ _VALID_DATA_RESIDENCIES: Final = frozenset(r.value for r in DataResidency)
 
 _DEPLOYMENT_PRICING_KEYS: Final[frozenset[str]] = frozenset(CustomPricingLiteLLMParams.model_fields)
 _IMAGE_TOKEN_DETAILS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_BILLED_INPUT_TOKEN_MINIMUM: Final[TypeAdapter[NonNegativeInt]] = TypeAdapter(NonNegativeInt)
 
 _BASE_CACHE_WRITE_RATE_KEY: Final = "cache_creation_input_token_cost"
 
@@ -987,6 +988,49 @@ def call_context(
     )
 
 
+def billed_input_token_minimum(info: Mapping[str, object]) -> int:
+    minimum: Final = info.get("min_billed_input_tokens")
+    if minimum is None:
+        return 0
+    try:
+        return _BILLED_INPUT_TOKEN_MINIMUM.validate_python(minimum)
+    except ValidationError:
+        return 0
+
+
+def deployment_billed_input_token_minimum(model_info: Mapping[str, object]) -> int | None:
+    return None if model_info.get("min_billed_input_tokens") is None else billed_input_token_minimum(model_info)
+
+
+def deployment_billing_model_info(
+    model: str, model_info: Mapping[str, object], custom_llm_provider: str | None = None
+) -> ModelInfo | None:
+    minimum: Final = deployment_billed_input_token_minimum(model_info)
+    if minimum is None:
+        return None
+    try:
+        builtin: Final = get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        return None
+    return {**builtin, "min_billed_input_tokens": minimum}
+
+
+def unbilled_minimum_input_tokens(model_info: ModelInfo, prompt_tokens: int) -> int:
+    if prompt_tokens <= 0:
+        return 0
+    return max(billed_input_token_minimum(model_info) - prompt_tokens, 0)
+
+
+def _unbilled_minimum_input_cost(
+    prices: RustPrices, model_info: ModelInfo, prompt_tokens: int, call: RustCallContext
+) -> float:
+    unbilled_tokens: Final = unbilled_minimum_input_tokens(model_info, prompt_tokens)
+    if unbilled_tokens == 0:
+        return 0.0
+    quote: Final = prices.quote(prompt_tokens, call)
+    return unbilled_tokens * quote.input * quote.uplift
+
+
 def generic_cost_per_token(
     model: str,
     usage: Usage,
@@ -1021,11 +1065,13 @@ def generic_cost_per_token(
     row: Final = (
         get_model_info(model=model, custom_llm_provider=custom_llm_provider) if model_info is None else model_info
     )
-    priced: Final = RustPrices(row, custom_llm_provider).calculate(
-        billed_quantities(usage),
-        call_context(service_tier, data_residency, vertex_location, current_time),
+    prices: Final = RustPrices(row, custom_llm_provider)
+    call: Final = call_context(service_tier, data_residency, vertex_location, current_time)
+    priced: Final = prices.calculate(billed_quantities(usage), call)
+    return (
+        priced.prompt_cost + _unbilled_minimum_input_cost(prices, row, usage.prompt_tokens, call),
+        priced.completion_cost,
     )
-    return priced.prompt_cost, priced.completion_cost
 
 
 def _coerce_token_count(value: object) -> int:

@@ -13905,6 +13905,188 @@ def test_bedrock_registered_cache_prices_preserve_dynamic_threshold_rates(
     assert entry[1][tier_field] == (tier_override if tier_override is not None else 0.007)
 
 
+@pytest.mark.parametrize(
+    ("model", "chat_url", "usage_cost", "stated_cost"),
+    [
+        (
+            "perplexity/sonar",
+            "https://api.perplexity.ai/chat/completions",
+            {"request_cost": 0.0025, "total_cost": 0.00266},
+            0.00266,
+        ),
+        ("kyma/sonar", "https://kymaapi.com/v1/chat/completions", 0.00721, 0.00721),
+        ("openrouter/openai/gpt-5.4-nano", "https://openrouter.ai/api/v1/chat/completions", 0.00721, 0.00721),
+    ],
+    ids=["perplexity", "kyma", "openrouter"],
+)
+def test_a_deployment_that_only_sets_a_billing_minimum_bills_the_provider_stated_cost(
+    _local_model_cost_map, model: str, chat_url: str, usage_cost: object, stated_cost: float
+):
+    from litellm import Router
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "deployment-with-minimum",
+                "litellm_params": {"model": model, "api_key": "provider-test-key"},
+                "model_info": {"min_billed_input_tokens": 1000},
+            }
+        ]
+    )
+    with respx.mock() as upstream:
+        upstream.post(chat_url).respond(
+            200,
+            json={
+                "id": "chatcmpl_minimum",
+                "object": "chat.completion",
+                "created": 1_790_000_000,
+                "model": "sonar",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Paris"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8, "cost": usage_cost},
+            },
+        )
+        response: Final = router.completion(
+            model="deployment-with-minimum", messages=[{"role": "user", "content": "Capital of France?"}]
+        )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(stated_cost)
+
+
+@pytest.mark.parametrize("minimum", ["600", 600.0, " 600 "], ids=["numeric_string", "whole_float", "padded_string"])
+@pytest.mark.parametrize(
+    "custom_cost_per_token",
+    [None, CostPerToken(input_cost_per_token=2e-6, output_cost_per_token=5e-6)],
+    ids=["cost_map_rates", "custom_rates"],
+)
+def test_a_billing_minimum_written_the_way_the_cost_map_guard_accepts_bills_the_minimum(
+    _local_model_cost_map,
+    monkeypatch: pytest.MonkeyPatch,
+    minimum: object,
+    custom_cost_per_token: CostPerToken | None,
+) -> None:
+    model: Final = "minimum-spelling-fixture"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 5e-6,
+            "min_billed_input_tokens": minimum,
+        },
+    )
+
+    prompt_cost, _ = litellm.cost_per_token(
+        model=model,
+        custom_llm_provider="openai",
+        prompt_tokens=10,
+        completion_tokens=1,
+        custom_cost_per_token=custom_cost_per_token,
+    )
+
+    assert prompt_cost == pytest.approx(600 * 2e-6)
+
+
+_MODEL_INFO: Final = TypeAdapter(ModelInfo)
+
+
+@pytest.mark.parametrize(
+    ("rates_minimum", "model_info_minimum", "billed_prompt_tokens"),
+    [(None, None, 600), (0, None, 10), (1000, None, 1000), (None, 0, 10), (None, 1000, 1000)],
+    ids=[
+        "inherits_cost_map_minimum",
+        "rates_waive_the_minimum",
+        "rates_raise_the_minimum",
+        "model_info_waives_the_minimum",
+        "model_info_raises_the_minimum",
+    ],
+)
+def test_custom_rates_bill_the_deployment_minimum_over_the_cost_map_minimum(
+    _local_model_cost_map,
+    monkeypatch: pytest.MonkeyPatch,
+    rates_minimum: int | None,
+    model_info_minimum: int | None,
+    billed_prompt_tokens: int,
+) -> None:
+    model: Final = "deployment-minimum-fixture"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 1e-6,
+            "min_billed_input_tokens": 600,
+        },
+    )
+
+    prompt_cost, _ = litellm.cost_per_token(
+        model=model,
+        custom_llm_provider="openai",
+        prompt_tokens=10,
+        completion_tokens=1,
+        custom_cost_per_token=CostPerToken(
+            input_cost_per_token=2e-6, output_cost_per_token=5e-6, min_billed_input_tokens=rates_minimum
+        ),
+        requested_model_info_override=(
+            None
+            if model_info_minimum is None
+            else _MODEL_INFO.validate_python(
+                {
+                    **litellm.get_model_info(model=model, custom_llm_provider="openai"),
+                    "min_billed_input_tokens": model_info_minimum,
+                }
+            )
+        ),
+    )
+
+    assert prompt_cost == pytest.approx(billed_prompt_tokens * 2e-6)
+
+
+@pytest.mark.parametrize(
+    ("input_tokens", "billed_input_tokens"), [(5, 1000), (1200, 1200)], ids=["short_prompt", "long_prompt"]
+)
+def test_an_anthropic_deployment_billing_minimum_bills_the_minimum_input_tokens(
+    _local_model_cost_map, input_tokens: int, billed_input_tokens: int
+) -> None:
+    from litellm import Router
+
+    model: Final = "claude-opus-5-5"
+    rates: Final = litellm.get_model_info(model=model, custom_llm_provider="anthropic")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-with-minimum",
+                "litellm_params": {"model": f"anthropic/{model}", "api_key": "provider-test-key"},
+                "model_info": {"min_billed_input_tokens": 1000},
+            }
+        ]
+    )
+    with respx.mock() as upstream:
+        upstream.post("https://api.anthropic.com/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_minimum",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "Paris"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": input_tokens, "output_tokens": 3},
+            },
+        )
+        response: Final = router.completion(
+            model="claude-with-minimum", messages=[{"role": "user", "content": "Capital of France?"}]
+        )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        billed_input_tokens * rates["input_cost_per_token"] + 3 * rates["output_cost_per_token"]
+    )
+
+
 _REPORTED_TOTAL: Final = 0.037
 
 

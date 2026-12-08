@@ -24,7 +24,12 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
+from litellm.cost.shared.utils import (
+    billed_input_token_minimum,
+    deployment_billed_input_token_minimum,
+    generic_cost_per_token,
+)
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
@@ -162,8 +167,18 @@ def cost_per_token(
         _cache_read_tokens + _cache_creation_tokens if _is_anthropic_style and not copilot_chat_usage else 0
     )
 
+    billed_prompt_tokens: Final = (
+        max(
+            _normalized_prompt_tokens,
+            _custom_rate_input_minimum(
+                custom_cost_per_token, requested_model_info_override, model, custom_llm_provider
+            ),
+        )
+        if custom_cost_per_token is not None and _normalized_prompt_tokens > 0
+        else _normalized_prompt_tokens
+    )
     response_cost: Final = _cost_per_token_custom_pricing_helper(
-        prompt_tokens=_normalized_prompt_tokens,
+        prompt_tokens=billed_prompt_tokens,
         completion_tokens=completion_tokens,
         response_time_ms=response_time_ms,
         cached_tokens=_cache_read_tokens,
@@ -468,3 +483,21 @@ def cost_per_token(
             )
         verbose_logger.debug("No per-token, tiered, or per-second pricing for model=%s; cost is 0", model)
         return 0.0, 0.0
+
+
+def _custom_rate_input_minimum(
+    custom_cost_per_token: CostPerToken,
+    requested_model_info: ModelInfo | None,
+    model: str,
+    custom_llm_provider: str | None,
+) -> int:
+    configured_minimum: Final = custom_cost_per_token.get("min_billed_input_tokens")
+    if configured_minimum is not None:
+        return configured_minimum
+    deployment_minimum: Final = (
+        None if requested_model_info is None else deployment_billed_input_token_minimum(requested_model_info)
+    )
+    if deployment_minimum is not None:
+        return deployment_minimum
+    cost_entry: Final = raw_cost_map_entry(model) or raw_cost_map_entry(f"{custom_llm_provider}/{model}") or {}
+    return billed_input_token_minimum(cost_entry)

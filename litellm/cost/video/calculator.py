@@ -21,6 +21,7 @@ class VideoGenerationCostRequest:
     usage: object
     model_info: ModelInfo | None = None
     requested_model: str | None = None
+    caller_set_prices: bool = True
 
 
 class VideoGenerationCostCalculator(Protocol):
@@ -40,7 +41,7 @@ class ProviderVideoGenerationCostCalculator:
         resolution_value: Final = _video_usage_value(request.usage, "video_resolution")
         video_resolution: Final = str(resolution_value).strip().lower() if resolution_value is not None else None
 
-        if request.model_info is None and provider_reported_cost is not None:
+        if provider_reported_cost is not None and (request.model_info is None or not request.caller_set_prices):
             return float(provider_reported_cost)
         if duration_seconds is not None:
             return video_generation_cost(

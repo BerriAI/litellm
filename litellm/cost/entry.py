@@ -65,6 +65,7 @@ from litellm.cost.shared.response_costs import (
     adjusted_stored_cost,
     breakdown_total,
     model_is_none_error,
+    overrides_provider_stated_cost,
     response_time_ms_for_cost,
     without_provider_stated_cost,
 )
@@ -338,7 +339,7 @@ def completion_cost(
         return 0.0
 
     caller_passed_prices: Final = (
-        bool(custom_pricing)
+        overrides_provider_stated_cost(custom_pricing, litellm_logging_obj)
         or custom_cost_per_token is not None
         or custom_cost_per_second is not None
         or requested_model_info_override is not None
@@ -417,8 +418,9 @@ def completion_cost(
         cache_read_input_tokens: int | None = None
         audio_transcription_file_duration: float = 0.0
         provider_usage_object: Final = get_usage_object(completion_response=completion_response)
+        sets_prices: Final = overrides_provider_stated_cost(custom_pricing, litellm_logging_obj)
         cost_per_token_usage_object: Final[Usage | None] = (
-            without_provider_stated_cost(provider_usage_object) if custom_pricing else provider_usage_object
+            without_provider_stated_cost(provider_usage_object) if sets_prices else provider_usage_object
         )
         rerank_billed_units: RerankBilledUnits | None = None
         if is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object):
@@ -438,7 +440,10 @@ def completion_cost(
         )
         explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
         caller_set_prices: Final = (
-            explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
+            sets_prices
+            or priced_base_model is not None
+            or custom_cost_per_token is not None
+            or custom_cost_per_second is not None
         )
         custom_priced_request_model: Final = model if custom_pricing is True else None
         base_model_provider: Final = (
@@ -653,6 +658,7 @@ def completion_cost(
                             usage=attribute_or_none(completion_response, "usage"),
                             model_info=_deployment_model_info(litellm_logging_obj, custom_pricing, router_model_id),
                             requested_model=requested_model,
+                            caller_set_prices=sets_prices,
                         )
                     )
                 elif call_type in SPEECH_CALL_TYPES:

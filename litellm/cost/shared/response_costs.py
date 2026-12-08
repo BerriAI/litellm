@@ -15,6 +15,23 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
+def _prices_only_a_billing_minimum(litellm_logging_obj: LitellmLoggingObject | None) -> bool:
+    from litellm.litellm_core_utils.litellm_logging import MODEL_INFO_RATE_KEYS, use_custom_pricing_for_model
+
+    logged_params: Final = getattr(litellm_logging_obj, "litellm_params", None)
+    return (
+        isinstance(logged_params, dict)
+        and use_custom_pricing_for_model(logged_params)
+        and not use_custom_pricing_for_model(logged_params, MODEL_INFO_RATE_KEYS)
+    )
+
+
+def overrides_provider_stated_cost(
+    custom_pricing: bool | None, litellm_logging_obj: LitellmLoggingObject | None
+) -> bool:
+    return custom_pricing is True and not _prices_only_a_billing_minimum(litellm_logging_obj)
+
+
 def without_provider_stated_cost(usage: Usage | None) -> Usage | None:
     if usage is None or getattr(usage, "cost", None) is None:
         return usage

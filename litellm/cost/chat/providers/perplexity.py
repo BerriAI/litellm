@@ -6,7 +6,7 @@ Helper util for handling perplexity-specific cost calculation
 from datetime import datetime
 from typing import Final
 
-from litellm.cost.shared.utils import call_context
+from litellm.cost.shared.utils import call_context, unbilled_minimum_input_tokens
 from litellm.litellm_core_utils.core_helpers import finite_reported_cost
 from litellm.rust_bridge._rust import RustPrices
 from litellm.types.utils import Usage
@@ -65,7 +65,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
     cached_tokens: Final = min(prompt_tokens, reported_cached_tokens)
     cache_read_cost_per_token: Final = quote.cache_read
     prompt_cost: float = (
-        prompt_tokens - cached_tokens
+        prompt_tokens + unbilled_minimum_input_tokens(model_info, prompt_tokens) - cached_tokens
     ) * input_cost_per_token + cached_tokens * cache_read_cost_per_token
 
     ## ADD CITATION TOKENS COST (if present)

@@ -12,6 +12,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_BATCHES_ROUTE
 from litellm.cost.chat.providers.anthropic import ANTHROPIC_API_HOST
+from litellm.cost.shared.response_costs import overrides_provider_stated_cost
 from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_covers_cost,
     claude_subscription_usage,
@@ -467,7 +468,7 @@ class AnthropicPassthroughLoggingHandler:
             if isinstance(litellm_model_response, ModelResponse)
             else None
         )
-        if reported_cost is not None and not custom_pricing:
+        if reported_cost is not None and not overrides_provider_stated_cost(custom_pricing, logging_obj):
             return reported_cost
         return litellm.completion_cost(
             completion_response=litellm_model_response,
