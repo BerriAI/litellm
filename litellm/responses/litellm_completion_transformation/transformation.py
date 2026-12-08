@@ -2939,14 +2939,13 @@ class LiteLLMCompletionResponsesConfig:
                 tool_calls = LiteLLMCompletionResponsesConfig._get_tool_calls_list(prev_assistant)
 
                 if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
-                    if (
-                        isinstance(message, dict)
-                        and (signed_call_id := signed_ids_by_assistant.get(prev_assistant_idx, {}).get(tool_call_id))
-                        is not None
-                    ):
-                        cast(  # cast-ok: a tool message dict, renamed to the call it answers
-                            dict[str, object], message
-                        )["tool_call_id"] = signed_call_id
+                    signed_call_id = signed_ids_by_assistant.get(prev_assistant_idx, {}).get(tool_call_id)
+                    if signed_call_id is not None:
+                        answered: Final = _call_ids_with_a_tool_output(fixed_messages[prev_assistant_idx + 1 : i])
+                        if isinstance(message, dict) and signed_call_id not in answered:
+                            cast(  # cast-ok: a tool message dict, renamed to the call it answers
+                                dict[str, object], message
+                            )["tool_call_id"] = signed_call_id
                         continue
 
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)

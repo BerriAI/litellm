@@ -794,13 +794,17 @@ def _stored_spend_log(function_call: object) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def test_tool_output_sent_with_previous_response_id_answers_the_stored_signed_call():
+@pytest.mark.parametrize("output_count", [1, 3])
+async def test_tool_output_sent_with_previous_response_id_answers_the_stored_signed_call(output_count: int):
     function_call: Final = _responses_function_call_items(False, {})[0]
     history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
         _stored_spend_log(function_call), {"input": USER_TURN["content"]}, []
     )
     new_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=[{"type": "function_call_output", "call_id": function_call.call_id, "output": '{"temp_c": 21}'}],
+        input=[
+            {"type": "function_call_output", "call_id": function_call.call_id, "output": f'{{"temp_c": {21 + n}}}'}
+            for n in range(output_count)
+        ],
         responses_api_request={},
     )
 
@@ -821,6 +825,8 @@ async def test_tool_output_sent_with_previous_response_id_answers_the_stored_sig
     assert [call["thoughtSignature"] for call in calls] == [LONG_SIGNATURE]
     assert [response["name"] for response in responses] == ["get_weather"]
     assert responses[0]["id"] == calls[0]["function_call"]["id"]
+    tool_message_ids: Final = [str(message.get("tool_call_id")) for message in request["messages"] if message.get("role") == "tool"]
+    assert sum(LONG_SIGNATURE in tool_message_id for tool_message_id in tool_message_ids) == 1
 
 
 def _gemini_tool_search_call() -> httpx.Response:
