@@ -132,6 +132,8 @@ class _DeploymentFailureLabelValues(TypedDict):
     user_email: ReadOnly[object]
     team: ReadOnly[str | None]
     team_alias: ReadOnly[str | None]
+    project_id: ReadOnly[str | None]
+    project_alias: ReadOnly[str | None]
     hashed_api_key: ReadOnly[str | None]
     client_ip: ReadOnly[object]
     user_agent: ReadOnly[object]
@@ -3091,6 +3093,8 @@ class PrometheusLogger(CustomLogger):
                 model=model,
                 team=user_api_team,
                 team_alias=user_api_team_alias,
+                project_id=standard_logging_payload["metadata"].get("user_api_key_project_id"),
+                project_alias=standard_logging_payload["metadata"].get("user_api_key_project_alias"),
                 user=user_id,
                 model_id=standard_logging_payload.get("model_id", ""),
                 requested_model=standard_logging_payload.get("model_group"),
@@ -3423,6 +3427,8 @@ class PrometheusLogger(CustomLogger):
                 api_key_alias=user_api_key_dict.key_alias,
                 team=user_api_key_dict.team_id,
                 team_alias=user_api_key_dict.team_alias,
+                project_id=user_api_key_dict.project_id,
+                project_alias=user_api_key_dict.project_alias,
                 org_id=user_api_key_dict.org_id,
                 org_alias=user_api_key_dict.organization_alias,
                 requested_model=_bounded_requested_model_label(self._failed_request_requested_model(request_data)),
@@ -3536,6 +3542,8 @@ class PrometheusLogger(CustomLogger):
                 "user_api_key_user_email": getattr(_metadata_raw, "user_api_key_user_email", None),
                 "user_api_key_team_id": getattr(_metadata_raw, "user_api_key_team_id", None),
                 "user_api_key_team_alias": getattr(_metadata_raw, "user_api_key_team_alias", None),
+                "user_api_key_project_id": getattr(_metadata_raw, "user_api_key_project_id", None),
+                "user_api_key_project_alias": getattr(_metadata_raw, "user_api_key_project_alias", None),
                 "user_api_key_hash": getattr(_metadata_raw, "user_api_key_hash", None),
                 "requester_ip_address": getattr(_metadata_raw, "requester_ip_address", None),
                 "user_agent": getattr(_metadata_raw, "user_agent", None),
@@ -3589,6 +3597,14 @@ class PrometheusLogger(CustomLogger):
                 return getattr(user_api_key_auth, "team_alias", None)
             return None
 
+        def _get_project_label(field: Literal["project_id", "project_alias"]) -> str | None:
+            candidates: Final = (
+                _metadata.get(f"user_api_key_{field}"),
+                _litellm_params_metadata.get(f"user_api_key_{field}"),
+                getattr(user_api_key_auth, field, None),
+            )
+            return next((value for value in candidates if isinstance(value, str)), None)
+
         def _get_hashed_api_key() -> str | None:
             val = _metadata.get("user_api_key_hash")
             if val is not None:
@@ -3605,6 +3621,8 @@ class PrometheusLogger(CustomLogger):
             "user_email": _get_user_email(),
             "team": _get_team_id(),
             "team_alias": _get_team_alias(),
+            "project_id": _get_project_label("project_id"),
+            "project_alias": _get_project_label("project_alias"),
             "hashed_api_key": _get_hashed_api_key(),
             "client_ip": _metadata.get("requester_ip_address") or _litellm_params_metadata.get("requester_ip_address"),
             "user_agent": _metadata.get("user_agent") or _litellm_params_metadata.get("user_agent"),
@@ -3725,6 +3743,8 @@ class PrometheusLogger(CustomLogger):
                 user_email=user_email,
                 team=team,
                 team_alias=team_alias,
+                project_id=fallback_values["project_id"],
+                project_alias=fallback_values["project_alias"],
                 tags=standard_logging_payload.get("request_tags", []),
                 client_ip=client_ip,
                 user_agent=user_agent,
@@ -4316,6 +4336,8 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=standard_metadata["user_api_key_alias"],
             team=standard_metadata["user_api_key_team_id"],
             team_alias=standard_metadata["user_api_key_team_alias"],
+            project_id=standard_metadata["user_api_key_project_id"],
+            project_alias=standard_metadata["user_api_key_project_alias"],
             exception_status=str(getattr(original_exception, "status_code", None)),
             exception_class=self._get_exception_class_name(original_exception),
             tags=_tags,
@@ -4360,6 +4382,8 @@ class PrometheusLogger(CustomLogger):
             api_key_alias=standard_metadata["user_api_key_alias"],
             team=standard_metadata["user_api_key_team_id"],
             team_alias=standard_metadata["user_api_key_team_alias"],
+            project_id=standard_metadata["user_api_key_project_id"],
+            project_alias=standard_metadata["user_api_key_project_alias"],
             exception_status=str(getattr(original_exception, "status_code", None)),
             exception_class=self._get_exception_class_name(original_exception),
             tags=_tags,
