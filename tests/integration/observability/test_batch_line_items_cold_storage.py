@@ -690,7 +690,8 @@ def test_a_batch_created_with_an_oauth2_token_follows_its_teams_logging_setting_
         outputs=(_success_line("oauth-quiet"),),
         errors=(),
     )
-    opened: Final = _submit(rig, open_lines, {}, token=_oauth2_token(open_team, user_id))
+    open_token: Final = _oauth2_token(open_team, user_id)
+    opened: Final = _submit(rig, open_lines, {}, token=open_token)
     quieted: Final = _submit(rig, quiet_lines, {}, token=_oauth2_token(quiet_team, user_id))
     quiet_name: Final = _object_name(f"{S3_PREFIX}/", quieted.batch_id)
     try:
@@ -700,11 +701,12 @@ def test_a_batch_created_with_an_oauth2_token_follows_its_teams_logging_setting_
         delete_scenario(opened.handle)
         delete_scenario(quieted.handle)
 
+    open_token_hash: Final = sha256(open_token.encode()).hexdigest()
     assert read_rows(
         'SELECT api_key, created_by, team_id FROM "LiteLLM_ManagedObjectTable" WHERE unified_object_id = %s',
         (opened.batch_id,),
         database_url=rig.database_url,
-    ) == [{"api_key": _oauth2_token(open_team, user_id), "created_by": user_id, "team_id": open_team}]
+    ) == [{"api_key": open_token_hash, "created_by": user_id, "team_id": open_team}]
     assert [(record["custom_id"], record["request"], record["response"]) for record in open_records] == [
         ("oauth-open", open_lines.inputs[0], open_lines.outputs[0])
     ]
@@ -712,9 +714,8 @@ def test_a_batch_created_with_an_oauth2_token_follows_its_teams_logging_setting_
         ("oauth-quiet", None, None)
     ]
     assert b"a quiet team's oauth secret" not in rig.s3.objects()[quiet_name]
-    open_token: Final = _oauth2_token(open_team, user_id)
     assert [record["metadata"] for record in open_records] == [
-        {**open_records[0]["metadata"], "user_api_key_hash": sha256(open_token.encode()).hexdigest()}
+        {**open_records[0]["metadata"], "user_api_key_hash": open_token_hash}
     ]
     assert open_token.encode() not in rig.s3.objects()[_object_name(f"{S3_PREFIX}/", opened.batch_id)]
 

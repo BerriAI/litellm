@@ -147,15 +147,24 @@ _CONTEXT_TIME: Final = TypeAdapter(datetime)
 
 
 def creator_billing_context(auth: UserAPIKeyAuth) -> Mapping[str, object] | None:
+    credential_context: Final = {"via_oauth2_introspection": True} if auth.via_oauth2_introspection else {}
     if auth.customer_hierarchy is None:
-        return None
+        return credential_context or None
     started_at: Final = auth.customer_hierarchy_started_at or datetime.now(timezone.utc)
-    return {"hierarchy": auth.customer_hierarchy.model_dump(mode="json"), "started_at": started_at.isoformat()}
+    return {
+        **credential_context,
+        "hierarchy": auth.customer_hierarchy.model_dump(mode="json"),
+        "started_at": started_at.isoformat(),
+    }
 
 
 def _billing_context(job: ManagedObjectRow) -> Mapping[str, object]:
     context: Final = getattr(job, "creator_billing_context", None)
     return _CONTEXT_FIELDS.validate_python(context) if isinstance(context, Mapping) else {}
+
+
+def creator_used_oauth2_introspection(job: ManagedObjectRow) -> bool:
+    return _billing_context(job).get("via_oauth2_introspection") is True
 
 
 def creator_billing_started_at(job: ManagedObjectRow) -> datetime | None:
