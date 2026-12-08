@@ -1500,11 +1500,16 @@ class CustomStreamWrapper:
             return None
         return _delta_from_upstream(upstream_delta)
 
-    def _claim_role_for_choice(self, choice_index: int | None) -> bool:
+    def _claim_role_before_first_chunk_is_sent(self, choice_index: int | None) -> bool:
         index: Final = 0 if choice_index is None else choice_index
         if index in self._choice_indexes_given_role:
             return False
         self._choice_indexes_given_role = self._choice_indexes_given_role | {index}
+        return True
+
+    def _claim_role_for_choice(self, choice_index: int | None) -> bool:
+        if not self._claim_role_before_first_chunk_is_sent(choice_index):
+            return False
         self.sent_first_chunk = True
         return True
 
@@ -1769,7 +1774,11 @@ class CustomStreamWrapper:
             if _is_delta_empty:
                 model_response.choices[0].delta = Delta(
                     content=self._close_open_think_block(),
-                    role="assistant" if self._claim_role_for_choice(model_response.choices[0].index) else None,
+                    role=(
+                        "assistant"
+                        if self._claim_role_before_first_chunk_is_sent(model_response.choices[0].index)
+                        else None
+                    ),
                 )
                 # get any function call arguments
                 model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
