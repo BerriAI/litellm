@@ -928,6 +928,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 litellm_trace_id=self.litellm_trace_id,
                 request_tags=LiteLLM_Proxy_MCP_Handler.get_parent_request_tags(self.original_request_params),
                 guardrail_context=MCPRequestContext.resolve_guardrail_context(self.original_request_params),
+                mcp_servers=LiteLLM_Proxy_MCP_Handler.extract_scoped_mcp_servers(self.mcp_tools_with_litellm_proxy),
             )
 
             # Create completion events and output_item.done events for tool execution

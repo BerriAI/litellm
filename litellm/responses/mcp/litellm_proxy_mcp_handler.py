@@ -227,6 +227,48 @@ class LiteLLM_Proxy_MCP_Handler:
     _get_parent_request_tags = get_parent_request_tags
 
     @staticmethod
+    def is_mcp_tool_search_enabled(user_api_key_auth: "UserAPIKeyAuth | None") -> bool:
+        """Return True when the caller's key has mcp_tool_search_enabled."""
+        return bool(getattr(getattr(user_api_key_auth, "object_permission", None), "mcp_tool_search_enabled", False))
+
+    @staticmethod
+    def get_virtual_tool_search_openai_tools() -> list[FunctionToolParam]:
+        """Return Responses-format FunctionToolParam definitions for mcp_tool_search and mcp_tool_call."""
+        from litellm.proxy.mcp_server.tool_search import (
+            _MCP_TOOL_CALL_DEFINITION,
+            _MCP_TOOL_SEARCH_DEFINITION,
+        )
+
+        tools: list[FunctionToolParam] = []
+        for definition in (_MCP_TOOL_SEARCH_DEFINITION, _MCP_TOOL_CALL_DEFINITION):
+            tools.append(
+                {
+                    "type": "function",
+                    "name": definition["name"],
+                    "description": definition["description"],
+                    "parameters": dict(definition["inputSchema"]),
+                }
+            )
+        return tools
+
+    @staticmethod
+    def extract_scoped_mcp_servers(
+        mcp_tools_with_litellm_proxy: Iterable[Mapping[str, object]] | None,
+    ) -> list[str] | None:
+        """Extract scoped server names from litellm_proxy/mcp/<server> URLs, or None for whole-gateway."""
+        if not mcp_tools_with_litellm_proxy:
+            return None
+        if any(map(names_whole_gateway, mcp_tools_with_litellm_proxy)):
+            return None
+        servers: list[str] = [
+            server_url.split("/")[-1]
+            for _tool in mcp_tools_with_litellm_proxy
+            for server_url in (_tool.get("server_url", "") if isinstance(_tool, Mapping) else "",)
+            if isinstance(server_url, str) and server_url.startswith(LITELLM_PROXY_MCP_SERVER_URL_PREFIX)
+        ]
+        return servers or None
+
+    @staticmethod
     def should_use_litellm_mcp_gateway(tools: Iterable[ToolParam] | None) -> bool:
         return may_name_litellm_mcp_gateway(tools)
 
@@ -942,6 +984,7 @@ class LiteLLM_Proxy_MCP_Handler:
         guardrail_context: Mapping[str, object] | None = None,
         served_tools: Sequence[MCPTool] | None = None,
         request_trace_id: str | None = None,
+        mcp_servers: list[str] | None = None,
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
         from fastapi import HTTPException
@@ -975,6 +1018,58 @@ class LiteLLM_Proxy_MCP_Handler:
                     continue
 
                 parsed_arguments = LiteLLM_Proxy_MCP_Handler._parse_tool_arguments(tool_arguments)
+
+                if LiteLLM_Proxy_MCP_Handler.is_mcp_tool_search_enabled(typed_user_api_key_auth):
+                    from litellm.proxy.mcp_server.tool_search import (
+                        MCP_TOOL_CALL_TOOL_NAME,
+                        MCP_TOOL_SEARCH_TOOL_NAME,
+                        coerce_top_k,
+                        handle_mcp_tool_call,
+                        handle_mcp_tool_search,
+                    )
+
+                    if tool_name == MCP_TOOL_SEARCH_TOOL_NAME:
+                        assert typed_user_api_key_auth is not None
+                        search_result = await handle_mcp_tool_search(
+                            query=str(parsed_arguments.get("query", "")),
+                            top_k=coerce_top_k(parsed_arguments.get("top_k", 5)),
+                            user_api_key_dict=typed_user_api_key_auth,
+                            mcp_servers=mcp_servers,
+                            mcp_auth_header=mcp_auth_header,
+                            mcp_server_auth_headers=mcp_server_auth_headers,
+                            oauth2_headers=oauth2_headers,
+                            raw_headers=raw_headers,
+                        )
+                        tool_results.append(
+                            MCPToolResult(
+                                tool_call_id=tool_call_id or "unknown",
+                                result=LiteLLM_Proxy_MCP_Handler._parse_mcp_result(search_result),
+                            )
+                        )
+                        continue
+
+                    if tool_name == MCP_TOOL_CALL_TOOL_NAME:
+                        assert typed_user_api_key_auth is not None
+                        raw_args = parsed_arguments.get("arguments")
+                        call_args: Mapping[str, object] = raw_args if isinstance(raw_args, Mapping) else {}
+                        call_result = await handle_mcp_tool_call(
+                            tool_name=str(parsed_arguments.get("tool_name", "")),
+                            arguments=call_args,
+                            user_api_key_dict=typed_user_api_key_auth,
+                            mcp_servers=mcp_servers,
+                            mcp_auth_header=mcp_auth_header,
+                            mcp_server_auth_headers=mcp_server_auth_headers,
+                            oauth2_headers=oauth2_headers,
+                            raw_headers=raw_headers,
+                            guardrail_context=guardrail_context,
+                        )
+                        tool_results.append(
+                            MCPToolResult(
+                                tool_call_id=tool_call_id or "unknown",
+                                result=LiteLLM_Proxy_MCP_Handler._parse_mcp_result(call_result),
+                            )
+                        )
+                        continue
 
                 # Import here to avoid circular import
                 from litellm.proxy.proxy_server import proxy_logging_obj
