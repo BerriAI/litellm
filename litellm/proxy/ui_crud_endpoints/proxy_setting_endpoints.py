@@ -1911,7 +1911,7 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     if prisma_client is None:
         return {}
 
-    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
+    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
         where={"id": "ui_settings"}
     )
     ui_settings: dict[str, JsonValue] = {}
