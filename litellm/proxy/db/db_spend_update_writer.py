@@ -1286,7 +1286,9 @@ class DBSpendUpdateWriter:
                 ),
                 where={
                     "request_id": request_id,
-                    "call_type": payload["call_type"] if len(call_types) == 1 else {"in": list(call_types)},
+                    "call_type": payload["call_type"]
+                    if len(call_types) == 1
+                    else {"in": list(call_types)},  # bounded-ok: at most the two 3D settlement endpoints
                     "status": "success",
                     "spend": 0.0,
                 },
