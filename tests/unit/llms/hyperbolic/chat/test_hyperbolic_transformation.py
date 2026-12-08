@@ -188,3 +188,7 @@ def test_hyperbolic_current_model_is_priced_with_cheaper_cached_input(local_mode
 
     assert 0 < cached_cost < uncached_cost
     assert output_cost > 0
+
+
+def test_hyperbolic_current_model_is_marked_as_supporting_tools(local_model_cost_map: None) -> None:
+    assert litellm.supports_function_calling(model="hyperbolic/kimi-k3") is True

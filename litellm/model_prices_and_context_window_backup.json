@@ -42994,6 +42994,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.8e-07,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true
     },
@@ -43006,6 +43007,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true
     },
@@ -43050,6 +43052,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.501e-06,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true
     },
@@ -43062,6 +43065,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true,
         "supports_vision": true
@@ -43075,6 +43079,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.8e-07,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true,
         "supports_vision": true
@@ -43088,6 +43093,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.2e-06,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true,
         "supports_vision": true
@@ -43101,6 +43107,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.2e-06,
         "source": "https://hyperbolic.ai/docs/inference/overview.md",
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true
     },
