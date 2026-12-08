@@ -3920,6 +3920,48 @@ async def test_bridged_messages_stream_refused_after_its_last_chunk_keeps_its_fa
     assert [(status, cost > 0) for status, _, _, cost in spend_rows.rows] == [("success", True), ("failure", False)]
 
 
+@pytest.mark.asyncio
+async def test_bridged_messages_stream_keeps_its_failure_row_when_the_client_disconnects_as_it_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+
+    refused: Final = asyncio.Event()
+
+    class SignalingRefusal(CustomLogger):
+        async def async_post_call_streaming_iterator_hook(
+            self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterable[object], request_data: Mapping[str, object]
+        ) -> AsyncIterator[object]:
+            async for chunk in response:
+                yield chunk
+            refused.set()
+            raise HTTPException(status_code=400, detail="refused after the last chunk")
+
+    monkeypatch.setattr(litellm, "callbacks", [SignalingRefusal()])
+    spend_rows: Final = _SpendRows()
+    logging_obj, bridged = _bridged_messages_stream(spend_rows)
+    relayed: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response=bridged,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-1", request_route="/v1/messages"),
+        request_data={"model": "litellm-qa-bridged", "litellm_logging_obj": logging_obj},
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+
+    async def read_all() -> list[str]:
+        return [chunk async for chunk in relayed]
+
+    client: Final = asyncio.ensure_future(read_all())
+    await asyncio.wait_for(refused.wait(), timeout=10)
+    client.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await client
+    await _eventually(lambda: len(spend_rows.rows) == 2)
+
+    assert [(status, cost > 0) for status, _, _, cost in spend_rows.rows] == [("success", True), ("failure", False)]
+
+
 async def _native_pump_stream_refused_after(
     monkeypatch: pytest.MonkeyPatch,
     frames_read: int,
