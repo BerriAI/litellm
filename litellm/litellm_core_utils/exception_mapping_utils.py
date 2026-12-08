@@ -2991,12 +2991,21 @@ def exception_type(
             #################### Start of Provider Exception mapping ####################
             ################################################################################
 
-            if (
-                isinstance(original_exception, httpx.TimeoutException)
-                or "Request Timeout Error" in error_str
-                or "Request timed out" in error_str
-                or "Timed out generating response" in error_str
-                or "The read operation timed out" in error_str
+            if isinstance(original_exception, httpx.TimeoutException) or (
+                (
+                    "Request Timeout Error" in error_str
+                    or "Request timed out" in error_str
+                    or "Timed out generating response" in error_str
+                    or "The read operation timed out" in error_str
+                )
+                and not (
+                    getattr(mappable_exception, "status_code", None) == 422
+                    and (
+                        custom_llm_provider
+                        in ("openai", "text-completion-openai", "custom_openai", "mistral", "runwayml")
+                        or custom_llm_provider in litellm.openai_compatible_providers
+                    )
+                )
             ):
                 exception_mapping_worked = True
 

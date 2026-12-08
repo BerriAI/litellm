@@ -142,8 +142,10 @@ fn classify(
     mapping: &Mapping,
 ) -> (PublicError, &'static str) {
     const TIMEOUT: PublicError = PublicError::Timeout { status: 408 };
+    let echoes_the_rejected_request =
+        family == ExceptionFamily::OpenAiCompatible && mapping.status == Some(422);
     if matches!(original, OriginalException::Timeout { .. })
-        || contains_any(&mapping.error_str, TIMEOUT_MARKERS)
+        || (!echoes_the_rejected_request && contains_any(&mapping.error_str, TIMEOUT_MARKERS))
     {
         return (TIMEOUT, "");
     }
@@ -349,6 +351,25 @@ mod tests {
             mapped(provider, &http(429, &body)).error,
             PublicError::Timeout { status: 408 }
         );
+    }
+
+    #[rstest::rstest]
+    #[case::openai_compatible_422("mistral", 422, PublicError::BadRequest)]
+    #[case::openai_compatible_400("mistral", 400, PublicError::Timeout { status: 408 })]
+    #[case::other_family_422("cohere", 422, PublicError::Timeout { status: 408 })]
+    fn timeout_markers_echoed_by_an_openai_compatible_422_stay_a_bad_request(
+        #[case] provider: &str,
+        #[case] status: u16,
+        #[case] expected: PublicError,
+        #[values(
+            "Request Timeout Error",
+            "Request timed out",
+            "Timed out generating response",
+            "The read operation timed out"
+        )]
+        marker: &str,
+    ) {
+        assert_eq!(mapped(provider, &http(status, marker)).error, expected);
     }
 
     #[test]

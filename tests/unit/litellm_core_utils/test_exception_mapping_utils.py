@@ -813,6 +813,10 @@ def test_lemonade_context_window_error_mapping():
         "A timeout occurred",
         "The server had an error processing your request.",
         "Web server is returning an unknown error",
+        "Request Timeout Error",
+        "Request timed out",
+        "Timed out generating response",
+        "The read operation timed out",
     ],
 )
 def test_openai_compatible_422_is_a_bad_request_whatever_text_it_echoes(echoed_text):
