@@ -181,6 +181,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 from litellm.llms.cohere.common_utils import CohereModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
+from litellm.llms.hyperbolic.chat.transformation import hyperbolic_api_base_accepts_stored_key
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     DeferredReasoningDropWarnings,
     OpenAIGPT5Config,
@@ -3028,7 +3029,11 @@ def _missing_provider_key_error(ctx: CompletionDispatchContext) -> Authenticatio
     forwarded_headers: Final = _FORWARDED_HEADERS_ADAPTER.validate_python(ctx.headers or litellm.headers)
     if (
         ctx.custom_llm_provider == "hyperbolic"
-        and not (ctx.api_key or litellm.api_key or uses_openai_client)
+        and not (
+            ctx.api_key
+            or uses_openai_client
+            or (litellm.api_key and hyperbolic_api_base_accepts_stored_key(ctx.api_base))
+        )
         and not any(name.lower() == "authorization" for name in forwarded_headers or {})
     ):
         return AuthenticationError(

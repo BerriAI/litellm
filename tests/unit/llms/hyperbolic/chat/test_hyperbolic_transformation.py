@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+from typing import Final
 
 import httpx
 import pytest
@@ -181,29 +182,41 @@ _SCALAR_DEFAULTS = {
 }
 
 
+@pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])
 @pytest.mark.parametrize(
-    ("model", "api_base"),
+    "api_base",
     [
-        *(
-            (model, api_base)
-            for model in ("deepseek-v3", "hyperbolic/deepseek-v3")
-            for api_base in (
-                "https://api.hyperbolic.ai:8443/inference/v1",
-                "https://api.hyperbolic.ai/inference/v1/../../v2/ssh-keys",
-                "https://api.hyperbolic.ai/inference/v1?x=1",
-                "https://api.hyperbolic.ai/inference/v1#x",
-                "https://api.hyperbolic.ai/inference/v1?",
-                "https://user@api.hyperbolic.ai/inference/v1",
-                "https://api.hyperbolic.ai/inference/v1/%2e%2e/x",
-                "https://api.hyperbolic.xyz/v1/extra",
-            )
-        ),
-        ("hyperbolic/deepseek-v3", "https://api.hyperbolic.ai./inference/v1"),
-        ("hyperbolic/deepseek-v3", "https://api%2ehyperbolic.ai/inference/v1"),
-        ("hyperbolic/deepseek-v3", "http://localhost:8080/v1"),
+        "https://api.hyperbolic.ai:8443/inference/v1",
+        "https://api.hyperbolic.ai/inference/v1/../../v2/ssh-keys",
+        "https://api.hyperbolic.ai/inference/v1?x=1",
+        "https://api.hyperbolic.ai/inference/v1#x",
+        "https://api.hyperbolic.ai/inference/v1?",
+        "https://user@api.hyperbolic.ai/inference/v1",
+        "https://api.hyperbolic.ai/inference/v1/%2e%2e/x",
+        "https://api.hyperbolic.xyz/v1/extra",
     ],
 )
-def test_get_llm_provider_hyperbolic_withholds_stored_key_from_non_default_api_base(monkeypatch, model, api_base):
+def test_get_llm_provider_hyperbolic_withholds_stored_key_from_non_canonical_api_base(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str
+) -> None:
+    _assert_stored_key_withheld(monkeypatch, model, api_base)
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.hyperbolic.ai./inference/v1",
+        "https://api%2ehyperbolic.ai/inference/v1",
+        "http://localhost:8080/v1",
+    ],
+)
+def test_get_llm_provider_hyperbolic_prefix_withholds_stored_key_from_other_host(
+    monkeypatch: pytest.MonkeyPatch, api_base: str
+) -> None:
+    _assert_stored_key_withheld(monkeypatch, "hyperbolic/deepseek-v3", api_base)
+
+
+def _assert_stored_key_withheld(monkeypatch: pytest.MonkeyPatch, model: str, api_base: str) -> None:
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "hyperbolic-env-key")
     _, provider, api_key, resolved = get_llm_provider(model=model, api_base=api_base)
     assert (provider, api_key, resolved) == ("hyperbolic", None, api_base)
@@ -233,28 +246,34 @@ def test_get_llm_provider_hyperbolic_env_api_base_uses_stored_key(monkeypatch):
     assert (provider, api_key, resolved) == ("hyperbolic", "hyperbolic-env-key", api_base)
 
 
-def _capture_outbound_requests(monkeypatch) -> list[tuple[str, str | None]]:
-    sent: list[tuple[str, str | None]] = []
+def _capture_outbound_requests(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | None]]:
+    sent: Final[list[tuple[str, str | None]]] = []
 
-    def send(self, request, **kwargs):
+    def handler(request: httpx.Request) -> httpx.Response:
         sent.append((str(request.url), request.headers.get("authorization")))
-        return httpx.Response(404, json={"error": "not found"}, request=request)
+        return httpx.Response(404, json={"error": "not found"})
 
-    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(litellm, "client_session", httpx.Client(transport=httpx.MockTransport(handler)))
     return sent
 
 
 @pytest.mark.parametrize(
-    ("stored_key", "api_base"),
-    [(None, None), ("hyperbolic-env-key", "http://localhost:8080/v1")],
+    ("stored_key", "global_key", "api_base"),
+    [
+        (None, None, None),
+        ("hyperbolic-env-key", None, "http://localhost:8080/v1"),
+        (None, "global-key", "http://localhost:8080/v1"),
+    ],
 )
-def test_hyperbolic_completion_without_usable_key_sends_nothing(monkeypatch, stored_key, api_base):
+def test_hyperbolic_completion_without_usable_key_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch, stored_key: str | None, global_key: str | None, api_base: str | None
+) -> None:
     monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
     if stored_key:
         monkeypatch.setenv("HYPERBOLIC_API_KEY", stored_key)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
-    monkeypatch.setattr(litellm, "api_key", None)
-    sent = _capture_outbound_requests(monkeypatch)
+    monkeypatch.setattr(litellm, "api_key", global_key)
+    sent: Final = _capture_outbound_requests(monkeypatch)
     with pytest.raises(litellm.exceptions.AuthenticationError, match="pass api_key"):
         litellm.completion(
             model="hyperbolic/deepseek-v3", messages=[{"role": "user", "content": "hi"}], api_base=api_base
@@ -262,19 +281,30 @@ def test_hyperbolic_completion_without_usable_key_sends_nothing(monkeypatch, sto
     assert sent == []
 
 
-def test_hyperbolic_completion_with_authorization_header_sends_only_that_header(monkeypatch):
+def test_hyperbolic_completion_sends_global_key_to_default_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "api_key", "global-key")
+    sent: Final = _capture_outbound_requests(monkeypatch)
+    with pytest.raises(litellm.exceptions.NotFoundError):
+        litellm.completion(model="hyperbolic/deepseek-v3", messages=[{"role": "user", "content": "hi"}], num_retries=0)
+    assert sent == [("https://api.hyperbolic.ai/inference/v1/chat/completions", " ".join(("Bearer", "global-key")))]
+
+
+def test_hyperbolic_completion_with_authorization_header_sends_only_that_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
     monkeypatch.setattr(litellm, "api_key", None)
-    sent = _capture_outbound_requests(monkeypatch)
+    sent: Final = _capture_outbound_requests(monkeypatch)
     with pytest.raises(litellm.exceptions.NotFoundError):
         litellm.completion(
             model="hyperbolic/deepseek-v3",
             messages=[{"role": "user", "content": "hi"}],
-            headers={"Authorization": "Bearer caller-token"},
+            headers={"Authorization": " ".join(("Bearer", "caller-token"))},
             num_retries=0,
         )
-    assert sent == [("https://api.hyperbolic.ai/inference/v1/chat/completions", "Bearer caller-token")]
+    assert sent == [("https://api.hyperbolic.ai/inference/v1/chat/completions", " ".join(("Bearer", "caller-token")))]
 
 
 @pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])
