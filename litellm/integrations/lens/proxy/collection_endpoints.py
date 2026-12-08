@@ -26,6 +26,7 @@ from litellm.integrations.lens.proxy.tracing_endpoints import (
 )
 from litellm.integrations.lens.proxy.tracing_runtime import gateway_logger_settings
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -58,6 +59,12 @@ class EntityRule(CollectionEntity):
 def _admin(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> None:
     if auth.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(403, "Gateway administrator access required.")
+
+
+def _dashboard_owner(auth: UserAPIKeyAuth) -> str:
+    if not auth.user_id or not is_ui_session_credential(auth):
+        raise HTTPException(401, "A dashboard session is required.")
+    return auth.user_id
 
 
 def _db() -> PrismaClient:
@@ -116,7 +123,8 @@ async def collection_rules(
     entity_id: Annotated[str | None, Query(max_length=512)] = None,
 ) -> tuple[EntityRule, ...]:
     admin: Final = auth.user_role == LitellmUserRoles.PROXY_ADMIN
-    if not admin and (not auth.user_id or kind != "key"):
+    owner: Final = None if admin else _dashboard_owner(auth)
+    if owner is not None and kind != "key":
         raise HTTPException(403, "Only your own virtual keys are available.")
     writer: Final = _db().writer_db
     entities: Final = await find_entities(
@@ -127,7 +135,7 @@ async def collection_rules(
         limit=limit,
         kind=kind,
         entity_id=entity_id,
-        owner_id=None if admin else auth.user_id,
+        owner_id=owner,
     )
     if not entities:
         return ()
@@ -164,9 +172,7 @@ async def set_collection_rule(kind: Scope, entity_id: str, change: RuleChange) -
 
 @router.get("/me")
 async def my_collection(auth: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)]) -> CollectionDecision:
-    if not auth.user_id:
-        raise HTTPException(403, "Sign in to see your personal settings.")
-    subject: Final = LensSubject(user_id=auth.user_id)
+    subject: Final = LensSubject(user_id=_dashboard_owner(auth))
     decisions: Final = await collection_decisions(_db().writer_db, (subject,), automatic=True)
     return decisions[subject]
 

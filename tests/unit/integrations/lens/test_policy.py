@@ -15,6 +15,7 @@ from litellm.integrations.lens.policy import (
     lens_logging_metadata_error,
     lens_policy_for_auth,
     lens_policy_for_call,
+    record_lens_admission,
 )
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
@@ -175,3 +176,40 @@ async def test_peer_reuses_shared_allow_and_deny_locally_until_its_configured_tt
     clock.return_value = 26.0
     assert await blocked_lens_owners(owners) == {"allowed"}
     assert len(store.commands) == 2
+
+
+@pytest.mark.asyncio
+async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def read(_sql: str, _data: str) -> tuple[dict[str, object], ...]:
+        entered.set()
+        await release.wait()
+        return (
+            {
+                "idx": 0,
+                "mode": "everyone",
+                "key_setting": None,
+                "user_setting": None,
+                "team_setting": None,
+                "org_setting": None,
+                "excluded": False,
+                "opted_out": False,
+            },
+        )
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
+    monkeypatch.setattr("litellm.integrations.lens.policy.LENS_ADMISSION_TIMEOUT_SECONDS", float("inf"))
+    owners: Final = tuple(UserAPIKeyAuth(user_id=str(i)) for i in range(12))
+    tasks: Final = tuple(asyncio.create_task(record_lens_admission(owner)) for owner in owners)
+    try:
+        await entered.wait()
+        assert 0 < sum(owner.lens_admission is None for owner in owners) <= 4
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert any(owner.lens_admission and owner.lens_admission.lookup_failed for owner in owners)
+    next_owner: Final = UserAPIKeyAuth(user_id="next")
+    await record_lens_admission(next_owner)
+    assert next_owner.lens_admission and next_owner.lens_admission.enabled

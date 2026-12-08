@@ -56,18 +56,26 @@ class _ExclusionsDB:
         return ({"opted_out": self.opted_out, "excluded": self.excluded},)
 
 
-def _client(role: LitellmUserRoles) -> TestClient:
+def _client(role: LitellmUserRoles, *, dashboard: bool = False) -> TestClient:
     app: Final = FastAPI()
     app.include_router(privacy_endpoints.router)
     app.include_router(collection_endpoints.router)
-    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role, user_id="key-owner")
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=role, user_id="key-owner", team_id=UI_SESSION_TOKEN_TEAM_ID if dashboard else None
+    )
     return TestClient(app)
 
 
 def test_view_only_admin_has_the_same_personal_rule_scope_as_a_member() -> None:
-    client: Final = _client(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+    client: Final = _client(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, dashboard=True)
     response: Final = client.get("/lens/collection/rules", params={"kind": "user", "rules_only": False})
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("path", ("/lens/collection/me", "/lens/collection/rules?kind=key"))
+def test_personal_collection_details_require_a_dashboard_session(path: str) -> None:
+    response: Final = _client(LitellmUserRoles.INTERNAL_USER).get(path)
+    assert response.status_code == 401
 
 
 @pytest.mark.parametrize("verb", ("get", "patch"))

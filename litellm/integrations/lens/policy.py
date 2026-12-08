@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
+from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
@@ -9,6 +10,7 @@ from litellm.constants import (
     LENS_ADMISSION_TIMEOUT_SECONDS,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     PROXY_DB_LOOKUP_DEADLINE_SECONDS,
+    PROXY_DB_LOOKUP_MAX_CONCURRENCY,
 )
 from litellm.integrations.lens.collection import CollectionDecision, LensSubject, collection_decisions
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
 LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
+_ADMISSION_SLOTS: Final = BoundedSemaphore(min(4, PROXY_DB_LOOKUP_MAX_CONCURRENCY))
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,10 +212,19 @@ async def managed_decisions(
     return decisions or {}
 
 
+async def _admit(subject: LensSubject) -> CollectionDecision | None:
+    if not _ADMISSION_SLOTS.acquire(blocking=False):
+        return None
+    try:
+        return (await managed_decisions((subject,), timeout=LENS_ADMISSION_TIMEOUT_SECONDS)).get(subject)
+    finally:
+        _ADMISSION_SLOTS.release()
+
+
 async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
     subject: Final = lens_policy_for_auth(auth).subject
     if subject is not None:
-        decision: Final = (await managed_decisions((subject,), timeout=LENS_ADMISSION_TIMEOUT_SECONDS)).get(subject)
+        decision: Final = await _admit(subject)
         auth.record_lens_admission(
             decision or CollectionDecision(enabled=False, source="unconfigured", lookup_failed=True)
         )
