@@ -1,9 +1,11 @@
+from unittest.mock import Mock
 
+import httpx
 import pytest
-
 
 import litellm
 from litellm.llms.azure_ai.rerank.transformation import AzureAIRerankConfig
+from litellm.types.rerank import RerankResponse
 
 
 class TestAzureAIRerankConfigGetCompleteUrl:
@@ -12,7 +14,7 @@ class TestAzureAIRerankConfigGetCompleteUrl:
         self.model = "azure_ai/cohere-rerank-v4.0-pro"
 
     def test_api_base_required(self):
-        with pytest.raises(ValueError, match='Azure AI API Base is required\\. api_base=None\\. Set in') as exc_info:
+        with pytest.raises(ValueError, match="Azure AI API Base is required\\. api_base=None\\. Set in") as exc_info:
             self.config.get_complete_url(api_base=None, model=self.model)
 
         assert "api_base=None" in str(exc_info.value)
@@ -27,7 +29,7 @@ class TestAzureAIRerankConfigGetCompleteUrl:
         ],
     )
     def test_api_base_requires_scheme(self, api_base):
-        with pytest.raises(ValueError, match='Azure AI API Base must be an absolute URL including scheme') as exc_info:
+        with pytest.raises(ValueError, match="Azure AI API Base must be an absolute URL including scheme") as exc_info:
             self.config.get_complete_url(api_base=api_base, model=self.model)
 
         error_message = str(exc_info.value).lower()
@@ -116,3 +118,50 @@ class TestAzureAIRerankConfigValidateEnvironment:
         )
 
         assert headers["Authorization"] == "Bearer entra-token"
+
+
+class TestAzureAIRerankCohereV5Response:
+    """Cohere Rerank v5 on Azure AI Foundry bills per input token."""
+
+    def _transform(self, payload: object) -> RerankResponse:
+        return AzureAIRerankConfig().transform_rerank_response(
+            model="azure_ai/Cohere-rerank-v5-fast",
+            raw_response=httpx.Response(200, json=payload),
+            model_response=RerankResponse(),
+            logging_obj=Mock(),
+        )
+
+    def test_preserves_reported_input_tokens(self):
+        response = self._transform(
+            {
+                "id": "rerank-v5",
+                "results": [{"index": 1, "relevance_score": 0.9}],
+                "meta": {"api_version": {"version": "2"}, "billed_units": {"input_tokens": 115}},
+            }
+        )
+
+        assert response.model_dump()["meta"] == {
+            "api_version": {"version": "2"},
+            "billed_units": {"input_tokens": 115},
+        }
+
+    def test_bills_reported_input_tokens(self, _local_model_cost_map):
+        response = self._transform(
+            {
+                "id": "rerank-v5",
+                "results": [{"index": 1, "relevance_score": 0.9}],
+                "meta": {"api_version": {"version": "2"}, "billed_units": {"input_tokens": 115}},
+            }
+        )
+
+        cost = litellm.completion_cost(
+            completion_response=response, model="azure_ai/cohere-rerank-v5-fast", call_type="rerank"
+        )
+
+        assert cost == pytest.approx(115 * 2e-08)
+
+
+@pytest.fixture
+def _local_model_cost_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
