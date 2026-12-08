@@ -9,7 +9,7 @@ from functools import cache, lru_cache, partial
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
-from typing import Any, Final, Literal, Protocol, TypeAlias
+from typing import Any, Final, Literal, NoReturn, Protocol, TypeAlias
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
@@ -2061,6 +2061,24 @@ class BudgetThrottleRequest(BatchLimitRequest, Protocol):
 BUDGET_THROTTLE_METADATA_KEY: Final = "throttle_on_budget_exceeded"
 
 
+def _is_budget_throttle_change_allowed(stored_throttle: object, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    return user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value or stored_throttle is True
+
+
+def _requests_budget_throttle_in_metadata(data: BatchLimitRequest) -> bool:
+    return (
+        "metadata" in data.model_fields_set
+        and (data.metadata or EMPTY_MAPPING).get(BUDGET_THROTTLE_METADATA_KEY) is True
+    )
+
+
+def _raise_budget_throttle_is_admin_only() -> NoReturn:
+    raise HTTPException(
+        status_code=403,
+        detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
+    )
+
+
 def enforce_budget_throttle_is_admin_only(
     data: BudgetThrottleRequest,
     stored_throttle: object,
@@ -2071,20 +2089,22 @@ def enforce_budget_throttle_is_admin_only(
     The flag keeps an over-budget key serving at a reduced rate instead of blocking it, so a
     holder-writable copy would let a caller spend past the key's budget.
     """
-    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+    if _is_budget_throttle_change_allowed(stored_throttle, user_api_key_dict):
         return
-    if stored_throttle is True:
+    if data.throttle_on_budget_exceeded is True or _requests_budget_throttle_in_metadata(data):
+        _raise_budget_throttle_is_admin_only()
+
+
+def enforce_budget_throttle_metadata_is_admin_only(
+    data: BatchLimitRequest,
+    stored_throttle: object,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """The same rule for requests that can only carry the flag inside metadata, like /user/new."""
+    if _is_budget_throttle_change_allowed(stored_throttle, user_api_key_dict):
         return
-    in_metadata: Final = (
-        (data.metadata or EMPTY_MAPPING).get(BUDGET_THROTTLE_METADATA_KEY)
-        if "metadata" in data.model_fields_set
-        else None
-    )
-    if data.throttle_on_budget_exceeded is True or in_metadata is True:
-        raise HTTPException(
-            status_code=403,
-            detail={"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."},
-        )
+    if _requests_budget_throttle_in_metadata(data):
+        _raise_budget_throttle_is_admin_only()
 
 
 VECTOR_STORE_INDEX_GRANTS_METADATA_KEY: Final = "allowed_vector_store_indexes"

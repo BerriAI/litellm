@@ -6,7 +6,6 @@ import pytest
 import respx
 
 import litellm
-
 from litellm.llms.runwayml.image_generation.transformation import RunwayMLImageGenerationConfig
 from litellm.types.utils import ImageResponse
 
@@ -140,3 +139,23 @@ async def test_async_task_polling_uses_the_configured_api_base(
 
     assert poll.called
     assert image_response.data is not None and image_response.data[0].url == "https://cdn.example/image.png"
+
+
+@pytest.mark.parametrize(
+    ("size", "expected_ratio"),
+    [
+        ("1792x1024", "1920:1080"),
+        ("1024x1792", "1080:1920"),
+    ],
+)
+def test_openai_wide_and_tall_sizes_map_to_ratios_gen4_image_accepts(size: str, expected_ratio: str):
+    config: Final = RunwayMLImageGenerationConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"size": size}, optional_params={}, model="gen4_image", drop_params=False
+    )
+
+    request_body: Final = config.transform_image_generation_request(
+        model="gen4_image", prompt="a lighthouse", optional_params=optional_params, litellm_params={}, headers={}
+    )
+
+    assert request_body == {"model": "gen4_image", "promptText": "a lighthouse", "ratio": expected_ratio}
