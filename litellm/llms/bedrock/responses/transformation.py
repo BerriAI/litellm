@@ -203,6 +203,19 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         return bedrock_supports_openai_responses(_without_chat_completions_route(model), litellm.model_cost)
 
     @classmethod
+    def serves_chat_bridge(
+        cls, model: str | None, provider: str | None, model_info: Mapping[str, object] | None
+    ) -> bool:
+        from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
+
+        return (
+            model is not None
+            and (provider == "bedrock" or (provider is None and model.startswith("bedrock/")))
+            and cls.supports_model(model.removeprefix("bedrock/"))
+            and chat_completion_ends_in_responses_api(model, provider, model_info)
+        )
+
+    @classmethod
     def for_model(cls, model: str | None) -> "BedrockOpenAIResponsesConfig | None":
         """This config when ``model`` is served on the OpenAI Responses surface, else ``None``.
 

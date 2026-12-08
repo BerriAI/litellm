@@ -7615,18 +7615,93 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
         ("qa-chat-only", None, False),
     ],
 )
+@pytest.mark.parametrize(("global_opt_in", "request_opt_in"), [(False, None), (False, True), (True, False)])
 def test_bedrock_system_prompt_follows_native_responses_capability(
-    model: str, base_model: str | None, native: bool, monkeypatch: pytest.MonkeyPatch
+    model: str,
+    base_model: str | None,
+    native: bool,
+    global_opt_in: bool,
+    request_opt_in: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", global_opt_in)
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-chat-only", {"supported_endpoints": ["/v1/chat/completions"]})
     request: Final = _bridged_transform_request(
         model,
         [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
-        {"custom_llm_provider": "bedrock", "base_model": base_model},
+        {"custom_llm_provider": "bedrock", "base_model": base_model, "enable_prompt_caching": request_opt_in},
     )
-    assert request.get("instructions") == (None if native else "Be brief.")
-    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
+    cached: Final = native and (global_opt_in or request_opt_in is True)
+    assert request.get("instructions") == (None if cached else "Be brief.")
+    assert request["input"] == [*([_system_input_item("Be brief.")] if cached else []), _USER_HI]
+    assert "enable_prompt_caching" not in request
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "default",
+        "opt-in",
+        "global",
+        "client-breakpoint",
+        "top-level",
+        "marked-system",
+        "marked-tool",
+        "one-shot-subagent",
+    ],
+)
+@pytest.mark.asyncio
+async def test_bedrock_system_cache_policy_through_the_public_api(
+    surface: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", case == "global")
+    model: Final = "bedrock/global.openai.gpt-6.2-sol"
+    prompt: Final = "x-anthropic-billing-header: cc_is_subagent=true;" if case == "one-shot-subagent" else "Be brief."
+    user: Final = (
+        [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]
+        if case == "client-breakpoint"
+        else "hi"
+    )
+    system: Final = (
+        [{"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}]
+        if case == "marked-system"
+        else prompt
+    )
+    function: Final = {"name": "weather", "input_schema": {"type": "object", "properties": {}}}
+    tool: Final = (
+        function
+        if surface == "messages"
+        else {"type": "function", "function": {"name": "weather", "parameters": function["input_schema"]}}
+    )
+    params: Final = {
+        "model": model,
+        "model_info": {"mode": "responses"},
+        "api_key": "test-key",
+        "aws_region_name": "us-east-1",
+        "drop_params": True,
+        "proxy_server_request": {"headers": {"user-agent": "claude-cli/2.1.263 (external, cli)"}},
+        **({} if case == "default" else {"enable_prompt_caching": case != "global"}),
+        **({"cache_control": {"type": "ephemeral"}} if case == "top-level" else {}),
+        **({"tools": [{**tool, "cache_control": {"type": "ephemeral"}}]} if case == "marked-tool" else {}),
+    }
+    history: Final = [{"role": "user", "content": user}]
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(
+            url__startswith="https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses"
+        ).mock(return_value=httpx.Response(200, json=_searched_responses_body(model)))
+        if surface == "messages":
+            await litellm.anthropic.messages.acreate(messages=history, system=system, max_tokens=64, **params)
+        else:
+            await litellm.acompletion(messages=[{"role": "system", "content": system}, *history], **params)
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert "enable_prompt_caching" not in sent
+    assert b'"cache_control"' not in upstream.calls.last.request.content
+    cached: Final = case in ("opt-in", "global", "marked-system")
+    assert sent.get("instructions") == (None if cached else prompt)
+    assert sent["input"][0]["role"] == ("system" if cached else "user")
 
 
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():

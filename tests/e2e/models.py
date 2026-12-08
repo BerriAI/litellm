@@ -1458,6 +1458,7 @@ class LiteLLMParamsBody(BaseModel):
     responses_api_version: str | None = None
     realtime_protocol: str | None = None
     allowed_openai_params: list[str] | None = None
+    enable_prompt_caching: bool | None = None
     drop_params: bool | None = None
     thought_signature_in_tool_call_id: bool | None = None
     aws_access_key_id: str | None = Field(default=None, repr=False)

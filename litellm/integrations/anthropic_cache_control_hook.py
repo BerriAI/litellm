@@ -1554,7 +1554,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
 
     @staticmethod
     def _request_has_cache_control(
-        messages: list[AllMessageValues],
+        messages: Sequence[AllMessageValues],
         system: str | Sequence[object] | None,
         tools: Sequence[object] | None = None,
         cache_control: object = None,
@@ -1577,6 +1577,36 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             else AnthropicCacheControlHook.count_external_cache_breakpoints(tools, cache_control, request_kwargs)
         )
         return AnthropicCacheControlHook.count_request_cache_breakpoints(messages, system) + external_breakpoints > 0
+
+    @staticmethod
+    def default_caching_enabled(request_opt_in: object) -> bool:
+        import litellm
+
+        return litellm.enable_anthropic_prompt_caching is True or request_opt_in is True
+
+    @staticmethod
+    def request_allows_default_caching(
+        messages: Sequence[AllMessageValues],
+        system: str | Sequence[object] | None,
+        tools: Sequence[object] | None,
+        cache_control: object,
+        request_kwargs: object,
+        on_messages_route: bool = False,
+        *,
+        bridged_chat: bool = False,
+    ) -> bool:
+        if AnthropicCacheControlHook._request_has_cache_control(
+            messages, system, tools, cache_control, request_kwargs, on_messages_route
+        ):
+            return False
+        first: Final = (_validated_object_mapping(messages[0]) or {}) if bridged_chat and len(messages) == 2 else {}
+        leading_system: Final = first.get("role") == "system"
+        return not is_claude_code_one_shot_subagent_request(
+            messages[1:] if leading_system else messages,
+            first.get("content") if leading_system else system,
+            tools,
+            AnthropicCacheControlHook._request_user_agent(request_kwargs),
+        )
 
     @staticmethod
     def get_default_injection_points(
@@ -1602,21 +1632,12 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         supported explicit-cache transport, the model lacks prompt-caching
         support, or the request already carries client-supplied cache_control.
         """
-        import litellm
-
-        if litellm.enable_anthropic_prompt_caching is not True and enable_prompt_caching is not True:
+        if not AnthropicCacheControlHook.default_caching_enabled(enable_prompt_caching):
             return []
-
         if not supports_anthropic_cache_control(model, custom_llm_provider, model_info):
             return []
-
-        if AnthropicCacheControlHook._request_has_cache_control(
+        if not AnthropicCacheControlHook.request_allows_default_caching(
             messages, system, tools, cache_control, request_kwargs, on_messages_route
-        ):
-            return []
-
-        if is_claude_code_one_shot_subagent_request(
-            messages, system, tools, AnthropicCacheControlHook._request_user_agent(request_kwargs)
         ):
             return []
 
@@ -1825,14 +1846,18 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         ``litellm.enable_anthropic_prompt_caching`` or the per-request
         ``enable_prompt_caching`` kwarg (stamped from key metadata) is on,
         synthesize default breakpoints for the native /v1/messages path; those
-        defaults alone stand down on client marks. Pops both keys from kwargs;
-        if remaining (non-message) points exist they are written back so
-        downstream transforms can handle them.
+        defaults alone stand down on client marks. The Bedrock Responses bridge
+        consumes its opt-in after Messages translation.
+        Remaining non-message points are written back for downstream transforms.
         """
+        import litellm
+
         typed_messages = cast(list[AllMessageValues], messages)  # cast-ok: Anthropic-shaped dicts from v1/messages
-        enable_prompt_caching: Final = cast(  # cast-ok: kwargs is untyped; key stamped as bool by the proxy
-            bool | None, kwargs.pop("enable_prompt_caching", None)
-        )
+        enable_prompt_caching: Final = kwargs.get("enable_prompt_caching") is True
+        if not enable_prompt_caching or not litellm.BedrockOpenAIResponsesConfig.serves_chat_bridge(
+            model, custom_llm_provider, routed_model_info(kwargs.get("model_info"))
+        ):
+            kwargs.pop("enable_prompt_caching", None)
         cache_control: Final = kwargs.get("cache_control")
         configured: Final = configured_injection_points(kwargs.pop("cache_control_injection_points", None))
         injection_points: Final[Sequence[CacheControlInjectionPoint]] = configured or (

@@ -6904,7 +6904,7 @@ def completion(
                 acompletion=acompletion,
                 logging_obj=logging,
                 optional_params=bridge_optional_params,
-                litellm_params=litellm_params,
+                litellm_params={**litellm_params, "enable_prompt_caching": routing_kwargs.get("enable_prompt_caching")},
                 timeout=timeout,
                 client=client,  # pass AsyncOpenAI, OpenAI client
                 custom_llm_provider=custom_llm_provider,

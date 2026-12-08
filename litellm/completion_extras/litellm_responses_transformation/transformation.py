@@ -1501,7 +1501,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         """Build sanitized litellm_params with merged metadata."""
         responses_optional_param_keys: Final = set(ResponsesAPIOptionalRequestParams.__annotations__.keys())
         sanitized: Final[dict[str, object]] = {
-            key: value for key, value in litellm_params.items() if key not in responses_optional_param_keys
+            key: value
+            for key, value in litellm_params.items()
+            if key not in responses_optional_param_keys and key != "enable_prompt_caching"
         }
         legacy_metadata: Final = litellm_params.get("metadata")
         existing_litellm_metadata: Final = litellm_params.get("litellm_metadata")
@@ -1562,7 +1564,17 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
         supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
-            provider == LlmProviders.BEDROCK.value and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
+            provider == LlmProviders.BEDROCK.value
+            and AnthropicCacheControlHook.default_caching_enabled(litellm_params.get("enable_prompt_caching"))
+            and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
+            and AnthropicCacheControlHook.request_allows_default_caching(
+                messages,
+                None,
+                _effective_tools(request_params),
+                request_params.get("cache_control"),
+                {**litellm_params, **request_params},
+                bridged_chat=True,
+            )
         )
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models

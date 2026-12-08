@@ -16,6 +16,7 @@ import litellm
 from litellm._internal_context import resent_on
 from litellm._logging import verbose_logger
 from litellm.caching.caching import with_caller_message_count
+from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
@@ -909,6 +910,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             drop_params=drop_params,
             translate_bare_output_effort=extra_kwargs.get("reasoning_effort") is None,
+            keep_cache_control=(
+                AnthropicCacheControlHook.default_caching_enabled(extra_kwargs.get("enable_prompt_caching"))
+                and litellm.BedrockOpenAIResponsesConfig.serves_chat_bridge(
+                    model, target_provider, deployment_model_info
+                )
+            ),
             default_effort=deployment_effort,
         )
 
