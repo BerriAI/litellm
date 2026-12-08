@@ -290,21 +290,25 @@ def test_hyperbolic_completion_sends_global_key_to_default_api_base(monkeypatch:
     assert sent == [("https://api.hyperbolic.ai/inference/v1/chat/completions", " ".join(("Bearer", "global-key")))]
 
 
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+@pytest.mark.parametrize("global_key", [None, "global-key"])
+@pytest.mark.parametrize("header_param", ["headers", "extra_headers"])
 def test_hyperbolic_completion_with_authorization_header_sends_only_that_header(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, header_name: str, global_key: str | None, header_param: str
 ) -> None:
     monkeypatch.delenv("HYPERBOLIC_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
-    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "api_key", global_key)
     sent: Final = _capture_outbound_requests(monkeypatch)
     with pytest.raises(litellm.exceptions.NotFoundError):
         litellm.completion(
             model="hyperbolic/deepseek-v3",
             messages=[{"role": "user", "content": "hi"}],
-            headers={"Authorization": " ".join(("Bearer", "caller-token"))},
+            api_base="https://gateway.test/v1",
             num_retries=0,
+            **{header_param: {header_name: " ".join(("Bearer", "caller-token"))}},
         )
-    assert sent == [("https://api.hyperbolic.ai/inference/v1/chat/completions", " ".join(("Bearer", "caller-token")))]
+    assert sent == [("https://gateway.test/v1/chat/completions", " ".join(("Bearer", "caller-token")))]
 
 
 @pytest.mark.parametrize("model", ["deepseek-v3", "hyperbolic/deepseek-v3"])
