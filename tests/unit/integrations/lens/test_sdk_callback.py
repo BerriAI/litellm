@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -16,12 +16,13 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import litellm
 from litellm.integrations.arize.arize import ArizeLogger
-from litellm.integrations.lens.collection import CollectionDecision
+from litellm.integrations.lens.collection import CollectionMode
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
 from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from tests.unit.integrations.lens.collection_database import CollectionDatabase
 
 
 def _spans_in_batch(batch: ExportTraceServiceRequest) -> Iterator[Span]:
@@ -158,25 +159,6 @@ async def test_lens_callback_respects_authenticated_export_policy(
 
     assert callback._tracer_provider.force_flush()
     assert bool(endpoint.call_count) is enabled
-
-
-@pytest.mark.asyncio
-async def test_gateway_managed_requests_use_only_the_gateway_exporter(requests_mock: requests_mock.Mocker) -> None:
-    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-
-    endpoint: Final = requests_mock.post("https://collector.example/v1/traces", content=b"")
-    callback: Final = LensLogger("https://collector.example", "<API_KEY>")
-    auth: Final = UserAPIKeyAuth(user_id="owner")
-    auth.record_lens_admission(CollectionDecision(enabled=True, source="team", message_content=False))
-    await callback.async_log_success_event(
-        {"litellm_params": {"metadata": {"user_api_key_auth": auth}}, "standard_logging_object": {"metadata": {}}},
-        None,
-        None,
-        None,
-    )
-    await GLOBAL_LOGGING_WORKER.flush()
-    assert callback._tracer_provider.force_flush()
-    assert endpoint.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -387,3 +369,33 @@ def test_trace_agent_exports_the_named_root_and_requests_to_lens(
     )
     assert {span.trace_id for span in spans} == {agent.trace_id}
     assert preset_exporter.get_finished_spans() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "exports"), ((None, 1), ("everyone", 0), ("selected", 0), ("paused", 0)))
+async def test_the_callback_keeps_exporting_until_an_administrator_configures_gateway_collection(
+    mode: CollectionMode | None,
+    exports: int,
+    collection_database: Callable[..., CollectionDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+    database: Final = collection_database(mode)
+    endpoint: Final = requests_mock.post("https://collector.example/v1/traces", content=b"")
+    callback: Final = LensLogger("https://collector.example", "<API_KEY>")
+    await callback.async_log_success_event(
+        {
+            "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(user_id="owner")}},
+            "standard_logging_object": {"metadata": {}},
+        },
+        None,
+        None,
+        None,
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert callback._tracer_provider.force_flush()
+    assert (endpoint.call_count, database.decision_reads) == (exports, 0)

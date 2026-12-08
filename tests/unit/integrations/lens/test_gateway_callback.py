@@ -1,66 +1,337 @@
 import asyncio
-import json
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Final
-from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.trace import NonRecordingSpan, SpanContext, use_span
-
-import litellm
-from litellm.integrations.lens.collection import CollectionDecision, LensSubject, resolve_collection
-from litellm.integrations.lens.gateway_callback import GatewayLensLogger, default_gateway_message_content
-from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, LensLoggingPolicy, lens_policy_for_auth
-from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
-
-
-@pytest.mark.parametrize(
-    ("overrides", "expected"),
-    [
-        ((False, True, True, True), (False, "key")),
-        ((None, False, True, True), (False, "user")),
-        ((None, None, False, True), (False, "team")),
-        ((None, None, None, True), (True, "organization")),
-        ((None, None, None, None), (False, "gateway")),
-    ],
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
 )
-def test_selected_collection_uses_the_closest_rule(
-    overrides: tuple[bool | None, bool | None, bool | None, bool | None], expected: tuple[bool, str]
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
+
+from litellm.integrations.lens.collection import CollectionDecision, CollectionMode, LensSubject
+from litellm.integrations.lens.exporter import MAX_BUFFER_EVENTS, MAX_EVENT_BYTES
+from litellm.integrations.lens.gateway_callback import (
+    RECEIPT_SECONDS,
+    GatewayLensLogger,
+    default_gateway_message_content,
+)
+from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, CollectionSnapshot, LensLoggingPolicy
+from tests.unit.integrations.lens.collection_database import CollectionDatabase
+
+STARTED: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+OWNER: Final = LensSubject(key_id="example-key-hash", user_id="owner", team_id="team")
+MESSAGES: Final = (
+    {"role": "user", "content": "First turn"},
+    {"role": "assistant", "content": "First reply"},
+    {"role": "user", "content": "Second turn"},
+)
+
+
+async def _no_wait(_seconds: float) -> None:
+    return None
+
+
+def _call(
+    call_id: str = "call",
+    *,
+    subject: LensSubject | None = OWNER,
+    admission: CollectionSnapshot | None = None,
+    content: str = "A reply",
+    reached_provider: bool = True,
+) -> dict[str, object]:
+    return {
+        "call_type": "acompletion",
+        "api_call_start_time": STARTED if reached_provider else None,
+        "litellm_params": {
+            "litellm_session_id": "conversation",
+            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, admission),
+        },
+        "standard_logging_object": {
+            "id": call_id,
+            "model": "test-model",
+            "call_type": "acompletion",
+            "session_id": "",
+            "messages": list(MESSAGES),
+            "response": {
+                "id": call_id,
+                "model": "test-model",
+                "choices": [{"message": {"role": "assistant", "content": content}}],
+            },
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+        },
+    }
+
+
+class Lens:
+    """Stands in for the Lens trace endpoint and keeps every span it accepted."""
+
+    def __init__(self, statuses: tuple[int, ...] = ()) -> None:
+        self.statuses: Final = list(statuses)
+        self.posts = 0
+        self.spans: Final[list[Span]] = []
+
+    def receive(self, request: httpx.Request) -> httpx.Response:
+        self.posts += 1
+        status: Final = self.statuses.pop(0) if self.statuses else 200
+        if status == 200:
+            batch: Final = ExportTraceServiceRequest.FromString(request.content)
+            self.spans.extend(span for resource in batch.resource_spans for span in resource.scope_spans[0].spans)
+        return httpx.Response(status, content=ExportTraceServiceResponse().SerializeToString())
+
+    def attributes(self) -> list[dict[str, str]]:
+        return [{a.key: a.value.string_value for a in span.attributes} for span in self.spans]
+
+
+async def _delivered(
+    calls: list[dict[str, object]],
+    *,
+    lens: Lens,
+    database: CollectionDatabase,
+    settings: Mapping[str, object] | None = None,
+    clock: Callable[[], float] = lambda: 0.0,
+    failed: bool = False,
+) -> GatewayLensLogger:
+    async def decide(subjects: tuple[LensSubject, ...]) -> Mapping[LensSubject, CollectionDecision]:
+        from litellm.integrations.lens.collection import collection_decisions
+
+        try:
+            return await collection_decisions(database, subjects, automatic=True)
+        except OSError:
+            return {}
+
+    async with httpx.AsyncClient(
+        base_url="https://lens.example", transport=httpx.MockTransport(lens.receive)
+    ) as client:
+        logger: Final = GatewayLensLogger(
+            client,
+            database,
+            settings if settings is not None else {"message_logging": True},
+            decide=decide,
+            configured=lambda: database.settings() if database.mode is not None else None,
+            sleep=_no_wait,
+            clock=clock,
+        )
+        logger.start()
+        log: Final = logger.async_log_failure_event if failed else logger.async_log_success_event
+        for call in calls:
+            await log(call, None, STARTED, STARTED)
+        await logger.aclose()
+    return logger
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_calls_reaches_lens_in_one_request_after_one_policy_read() -> None:
+    lens: Final = Lens()
+    database: Final = CollectionDatabase("everyone", {})
+    logger: Final = await _delivered([_call(f"call-{i}") for i in range(200)], lens=lens, database=database)
+    assert (len(lens.spans), lens.posts, database.decision_reads) == (200, 1, 1)
+    assert (logger.spans_sent, logger.spans_dropped) == (200, 0)
+    assert len({span.trace_id for span in lens.spans}) == 200
+    assert all(not span.parent_span_id for span in lens.spans)
+    assert {attributes["session.id"] for attributes in lens.attributes()} == {"conversation"}
+
+
+@pytest.mark.asyncio
+async def test_the_logging_callback_returns_while_lens_is_still_answering() -> None:
+    release: Final = asyncio.Event()
+    reached: Final = asyncio.Event()
+
+    async def slow(_request: httpx.Request) -> httpx.Response:
+        reached.set()
+        await release.wait()
+        return httpx.Response(200, content=ExportTraceServiceResponse().SerializeToString())
+
+    database: Final = CollectionDatabase("everyone", {})
+
+    async def decide(subjects: tuple[LensSubject, ...]) -> Mapping[LensSubject, CollectionDecision]:
+        return dict.fromkeys(subjects, CollectionDecision(enabled=True, source="gateway"))
+
+    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(slow)) as client:
+        logger: Final = GatewayLensLogger(
+            client, database, {}, decide=decide, configured=database.settings, sleep=_no_wait
+        )
+        logger.start()
+        await logger.async_log_success_event(_call("first"), None, STARTED, STARTED)
+        await reached.wait()
+        await logger.async_log_success_event(_call("second"), None, STARTED, STARTED)
+        assert (logger.spans_sent, len(logger.queue)) == (0, 1)
+        release.set()
+        await logger.aclose()
+    assert (logger.spans_sent, logger.spans_dropped) == (2, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("at_start", "at_delivery", "deployment", "captured"),
+    (
+        (True, True, None, True),
+        (False, True, None, False),
+        (True, False, None, False),
+        (None, True, None, True),
+        (True, True, "NO_CONTENT", False),
+    ),
+    ids=("allowed-throughout", "off-at-start", "turned-off-before-delivery", "no-start-record", "deployment-redacts"),
+)
+async def test_prompts_and_replies_are_sent_only_if_capture_was_on_from_start_to_delivery(
+    at_start: bool | None,
+    at_delivery: bool,
+    deployment: str | None,
+    captured: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    result: Final = resolve_collection("selected", *overrides)
-    assert (result.enabled, result.source) == expected
+    if deployment is not None:
+        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", deployment)
+    lens: Final = Lens()
+    database: Final = CollectionDatabase("everyone", {})
+    database.message_content = at_delivery
+    admission: Final = None if at_start is None else CollectionSnapshot(paused=False, message_content=at_start)
+    await _delivered([_call(admission=admission)], lens=lens, database=database, settings={})
+    (attributes,) = lens.attributes()
+    assert ("gen_ai.output.messages" in attributes, "gen_ai.input.messages" in attributes) == (captured, captured)
+    if captured:
+        assert "Second turn" in attributes["gen_ai.input.messages"]
+        assert "First turn" not in attributes["gen_ai.input.messages"]
+    assert lens.spans[0].attributes and attributes["gen_ai.request.model"] == "test-model"
 
 
-@pytest.mark.parametrize(("excluded", "opted_out"), [(True, False), (False, True), (True, True)])
-def test_individual_privacy_wins_over_explicit_enrollment(excluded: bool, opted_out: bool) -> None:
-    assert not resolve_collection("everyone", True, True, True, True, excluded, opted_out).enabled
-    assert not resolve_collection("paused", True, True, True, True).enabled
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "admission", "subject", "reached_provider", "sent"),
+    (
+        ("everyone", None, OWNER, True, 1),
+        (None, None, OWNER, True, 0),
+        ("paused", None, OWNER, True, 0),
+        ("everyone", CollectionSnapshot(paused=True, message_content=None), OWNER, True, 0),
+        ("everyone", None, None, True, 0),
+        ("everyone", None, OWNER, False, 0),
+        ("selected", None, OWNER, True, 0),
+        ("selected", None, LensSubject(user_id="enrolled"), True, 1),
+    ),
+    ids=(
+        "everyone",
+        "never-configured",
+        "paused",
+        "started-while-paused",
+        "unauthenticated",
+        "never-reached-a-provider",
+        "selected-not-enrolled",
+        "selected-enrolled",
+    ),
+)
+async def test_a_call_is_traced_only_when_the_gateway_policy_covers_it(
+    mode: CollectionMode | None,
+    admission: CollectionSnapshot | None,
+    subject: LensSubject | None,
+    reached_provider: bool,
+    sent: int,
+) -> None:
+    lens: Final = Lens()
+    database: Final = CollectionDatabase(mode, {"enrolled": {"user_setting": True}})
+    logger: Final = await _delivered(
+        [_call(subject=subject, admission=admission, reached_provider=reached_provider)], lens=lens, database=database
+    )
+    assert (len(lens.spans), logger.spans_dropped) == (sent, 0)
 
 
-def test_nonvirtual_credentials_are_hashed_regardless_of_their_format() -> None:
-    opaque: Final = "a" * 64
-    auth: Final = UserAPIKeyAuth(api_key=opaque, user_id="owner")
-    subject: Final = lens_policy_for_auth(auth).subject
-    assert subject is not None and subject.key_id == hash_token(opaque)
-    virtual: Final = auth.model_copy(update={"via_virtual_key": True, "token": hash_token(opaque)})
-    verified: Final = lens_policy_for_auth(virtual).subject
-    assert verified is not None and verified.key_id == virtual.token
+@pytest.mark.asyncio
+async def test_an_unreadable_policy_drops_the_traces_and_counts_them() -> None:
+    lens: Final = Lens()
+    database: Final = CollectionDatabase("everyone", {})
+    database.available = False
+    logger: Final = await _delivered([_call("one"), _call("two")], lens=lens, database=database)
+    assert (lens.posts, logger.spans_dropped, logger.last_error) == (0, 2, "collection policy unavailable")
 
 
-def test_dashboard_admission_uses_the_verified_billing_team() -> None:
-    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "posts", "sent", "dropped"),
+    (((503, 429, 200), 3, 1, 0), ((503, 503, 503), 3, 0, 1), ((400,), 1, 0, 1)),
+    ids=("recovers", "gives-up", "rejected"),
+)
+async def test_transient_lens_failures_are_retried_and_lasting_ones_are_counted(
+    statuses: tuple[int, ...], posts: int, sent: int, dropped: int
+) -> None:
+    lens: Final = Lens(statuses)
+    logger: Final = await _delivered([_call()], lens=lens, database=CollectionDatabase("everyone", {}))
+    assert (lens.posts, logger.spans_sent, logger.spans_dropped) == (posts, sent, dropped)
 
-    session: Final = UserAPIKeyAuth(user_id="owner", team_id=UI_SESSION_TOKEN_TEAM_ID)
-    session.bind_dashboard_session(session.model_copy())
-    original: Final = lens_policy_for_auth(session).subject
-    assert original is not None and original.billing_team_id is None
-    billed: Final = session.model_copy(update={"team_id": "selected-team"})
-    billed.bind_dashboard_session(session)
-    subject: Final = lens_policy_for_auth(billed).subject
-    assert subject is not None and subject.team_id == subject.billing_team_id == "selected-team"
+
+@pytest.mark.asyncio
+async def test_failed_calls_are_traced_as_errors() -> None:
+    lens: Final = Lens()
+    await _delivered([_call()], lens=lens, database=CollectionDatabase("everyone", {}), failed=True)
+    assert lens.spans[0].status.code == 2
+
+
+@pytest.mark.asyncio
+async def test_key_identity_is_left_out_when_the_deployment_redacts_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    identified: Final = Lens()
+    await _delivered([_call()], lens=identified, database=CollectionDatabase("everyone", {}))
+    monkeypatch.setattr("litellm.redact_user_api_key_info", True)
+    redacted: Final = Lens()
+    await _delivered([_call()], lens=redacted, database=CollectionDatabase("everyone", {}))
+    assert identified.attributes()[0]["litellm.api_key.hash"] == "example-key-hash"
+    assert identified.attributes()[0]["litellm.metadata.user_api_key_user_id"] == "owner"
+    assert not {key for key in redacted.attributes()[0] if key.startswith(("litellm.api_key", "litellm.team"))}
+    assert "litellm.metadata.user_api_key_user_id" not in redacted.attributes()[0]
+
+
+@pytest.mark.asyncio
+async def test_a_conversation_over_the_export_budget_is_traced_without_its_content() -> None:
+    lens: Final = Lens()
+    database: Final = CollectionDatabase("everyone", {})
+    database.message_content = True
+    logger: Final = await _delivered([_call(content="x" * (MAX_EVENT_BYTES + 1))], lens=lens, database=database)
+    (attributes,) = lens.attributes()
+    assert "gen_ai.output.messages" not in attributes and "gen_ai.input.messages" not in attributes
+    assert (attributes["gen_ai.request.model"], logger.spans_dropped) == ("test-model", 0)
+
+
+@pytest.mark.asyncio
+async def test_the_latest_delivery_is_recorded_at_most_once_per_interval() -> None:
+    now: Final = [0.0]
+    database: Final = CollectionDatabase("everyone", {})
+    lens: Final = Lens()
+
+    async def decide(subjects: tuple[LensSubject, ...]) -> Mapping[LensSubject, CollectionDecision]:
+        return dict.fromkeys(subjects, CollectionDecision(enabled=True, source="gateway"))
+
+    async def deliver_each(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    async with httpx.AsyncClient(
+        base_url="https://lens.example", transport=httpx.MockTransport(lens.receive)
+    ) as client:
+        logger: Final = GatewayLensLogger(
+            client, database, {}, decide=decide, configured=database.settings, sleep=deliver_each, clock=lambda: now[0]
+        )
+        logger.start()
+        for index, elapsed in enumerate((0.0, RECEIPT_SECONDS / 2, RECEIPT_SECONDS)):
+            now[0] = elapsed
+            await logger.async_log_success_event(_call(f"call-{index}"), None, STARTED, STARTED)
+            while logger.spans_sent <= index:
+                await asyncio.sleep(0)
+        await logger.aclose()
+    assert (len(lens.spans), len(database.receipts)) == (3, 2)
+    assert {receipt["span_id"] for receipt in database.receipts} <= {span.span_id.hex() for span in lens.spans}
+
+
+@pytest.mark.asyncio
+async def test_a_full_buffer_drops_new_traces_instead_of_growing() -> None:
+    database: Final = CollectionDatabase("everyone", {})
+    async with httpx.AsyncClient(
+        base_url="https://lens.example", transport=httpx.MockTransport(Lens().receive)
+    ) as client:
+        logger: Final = GatewayLensLogger(client, database, {}, configured=database.settings)
+        for index in range(MAX_BUFFER_EVENTS + 5):
+            await logger.async_log_success_event(_call(f"call-{index}"), None, STARTED, STARTED)
+        assert (len(logger.queue), logger.spans_dropped) == (MAX_BUFFER_EVENTS, 5)
+        await logger.aclose()
+    assert logger.spans_dropped == MAX_BUFFER_EVENTS + 5
 
 
 @pytest.mark.parametrize(("mode", "included"), [("NO_CONTENT", False), ("true", False), ("SPAN_ONLY", True)])
@@ -73,271 +344,14 @@ def test_gateway_content_default_respects_the_deployment_span_capture_mode(
 
 
 @pytest.mark.asyncio
-async def test_gateway_exports_one_root_per_turn_and_records_only_acknowledged_delivery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    subject: Final = LensSubject(key_id="example-key-hash", user_id="owner", team_id="team", org_id="organization")
-    allowed: Final = CollectionDecision(
-        enabled=True, source="user", message_content=True, organization_id="collection-org"
+async def test_a_record_that_cannot_be_read_is_counted_and_does_not_stop_later_traces() -> None:
+    lens: Final = Lens()
+    unreadable: Final = {
+        **_call("unreadable"),
+        "standard_logging_object": {"id": "unreadable", "metadata": "not-a-mapping"},
+    }
+    logger: Final = await _delivered(
+        [unreadable, _call("readable")], lens=lens, database=CollectionDatabase("everyone", {})
     )
-    denied: Final = CollectionDecision(enabled=False, source="user")
-    writer: Final = AsyncMock()
-    recorder: Final = Mock(return_value=httpx.Response(200))
-    authorize: Final = AsyncMock(return_value=allowed)
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "X-Other-Collector=example")
-    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    messages: Final = (
-        {"role": "user", "content": "First turn"},
-        {"role": "assistant", "content": "First reply"},
-        {"role": "user", "content": "Second turn"},
-    )
-
-    def payload(model: str, decision: CollectionDecision) -> dict[str, object]:
-        return {
-            "call_type": "acompletion",
-            "litellm_params": {
-                "litellm_session_id": "conversation",
-                LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, decision),
-            },
-            "standard_logging_object": {
-                "model": model,
-                "call_type": "acompletion",
-                "session_id": "",
-                "messages": list(messages),
-                "response": {
-                    "id": model,
-                    "model": model,
-                    "choices": [{"message": {"role": "assistant", "content": "A reply"}}],
-                },
-                "prompt_tokens": 3,
-                "completion_tokens": 2,
-            },
-        }
-
-    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(recorder)) as client:
-        logger: Final = GatewayLensLogger(client, writer, {}, authorize)
-        with use_span(NonRecordingSpan(SpanContext(1, 2, False))):
-            for model in ("first-model", "second-model"):
-                await logger.async_log_success_event(payload(model, allowed), None, now, now)
-        await logger.async_log_success_event(payload("denied-model", denied), None, now, now)
-        await logger.flush()
-        assert recorder.call_count == 2 and writer.query_raw.await_count == 2
-        requests: Final = tuple(c.args[0] for c in recorder.call_args_list)
-        assert all("X-Other-Collector" not in req.headers for req in requests)
-        spans: Final = tuple(
-            ExportTraceServiceRequest.FromString(req.content).resource_spans[0].scope_spans[0].spans[0]
-            for req in requests
-        )
-        assert all(not span.parent_span_id for span in spans)
-        assert spans[0].trace_id != spans[1].trace_id
-        attrs: Final = tuple({a.key: a.value.string_value for a in span.attributes} for span in spans)
-        assert tuple(a["session.id"] for a in attrs) == ("conversation", "conversation")
-        assert tuple(a["gen_ai.response.model"] for a in attrs) == ("first-model", "second-model")
-        assert (
-            "Second turn" in attrs[1]["gen_ai.input.messages"] and "First turn" not in attrs[1]["gen_ai.input.messages"]
-        )
-        identity_keys: Final = {
-            "litellm.api_key.hash",
-            "litellm.team.id",
-            "litellm.metadata.user_api_key_user_id",
-            "litellm.metadata.user_api_key_org_id",
-        }
-        assert identity_keys.issubset(attrs[1])
-        assert attrs[1]["litellm.metadata.user_api_key_org_id"] == "collection-org"
-        private: Final = {
-            **payload("private", allowed),
-            "litellm_params": {
-                "no-log": True,
-                LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, allowed),
-            },
-        }
-        dispatch: Final = Logging(
-            model="private",
-            messages=[],
-            stream=False,
-            call_type="acompletion",
-            start_time=now,
-            litellm_call_id="private",
-            function_id="private",
-        )
-        assert dispatch.should_run_callback(logger, private["litellm_params"], "async_success_handler")
-        await logger.async_log_success_event(private, None, now, now)
-        await logger.flush()
-        private_span: Final = ExportTraceServiceRequest.FromString(recorder.call_args.args[0].content)
-        private_attrs: Final = {
-            a.key: a.value for a in private_span.resource_spans[0].scope_spans[0].spans[0].attributes
-        }
-        assert private_attrs["gen_ai.response.model"].string_value == "private"
-        assert private_attrs["gen_ai.usage.input_tokens"].int_value == 3
-        assert not {"gen_ai.input.messages", "gen_ai.output.messages"}.intersection(private_attrs)
-        monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
-        monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "NO_CONTENT")
-        await logger.async_log_success_event(payload("redacted", allowed), None, now, now)
-        await logger.flush()
-        redacted: Final = ExportTraceServiceRequest.FromString(recorder.call_args.args[0].content)
-        redacted_keys: Final = {a.key for a in redacted.resource_spans[0].scope_spans[0].spans[0].attributes}
-        assert not redacted_keys.intersection(identity_keys | {"gen_ai.input.messages", "gen_ai.output.messages"})
-        assert "gen_ai.usage.input_tokens" in redacted_keys
-        recorder.return_value = httpx.Response(503)
-        await logger.async_log_success_event(payload("unavailable", allowed), None, now, now)
-        await logger.aclose()
-        assert logger.dropped == 1
-        assert writer.query_raw.await_count == 4
-
-
-@pytest.mark.asyncio
-async def test_delivery_releases_the_callback_and_rechecks_exclusions_before_sending() -> None:
-    reading: Final = asyncio.Event()
-    release: Final = asyncio.Event()
-    admitted: Final = CollectionDecision(enabled=True, source="gateway")
-    subject: Final = LensSubject(user_id="owner")
-
-    async def authorize(_subject: LensSubject) -> CollectionDecision:
-        reading.set()
-        await release.wait()
-        return CollectionDecision(enabled=False, source="excluded")
-
-    data: Final = {
-        "call_type": "acompletion",
-        "litellm_params": {LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", subject, admitted)},
-        "standard_logging_object": {"model": "example-model", "call_type": "acompletion", "prompt_tokens": 1},
-    }
-    received: Final = Mock(return_value=httpx.Response(200))
-    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(received)) as client:
-        logger: Final = GatewayLensLogger(client, AsyncMock(), {}, authorize)
-        first: Final = asyncio.create_task(logger.async_log_success_event(data, None, None, None))
-        try:
-            await reading.wait()
-            assert first.done()
-            for _ in range(40):
-                await logger.async_log_success_event(data, None, None, None)
-            assert 0 < logger.dropped < 40
-        finally:
-            release.set()
-            await first
-            await logger.aclose()
-        received.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("decoded", (True, False))
-async def test_compatible_passthrough_response_preserves_the_upstream_tokens_and_reply(decoded: bool) -> None:
-    allowed: Final = CollectionDecision(enabled=True, source="gateway", message_content=True)
-    native: Final = {
-        "object": "response",
-        "id": "response-id",
-        "model": "returned-model",
-        "status": "completed",
-        "usage": {"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
-        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The reply"}]}],
-    }
-    upstream: Final = {
-        **native,
-        "output": [{"type": "message", "content": [{"type": "output_text", "text": "Original upstream reply"}]}],
-    }
-    data: Final = {
-        "call_type": "pass_through_endpoint",
-        "passthrough_logging_payload": {
-            "request_method": "POST",
-            "url": "https://upstream.example/v1/responses",
-            "response_body": native,
-        },
-        "litellm_params": {
-            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", LensSubject(user_id="owner"), allowed)
-        },
-        "standard_logging_object": {
-            "call_type": "pass_through_endpoint",
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "response": {"response": upstream if decoded else json.dumps(upstream)},
-        },
-    }
-    received: Final = Mock(return_value=httpx.Response(200))
-    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(received)) as client:
-        logger: Final = GatewayLensLogger(client, AsyncMock(), {}, AsyncMock(return_value=allowed))
-        await logger.async_log_success_event(data, None, None, None)
-        await logger.aclose()
-    trace: Final = ExportTraceServiceRequest.FromString(received.call_args.args[0].content)
-    attrs: Final = {a.key: a.value for a in trace.resource_spans[0].scope_spans[0].spans[0].attributes}
-    assert attrs["gen_ai.usage.input_tokens"].int_value == 12
-    assert attrs["gen_ai.usage.output_tokens"].int_value == 8
-    assert attrs["gen_ai.response.model"].string_value == "returned-model"
-    assert "The reply" in attrs["gen_ai.output.messages"].string_value
-    assert "Original upstream reply" not in attrs["gen_ai.output.messages"].string_value
-
-
-@pytest.mark.parametrize("method,path", (("GET", "/v1/responses/stored"), ("POST", "/v1/responses/stored/cancel")))
-def test_response_retrieval_keeps_the_gateway_usage(method: str, path: str) -> None:
-    from litellm.integrations.lens.payload import lens_request_payload
-
-    result: Final = {"object": "response", "usage": {"input_tokens": 23, "output_tokens": 8, "total_tokens": 31}}
-    raw: Final = {
-        "call_type": "pass_through_endpoint",
-        "response": {"response": json.dumps(result)},
-        "prompt_tokens": 0,
-    }
-    data: Final = {
-        "standard_logging_object": raw,
-        "passthrough_logging_payload": {
-            "request_method": method,
-            "url": "https://upstream.example" + path,
-            "response_body": result,
-        },
-    }
-    assert lens_request_payload(data, include_response=True) == {**raw, "response": {}}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("outcomes", "saved"), [((TimeoutError(), ()), True), ((TimeoutError(), TimeoutError()), False)]
-)
-async def test_receipt_write_failure_does_not_resend_or_drop_an_accepted_trace(
-    outcomes: tuple[object, ...], saved: bool
-) -> None:
-    decision: Final = CollectionDecision(enabled=True, source="gateway")
-    data: Final = {
-        "litellm_params": {
-            LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(True, "owner", LensSubject(user_id="owner"), decision)
-        },
-        "standard_logging_object": {"model": "example-model", "call_type": "acompletion", "prompt_tokens": 3},
-    }
-    writer: Final = AsyncMock()
-    writer.query_raw.side_effect = outcomes
-    received: Final = Mock(return_value=httpx.Response(200))
-    async with httpx.AsyncClient(base_url="https://lens.example", transport=httpx.MockTransport(received)) as client:
-        logger: Final = GatewayLensLogger(client, writer, {}, AsyncMock(return_value=decision))
-        await logger.async_log_success_event(data, None, None, None)
-        await logger.aclose()
-        assert (logger.dropped, logger.receipt_errors, received.call_count) == (0, 0 if saved else 1, 1)
-        first, retry = writer.query_raw.await_args_list
-        assert first == retry
-
-
-def test_large_decoded_responses_keep_usage_without_recording_oversized_content() -> None:
-    from litellm.integrations.lens.payload import MAX_EVENT_BYTES, lens_request_payload
-
-    final: Final = {
-        "object": "response",
-        "id": "response-id",
-        "model": "model",
-        "usage": {"input_tokens": 12, "output_tokens": 8},
-        "output": [{"text": "x" * (MAX_EVENT_BYTES + 1)}],
-    }
-    normalized: Final = lens_request_payload(
-        {
-            "standard_logging_object": {"call_type": "pass_through_endpoint", "response": {"response": final}},
-            "passthrough_logging_payload": {
-                "request_method": "POST",
-                "url": "https://upstream.example/v1/responses",
-                "response_body": final,
-            },
-        },
-        include_response=True,
-    )
-    assert normalized == {
-        "call_type": "pass_through_endpoint",
-        "response": {"id": "response-id", "model": "model"},
-        "prompt_tokens": 12,
-        "completion_tokens": 8,
-        "total_tokens": 20,
-    }
+    assert (len(lens.spans), logger.spans_sent, logger.spans_dropped) == (1, 1, 1)
+    assert lens.attributes()[0]["litellm.call_id"] == "readable"

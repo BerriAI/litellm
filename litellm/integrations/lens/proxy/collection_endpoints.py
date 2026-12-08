@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Annotated, Final
 
@@ -23,6 +23,7 @@ from litellm.integrations.lens.collection import (
     write_rule,
 )
 from litellm.integrations.lens.gateway_callback import default_gateway_message_content, gateway_content_locked
+from litellm.integrations.lens.policy import collection_state
 from litellm.integrations.lens.proxy.tracing_endpoints import (
     TraceQueryAccess,
     provide_trace_query_access,
@@ -80,7 +81,7 @@ def _db() -> PrismaClient:
 
 
 @asynccontextmanager
-async def _collection_edit(*, activating: bool) -> AsyncIterator[Writer]:
+async def _collection_edit(*, activating: bool) -> AsyncGenerator[Writer, None]:
     writer: Final = _db().writer_db
     while True:
         async with writer.tx() as tx:
@@ -88,6 +89,13 @@ async def _collection_edit(*, activating: bool) -> AsyncIterator[Writer]:
                 continue
             yield tx
             return
+
+
+def _saved(stored: CollectionSettings) -> GatewayCollection:
+    state: Final = collection_state()
+    if state is not None:
+        state.apply(stored)
+    return _status(stored)
 
 
 def _status(stored: CollectionSettings) -> GatewayCollection:
@@ -113,7 +121,8 @@ async def read_collection() -> GatewayCollection:
 @router.put("", dependencies=[Depends(_admin)])
 async def set_collection(change: ModeChange) -> GatewayCollection:
     async with _collection_edit(activating=True) as tx:
-        return _status(await update_collection(tx, CollectionSettings(mode=change.mode)))
+        stored: Final = await update_collection(tx, CollectionSettings(mode=change.mode))
+    return _saved(stored)
 
 
 class ContentChange(BaseModel):
@@ -125,7 +134,7 @@ class ContentChange(BaseModel):
 async def set_message_content(change: ContentChange) -> GatewayCollection:
     if _status(CollectionSettings()).content_locked:
         raise HTTPException(409, "Message capture is managed by the deployment configuration.")
-    return _status(await update_collection(_db().writer_db, CollectionSettings(message_content=change.enabled)))
+    return _saved(await update_collection(_db().writer_db, CollectionSettings(message_content=change.enabled)))
 
 
 @router.get("/rules")
@@ -182,6 +191,9 @@ async def set_collection_rule(kind: Scope, entity_id: str, change: RuleChange) -
             await activate_collection(tx, "selected")
         if not await write_rule(tx, kind, entity_id, change.enabled):
             raise HTTPException(404, "This collection scope no longer exists.")
+    state: Final = collection_state()
+    if state is not None:
+        await state.refresh()
     entities: Final = await find_entities(
         writer, "", rules_only=False, offset=0, limit=1, kind=kind, entity_id=entity_id
     )

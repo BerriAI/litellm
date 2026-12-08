@@ -5,12 +5,11 @@ Tests for the agent tracing endpoints (litellm/integrations/lens/proxy/tracing_e
 import asyncio
 import gzip
 import json
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from queue import Queue
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
-from queue import Queue
-from threading import Event
 from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
@@ -22,6 +21,7 @@ import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, Span
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -33,6 +33,7 @@ from litellm.constants import (
     TRACE_READ_RETRY_AFTER_SECONDS,
 )
 from litellm.integrations.lens import TraceReceiver
+from litellm.integrations.lens.collection import CollectionMode
 from litellm.integrations.lens.errors import TraceChanged
 from litellm.integrations.lens.generated.models import TraceQueryHelp
 from litellm.integrations.lens.generated.responses import TraceSQLResponse
@@ -48,6 +49,7 @@ from litellm.proxy.auth.authorization import OwnedRows, ReadScope
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.redis.stores.auth_cache import AuthObject
+from tests.unit.integrations.lens.collection_database import CollectionDatabase
 from tests.unit.redis.stores.auth_cache_double import DeclaredOp, FakeAuthCache, shared_cache
 
 SQL_ROWS: Final[tuple[Mapping[str, JsonValue], ...]] = (
@@ -328,6 +330,64 @@ def test_agent_spans_are_retried_later_when_lens_cannot_be_reached(client: TestC
     )
 
 
+@pytest.mark.parametrize(
+    ("mode", "sender", "status", "reaches_lens", "policy_reads"),
+    (
+        pytest.param(None, "anyone", 200, True, 0, id="never-configured"),
+        pytest.param("everyone", "anyone", 200, True, 1, id="everyone"),
+        pytest.param("selected", "enrolled", 200, True, 1, id="selected-enrolled"),
+        pytest.param("selected", "anyone", 200, False, 1, id="selected-not-enrolled"),
+        pytest.param("paused", "enrolled", 200, False, 0, id="paused"),
+    ),
+)
+def test_agent_telemetry_follows_the_gateway_collection_policy(
+    client: TestClient,
+    collection_database: Callable[..., CollectionDatabase],
+    mode: CollectionMode | None,
+    sender: str,
+    status: int,
+    reaches_lens: bool,
+    policy_reads: int,
+) -> None:
+    database: Final = collection_database(mode, enrolled={"user_setting": True})
+    received: Final = Queue[bytes]()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait(request.content)
+        return httpx.Response(200, content=b"stored")
+
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id=sender)
+    response: Final = _forward_agent_spans(
+        client, httpx.MockTransport(accept), {"content-type": "application/x-protobuf"}
+    )
+
+    assert (response.status_code, response.content) == (status, b"stored" if reaches_lens else b"")
+    assert (received.qsize(), database.decision_reads) == (int(reaches_lens), policy_reads)
+
+
+def test_agent_telemetry_is_asked_to_retry_while_the_collection_policy_cannot_be_read(
+    client: TestClient, collection_database: Callable[..., CollectionDatabase]
+) -> None:
+    database: Final = collection_database("everyone")
+    database.available = False
+    received: Final = Queue[bytes]()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.put_nowait(request.content)
+        return httpx.Response(200, content=b"stored")
+
+    client.app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
+    response: Final = _forward_agent_spans(
+        client, httpx.MockTransport(accept), {"content-type": "application/x-protobuf"}
+    )
+
+    assert (response.status_code, response.headers["retry-after"], received.qsize()) == (
+        503,
+        str(tracing_endpoints.OTLP_RETRY_AFTER_SECONDS),
+        0,
+    )
+
+
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
 @pytest.mark.parametrize(
     ("media_type", "empty_response"),
@@ -369,62 +429,6 @@ def test_agent_otlp_forwarding_respects_key_and_team_policy(
     )
     assert (None if received.empty() else received.get_nowait()) == ((path, AGENT_SPANS) if enabled else None)
     assert received.empty()
-
-
-@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
-def test_pause_during_upload_prevents_forwarding(
-    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.proxy import proxy_server
-
-    paused: Final = Event()
-
-    async def read_policy(_query: str, _subjects: str) -> object:
-        return (
-            {
-                "idx": 0,
-                "mode": "paused" if paused.is_set() else "everyone",
-                "excluded": False,
-                "opted_out": False,
-                "key_setting": None,
-                "user_setting": None,
-                "team_setting": None,
-                "org_setting": None,
-            },
-        )
-
-    def body() -> Iterable[bytes]:
-        yield AGENT_SPANS
-        paused.set()
-
-    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
-    monkeypatch.setattr(
-        proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read_policy))
-    )
-    lens: Final = httpx.MockTransport(lambda _: pytest.fail("A paused upload reached Lens"))
-    tracing: Final = TraceReceiver(
-        storage=LensTraceStorage(RemoteTraceStore(httpx.AsyncClient(base_url="https://lens.example", transport=lens)))
-    )
-    client.app.dependency_overrides[tracing_endpoints.provide_receiver] = lambda: tracing
-    response: Final = client.post(path, content=body(), headers={"content-type": "application/json"})
-    assert paused.is_set() and (response.status_code, response.content) == (200, b"{}")
-
-
-@pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))
-def test_unavailable_managed_upload_policy_returns_a_retryable_response(
-    client: TestClient, path: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
-    monkeypatch.setattr(proxy_server, "prisma_client", None)
-    response: Final = _forward_agent_spans(
-        client,
-        httpx.MockTransport(lambda _: pytest.fail("forwarded without authorization")),
-        {"content-type": "application/json"},
-        path,
-    )
-    assert response.status_code == 503 and int(response.headers["Retry-After"]) > 0
 
 
 @pytest.mark.parametrize("path", ("/v1/traces", "/v1/logs"))

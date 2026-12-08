@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import Final
 
 import httpx
@@ -11,6 +11,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.lens import TraceReceiver
 from litellm.integrations.lens.exporter import LensExporter
 from litellm.integrations.lens.gateway_callback import GatewayLensLogger
+from litellm.integrations.lens.policy import CollectionState
 from litellm.integrations.lens.remote import LensConnection, RemoteTraceStore
 from litellm.integrations.lens.storage import LensTraceStorage
 
@@ -57,20 +58,8 @@ async def manage_tracing(
             if receiver_factory
             else TraceReceiver(storage=LensTraceStorage(RemoteTraceStore(client)))
         )
-        from litellm.proxy import proxy_server
-
-        async with AsyncExitStack() as resources:
-            if proxy_server.prisma_client is not None:
-                proxy_server.app.state.lens_collection_managed = True
-                resources.callback(delattr, proxy_server.app.state, "lens_collection_managed")
-                logger: Final = GatewayLensLogger(
-                    client, proxy_server.prisma_client.writer_db, gateway_logger_settings()
-                )
-                resources.push_async_callback(logger.aclose)
-                register_exporter(logger)
-                resources.callback(litellm.logging_callback_manager.remove_callback_from_all_lists, logger)
-            async with _export_requests(LensExporter(client)):
-                yield tracing
+        async with _manage_collection(client), _export_requests(LensExporter(client)):
+            yield tracing
 
 
 def gateway_logger_settings() -> Mapping[str, object]:
@@ -78,7 +67,7 @@ def gateway_logger_settings() -> Mapping[str, object]:
     return {"message_logging": False, **settings}
 
 
-def register_exporter(logger: GatewayLensLogger | LensExporter) -> None:
+def _register(logger: GatewayLensLogger | LensExporter) -> None:
     manager: Final = litellm.logging_callback_manager
     manager.add_litellm_callback(logger)
     manager.add_litellm_success_callback(logger)
@@ -88,9 +77,36 @@ def register_exporter(logger: GatewayLensLogger | LensExporter) -> None:
 
 
 @asynccontextmanager
+async def _manage_collection(client: httpx.AsyncClient) -> AsyncGenerator[None, None]:
+    from litellm.proxy import proxy_server
+
+    if proxy_server.prisma_client is None:
+        yield None
+        return
+    writer: Final = proxy_server.prisma_client.writer_db
+    trace_logger: Final = GatewayLensLogger(client, writer, gateway_logger_settings())
+
+    def send_gateway_traces() -> None:
+        trace_logger.start()
+        _register(trace_logger)
+
+    state: Final = CollectionState(writer, send_gateway_traces)
+    proxy_server.app.state.lens_collection = state
+    try:
+        await state.refresh()
+        state.start()
+        yield None
+    finally:
+        del proxy_server.app.state.lens_collection
+        await state.aclose()
+        litellm.logging_callback_manager.remove_callback_from_all_lists(trace_logger)
+        await trace_logger.aclose()
+
+
+@asynccontextmanager
 async def _export_requests(spend_logger: LensExporter) -> AsyncGenerator[None, None]:
     spend_logger.start()
-    register_exporter(spend_logger)
+    _register(spend_logger)
     verbose_proxy_logger.info("Agent tracing enabled (store=lens)")
     try:
         yield None

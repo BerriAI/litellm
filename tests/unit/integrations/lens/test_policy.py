@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import Mock
@@ -6,24 +7,29 @@ from unittest.mock import Mock
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, UI_SESSION_TOKEN_TEAM_ID
+from litellm.integrations.lens.collection import CollectionMode, CollectionSettings, LensSubject
 from litellm.integrations.lens.policy import (
     LENS_LOGGING_POLICY_PARAM,
+    CollectionSnapshot,
+    CollectionState,
     LensLoggingPolicy,
     admit_gateway_request,
     blocked_lens_owners,
+    configured_collection,
     lens_export_allowed,
     lens_logging_enabled,
     lens_logging_metadata_error,
     lens_policy_for_auth,
     lens_policy_for_call,
-    record_lens_admission,
+    managed_collection_active,
 )
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
+from tests.unit.integrations.lens.collection_database import CollectionDatabase
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 
@@ -180,140 +186,156 @@ async def test_peer_reuses_shared_allow_and_deny_locally_until_its_configured_tt
     assert len(store.commands) == 2
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("deadline", (0.0, float("inf")), ids=("caller times out", "caller waits"))
-@pytest.mark.parametrize("shared", (True, False), ids=("one tenant", "many tenants"))
-async def test_admission_sheds_a_burst_and_recovers_when_database_slots_free(
-    monkeypatch: pytest.MonkeyPatch, deadline: float, shared: bool
+def test_nonvirtual_credentials_are_hashed_regardless_of_their_format() -> None:
+    opaque: Final = "a" * 64
+    auth: Final = UserAPIKeyAuth(api_key=opaque, user_id="owner")
+    subject: Final = lens_policy_for_auth(auth).subject
+    assert subject is not None and subject.key_id == hash_token(opaque)
+    virtual: Final = auth.model_copy(update={"via_virtual_key": True, "token": hash_token(opaque)})
+    verified: Final = lens_policy_for_auth(virtual).subject
+    assert verified is not None and verified.key_id == virtual.token
+
+
+def test_dashboard_requests_are_judged_by_the_team_they_are_billed_to() -> None:
+    session: Final = UserAPIKeyAuth(user_id="owner", team_id=UI_SESSION_TOKEN_TEAM_ID)
+    session.bind_dashboard_session(session.model_copy())
+    original: Final = lens_policy_for_auth(session).subject
+    assert original is not None and original.billing_team_id is None
+    billed: Final = session.model_copy(update={"team_id": "selected-team"})
+    billed.bind_dashboard_session(session)
+    subject: Final = lens_policy_for_auth(billed).subject
+    assert subject is not None and subject.team_id == subject.billing_team_id == "selected-team"
+
+
+@pytest.mark.parametrize(
+    ("mode", "active", "configured"),
+    ((None, False, False), ("selected", True, True), ("everyone", True, True), ("paused", True, True)),
+)
+def test_only_a_saved_mode_moves_a_gateway_off_its_existing_export_path(
+    mode: CollectionMode | None,
+    active: bool,
+    configured: bool,
+    collection_database: Callable[..., CollectionDatabase],
 ) -> None:
-    entered: Final = asyncio.Event()
-    release: Final = asyncio.Event()
-    finished: Final = asyncio.Event()
-    database_reads: Final = Mock()
-
-    async def read(_sql: str, _data: str) -> tuple[dict[str, object], ...]:
-        database_reads()
-        entered.set()
-        if "neighbor" not in _data:
-            await release.wait()
-        asyncio.get_running_loop().call_soon(finished.set)
-        return (
-            {
-                "idx": 0,
-                "mode": "everyone",
-                "key_setting": None,
-                "user_setting": None,
-                "team_setting": None,
-                "org_setting": None,
-                "excluded": False,
-                "opted_out": False,
-            },
-        )
-
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
-    monkeypatch.setattr("litellm.integrations.lens.policy.LENS_ADMISSION_TIMEOUT_SECONDS", deadline)
-    owners: Final = tuple(UserAPIKeyAuth(user_id=str(i), team_id="team" if shared else None) for i in range(12))
-    tasks: Final = tuple(asyncio.create_task(record_lens_admission(owner)) for owner in owners)
-    try:
-        await entered.wait()
-        if deadline == 0.0:
-            await asyncio.gather(*tasks)
-        reads_before_retry: Final = database_reads.call_count
-        assert 0 < reads_before_retry <= 4
-        retry: Final = UserAPIKeyAuth(user_id="retry", team_id="team" if shared else None)
-        await record_lens_admission(retry)
-        assert retry.lens_admission and retry.lens_admission.lookup_failed
-        assert database_reads.call_count == reads_before_retry
-        monkeypatch.setattr("litellm.integrations.lens.policy.LENS_ADMISSION_TIMEOUT_SECONDS", float("inf"))
-        neighbor: Final = UserAPIKeyAuth(user_id="neighbor", team_id="another-team")
-        await record_lens_admission(neighbor)
-        assert neighbor.lens_admission and neighbor.lens_admission.enabled is shared
-    finally:
-        release.set()
-        await asyncio.gather(*tasks)
-    assert any(owner.lens_admission and owner.lens_admission.lookup_failed for owner in owners)
-    await finished.wait()
-    monkeypatch.setattr("litellm.integrations.lens.policy.LENS_ADMISSION_TIMEOUT_SECONDS", float("inf"))
-    next_owner: Final = UserAPIKeyAuth(user_id="next")
-    await record_lens_admission(next_owner)
-    assert next_owner.lens_admission and next_owner.lens_admission.enabled
+    assert not managed_collection_active()
+    collection_database(mode)
+    assert managed_collection_active() is active
+    assert (configured_collection() is not None) is configured
 
 
 @pytest.mark.asyncio
-async def test_busy_upload_policy_reads_leave_capacity_for_inference(monkeypatch: pytest.MonkeyPatch) -> None:
-    release: Final = asyncio.Event()
-    entered: Final = asyncio.Event()
-    reads: Final = Mock()
-    finished: Final = asyncio.Event()
-
-    async def read(_sql: str, data: str) -> tuple[dict[str, object], ...]:
-        reads()
-        if "inference" not in data:
-            entered.set()
-            await release.wait()
-            asyncio.get_running_loop().call_soon(finished.set)
-        return (
-            {
-                "idx": 0,
-                "mode": "everyone",
-                "excluded": False,
-                "opted_out": False,
-                "key_setting": None,
-                "user_setting": None,
-                "team_setting": None,
-                "org_setting": None,
-            },
-        )
-
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
-    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
-    monkeypatch.setattr("litellm.integrations.lens.policy.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.0)
-    uploads: Final = tuple(lens_policy_for_auth(UserAPIKeyAuth(user_id=str(i))) for i in range(12))
-    assert not any(await asyncio.gather(*(lens_export_allowed(policy) for policy in uploads)))
-    try:
-        await entered.wait()
-        busy: Final = reads.call_count
-        assert 0 < busy <= 4
-        assert not await lens_export_allowed(uploads[0])
-        assert reads.call_count == busy
-        inference: Final = UserAPIKeyAuth(user_id="inference")
-        await record_lens_admission(inference)
-        assert inference.lens_admission and inference.lens_admission.enabled
-    finally:
-        release.set()
-    monkeypatch.setattr("litellm.integrations.lens.policy.PROXY_DB_LOOKUP_DEADLINE_SECONDS", float("inf"))
-    await finished.wait()
-    assert await lens_export_allowed(uploads[0])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("has_carrier", (False, True), ids=("passthrough", "standard"))
-async def test_verified_auth_and_its_logging_copy_share_each_requests_decision(
-    monkeypatch: pytest.MonkeyPatch, has_carrier: bool
+async def test_settings_that_were_never_read_keep_exports_on_the_checked_path(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    database: Final = CollectionDatabase("paused", {})
+    database.available = False
+    state: Final = CollectionState(database, lambda: None)
+    monkeypatch.setattr(proxy_server.app.state, "lens_collection", state, raising=False)
+    await state.refresh()
+    assert managed_collection_active() and configured_collection() is None
+    assert await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="owner")) is None
+    database.available = True
+    await state.refresh()
+    assert configured_collection() == database.settings()
+    assert await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="owner")) is False
 
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_keeps_the_last_settings_and_the_trace_exporter_starts_once() -> None:
+    database: Final = CollectionDatabase(None, {})
+    started: Final[list[str]] = []
+    state: Final = CollectionState(database, lambda: started.append("gateway traces"))
+    await state.refresh()
+    assert started == [] and state.settings == CollectionSettings()
+    database.mode = "selected"
+    await state.refresh()
+    database.available = False
+    await state.refresh()
+    database.available, database.mode = True, "everyone"
+    await state.refresh()
+    assert started == ["gateway traces"] and state.settings == CollectionSettings(mode="everyone")
+
+
+@pytest.mark.asyncio
+async def test_the_background_refresh_picks_up_a_mode_saved_by_another_worker() -> None:
+    database: Final = CollectionDatabase(None, {})
+    refreshed: Final = asyncio.Event()
+
+    async def until_the_next_poll(_seconds: float) -> None:
+        if database.mode is None:
+            database.mode = "paused"
+            return
+        refreshed.set()
+        await asyncio.Event().wait()
+
+    state: Final = CollectionState(database, lambda: None, sleep=until_the_next_poll)
+    await state.refresh()
+    state.start()
+    await refreshed.wait()
+    await state.aclose()
+    assert state.settings == CollectionSettings(mode="paused")
+
+
+@pytest.mark.parametrize("mode", ("selected", "everyone", "paused"))
+def test_a_request_records_what_the_gateway_allowed_when_it_started_without_touching_the_database(
+    mode: CollectionMode, collection_database: Callable[..., CollectionDatabase]
+) -> None:
+    database: Final = collection_database(mode)
+    database.available = False
+    verified: Final = UserAPIKeyAuth(user_id="owner")
+    logged: Final = verified.model_copy()
+    admit_gateway_request({"metadata": {"user_api_key_auth": logged}}, verified)
+    assert verified.lens_admission == logged.lens_admission == CollectionSnapshot(mode == "paused", None)
+    assert database.decision_reads == 0
+
+
+def test_an_unconfigured_gateway_records_nothing_on_the_request(
+    collection_database: Callable[..., CollectionDatabase],
+) -> None:
+    collection_database(None)
     auth: Final = UserAPIKeyAuth(user_id="owner")
-    carrier: Final = LiteLLMProxyRequestSetup.auth_for_request_metadata(auth)
-    data: Final = {"metadata": {"user_api_key_auth": carrier}} if has_carrier else {}
-    row: Final = {
-        "idx": 0,
-        "mode": "everyone",
-        "key_setting": None,
-        "user_setting": None,
-        "team_setting": None,
-        "org_setting": None,
-        "excluded": False,
-    }
-    results: Final = iter(((dict(row, opted_out=False),), (dict(row, opted_out=True),)))
+    admit_gateway_request({"metadata": {"user_api_key_auth": auth}}, auth)
+    assert auth.lens_admission is None
 
-    async def read(_query: str, _subjects: str) -> object:
-        return next(results)
 
-    monkeypatch.setattr(proxy_server.app.state, "lens_collection_managed", True, raising=False)
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=read)))
-    for allowed in (True, False):
-        await admit_gateway_request(data, auth)
-        assert auth.lens_admission and auth.lens_admission.enabled is allowed
-        if has_carrier:
-            assert carrier.lens_admission == auth.lens_admission
+@pytest.mark.asyncio
+async def test_an_unconfigured_gateway_decides_uploads_without_a_collection_policy_read(
+    monkeypatch: pytest.MonkeyPatch, collection_database: Callable[..., CollectionDatabase]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+    database: Final = collection_database(None)
+    assert await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="owner")) is True
+    assert await lens_export_allowed(LensLoggingPolicy(enabled=False, owner_id="owner")) is False
+    assert await lens_export_allowed(LensLoggingPolicy(enabled=True, owner_id="owner"), legacy_callback=True) is True
+    assert database.decision_reads == 0
+
+
+@pytest.mark.asyncio
+async def test_a_configured_gateway_answers_uploads_from_its_rules_and_retires_the_legacy_callback(
+    collection_database: Callable[..., CollectionDatabase],
+) -> None:
+    database: Final = collection_database("selected", enrolled={"user_setting": True})
+    enrolled: Final = LensLoggingPolicy(enabled=False, subject=LensSubject(user_id="enrolled"))
+    other: Final = LensLoggingPolicy(enabled=True, subject=LensSubject(user_id="other"))
+    assert await lens_export_allowed(enrolled) is True
+    assert await lens_export_allowed(other) is False
+    assert database.decision_reads == 2
+    assert await lens_export_allowed(enrolled, legacy_callback=True) is False
+    assert await lens_export_allowed(LensLoggingPolicy(enabled=False)) is False
+    started_paused: Final = LensLoggingPolicy(
+        enabled=True, subject=LensSubject(user_id="enrolled"), admission=CollectionSnapshot(True, None)
+    )
+    assert await lens_export_allowed(started_paused) is False
+    assert database.decision_reads == 2
+    database.available = False
+    assert await lens_export_allowed(enrolled) is None
+
+
+def test_a_stale_read_cannot_return_a_configured_gateway_to_its_unconfigured_path() -> None:
+    state: Final = CollectionState(CollectionDatabase(None, {}), lambda: None)
+    state.apply(CollectionSettings(mode="paused"))
+    state.apply(CollectionSettings())
+    assert state.settings == CollectionSettings(mode="paused")
+    state.apply(CollectionSettings(mode="everyone"))
+    assert state.settings == CollectionSettings(mode="everyone")

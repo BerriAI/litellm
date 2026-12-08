@@ -1,19 +1,25 @@
 import asyncio
-from collections.abc import Awaitable, Mapping
+import sys
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
-from threading import Lock
-from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from litellm.constants import (
-    LENS_ADMISSION_TIMEOUT_SECONDS,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     PROXY_DB_LOOKUP_DEADLINE_SECONDS,
-    PROXY_DB_LOOKUP_MAX_CONCURRENCY,
     UI_SESSION_TOKEN_TEAM_ID,
 )
-from litellm.integrations.lens.collection import CollectionDecision, LensSubject, collection_decisions
+from litellm.integrations.lens.collection import (
+    CollectionDecision,
+    CollectionSettings,
+    LensSubject,
+    Writer,
+    collection_decisions,
+    read_collection_settings,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, hash_token
 
@@ -24,7 +30,13 @@ if TYPE_CHECKING:
 
 LENS_ENABLED_METADATA_KEY: Final = "lens_enabled"
 LENS_LOGGING_POLICY_PARAM: Final = "_lens_logging_policy"
-_AdmissionRead: TypeAlias = asyncio.Task[Mapping[LensSubject, CollectionDecision]]
+COLLECTION_REFRESH_SECONDS: Final = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionSnapshot:
+    paused: bool
+    message_content: bool | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +44,7 @@ class LensLoggingPolicy:
     enabled: bool
     owner_id: str | None = None
     subject: LensSubject | None = field(default=None, compare=False)
-    admission: CollectionDecision | None = field(default=None, compare=False)
+    admission: CollectionSnapshot | None = field(default=None, compare=False)
 
 
 class LensLoggingSettings(BaseModel):
@@ -65,10 +77,12 @@ def _enabled_override(metadata: Mapping[str, object] | None) -> bool | None:
 
 def lens_logging_enabled(auth: UserAPIKeyAuth) -> bool:
     authenticated: Final = _AuthMetadata.model_validate(auth)
-    key_override: Final = _enabled_override(authenticated.metadata)
+    return _legacy_enabled(_enabled_override(authenticated.metadata), _enabled_override(authenticated.team_metadata))
+
+
+def _legacy_enabled(key_override: bool | None, team_default: bool | None) -> bool:
     if key_override is not None:
         return key_override
-    team_default: Final = _enabled_override(authenticated.team_metadata)
     if team_default is not None:
         return team_default
     return True
@@ -95,10 +109,12 @@ def lens_policy_for_auth(auth: UserAPIKeyAuth) -> LensLoggingPolicy:
         org_id=auth.org_id,
         key_setting=_enabled_override(metadata.metadata),
         team_setting=_enabled_override(metadata.team_metadata),
-        org_setting=_enabled_override(auth.organization_metadata),
     )
     return LensLoggingPolicy(
-        enabled=lens_logging_enabled(auth), owner_id=owner, subject=subject, admission=auth.lens_admission
+        enabled=_legacy_enabled(subject.key_setting, subject.team_setting),
+        owner_id=owner,
+        subject=subject,
+        admission=auth.lens_admission,
     )
 
 
@@ -192,11 +208,68 @@ async def blocked_lens_owners(owners: frozenset[str]) -> frozenset[str] | None:
     return frozenset(owner for owner, blocked in decisions.items() if blocked)
 
 
-def managed_collection_active() -> bool:
-    import sys
+class CollectionState:
+    """What this process last read of the gateway's collection settings, so requests never wait on the database."""
 
+    def __init__(
+        self,
+        writer: Writer,
+        on_configured: Callable[[], None],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.writer: Final = writer
+        self.on_configured: Final = on_configured
+        self.sleep: Final = sleep
+        self.settings: CollectionSettings | None = None
+        self.announced = False
+        self.task: asyncio.Task[None] | None = None
+
+    def apply(self, settings: CollectionSettings) -> None:
+        if settings.mode is None and self.announced:
+            return
+        self.settings = settings
+        if settings.mode is not None and not self.announced:
+            self.announced = True
+            self.on_configured()
+
+    async def refresh(self) -> None:
+        settings: Final = await _read_privacy(read_collection_settings(self.writer))
+        if settings is not None:
+            self.apply(settings)
+
+    async def _run(self) -> None:
+        while True:
+            await self.sleep(COLLECTION_REFRESH_SECONDS)
+            await self.refresh()
+
+    def start(self) -> None:
+        if self.task is None:
+            self.task = asyncio.create_task(self._run())
+
+    async def aclose(self) -> None:
+        if self.task is not None:
+            self.task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.task
+
+
+def collection_state() -> CollectionState | None:
     proxy: Final = sys.modules.get("litellm.proxy.proxy_server")
-    return getattr(getattr(getattr(proxy, "app", None), "state", None), "lens_collection_managed", False) is True
+    state: Final = getattr(getattr(getattr(proxy, "app", None), "state", None), "lens_collection", None)
+    return state if isinstance(state, CollectionState) else None
+
+
+def configured_collection() -> CollectionSettings | None:
+    """The settings an administrator saved, or None while collection still follows each key's own preference."""
+    state: Final = collection_state()
+    settings: Final = state.settings if state is not None else None
+    return settings if settings is not None and settings.mode is not None else None
+
+
+def managed_collection_active() -> bool:
+    """False only once this process knows no administrator has chosen a mode, so unread settings stay strict."""
+    state: Final = collection_state()
+    return state is not None and (state.settings is None or state.settings.mode is not None)
 
 
 async def managed_decisions(
@@ -204,81 +277,40 @@ async def managed_decisions(
     *,
     automatic: bool = False,
 ) -> Mapping[LensSubject, CollectionDecision]:
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
+    state: Final = collection_state()
+    if state is None:
         return {}
-    decisions: Final = await _read_privacy(collection_decisions(prisma_client.writer_db, subjects, automatic=automatic))
+    decisions: Final = await _read_privacy(collection_decisions(state.writer, subjects, automatic=automatic))
     return decisions or {}
 
 
-class _PolicyReads:
-    def __init__(self) -> None:
-        self.limit: Final = min(4, PROXY_DB_LOOKUP_MAX_CONCURRENCY)
-        self.lock: Final = Lock()
-        self.pending: Final[dict[_AdmissionRead, str | None]] = {}  # mutable-ok: retain each active read and its tenant
-
-    def _finished(self, read: _AdmissionRead) -> None:
-        with self.lock:
-            self.pending.pop(read)
-        if not read.cancelled():
-            read.exception()
-
-    async def lookup(self, subject: LensSubject, timeout: float) -> CollectionDecision | None:
-        from litellm.proxy.proxy_server import prisma_client
-
-        if prisma_client is None:
-            return None
-        tenant: Final = (
-            subject.billing_team_id or subject.org_id or subject.team_id or subject.user_id or subject.key_id
-        )
-        with self.lock:
-            if len(self.pending) >= self.limit:
-                return None
-            if sum(owner == tenant for owner in self.pending.values()) >= max(1, self.limit - 1):
-                return None
-            read: Final = asyncio.create_task(collection_decisions(prisma_client.writer_db, (subject,)))
-            self.pending[read] = tenant
-            read.add_done_callback(self._finished)
-        decisions: Final = await _read_privacy(asyncio.shield(read), timeout)
-        return (decisions or {}).get(subject)
-
-
-_INFERENCE_READS: Final = _PolicyReads()
-_UPLOAD_READS: Final = _PolicyReads()
-
-
-async def record_lens_admission(auth: UserAPIKeyAuth) -> None:
-    subject: Final = lens_policy_for_auth(auth).subject
-    if subject is not None:
-        decision: Final = await _INFERENCE_READS.lookup(subject, LENS_ADMISSION_TIMEOUT_SECONDS)
-        auth.record_lens_admission(
-            decision or CollectionDecision(enabled=False, source="unconfigured", lookup_failed=True)
-        )
-
-
-async def admit_gateway_request(data: Mapping[str, object], auth: UserAPIKeyAuth) -> None:
-    if not managed_collection_active():
+def admit_gateway_request(data: Mapping[str, object], auth: UserAPIKeyAuth) -> None:
+    settings: Final = configured_collection()
+    if settings is None:
         return
-    carrier: Final = _authenticated_key(data.get("metadata")) or _authenticated_key(data.get("litellm_metadata"))
-    await record_lens_admission(auth)
-    decision: Final = auth.lens_admission
-    if carrier is not None and carrier is not auth and decision is not None:
-        carrier.record_lens_admission(decision)
+    snapshot: Final = CollectionSnapshot(paused=settings.mode == "paused", message_content=settings.message_content)
+    carriers: Final = (auth, _authenticated_key(data.get("metadata")), _authenticated_key(data.get("litellm_metadata")))
+    for carrier in carriers:
+        if carrier is not None:
+            carrier.record_lens_admission(snapshot)
+
+
+def upload_paused() -> bool:
+    settings: Final = configured_collection()
+    return settings is not None and settings.mode == "paused"
 
 
 async def lens_export_allowed(policy: LensLoggingPolicy, *, legacy_callback: bool = False) -> bool | None:
-    if policy.admission is not None and not policy.admission.allows_export(legacy_callback=legacy_callback):
-        return False
+    """Whether Lens may receive this caller's data now. None means the collection policy could not be read."""
     if managed_collection_active():
+        if legacy_callback and configured_collection() is not None:
+            return False
         if policy.subject is None and not policy.enabled:
             return False
+        if policy.admission is not None and policy.admission.paused:
+            return False
         subject: Final = policy.subject or LensSubject(user_id=policy.owner_id)
-        decision: Final = (
-            (await managed_decisions((subject,))).get(subject)
-            if legacy_callback
-            else await _UPLOAD_READS.lookup(subject, PROXY_DB_LOOKUP_DEADLINE_SECONDS)
-        )
+        decision: Final = (await managed_decisions((subject,))).get(subject)
         return decision.allows_export(legacy_callback=legacy_callback) if decision is not None else None
     if not policy.enabled or not policy.owner_id:
         return policy.enabled

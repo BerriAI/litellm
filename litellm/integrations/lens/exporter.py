@@ -1,44 +1,97 @@
 import asyncio
 import json
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from enum import Enum
 from functools import cache
 from io import BytesIO
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypeIs
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import LensSubject
-from litellm.integrations.lens.payload import MAX_EVENT_BYTES, ExportFailure, check_size, lens_request_payload
 from litellm.integrations.lens.policy import (
+    LensLoggingPolicy,
     lens_owner_restrictions,
     lens_policy_for_call,
     managed_collection_active,
     managed_decisions,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.logging_utils import is_no_log_call
 
 if TYPE_CHECKING:
     from prometheus_client import Counter as PrometheusCounter
 
+MAX_EVENT_BYTES: Final = 1024 * 1024
 MAX_BUFFER_BYTES: Final = 32 * 1024 * 1024
 MAX_BUFFER_EVENTS: Final = 1000
 MAX_BATCH_BYTES: Final = 4 * 1024 * 1024
 SHUTDOWN_SECONDS: Final = 3.0
+MANAGED_BATCH_SECONDS: Final = 0.25
 _PAYLOAD: Final = TypeAdapter(SpendLogPayload)
 _EXPORTED_FIELDS: Final = frozenset(SpendLogPayload.__annotations__) - {"messages", "response"}
 
 
+class ExportFailure(Enum):
+    TOO_LARGE = "record exceeds the export budget"
+    INVALID = "record cannot be serialized"
+
+
+def _is_mapping(
+    value: object,
+) -> TypeIs[Mapping[object, object]]:  # guard-ok: bounds arbitrary callback mappings before validation
+    return isinstance(value, Mapping)
+
+
+def _is_sequence(
+    value: object,
+) -> TypeIs[Sequence[object]]:  # guard-ok: bounds arbitrary callback sequences before validation
+    return isinstance(value, (tuple, list))
+
+
+def _check_size(value: object, remaining: int, depth: int = 0) -> int | ExportFailure:
+    if remaining <= 0 or depth > 32:
+        return ExportFailure.TOO_LARGE
+    if isinstance(value, str):
+        if len(value) > remaining:
+            return ExportFailure.TOO_LARGE
+        try:
+            return remaining - len(value.encode())
+        except UnicodeError:
+            return ExportFailure.INVALID
+    if _is_mapping(value):
+        return _check_sequence(value.items(), remaining, depth)
+    if _is_sequence(value):
+        return _check_sequence(value, remaining, depth)
+    return remaining - 32
+
+
+def _check_sequence(values: Iterable[object], remaining: int, depth: int) -> int | ExportFailure:
+    budget = remaining  # rebind-ok: consumes a finite serialization budget
+    for value in values:
+        match _check_size(value, budget - 8, depth + 1):
+            case ExportFailure() as failure:
+                return failure
+            case int() as checked:
+                budget = checked
+    if budget < 0:
+        return ExportFailure.TOO_LARGE
+    return budget
+
+
+def fits_export_budget(value: object) -> bool:
+    return isinstance(_check_size(value, MAX_EVENT_BYTES), int)
+
+
 def encode_record(value: Mapping[str, object]) -> bytes | ExportFailure:
-    checked: Final = check_size(value, MAX_EVENT_BYTES)
+    checked: Final = _check_size(value, MAX_EVENT_BYTES)
     if isinstance(checked, ExportFailure):
         return checked
     try:
@@ -57,25 +110,21 @@ def encode_record(value: Mapping[str, object]) -> bytes | ExportFailure:
 
 def _encoded(raw: object, kwargs: Mapping[str, object]) -> bytes | ExportFailure | None:
     """The request record ready to send, why it cannot be sent, or None for a call that is not an LLM request."""
-    checked: Final = check_size(raw, MAX_EVENT_BYTES)
+    checked: Final = _check_size(raw, MAX_EVENT_BYTES)
     if isinstance(checked, ExportFailure):
         return checked
     payload: Final = _PAYLOAD.validate_python(raw)
     if str(payload.get("call_type", "")).startswith(("/v1/traces", "/v1/logs")):
         return None
-    row: Final = spend_log_row_from_payload(payload, kwargs)
-    if is_no_log_call(kwargs):
-        return encode_record({**row, "metadata": "{}", "error_str": "", "request_tags": ()})
-    return encode_record(row)
+    return encode_record(spend_log_row_from_payload(payload, kwargs))
 
 
 def _exported_fields(raw: object) -> object:
     """Only what the cost record is built from: Lens reads the conversation from the trace, and nothing else in the
     logging payload is sent, so none of it may outgrow the export budget and cost a request its cost record."""
-    fields: Final = as_str_mapping(raw)
-    if fields is None:
+    if not _is_mapping(raw):
         return raw
-    return {key: fields[key] for key in _EXPORTED_FIELDS if key in fields} | {"messages": None, "response": None}
+    return {key: raw[key] for key in _EXPORTED_FIELDS if key in raw} | {"messages": None, "response": None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,9 +166,15 @@ class _QueuedRecord:
     subject: LensSubject | None = None
 
 
-class LensExporter(CustomLogger):
-    runs_on_no_log_requests: ClassVar[bool] = True
+def _may_collect(policy: LensLoggingPolicy) -> bool:
+    if not managed_collection_active():
+        return policy.enabled
+    if policy.admission is not None and policy.admission.paused:
+        return False
+    return policy.enabled or policy.subject is not None
 
+
+class LensExporter(CustomLogger):
     def __init__(
         self,
         client: httpx.AsyncClient,
@@ -180,22 +235,13 @@ class LensExporter(CustomLogger):
     def _log(self, kwargs: Mapping[str, object]) -> None:
         raw: Final = kwargs.get("standard_logging_object")
         policy: Final = lens_policy_for_call(kwargs)
-        if raw is None or self.closed:
-            return
-        if is_no_log_call(kwargs) and (policy.admission is None or not policy.admission.configured):
-            return
-        if policy.admission is not None and not policy.admission.enabled:
-            if policy.admission.lookup_failed:
-                self._drop(1)
-                self._log_failure("collection policy unavailable at admission")
-            return
-        if not policy.enabled and not (policy.subject and managed_collection_active()):
+        if raw is None or self.closed or not _may_collect(policy):
             return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)
             return
         try:
-            record: Final = _encoded(_exported_fields(lens_request_payload(kwargs, include_response=False)), kwargs)
+            record: Final = _encoded(_exported_fields(raw), kwargs)
             if record is None:
                 return
             if isinstance(record, ExportFailure):
@@ -232,17 +278,7 @@ class LensExporter(CustomLogger):
 
     async def _allowed_records(self, batch: tuple[_QueuedRecord, ...]) -> tuple[_QueuedRecord, ...]:
         if managed_collection_active():
-            subjects: Final = tuple(record.subject or LensSubject(user_id=record.owner) for record in batch)
-            decisions: Final = await managed_decisions(tuple(dict.fromkeys(subjects)))
-            unknown: Final = sum(subject not in decisions for subject in subjects)
-            if unknown:
-                self._drop(unknown)
-                self._log_failure("collection policy unavailable")
-            return tuple(
-                record
-                for record, subject in zip(batch, subjects, strict=True)
-                if (decision := decisions.get(subject)) is not None and decision.enabled
-            )
+            return await self._managed_records(batch)
         owners: Final = frozenset(record.owner for record in batch if record.owner is not None)
         if not owners:
             return batch
@@ -252,6 +288,19 @@ class LensExporter(CustomLogger):
             self._drop(sum(record.owner in unavailable for record in batch))
             self._log_failure("owner privacy unavailable")
         return tuple(record for record in batch if record.owner is None or restrictions.get(record.owner) is False)
+
+    async def _managed_records(self, batch: tuple[_QueuedRecord, ...]) -> tuple[_QueuedRecord, ...]:
+        subjects: Final = tuple(record.subject or LensSubject(user_id=record.owner) for record in batch)
+        decisions: Final = await managed_decisions(tuple(dict.fromkeys(subjects)))
+        unknown: Final = sum(subject not in decisions for subject in subjects)
+        if unknown:
+            self._drop(unknown)
+            self._log_failure("collection policy unavailable")
+        return tuple(
+            record
+            for record, subject in zip(batch, subjects, strict=True)
+            if (decision := decisions.get(subject)) is not None and decision.enabled
+        )
 
     async def _send(self, batch: tuple[_QueuedRecord, ...]) -> None:
         remaining = batch  # rebind-ok: a retry must discard any records newly excluded since the last attempt
@@ -292,6 +341,8 @@ class LensExporter(CustomLogger):
                 self.wake.clear()
                 await self.wake.wait()
                 continue
+            if managed_collection_active() and not self.closed:
+                await self.sleep(MANAGED_BATCH_SECONDS)
             await self._drain_batch()
 
     async def _drain_batch(self) -> None:

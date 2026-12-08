@@ -2,11 +2,12 @@
 
 import asyncio
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
-from typing import ClassVar, Final
-from uuid import uuid4
+from typing import Final
 
 import httpx
 
@@ -14,9 +15,28 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.collection import CollectionDecision, GatewayReceipt, LensSubject, Writer
-from litellm.integrations.lens.payload import MAX_EVENT_BYTES, lens_request_payload
-from litellm.integrations.lens.policy import lens_policy_for_call, managed_decisions
+from litellm.integrations.lens.collection import (
+    CollectionDecision,
+    CollectionSettings,
+    GatewayReceipt,
+    LensSubject,
+    Writer,
+)
+from litellm.integrations.lens.exporter import (
+    MANAGED_BATCH_SECONDS,
+    MAX_BATCH_BYTES,
+    MAX_BUFFER_BYTES,
+    MAX_BUFFER_EVENTS,
+    MAX_EVENT_BYTES,
+    SHUTDOWN_SECONDS,
+    fits_export_budget,
+)
+from litellm.integrations.lens.policy import (
+    CollectionSnapshot,
+    configured_collection,
+    lens_policy_for_call,
+    managed_decisions,
+)
 from litellm.integrations.opentelemetry import (
     CAPTURE_MODE_SPAN_AND_EVENT,
     CAPTURE_MODE_SPAN_ONLY,
@@ -25,9 +45,10 @@ from litellm.integrations.opentelemetry import (
 from litellm.integrations.otel.mappers.utils import output_messages, serialize_messages
 from litellm.integrations.otel.model.metadata import LLMCallEvent
 from litellm.integrations.otel.model.payloads import LLMCallSpanData
-from litellm.litellm_core_utils.logging_utils import is_no_log_call
 
 SERVICE_NAME: Final = "litellm-gateway-lens"
+RECEIPT_SECONDS: Final = 5.0
+_CONTENT_ATTRIBUTES: Final = frozenset(("gen_ai.input.messages", "gen_ai.output.messages"))
 
 
 def default_gateway_message_content(settings: Mapping[str, object]) -> bool:
@@ -50,8 +71,8 @@ def _timestamp_ns(value: datetime | float | None) -> int:
     return int((value.timestamp() if isinstance(value, datetime) else value) * 1_000_000_000)
 
 
-async def _authorize(subject: LensSubject) -> CollectionDecision | None:
-    return (await managed_decisions((subject,), automatic=True)).get(subject)
+async def _decide(subjects: tuple[LensSubject, ...]) -> Mapping[LensSubject, CollectionDecision]:
+    return await managed_decisions(subjects, automatic=True)
 
 
 def _attributes(event: LLMCallEvent, call: LLMCallSpanData) -> Mapping[str, str | int]:
@@ -77,17 +98,19 @@ def _attributes(event: LLMCallEvent, call: LLMCallSpanData) -> Mapping[str, str 
     return {key: val for key, val in attributes.items() if val is not None and val != ""}
 
 
-_CONTENT_ATTRIBUTES: Final = frozenset(("gen_ai.input.messages", "gen_ai.output.messages"))
+def _size(attributes: Mapping[str, str | int]) -> int:
+    return sum(len(value) * 4 for value in attributes.values() if isinstance(value, str))
 
 
-def _within_budget(attributes: Mapping[str, str | int]) -> bool:
-    return sum(len(v) * 4 for v in attributes.values() if isinstance(v, str)) <= MAX_EVENT_BYTES
+def _without_content(attributes: Mapping[str, str | int]) -> Mapping[str, str | int]:
+    return {key: value for key, value in attributes.items() if key not in _CONTENT_ATTRIBUTES}
 
 
 @dataclass(frozen=True, slots=True)
 class _PendingSpan:
     subject: LensSubject
     attributes: Mapping[str, str | int]
+    size: int
     start_ns: int
     end_ns: int
     failed: bool
@@ -101,58 +124,93 @@ class _PendingSpan:
             "litellm.metadata.user_api_key_org_id": decision.organization_id,
         }
         return {
-            **{k: v for k, v in self.attributes.items() if capture_content or k not in _CONTENT_ATTRIBUTES},
+            **(self.attributes if capture_content else _without_content(self.attributes)),
             **(
                 {}
                 if self.redact_identity or litellm.redact_user_api_key_info
-                else {k: v for k, v in identity.items() if v}
+                else {key: value for key, value in identity.items() if value}
             ),
         }
 
 
-class GatewayLensLogger(CustomLogger):
-    runs_on_no_log_requests: ClassVar[bool] = True
+def _rejected_spans(acknowledgement: bytes) -> int | None:
+    from google.protobuf.message import DecodeError
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
 
+    try:
+        return ExportTraceServiceResponse.FromString(acknowledgement).partial_success.rejected_spans
+    except DecodeError:
+        return None
+
+
+class GatewayLensLogger(CustomLogger):
     def __init__(
         self,
         client: httpx.AsyncClient,
         writer: Writer,
         settings: Mapping[str, object],
-        authorize: Callable[[LensSubject], Awaitable[CollectionDecision | None]] = _authorize,
+        decide: Callable[[tuple[LensSubject, ...]], Awaitable[Mapping[LensSubject, CollectionDecision]]] = _decide,
+        configured: Callable[[], CollectionSettings | None] = configured_collection,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         super().__init__()
         self.client: Final = client
         self.writer: Final = writer
         self.settings: Final = settings
-        self.authorize: Final = authorize
-        self.slots: Final = asyncio.Semaphore(4)
-        self.pending: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: owns bounded delivery tasks through shutdown
+        self.decide: Final = decide
+        self.configured: Final = configured
+        self.sleep: Final = sleep
+        self.clock: Final = clock
+        self.queue: Final[deque[_PendingSpan]] = deque()  # mutable-ok: bounded producer-consumer queue
+        self.wake: Final = asyncio.Event()
         self.closed = False
-        self.dropped = 0
-        self.unconfirmed = 0
-        self.receipt_errors = 0
+        self.buffered_bytes = 0
+        self.spans_sent = 0
+        self.spans_dropped = 0
+        self.last_error = ""
+        self.receipt_at: float | None = None
+        self.task: asyncio.Task[None] | None = None
 
-    def _drop(self) -> None:
-        if self.dropped == 0:
-            verbose_proxy_logger.warning("Lens could not deliver a gateway trace")
-        self.dropped += 1
+    def start(self) -> None:
+        if self.task is None:
+            self.task = asyncio.create_task(self._run())
 
-    def _finished(self, task: asyncio.Task[None]) -> None:
-        self.pending.discard(task)
-        if task.cancelled() or task.exception() is not None:
-            self._drop()
+    def _drop(self, count: int, reason: str) -> None:
+        self.spans_dropped += count
+        if reason != self.last_error:
+            verbose_proxy_logger.error("Lens dropped gateway traces (%s); model requests continue", reason)
+            self.last_error = reason
 
-    async def flush(self) -> None:
-        if self.pending:
-            await asyncio.gather(*tuple(self.pending), return_exceptions=True)
+    def _captures(self, stored: bool | None) -> bool:
+        return (default_gateway_message_content(self.settings) if stored is None else stored) and not (
+            gateway_content_locked(self.settings)
+        )
 
-    async def aclose(self) -> None:
-        self.closed = True
-        if self.pending:
-            _, pending = await asyncio.wait(tuple(self.pending), timeout=5)
-            for task in pending:
-                task.cancel()
-            await self.flush()
+    def _captured_since_start(self, admission: CollectionSnapshot | None, current: CollectionSettings) -> bool:
+        return self._captures(current.message_content) and (
+            admission is None or self._captures(admission.message_content)
+        )
+
+    def _span_attributes(
+        self, kwargs: Mapping[str, object], admission: CollectionSnapshot | None, current: CollectionSettings
+    ) -> Mapping[str, str | int] | None:
+        event: Final = LLMCallEvent.from_dict(kwargs)
+        if event.payload is None or not event.reached_a_provider:
+            return None
+        capture: Final = self._captured_since_start(admission, current) and fits_export_budget(
+            (event.payload.get("messages"), event.payload.get("response"))
+        )
+        attributes: Final = _attributes(
+            event,
+            LLMCallSpanData.from_standard_logging_payload(
+                event.payload,
+                capture_content=capture,
+                session_id=event.session_id,
+                operation=event.operation,
+            ),
+        )
+        return attributes if _size(attributes) <= MAX_EVENT_BYTES else _without_content(attributes)
 
     def _enqueue(
         self,
@@ -162,118 +220,169 @@ class GatewayLensLogger(CustomLogger):
         *,
         failed: bool,
     ) -> None:
+        current: Final = self.configured()
         policy: Final = lens_policy_for_call(kwargs)
-        admission: Final = policy.admission
-        subject: Final = policy.subject
-        if subject is None or admission is None:
+        if current is None or current.mode == "paused" or policy.subject is None:
             return
-        if not admission.enabled or not admission.configured:
+        if policy.admission is not None and policy.admission.paused:
             return
-        if self.closed or len(self.pending) >= 32:
-            self._drop()
+        if self.closed or len(self.queue) >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
+            self._drop(1, "buffer full")
             return
-        raw: Final = kwargs.get("standard_logging_object")
-        payload: Final = lens_request_payload(kwargs, include_response=True)
-        event: Final = LLMCallEvent.from_dict(
-            kwargs if payload is raw else {**kwargs, "standard_logging_object": payload}
+        try:
+            attributes: Final = self._span_attributes(kwargs, policy.admission, current)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+            self._drop(1, f"unreadable request record: {type(error).__name__}")
+            return
+        if attributes is None:
+            return
+        size: Final = _size(attributes)
+        if size > MAX_EVENT_BYTES:
+            self._drop(1, "trace exceeds the export budget")
+            return
+        self.queue.append(
+            _PendingSpan(
+                policy.subject,
+                attributes,
+                size,
+                _timestamp_ns(start_time),
+                _timestamp_ns(end_time),
+                failed,
+                litellm.redact_user_api_key_info is True,
+            )
         )
-        if event.payload is None:
-            return
-        default_content: Final = default_gateway_message_content(self.settings)
-        content_at_start: Final = default_content if admission.message_content is None else admission.message_content
-        locked: Final = gateway_content_locked(self.settings) or is_no_log_call(kwargs)
-        call: Final = LLMCallSpanData.from_standard_logging_payload(
-            event.payload,
-            capture_content=content_at_start and not locked,
-            session_id=event.session_id,
-            operation=event.operation,
-        )
-        attributes: Final = _attributes(event, call)
-        bounded: Final = (
-            attributes
-            if _within_budget(attributes)
-            else {k: v for k, v in attributes.items() if k not in _CONTENT_ATTRIBUTES}
-        )
-        if not _within_budget(bounded):
-            self._drop()
-            return
-        span: Final = _PendingSpan(
-            subject,
-            bounded,
-            _timestamp_ns(start_time),
-            _timestamp_ns(end_time),
-            failed,
-            litellm.redact_user_api_key_info is True,
-        )
-        task: Final = asyncio.create_task(self._deliver(span))
-        self.pending.add(task)
-        task.add_done_callback(self._finished)
+        self.buffered_bytes += size
+        self.wake.set()
 
-    async def _deliver(self, span: _PendingSpan) -> None:
-        async with self.slots:
-            decision: Final = await self.authorize(span.subject)
-            if decision is None:
-                self._drop()
-                return
-            if decision.enabled:
-                await self._send(span, decision)
+    def _batch(self) -> tuple[_PendingSpan, ...]:
+        size = 0  # rebind-ok: count bytes in a bounded batch without copying spans
+        spans: Final[deque[_PendingSpan]] = deque()  # mutable-ok: finite batch drained from the queue
+        while self.queue and (not spans or size + self.queue[0].size <= MAX_BATCH_BYTES):
+            spans.append(self.queue.popleft())
+            size += spans[-1].size
+        return tuple(spans)
 
-    async def _send(self, pending: _PendingSpan, decision: CollectionDecision) -> None:
-        from google.protobuf.message import DecodeError
+    async def _allowed(self, batch: tuple[_PendingSpan, ...]) -> tuple[tuple[_PendingSpan, CollectionDecision], ...]:
+        decisions: Final = await self.decide(tuple(dict.fromkeys(span.subject for span in batch)))
+        unknown: Final = sum(span.subject not in decisions for span in batch)
+        if unknown:
+            self._drop(unknown, "collection policy unavailable")
+        return tuple(
+            (span, decision)
+            for span in batch
+            if (decision := decisions.get(span.subject)) is not None and decision.enabled
+        )
+
+    def _payload(self, allowed: tuple[tuple[_PendingSpan, CollectionDecision], ...]) -> tuple[bytes, GatewayReceipt]:
         from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
-        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import ReadableSpan
+        from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
         from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode, TraceFlags
 
-        trace_id: Final = uuid4()
-        span_id: Final = int.from_bytes(uuid4().bytes[:8], "big")
-        capture: Final = (
-            default_gateway_message_content(self.settings)
-            if decision.message_content is None
-            else decision.message_content
-        ) and not gateway_content_locked(self.settings)
-        span: Final = ReadableSpan(
-            name="litellm_request",
-            context=SpanContext(trace_id.int, span_id, False, TraceFlags(TraceFlags.SAMPLED)),
-            resource=Resource({"service.name": SERVICE_NAME}),
-            kind=SpanKind.CLIENT,
-            start_time=pending.start_ns,
-            end_time=pending.end_ns,
-            attributes=pending.export_attributes(decision, capture),
-            status=Status(StatusCode.ERROR if pending.failed else StatusCode.OK),
+        ids: Final = RandomIdGenerator()
+        resource: Final = Resource({"service.name": SERVICE_NAME})
+        identified: Final = tuple((ids.generate_span_id(), pending, decision) for pending, decision in allowed)
+        spans: Final = tuple(
+            ReadableSpan(
+                name="litellm_request",
+                context=SpanContext(ids.generate_trace_id(), span_id, False, TraceFlags(TraceFlags.SAMPLED)),
+                resource=resource,
+                kind=SpanKind.CLIENT,
+                start_time=pending.start_ns,
+                end_time=pending.end_ns,
+                attributes=pending.export_attributes(decision, self._captures(decision.message_content)),
+                status=Status(StatusCode.ERROR if pending.failed else StatusCode.OK),
+            )
+            for span_id, pending, decision in identified
         )
-        response: Final = await self.client.post(
-            "/v1/traces",
-            content=encode_spans((span,)).SerializeToString(),
-            headers={"Content-Type": "application/x-protobuf"},
-            timeout=5,
+        latest_id, latest, _ = max(identified, key=lambda entry: entry[1].start_ns)
+        return encode_spans(spans).SerializeToString(), GatewayReceipt(
+            span_id=f"{latest_id:016x}", start_ms=latest.start_ns // 1_000_000
         )
-        response.raise_for_status()
+
+    async def _record(self, receipt: GatewayReceipt) -> None:
+        now: Final = self.clock()
+        if self.receipt_at is not None and now - self.receipt_at < RECEIPT_SECONDS:
+            return
+        self.receipt_at = now
         try:
-            acknowledgement: Final = ExportTraceServiceResponse.FromString(response.content)
-        except DecodeError:
-            if self.unconfirmed == 0:
-                verbose_proxy_logger.warning("Lens returned an unreadable gateway trace acknowledgement")
-            self.unconfirmed += 1
-            return
-        if acknowledgement.partial_success.rejected_spans:
-            self._drop()
-            return
-        receipt: Final = GatewayReceipt(span_id=f"{span_id:016x}", start_ms=pending.start_ns // 1_000_000)
-        for attempt in range(2):
+            await asyncio.wait_for(receipt.save(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
+        except Exception:  # noqa: BLE001  # the receipt only feeds the dashboard's latest-request link
+            verbose_proxy_logger.debug("Lens could not save the latest gateway delivery receipt")
+
+    async def _attempt(self, batch: tuple[_PendingSpan, ...]) -> tuple[_PendingSpan, ...]:
+        """Send what the policy allows right now and return the spans worth another try."""
+        allowed: Final = await self._allowed(batch)
+        if not allowed:
+            return ()
+        spans: Final = tuple(span for span, _ in allowed)
+        body, receipt = self._payload(allowed)
+        try:
+            response: Final = await self.client.post(
+                "/v1/traces", content=body, headers={"Content-Type": "application/x-protobuf"}, timeout=5
+            )
+        except httpx.HTTPError:
+            return spans
+        if response.status_code in (429, 502, 503, 504):
+            return spans
+        if response.status_code // 100 != 2:
+            self._drop(len(spans), f"HTTP {response.status_code}")
+            return ()
+        rejected: Final = _rejected_spans(response.content)
+        self.spans_sent += len(spans) - (rejected or 0)
+        if rejected:
+            self._drop(rejected, "Lens rejected spans")
+        elif rejected == 0:
+            self.last_error = ""
+            await self._record(receipt)
+        return ()
+
+    async def _send(self, batch: tuple[_PendingSpan, ...]) -> None:
+        remaining = batch  # rebind-ok: a retry must discard any spans newly excluded since the last attempt
+        try:
+            for attempt in range(3):
+                remaining = await self._attempt(remaining)
+                if not remaining:
+                    return
+                if attempt < 2:
+                    await self.sleep(float(1 << attempt))
+            self._drop(len(remaining), "retry limit reached")
+        except asyncio.CancelledError:
+            self._drop(len(remaining), "shutdown")
+            raise
+
+    async def _run(self) -> None:
+        while not self.closed or self.queue:
+            if not self.queue:
+                self.wake.clear()
+                await self.wake.wait()
+                continue
+            if not self.closed:
+                await self.sleep(MANAGED_BATCH_SECONDS)
+            await self._drain_batch()
+
+    async def _drain_batch(self) -> None:
+        batch: Final = self._batch()
+        try:
+            await self._send(batch)
+        finally:
+            self.buffered_bytes -= sum(span.size for span in batch)
+
+    async def aclose(self) -> None:
+        self.closed = True
+        self.wake.set()
+        if self.task is not None:
             try:
-                await asyncio.wait_for(receipt.save(self.writer), timeout=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
-            except asyncio.CancelledError:
-                break
-            except Exception:  # noqa: BLE001  # An accepted span must never be resent on a database failure.
-                if attempt == 1:
-                    break
-            else:
-                return
-        if self.receipt_errors == 0:
-            verbose_proxy_logger.warning("Lens accepted a gateway trace but its delivery receipt could not be saved")
-        self.receipt_errors += 1
+                await asyncio.wait_for(self.task, timeout=SHUTDOWN_SECONDS)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self.task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self.task
+        if self.queue:
+            self._drop(len(self.queue), "shutdown")
+        self.queue.clear()
+        self.buffered_bytes = 0
 
     async def async_log_success_event(
         self,

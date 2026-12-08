@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
@@ -15,7 +16,6 @@ from fastapi import Request
 from prometheus_client import CollectorRegistry, Counter
 
 from litellm.integrations.lens import exporter as exporter_module
-from litellm.integrations.lens.collection import CollectionDecision
 from litellm.integrations.lens.exporter import (
     MAX_BUFFER_EVENTS,
     MAX_EVENT_BYTES,
@@ -24,57 +24,19 @@ from litellm.integrations.lens.exporter import (
     encode_record,
     lens_export_counters,
 )
-from litellm.integrations.lens.policy import LensLoggingPolicy, lens_export_allowed, record_lens_admission
+from litellm.integrations.lens.collection import CollectionMode
+from litellm.integrations.lens.policy import (
+    LENS_LOGGING_POLICY_PARAM,
+    CollectionSnapshot,
+    LensLoggingPolicy,
+    lens_export_allowed,
+)
 from litellm.integrations.lens.proxy.privacy_endpoints import add_lens_exclusion
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-
-
-@pytest.mark.asyncio
-async def test_no_log_keeps_only_an_enrolled_requests_usage() -> None:
-    auth: Final = UserAPIKeyAuth(user_id="owner")
-    kwargs: Final = {
-        "litellm_params": {"no-log": True, "metadata": {"user_api_key_auth": auth, "note": "private note"}},
-        "standard_logging_object": {
-            "id": "call",
-            "prompt_tokens": 5,
-            "messages": [{"role": "user", "content": "private prompt"}],
-            "metadata": {"note": "private note"},
-            "request_tags": ["private tag"],
-            "error_str": "private error",
-        },
-    }
-    async with httpx.AsyncClient() as client:
-        exporter: Final = LensExporter(client)
-        await exporter.async_log_success_event(kwargs, None, None, None)
-        assert exporter.buffered_events == 0
-        auth.record_lens_admission(CollectionDecision(enabled=True, source="user"))
-        await exporter.async_log_success_event(kwargs, None, None, None)
-        data: Final = exporter.queue[0].data
-        assert json.loads(data)["prompt_tokens"] == 5 and b"private" not in data
-
-
-@pytest.mark.asyncio
-async def test_missing_admission_counts_a_dropped_record_and_an_opt_out_does_not(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.setattr(proxy_server, "prisma_client", None)
-    auth: Final = UserAPIKeyAuth(user_id="owner")
-    kwargs: Final = {"litellm_params": {"metadata": {"user_api_key_auth": auth}}, "standard_logging_object": {"id": 1}}
-    async with httpx.AsyncClient() as client:
-        exporter: Final = LensExporter(client)
-        await record_lens_admission(auth)
-        await exporter.async_log_success_event(kwargs, None, None, None)
-        assert exporter.rows_dropped == 1
-        assert exporter.last_error == "collection policy unavailable at admission"
-        auth.record_lens_admission(CollectionDecision(enabled=False, source="optedOut"))
-        await exporter.async_log_success_event(kwargs, None, None, None)
-        assert exporter.rows_dropped == 1
-        assert exporter.buffered_events == 0
+from tests.unit.integrations.lens.collection_database import CollectionDatabase
 
 
 @pytest.mark.asyncio
@@ -686,3 +648,97 @@ async def test_a_rejecting_store_is_logged_as_an_error_naming_lens(caplog: pytes
     failures: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
     assert len(failures) == 1
     assert "lens" in failures[0] and "HTTP 500" in failures[0]
+
+
+async def _no_wait(_seconds: float) -> None:
+    return None
+
+
+def _request_by(user_id: str, request_id: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"user_api_key_auth": UserAPIKeyAuth(user_id=user_id, team_id="team")}},
+        "standard_logging_object": {"id": request_id},
+    }
+
+
+async def _exported(records: list[dict[str, object]]) -> tuple[LensExporter, list[str]]:
+    received: Final[list[str]] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.extend(row["request_id"] for row in json.loads(request.content))
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(base_url="http://lens", transport=httpx.MockTransport(accept)) as client:
+        exporter: Final = LensExporter(client, sleep=_no_wait)
+        exporter.start()
+        for record in records:
+            await exporter.async_log_success_event(record, None, None, None)
+        await exporter.aclose()
+    return exporter, received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", (None, "everyone"), ids=("never-configured", "everyone"))
+async def test_every_request_in_a_burst_reaches_lens_with_at_most_one_policy_read(
+    mode: CollectionMode | None, collection_database: Callable[..., CollectionDatabase]
+) -> None:
+    database: Final = collection_database(mode)
+    exporter, received = await _exported([_request_by(f"owner-{i % 7}", f"request-{i}") for i in range(200)])
+    assert (len(received), exporter.rows_written, exporter.rows_dropped) == (200, 200, 0)
+    assert database.decision_reads == (0 if mode is None else 1)
+
+
+@pytest.mark.asyncio
+async def test_a_configured_gateway_exports_only_the_scopes_its_rules_allow(
+    collection_database: Callable[..., CollectionDatabase],
+) -> None:
+    collection_database("selected", enrolled={"user_setting": True}, **{"left-out": {"excluded": True}})
+    exporter, received = await _exported(
+        [_request_by("enrolled", "kept"), _request_by("someone-else", "default-off"), _request_by("left-out", "no")]
+    )
+    assert (received, exporter.rows_dropped) == (["kept"], 0)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_collection_policy_drops_the_batch_and_counts_it(
+    collection_database: Callable[..., CollectionDatabase],
+) -> None:
+    database: Final = collection_database("everyone")
+    database.available = False
+    exporter, received = await _exported([_request_by("owner", f"request-{i}") for i in range(3)])
+    assert (received, exporter.rows_dropped, exporter.last_error) == ([], 3, "collection policy unavailable")
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_started_while_collection_was_paused_is_not_exported_after_it_resumes(
+    collection_database: Callable[..., CollectionDatabase],
+) -> None:
+    collection_database("everyone")
+    started_paused: Final = UserAPIKeyAuth(user_id="owner")
+    started_paused.record_lens_admission(CollectionSnapshot(paused=True, message_content=None))
+    exporter, received = await _exported(
+        [
+            {
+                "litellm_params": {"metadata": {"user_api_key_auth": started_paused}},
+                "standard_logging_object": {"id": "started-while-paused"},
+            },
+            _request_by("owner", "started-after-resume"),
+        ]
+    )
+    assert (received, exporter.rows_dropped) == (["started-after-resume"], 0)
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_server_policy_is_off_stays_off_on_a_configured_gateway(
+    collection_database: Callable[..., CollectionDatabase],
+) -> None:
+    collection_database("everyone")
+    exporter, received = await _exported(
+        [
+            {
+                "litellm_params": {LENS_LOGGING_POLICY_PARAM: LensLoggingPolicy(enabled=False)},
+                "standard_logging_object": {"id": "server-disabled"},
+            }
+        ]
+    )
+    assert (received, exporter.buffered_events) == ([], 0)

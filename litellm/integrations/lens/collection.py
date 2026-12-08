@@ -30,7 +30,6 @@ class LensSubject:
     org_id: str | None = None
     key_setting: bool | None = None
     team_setting: bool | None = None
-    org_setting: bool | None = None
     billing_team_id: str | None = None
 
 
@@ -38,7 +37,6 @@ class CollectionDecision(BaseModel):
     model_config = ConfigDict(frozen=True)
     enabled: bool
     configured: bool = Field(default=True, exclude=True)
-    lookup_failed: bool = Field(default=False, exclude=True)
     organization_id: str | None = Field(default=None, exclude=True)
     source: DecisionSource
     message_content: bool | None = None
@@ -127,7 +125,7 @@ SELECT s.idx, o.organization_id, c.param_value->>'mode' AS mode, (c.param_value-
  o.lens_collection_rule AS org_setting,
  COALESCE(u.lens_admin_excluded, false) AS excluded, COALESCE(u.lens_self_opted_out, false) AS opted_out
 FROM jsonb_to_recordset($1::jsonb) AS s(idx int, key_id text, user_id text, team_id text, org_id text,
-                                         key_setting boolean, team_setting boolean, org_setting boolean, billing_team_id text)
+                                         key_setting boolean, team_setting boolean, billing_team_id text)
 LEFT JOIN "LiteLLM_Config" c ON c.param_name='lens_gateway_collection'
 LEFT JOIN "LiteLLM_VerificationToken" k ON k.token=s.key_id
 LEFT JOIN "LiteLLM_UserTable" u ON u.user_id=COALESCE(k.user_id,s.user_id)
@@ -287,6 +285,13 @@ async def write_rule(writer: Writer, kind: Scope, entity_id: str, enabled: bool 
         enabled,
     )
     return bool(updated)
+
+
+async def read_collection_settings(writer: Writer) -> CollectionSettings:
+    rows: Final = TypeAdapter(tuple[dict[str, CollectionSettings], ...]).validate_python(
+        await writer.query_raw('SELECT param_value FROM "LiteLLM_Config" WHERE param_name=$1', CONFIG_NAME)
+    )
+    return rows[0]["param_value"] if rows else CollectionSettings()
 
 
 async def update_collection(writer: Writer, change: CollectionSettings) -> CollectionSettings:

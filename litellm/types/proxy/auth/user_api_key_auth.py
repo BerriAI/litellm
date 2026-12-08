@@ -33,7 +33,7 @@ from litellm.types.semantic_cache import SemanticCacheParams
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
 
-    from litellm.integrations.lens.collection import CollectionDecision
+    from litellm.integrations.lens.policy import CollectionSnapshot
 
     Span: TypeAlias = _Span
 else:
@@ -202,14 +202,14 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values: Final = _BILLING_FIELDS_ADAPTER.validate_python(origin.model_dump(include=set(fields)))
         return self.model_copy(update=values)
 
-    _lens_admission: "CollectionDecision | None" = PrivateAttr(default=None)
+    _lens_admission: "CollectionSnapshot | None" = PrivateAttr(default=None)
 
     @property
-    def lens_admission(self) -> "CollectionDecision | None":
+    def lens_admission(self) -> "CollectionSnapshot | None":
         return self._lens_admission
 
-    def record_lens_admission(self, decision: "CollectionDecision") -> None:
-        self._lens_admission = decision
+    def record_lens_admission(self, snapshot: "CollectionSnapshot") -> None:
+        self._lens_admission = snapshot
 
     _customer_model_scopes: tuple[tuple[str, ...], ...] = PrivateAttr(default=())
 

@@ -13,6 +13,7 @@ from weakref import WeakValueDictionary
 from litellm._logging import verbose_logger
 from litellm.integrations.lens.policy import (
     LensLoggingPolicy,
+    configured_collection,
     lens_export_allowed,
     lens_policy_for_auth,
     lens_policy_for_call,
@@ -36,12 +37,19 @@ def build_lens_logger(settings: Mapping[str, object]) -> LensLogger | None:
     return LensLogger(url, key, settings)
 
 
+def _skips_export(policy: LensLoggingPolicy) -> bool:
+    """The gateway exporter sends traces once an administrator picks a mode, so this callback stands down."""
+    if configured_collection() is not None:
+        return True
+    return not policy.enabled and not managed_collection_active()
+
+
 class LensLogger(OpenTelemetry):
     def __init__(self, url: str, key: str, settings: Mapping[str, object] = MappingProxyType({})) -> None:
         self._span_locks: Final[WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, int], asyncio.Lock]] = (
             WeakValueDictionary()
         )
-        endpoint: Final = url.rstrip("/").removesuffix("/v1/traces") + "/v1/traces"
+        endpoint: Final = f"{url.removesuffix('/v1/traces')}/v1/traces"
         message_logging: Final = settings.get("message_logging") is not False
         turn_off_message_logging: Final = settings.get("turn_off_message_logging") is True
         config: Final = OpenTelemetryConfig(
@@ -105,7 +113,7 @@ class LensLogger(OpenTelemetry):
         from opentelemetry import trace
 
         policy: Final = lens_policy_for_call(kwargs)
-        if not policy.enabled and not managed_collection_active():
+        if _skips_export(policy):
             return
         if policy.owner_id or managed_collection_active():
             context, span = self._get_span_context(kwargs)  # pyright: ignore[reportUnknownMemberType]  # OTel leaves context untyped.
@@ -157,9 +165,8 @@ class LensLogger(OpenTelemetry):
     ) -> LLMResponseTypes:
         if data.get("litellm_logging_obj") is None:
             return response
-        checked: Final = lens_policy_for_call({"litellm_params": data})
-        policy: Final = checked if checked.subject is not None else lens_policy_for_auth(user_api_key_dict)
-        if policy.enabled or managed_collection_active():
+        policy: Final = lens_policy_for_auth(user_api_key_dict)
+        if not _skips_export(policy):
             export: Final = partial(super().async_post_call_success_hook, data, user_api_key_dict, response)
             if policy.owner_id or managed_collection_active():
                 self._queue_owner_export(policy, export, user_api_key_dict.parent_otel_span)
@@ -176,9 +183,8 @@ class LensLogger(OpenTelemetry):
     ) -> None:
         if user_api_key_dict.parent_otel_span is None:
             return
-        checked: Final = lens_policy_for_call({"litellm_params": request_data})
-        policy: Final = checked if checked.subject is not None else lens_policy_for_auth(user_api_key_dict)
-        if policy.enabled or managed_collection_active():
+        policy: Final = lens_policy_for_auth(user_api_key_dict)
+        if not _skips_export(policy):
             export: Final = partial(
                 super().async_post_call_failure_hook, request_data, original_exception, user_api_key_dict, traceback_str
             )

@@ -15,7 +15,7 @@ from litellm.constants import (
     MAX_BASE64_LENGTH_FOR_LOGGING,
     TRUNCATED_BASE64_MARKER,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, get_litellm_metadata_from_kwargs
 from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
@@ -54,13 +54,6 @@ _DATA_URI_BASE64_MARKER: Final = ";base64,"
 # Maximum nesting depth for _truncate_base64_in_value to guard against
 # pathological payloads. OpenAI message format is typically 3-4 levels deep.
 _MAX_TRUNCATION_DEPTH: Final = 20
-
-
-def is_no_log_call(kwargs: Mapping[str, object]) -> bool:
-    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
-    return (
-        litellm_params is not None and litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
-    )
 
 
 def _base64_data_uri_replacer(match: re.Match[str]) -> str:
