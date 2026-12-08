@@ -38,7 +38,7 @@ from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
+from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit, session_limit_cache_key
 from litellm.router_strategy.budget_limiter import cost_left_after_failed_attempts
 
 if TYPE_CHECKING:
@@ -276,7 +276,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         return None
 
     def _make_cache_key(self, session_id: str) -> str:
-        return f"{{session_budget:{session_id}}}:spend"
+        return session_limit_cache_key("session_budget", session_id, "spend")
 
     async def _charge_job_once(self, cache_key: str, job: ChargeOnceJob, response_cost: float) -> None:
         marker_key: Final = job_charged_once_marker_key(spend_key=cache_key, job=job)

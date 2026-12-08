@@ -31,6 +31,7 @@ from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 from litellm.proxy.hooks.max_budget_per_session_limiter import (
     PROXY_MaxBudgetPerSessionHandler,
 )
+from litellm.proxy.hooks.rate_limiter_utils import isolated_session_limits
 from litellm.proxy.utils import InternalUsageCache
 from litellm.types.agents import AgentResponse
 from litellm.types.utils import ModelResponse, Usage
@@ -492,6 +493,38 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
         global_agent_registry.deregister_agent(agent_name="budget-agent")
 
     assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_a_socket_charge_applies_to_the_authenticated_session_owner(outcome: str) -> None:
+    cache: Final = DualCache()
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(cache))
+    agent: Final = _make_mock_agent(max_budget_per_session=1.0)
+    payer: Final = UserAPIKeyAuth(api_key="payer", agent_id=agent.agent_id)
+    other: Final = payer.model_copy(update={"api_key": "other"})
+    request: Final = {"metadata": {"session_id": "shared-trace"}}
+    charge: Final = {
+        "call_type": "pass_through_endpoint",
+        "response_cost": 1.5,
+        "litellm_params": {"metadata": {**request["metadata"], "agent_id": agent.agent_id}},
+    }
+    global_agent_registry.register_agent(agent)
+    try:
+        with isolated_session_limits(payer):
+            if outcome == "success":
+                await handler.async_log_success_event(charge, None, None, None)
+            else:
+                await handler.async_log_failure_event(charge, None, None, None)
+
+        with isolated_session_limits(other):
+            assert await handler.async_pre_call_hook(other, cache, request, "pass_through_endpoint") is None
+        assert await handler.async_pre_call_hook(payer, cache, request, "completion") is None
+        with isolated_session_limits(payer), pytest.raises(HTTPException) as exceeded:
+            await handler.async_pre_call_hook(payer, cache, request, "pass_through_endpoint")
+        assert exceeded.value.status_code == 429
+    finally:
+        global_agent_registry.deregister_agent(agent_name=agent.agent_name)
 
 
 @pytest.mark.asyncio

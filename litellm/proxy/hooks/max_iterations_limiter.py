@@ -23,7 +23,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import int_of
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
+from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit, session_limit_cache_key
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
@@ -185,7 +185,7 @@ class _PROXY_MaxIterationsHandler(CustomLogger):
         Uses Redis hash-tag pattern {session_iterations:<session_id>} so all
         keys for a session land on the same Redis Cluster slot.
         """
-        return f"{{session_iterations:{session_id}}}:count"
+        return session_limit_cache_key("session_iterations", session_id, "count")
 
     async def _increment_and_get(self, cache_key: str) -> int:
         """

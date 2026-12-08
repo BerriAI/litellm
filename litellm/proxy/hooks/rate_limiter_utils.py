@@ -2,8 +2,12 @@
 Shared utility functions for rate limiter hooks.
 """
 
-from collections.abc import Mapping
-from typing import Final
+import hashlib
+import json
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
@@ -15,7 +19,41 @@ from litellm.litellm_core_utils.core_helpers import iter_items
 from litellm.types.router import ModelGroupInfo
 from litellm.types.utils import CallTypes, PriorityReservationDict, Usage
 
+if TYPE_CHECKING:
+    from litellm.proxy._types import UserAPIKeyAuth
+
 _SOCKET_SESSION_EVENTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_SESSION_LIMIT_OWNER: Final[ContextVar[str | None]] = ContextVar("session_limit_owner", default=None)
+
+
+@contextmanager
+def isolated_session_limits(auth: "UserAPIKeyAuth") -> Iterator[None]:
+    """Scope session counters to the authenticated WebSocket identity without changing its trace ID."""
+    customer: Final = auth.customer_hierarchy
+    owner: Final = (
+        auth.api_key,
+        auth.user_id,
+        auth.team_id,
+        auth.org_id,
+        auth.agent_id,
+        customer.customer_org_id if customer is not None else None,
+        customer.customer_team_id if customer is not None else None,
+        customer.customer_member_id if customer is not None else None,
+    )
+    digest: Final = hashlib.sha256(json.dumps(owner).encode("utf-8")).hexdigest()
+    token: Final = _SESSION_LIMIT_OWNER.set(digest)
+    try:
+        yield
+    finally:
+        _SESSION_LIMIT_OWNER.reset(token)
+
+
+def session_limit_cache_key(namespace: str, session_id: str, counter: str) -> str:
+    owner: Final = _SESSION_LIMIT_OWNER.get()
+    if owner is None:
+        return f"{{{namespace}:{session_id}}}:{counter}"
+    digest: Final = hashlib.sha256(json.dumps((owner, session_id)).encode("utf-8")).hexdigest()
+    return f"{{socket_{namespace}:{digest}}}:{counter}"
 
 
 def valid_io_limit(value: object) -> int | None:

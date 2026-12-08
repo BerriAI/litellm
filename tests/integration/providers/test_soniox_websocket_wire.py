@@ -271,6 +271,7 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
             assert accepted.qsize() == 1
 
             iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
+            other_iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
             iteration_headers: Final = {
                 "Authorization": f"Bearer {iteration_key}",
                 "x-litellm-trace-id": f"soniox-wire-{uuid4().hex}",
@@ -283,7 +284,11 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                     async with connect(endpoint, additional_headers=iteration_headers):
                         pytest.fail("A session past its iteration limit upgraded the socket")
                 assert exhausted_session.value.response.status_code == 429
-            assert accepted.qsize() == 2
+                other_headers: Final = {**iteration_headers, "Authorization": f"Bearer {other_iteration_key}"}
+                async with connect(endpoint, additional_headers=other_headers) as other_session:
+                    await other_session.send(setup)
+                    assert await other_session.recv() == FINISHED
+            assert accepted.qsize() == 3
 
             single_connection_key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
             single_connection_headers: Final = {"Authorization": f"Bearer {single_connection_key}"}
@@ -295,11 +300,11 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 await waiting.send('{"model":"stt-rt-v5","context":{"terms":["example"]}}')
                 await waiting.wait_closed()
                 assert waiting.close_code == 1008
-            assert accepted.qsize() == 2
+            assert accepted.qsize() == 3
             async with asyncio.timeout(15), connect(endpoint, additional_headers=single_connection_headers) as capped:
                 await capped.send(setup)
                 assert await capped.recv() == FINISHED
-            assert accepted.qsize() == 3
+            assert accepted.qsize() == 4
 
 
 async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp_path: Path) -> None:
