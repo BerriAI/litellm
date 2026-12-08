@@ -962,7 +962,9 @@ class TestSnowflakeChatCompletion:
 
         def snowflake_sends_usage_only_when_asked(request: httpx.Request) -> httpx.Response:
             sent_body: Final = loads_json_object(request.content.decode())
-            asked_for_usage: Final = sent_body is not None and sent_body.get("stream_options") == {"include_usage": True}
+            asked_for_usage: Final = sent_body is not None and sent_body.get("stream_options") == {
+                "include_usage": True
+            }
             events: Final = (*content_events, usage_event) if asked_for_usage else content_events
             sse_body: Final = "".join(f"data: {event}\n\n" for event in events) + "data: [DONE]\n\n"
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body.encode())
