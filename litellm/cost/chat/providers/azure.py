@@ -4,12 +4,15 @@ Helper util for handling azure openai-specific cost calculation
 """
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.cost.shared.provider_costs import get_additional_costs
 from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.types.utils import Usage
+
+_NO_HIDDEN_PARAMS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 def cost_per_token(
@@ -59,7 +62,9 @@ def azure_routing_fees(
     if custom_llm_provider not in ("azure_ai", "azure") or is_azure_model_router(model):
         return None
     hidden_params: Final = (
-        (getattr(completion_response, "_hidden_params", None) or {}) if completion_response is not None else {}
+        (getattr(completion_response, "_hidden_params", None) or _NO_HIDDEN_PARAMS)
+        if completion_response is not None
+        else _NO_HIDDEN_PARAMS
     )
     hidden_model: Final = hidden_params.get("model") or hidden_params.get("litellm_model_name")
     fee_model: Final = (
