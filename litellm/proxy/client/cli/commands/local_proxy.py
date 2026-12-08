@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.private_json import write_private_bytes
 from .auth import CliTokenData, cli_context_obj, context_secret_vault, load_token
 from .pkce_login import (
     PkceFailure,
+    RefreshGrantRejected,
     fresh_api_key,
     gateway_url_identity,
     gateway_urls_match,
@@ -304,7 +305,8 @@ def clear_local_proxy_login() -> bool:
                         f"{current_error.format_message()} {pending_error.format_message()}"
                     ) from None
                 raise
-            _retry_pending_revocations()
+            if cleared:
+                _retry_pending_revocations()
             return cleared
     except (OSError, Timeout):
         raise click.ClickException("Could not clear the local proxy login. Run lite logout again.") from None
@@ -374,7 +376,10 @@ class LocalProxyServer(ThreadingHTTPServer):
                     http,
                     reload=lambda: None,
                     now=self.now,
+                    raise_on_invalid_grant=True,
                 )
+        except RefreshGrantRejected:
+            return None
         except click.ClickException as exc:
             raise _GatewayLoginUnavailable(exc.format_message()) from None
         except (OSError, Timeout):
@@ -542,6 +547,7 @@ def local_proxy(ctx: click.Context, port: int, show_key: bool, recover_login: bo
     The local key stays the same through token renewal and relay restarts.
     If the gateway login expires after inactivity, run lite logout,
     then restart with --show-key to sign in and update the key in your client.
+    Signing in again is also necessary if a refresh completes but its response is lost.
     If logout cannot revoke a previous login, pass the gateway's --base-url
     before local-proxy and run with --recover-login --show-key.
     Update the key in your client after you sign in.

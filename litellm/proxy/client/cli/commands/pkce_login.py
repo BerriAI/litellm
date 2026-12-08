@@ -70,6 +70,11 @@ class _TokenResponse(LiteLLMBaseModel):
 @dataclass(frozen=True, slots=True)
 class PkceFailure:
     reason: str
+    oauth_error: str | None = None
+
+
+class RefreshGrantRejected(Exception):
+    """The gateway rejected the refresh grant and no unexpired access key remains."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -405,7 +410,11 @@ def _token_request(
     if redirected is not None:
         return redirected
     if response.status_code != 200:
-        return PkceFailure(f"token request failed with {response.status_code}: {_error_detail(response)}")
+        error, detail = _oauth_error(response)
+        return PkceFailure(
+            f"token request failed with {response.status_code}: {detail}",
+            oauth_error=error if response.status_code == 400 else None,
+        )
     try:
         token: Final = _TokenResponse.model_validate(response.json())
     except (ValueError, ValidationError) as exc:
@@ -448,12 +457,18 @@ def revoke_credential(
 _ERROR_BODY: Final = TypeAdapter(Mapping[str, object])
 
 
-def _error_detail(response: requests.Response) -> str:
+def _oauth_error(response: requests.Response) -> tuple[str | None, str]:
     try:
         body: Final = _ERROR_BODY.validate_json(response.content)
     except ValidationError:
-        return response.text[:200]
-    return str(body.get("error_description") or body.get("error") or body.get("detail") or body)[:200]
+        return None, response.text[:200]
+    error: Final = body.get("error")
+    detail: Final = str(body.get("error_description") or error or body.get("detail") or body)[:200]
+    return error if isinstance(error, str) else None, detail
+
+
+def _error_detail(response: requests.Response) -> str:
+    return _oauth_error(response)[1]
 
 
 def run_pkce_login(
@@ -528,6 +543,7 @@ def fresh_api_key(
     reload: Callable[[], Mapping[str, object] | None],
     now: Callable[[], float] = time.time,
     warn: Callable[[str], None] = _ignore_warning,
+    raise_on_invalid_grant: bool = False,
 ) -> str | None:
     """The stored key, refreshed first when it is about to expire and a refresh token is
     on file. The refresh fires at the same moment ``is_cli_token_fresh`` stops calling the
@@ -538,7 +554,8 @@ def fresh_api_key(
     first, in which case the key it saved for this same proxy is the live one; when no sibling
     did, the reason the proxy gave goes to ``warn`` so a revoked or refused refresh token is
     never a silent failure. A record without ``expires_at`` (the classic ``lite login``
-    credential) is returned as stored."""
+    credential) is returned as stored. Interactive relays can opt in to a terminal
+    RefreshGrantRejected once the gateway refuses the grant and the access key expires."""
     key: Final = token_data.get("key")
     if not isinstance(key, str) or not key:
         return None
@@ -555,7 +572,10 @@ def fresh_api_key(
         sibling_key: Final = _key_rotated_by_a_sibling(reload(), token_data, now())
         if sibling_key is None:
             warn(f"Could not renew the key: {refreshed.reason}")
-        return sibling_key or (key if now() < expires_at else None)
+        usable_key: Final = sibling_key or (key if now() < expires_at else None)
+        if usable_key is None and raise_on_invalid_grant and refreshed.oauth_error == "invalid_grant":
+            raise RefreshGrantRejected
+        return usable_key
     base_url: Final = token_data.get("base_url")
     save(pkce_token_record(base_url if isinstance(base_url, str) else "", refreshed))
     return refreshed.access_token

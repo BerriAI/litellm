@@ -19,6 +19,7 @@ import requests_mock
 from click.testing import CliRunner
 from filelock import FileLock
 from requests import ConnectionError as GatewayConnectionError
+from requests import ReadTimeout
 from typing_extensions import ReadOnly, override
 
 from litellm.constants import CLI_LOCAL_PROXY_RESOURCE_PATH
@@ -304,6 +305,32 @@ def test_local_proxy_refuses_redirect_and_reports_when_login_is_lost(relay: _Rel
     assert len(requests) == 1
 
 
+def test_local_proxy_requires_sign_in_when_a_timed_out_refresh_was_redeemed(relay: _Relay) -> None:
+    state: Final = relay.state
+    expired: Final = json.dumps({**state.record, "expires_at": _NOW})
+    state.vault.write(expired)
+    state.oauth.post(f"{_OAUTH_BASE}/token", exc=ReadTimeout("response lost"))
+    assert relay.send("GET", "/v1/models").startswith(b"HTTP/1.1 503 ")
+    state.oauth.post(
+        f"{_OAUTH_BASE}/token",
+        status_code=400,
+        json={"error": "invalid_grant", "error_description": "the refresh token has already been redeemed"},
+    )
+
+    response: Final = relay.send("GET", "/v1/models")
+
+    assert response.startswith(b"HTTP/1.1 401 ")
+    assert b"Run lite logout" in response
+    assert b"Retry the request" not in response
+    assert not state.requests
+    assert state.vault.read() == SecretFound(expired)
+    revoke: Final = state.oauth.post(f"{_OAUTH_BASE}/revoke", status_code=200)
+    result: Final = CliRunner().invoke(logout)
+    assert result.exit_code == 0, result.output
+    assert revoke.call_count == 1
+    assert state.vault.read() == SecretMissing()
+
+
 @pytest.mark.parametrize("failure", [503, GatewayConnectionError("gateway down")])
 @pytest.mark.parametrize("remaining_seconds", [0, 10])
 def test_local_proxy_retries_refresh_and_saves_the_rotated_pair(
@@ -547,6 +574,7 @@ def test_local_logout_reports_unchecked_credentials_when_marker_and_keychain_are
         disabled.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
         disabled.setattr(local_proxy, "_GATEWAY_LOGIN", KeyringVault(account="local-proxy-login"))
         disabled.setattr(local_proxy, "_LOCAL_KEY", KeyringVault(account="local-proxy-key"))
+        disabled.setattr(local_proxy, "_PENDING_REVOCATIONS", KeyringVault(account="local-proxy-pending-revocations"))
         result: Final = CliRunner().invoke(logout, obj={"secret_vault": ordinary_vault})
 
     assert result.exit_code == 0, result.output
