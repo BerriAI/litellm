@@ -422,8 +422,6 @@ def test_sync_completion_uses_the_custom_strategys_sync_pick(make_core: MakeCore
 
 
 class FirstNotSkipped(FixedStrategy):
-    """Answers the first of ``refuses`` and ``serves`` the request's retry-skipped ids do not name."""
-
     def _pick(self, request_kwargs: dict | None) -> dict:  # mutable-ok: the strategy interface's own type
         skipped: Final = as_retry_skipped_deployment_ids((request_kwargs or {}).get("_retry_skipped_deployment_ids"))
         return next(_fixed(name) for name in ("refuses", "serves") if name not in skipped)
