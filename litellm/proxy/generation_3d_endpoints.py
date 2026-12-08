@@ -33,7 +33,6 @@ from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import authorize_model_for_key
 from litellm.proxy.route_llm_request import request_logging_obj
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import without_io_token_limits
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.generation_3d import (
     GENERATION_3D_OUTPUT_RATE,
@@ -57,6 +56,7 @@ ProxyKey: TypeAlias = Annotated[
     Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
 ]
 _AUDIENCE: Final = "litellm.3d.generation"
+_TOKEN_LIMITS: Final = frozenset({"itpm", "otpm"})
 _JOB_ID_KEY_LABEL: Final = b"litellm/3d-generation/job-id/v1"
 _SPEND_ATTRIBUTION_FIELDS: Final = frozenset(
     {
@@ -173,6 +173,16 @@ async def _serves_existing_jobs(llm_router: "Router", job: _JobToken, data: Mapp
     return bool(await llm_router.health().cooldowns.async_get_active_cooldowns([job.deployment], None))
 
 
+def _without_token_limits(deployment: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: the router's type
+    return {
+        key: {name: limit for name, limit in section.items() if name not in _TOKEN_LIMITS}
+        if (section := as_str_mapping(value)) is not None
+        else value
+        for key, value in deployment.items()
+        if key not in _TOKEN_LIMITS
+    }
+
+
 def _secret(value: str | None) -> str | None:
     if value and value.startswith("os.environ/"):
         return get_secret_str(value.removeprefix("os.environ/"))
@@ -243,7 +253,7 @@ async def _run_3d(
         output_rate: Final = _validated_output_rate(params, deployment)
         with llm_router.health().deployment_slot(selected, data):
             await llm_router.async_routing_strategy_pre_call_checks(
-                deployment=dict(without_io_token_limits(selected)), parent_otel_span=None
+                deployment=_without_token_limits(selected), parent_otel_span=None
             )
             response: Final = await acreate_3d_generation(
                 settings.model,
