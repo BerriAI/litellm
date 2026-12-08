@@ -420,3 +420,14 @@ def test_svg_author_price_comes_from_the_author_deployment_on_the_serving_image_
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("malformed_stamp", ["cheap", [{"deployment_id": "author"}], {"deployment_id": None}])
+def test_a_malformed_svg_author_stamp_bills_list_price_instead_of_dropping_the_cost(malformed_stamp: object) -> None:
+    from litellm.constants import SVG_AUTHOR_DEPLOYMENT_METADATA_KEY
+
+    response: Final = _svg_response("gpt-5-nano")
+    logging_obj: Final = _svg_logging_obj("aimage_generation", {SVG_AUTHOR_DEPLOYMENT_METADATA_KEY: malformed_stamp})
+    assert logging_obj.response_cost_calculator(result=response) == pytest.approx(
+        _rendering_cost(response, "aimage_generation") + _list_authoring_cost("gpt-5-nano")
+    )

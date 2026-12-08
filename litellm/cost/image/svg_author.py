@@ -1,7 +1,7 @@
 from collections.abc import Mapping
 from typing import Final
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import SVG_AUTHOR_DEPLOYMENT_METADATA_KEY
 from litellm.types.images.main import ImageSVGAuthorDeployment
@@ -40,7 +40,7 @@ def svg_author_deployment_in(logged_params: object) -> ImageSVGAuthorDeployment 
     buckets: Final = tuple(_metadata_bucket(params.get(key)) for key in ("metadata", "litellm_metadata"))
     stamps: Final = next(
         (
-            _SVG_AUTHOR_DEPLOYMENTS.validate_python(bucket[SVG_AUTHOR_DEPLOYMENT_METADATA_KEY])
+            _stamps_in(bucket[SVG_AUTHOR_DEPLOYMENT_METADATA_KEY])
             for bucket in buckets
             if bucket.get(SVG_AUTHOR_DEPLOYMENT_METADATA_KEY) is not None
         ),
@@ -53,6 +53,13 @@ def svg_author_deployment_in(logged_params: object) -> ImageSVGAuthorDeployment 
         () if served_by is None else (served_by.get("id"), served_by.get("original_model_id"))
     )
     return next((stamp for stamp in stamps if any(i in stamp.image_deployment_ids for i in served_ids)), None)
+
+
+def _stamps_in(value: object) -> tuple[ImageSVGAuthorDeployment, ...]:
+    try:
+        return _SVG_AUTHOR_DEPLOYMENTS.validate_python(value)
+    except ValidationError:
+        return ()
 
 
 def _metadata_bucket(value: object) -> Mapping[str, object]:
