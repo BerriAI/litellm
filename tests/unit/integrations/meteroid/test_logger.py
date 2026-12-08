@@ -65,7 +65,7 @@ def _logger(handler: Callable[[httpx.Request], object], **params: object) -> Met
     return MeteroidLogger(params=configured, client=client, start_periodic_flush=False)
 
 
-def _logged(call_id: str, customer: str = "acme") -> dict:
+def _logged(call_id: str, customer: str = "acme", start_time: float | None = None) -> dict:
     return {
         "litellm_params": {"acompletion": True},
         "standard_logging_object": {
@@ -75,6 +75,7 @@ def _logged(call_id: str, customer: str = "acme") -> dict:
             "custom_llm_provider": "openai",
             "prompt_tokens": 1200,
             "completion_tokens": 350,
+            **({"startTime": start_time} if start_time is not None else {}),
             "endTime": 1795000000.25,
             "messages": [{"role": "user", "content": "SECRET PROMPT"}],
             "metadata": {
@@ -89,8 +90,8 @@ def _logged(call_id: str, customer: str = "acme") -> dict:
     }
 
 
-async def _log(logger: MeteroidLogger, call_id: str, customer: str = "acme") -> None:
-    await logger.async_log_success_event(_logged(call_id, customer), None, None, None)
+async def _log(logger: MeteroidLogger, call_id: str, customer: str = "acme", start_time: float | None = None) -> None:
+    await logger.async_log_success_event(_logged(call_id, customer, start_time), None, None, None)
 
 
 def _queue(logger: MeteroidLogger, call_id: str) -> None:
@@ -168,6 +169,19 @@ async def test_events_are_keyed_by_litellm_s_call_id_not_the_provider_response_i
     await logger.flush_queue()
 
     assert meteroid.event_ids() == [f"{call}:{cls}" for call in ("call-1", "call-2") for cls in ACME_CALL_CLASSES]
+
+
+async def test_calls_reusing_one_call_id_are_each_billed():
+    meteroid = Meteroid()
+    logger = _logger(meteroid)
+
+    await _log(logger, "reused", start_time=1795000000.0)
+    await _log(logger, "reused", start_time=1795000001.0)
+    await logger.flush_queue()
+
+    assert meteroid.event_ids() == [
+        f"reused:{start}:{c}" for start in (1795000000000000, 1795000001000000) for c in ACME_CALL_CLASSES
+    ]
 
 
 async def test_events_over_a_day_old_are_sent_with_backfilling_allowed():
@@ -324,9 +338,9 @@ def test_synchronous_calls_are_sent_in_batches_from_the_background():
     assert meteroid.event_ids() == [f"{call}:{c}" for call in ("call-1", "call-2", "call-3") for c in ACME_CALL_CLASSES]
 
 
-def test_a_synchronous_sdk_call_is_billed_to_the_user_it_names():
+def test_a_synchronous_sdk_call_is_billed_to_the_user_it_names_when_end_user_is_a_source():
     meteroid = Meteroid()
-    logger = _logger(meteroid, batch_size=2, flush_interval=3600)
+    logger = _logger(meteroid, batch_size=2, flush_interval=3600, customer_from=("end_user",))
 
     litellm.completion(
         model="openai/test-model",
@@ -439,8 +453,20 @@ async def _refusal_of(call: Coroutine[object, object, object]) -> tuple[int, str
 
 
 async def _call_for(logger: MeteroidLogger, customer: str = "acme", cache: DualCache | None = None) -> dict | None:
-    data = {"model": "test-model", "user": customer, "messages": []}
-    return await logger.async_pre_call_hook(UserAPIKeyAuth(), cache or DualCache(), data, "acompletion")
+    data = {"model": "test-model", "messages": []}
+    return await logger.async_pre_call_hook(
+        UserAPIKeyAuth(team_alias=customer), cache or DualCache(), data, "acompletion"
+    )
+
+
+async def test_a_callers_user_does_not_choose_the_customer_by_default():
+    wallet = Wallet()
+    logger = _gated(wallet)
+    data = {"model": "test-model", "user": "someone-else", "messages": []}
+
+    assert await logger.async_pre_call_hook(UserAPIKeyAuth(team_alias="acme"), DualCache(), data, "acompletion")
+
+    assert [request.url.path for request in wallet.requests] == ["/api/v2/customers/acme/wallets/check"]
 
 
 async def test_a_customer_with_credit_goes_through_after_one_wallet_check():
@@ -488,8 +514,25 @@ async def test_used_up_credit_follows_the_proxys_budget_status(monkeypatch: pyte
     assert await _refusal_of(_call_for(_gated(wallet))) == (429, "Meteroid: the credit of acme is used up")
 
 
+async def test_meteroid_unable_to_answer_refuses_the_call_by_default():
+    logger = _gated(Wallet(status=500))
+
+    assert await _refusal_of(_call_for(logger)) == (503, "Meteroid: the access of acme could not be checked")
+
+
+async def test_a_call_naming_no_customer_is_refused_when_calls_are_checked():
+    wallet = Wallet()
+    logger = _gated(wallet, access_fail_open=True)
+    data = {"model": "test-model", "messages": []}
+
+    refusal = await _refusal_of(logger.async_pre_call_hook(UserAPIKeyAuth(), DualCache(), data, "acompletion"))
+
+    assert refusal == (403, "Meteroid: the call names no customer, looked at customer_org_alias, team_alias")
+    assert wallet.requests == []
+
+
 async def test_an_unknown_customer_is_refused_even_when_failing_open():
-    logger = _gated(Wallet(status=404))
+    logger = _gated(Wallet(status=404), access_fail_open=True)
 
     assert await _refusal_of(_call_for(logger)) == (403, "Meteroid: no customer acme")
 
@@ -500,7 +543,7 @@ async def test_an_unknown_customer_is_refused_even_when_failing_open():
     ids=["the wallet check not available", "server error", "timeout"],
 )
 async def test_meteroid_unable_to_answer_lets_the_call_through_when_failing_open(wallet: Wallet):
-    logger = _gated(wallet, access_timeout=0.05)
+    logger = _gated(wallet, access_timeout=0.05, access_fail_open=True)
 
     assert await _call_for(logger) is not None
 
@@ -563,11 +606,12 @@ def _limited(entitlement: Entitlement, **params: object) -> MeteroidLogger:
 async def _sized_call_for(logger: MeteroidLogger, cache: DualCache | None = None) -> dict | None:
     data = {
         "model": "gpt-4o",
-        "user": "acme",
         "messages": [{"role": "user", "content": "Hello there"}],
         "max_tokens": 100,
     }
-    return await logger.async_pre_call_hook(UserAPIKeyAuth(), cache or DualCache(), data, "acompletion")
+    return await logger.async_pre_call_hook(
+        UserAPIKeyAuth(team_alias="acme"), cache or DualCache(), data, "acompletion"
+    )
 
 
 async def test_a_feature_check_asks_whether_the_customer_is_still_within_the_limit():
@@ -629,9 +673,9 @@ async def test_an_unknown_customer_or_feature_is_refused():
 async def test_a_feature_check_meteroid_cannot_decide_follows_fail_open(reason_type: str):
     undecided = {"allowed": False, "reason": "usage_unavailable", "reason_type": reason_type}
 
-    assert await _sized_call_for(_limited(Entitlement(undecided))) is not None
+    assert await _sized_call_for(_limited(Entitlement(undecided), access_fail_open=True)) is not None
     with pytest.raises(HTTPException):
-        await _sized_call_for(_limited(Entitlement(undecided), access_fail_open=False))
+        await _sized_call_for(_limited(Entitlement(undecided)))
 
 
 async def test_an_allowing_answer_near_the_limit_is_asked_again_every_call():

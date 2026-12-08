@@ -1,6 +1,6 @@
 """
 LiteLLM's logged call as Meteroid usage events: one per token class, with the id
-``<call id>:<class>`` so a batch sent twice is billed once. Only usage metadata leaves the proxy.
+``<call id>:<start>:<class>`` so a batch sent twice is billed once. Only usage metadata leaves the proxy.
 """
 
 from collections.abc import Iterator, Mapping, Sequence
@@ -71,6 +71,7 @@ class LoggedCall(_Logged):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     response_cost: float | None = None
+    startTime: float | None = None
     endTime: float | None = None
     end_user: str | None = None
     model_parameters: _ModelParameters | None = None
@@ -197,6 +198,12 @@ def _timestamp(end_time: float | None) -> str | None:
     return datetime.fromtimestamp(end_time, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _call_key(request_id: str, start_time: float | None) -> str:
+    # Callers can set the call id (x-litellm-call-id); the start time, set by the proxy, keeps two
+    # calls sharing one from being billed as one. In microseconds, as the timestamps are.
+    return request_id if start_time is None else f"{request_id}:{round(start_time * 1_000_000)}"
+
+
 def _properties(
     call: LoggedCall, request_id: str, token_class: TokenClass, tokens: int, first: bool
 ) -> Mapping[str, str]:
@@ -225,9 +232,10 @@ def events_for(call: LoggedCall, request_id: str, settings: MeteroidSettings) ->
     if customer is None:
         return ()
     timestamp: Final = _timestamp(call.endTime)
+    call_key: Final = _call_key(request_id, call.startTime)
     return tuple(
         MeteroidEvent(
-            event_id=f"{request_id}:{token_class}",
+            event_id=f"{call_key}:{token_class}",
             code=settings.event_code,
             customer=customer,
             properties=_properties(call, request_id, token_class, tokens, first=index == 0),

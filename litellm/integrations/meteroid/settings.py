@@ -103,5 +103,5 @@ def resolve_settings(params: MeteroidInitParams) -> MeteroidSettings:
         flush_interval=params.flush_interval or get_env_float_in_range("METEROID_FLUSH_INTERVAL", 5.0, 0.1, 3600.0),
         access_check=parse_access_check(params.access_check or os.getenv("METEROID_ACCESS_CHECK")),
         access_timeout=params.access_timeout or get_env_float_in_range("METEROID_ACCESS_TIMEOUT", 1.0, 0.01, 30.0),
-        access_fail_open=_flag(params.access_fail_open, "METEROID_ACCESS_FAIL_OPEN", True),
+        access_fail_open=_flag(params.access_fail_open, "METEROID_ACCESS_FAIL_OPEN", False),
     )

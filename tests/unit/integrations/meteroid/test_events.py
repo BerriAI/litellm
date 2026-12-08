@@ -30,6 +30,7 @@ def _call(**metadata: object) -> LoggedCall:
             "prompt_tokens": 1200,
             "completion_tokens": 350,
             "response_cost": 0.00001,
+            "startTime": 1794999999.123456,
             "endTime": 1795000000.25,
             "metadata": {
                 "user_api_key_customer_org_alias": "acme",
@@ -48,7 +49,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
 
     assert events == (
         {
-            "event_id": "call-1:input",
+            "event_id": "call-1:1794999999123456:input",
             "code": "llm_tokens",
             "customer": "acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
@@ -63,7 +64,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             },
         },
         {
-            "event_id": "call-1:output",
+            "event_id": "call-1:1794999999123456:output",
             "code": "llm_tokens",
             "customer": "acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
@@ -76,7 +77,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             },
         },
         {
-            "event_id": "call-1:cache_read",
+            "event_id": "call-1:1794999999123456:cache_read",
             "code": "llm_tokens",
             "customer": "acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
@@ -89,7 +90,7 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             },
         },
         {
-            "event_id": "call-1:reasoning",
+            "event_id": "call-1:1794999999123456:reasoning",
             "code": "llm_tokens",
             "customer": "acme",
             "timestamp": "2026-11-18T11:06:40.250000Z",
@@ -102,6 +103,20 @@ def test_a_call_becomes_one_event_per_token_class_with_tokens():
             },
         },
     )
+
+
+def test_two_calls_sharing_a_call_id_get_different_event_ids():
+    earlier = events_for(_call(), "call-1", SETTINGS)
+    later = events_for(_call().model_copy(update={"startTime": 1795000001.5}), "call-1", SETTINGS)
+
+    assert later[0]["event_id"] == "call-1:1795000001500000:input"
+    assert {event["event_id"] for event in earlier}.isdisjoint(event["event_id"] for event in later)
+
+
+def test_a_call_without_a_start_time_is_keyed_by_its_call_id_alone():
+    events = events_for(_call().model_copy(update={"startTime": None}), "call-1", SETTINGS)
+
+    assert events[0]["event_id"] == "call-1:input"
 
 
 def test_cache_reads_and_writes_are_taken_out_of_input_so_no_token_is_counted_twice():

@@ -26,7 +26,8 @@ CustomerSource: TypeAlias = Literal[
     "user_id",
     "key_alias",
 ]
-DEFAULT_CUSTOMER_SOURCES: Final[tuple[CustomerSource, ...]] = ("customer_org_alias", "end_user", "team_alias")
+# Only what the key belongs to: a caller can name any `user`, so billing by it is opt-in.
+DEFAULT_CUSTOMER_SOURCES: Final[tuple[CustomerSource, ...]] = ("customer_org_alias", "team_alias")
 
 
 class MeteroidInitParams(StandardCustomLoggerInitParams):
@@ -72,7 +73,7 @@ class MeteroidSettings:
     flush_interval: float = 5.0
     access_check: AccessCheck = None
     access_timeout: float = 1.0
-    access_fail_open: bool = True
+    access_fail_open: bool = False
     access_cache_seconds: float = 1.0
 
 

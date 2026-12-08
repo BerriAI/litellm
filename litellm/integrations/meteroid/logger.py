@@ -32,6 +32,7 @@ from litellm.types.integrations.meteroid import (
     SETTINGS_REFRESH_SECONDS,
     AccessVerdict,
     BalanceCheck,
+    CustomerSource,
     FeatureCheck,
     MeteroidEvent,
     MeteroidInitParams,
@@ -103,6 +104,15 @@ def _refusal(customer: str, check: BalanceCheck | FeatureCheck, verdict: AccessV
             code=litellm.budget_exceeded_status_code,
         )
     return HTTPException(status_code=status, detail=message)
+
+
+def _no_customer(sources: Sequence[CustomerSource]) -> Exception:
+    # Checking calls means each call is paid for: one naming no customer is neither checked nor billed.
+    from fastapi import HTTPException
+
+    return HTTPException(
+        status_code=403, detail=f"Meteroid: the call names no customer, looked at {', '.join(sources)}"
+    )
 
 
 def _request_metadata(data: Mapping[str, object]) -> LoggedMetadata:
@@ -282,7 +292,7 @@ class MeteroidLogger(CustomBatchLogger):
             return data
         customer: Final = self._customer_before_call(user_api_key_dict, data)
         if customer is None:
-            return data
+            raise _no_customer(self.settings.customer_sources)
         verdict: Final = await self._access_verdict(customer, check, cache)
         if _admits(verdict, self.settings.access_fail_open):
             return data
