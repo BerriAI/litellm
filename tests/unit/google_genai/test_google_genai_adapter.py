@@ -7,7 +7,7 @@ import time
 import unittest
 from collections.abc import AsyncIterator, Sequence
 from itertools import chain, islice, product
-from typing import Final
+from typing import Final, cast
 
 import pytest
 
@@ -31,6 +31,7 @@ from litellm.types.utils import (
     StreamingChoices,
     Usage,
 )
+from litellm.utils import messages_without_foreign_thought_signatures
 
 
 
@@ -2192,7 +2193,11 @@ def test_client_ids_differing_only_in_thought_signature_stay_unique_once_signatu
 
 
 def _anthropic_tool_pairs(messages: list[AllMessageValues]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    turns: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+    unsigned: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "claude-sonnet-5-5", messages, "anthropic"
+    )
+    sent: Final = messages if unsigned is None else cast(list[AllMessageValues], unsigned)
+    turns: Final = anthropic_messages_pt(sent, model="claude-sonnet-5-5", llm_provider="anthropic")
     blocks: Final = tuple(chain.from_iterable(turn["content"] for turn in turns if isinstance(turn["content"], list)))
     return (
         tuple(block["id"] for block in blocks if block["type"] == "tool_use"),
@@ -2254,9 +2259,57 @@ def _id_allocation_cost(call_count: int) -> float:
 
 
 def test_client_ids_that_clean_to_one_claude_id_cost_linear_time_to_number() -> None:
-    growth: Final = _id_allocation_cost(2000) / _id_allocation_cost(500)
+    growth: Final = _id_allocation_cost(4000) / _id_allocation_cost(500)
 
-    assert growth < 9, f"cost grew {growth:.1f}x for 4x the calls"
+    assert growth < 24, f"cost grew {growth:.1f}x for 8x the calls"
+
+
+def _signed_collision_cost(signature_length: int) -> float:
+    taken_ids: Final = ("x", *(f"x_{n}" for n in range(2, 1001)))
+    signed_id: Final = f"x{THOUGHT_SIGNATURE_SEPARATOR}{'s' * signature_length}"
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": call_id, "name": "f", "args": {}}} for call_id in (*taken_ids, signed_id)
+            ],
+        },
+    ]
+
+    def once() -> float:
+        started: Final = time.perf_counter()
+        messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+        elapsed: Final = time.perf_counter() - started
+        assert len(set(_anthropic_tool_pairs(messages)[0])) == len(taken_ids) + 1
+        return elapsed
+
+    return min(once() for _ in range(3))
+
+
+def test_signed_id_colliding_with_many_numbered_ids_costs_the_same_at_any_signature_length() -> None:
+    growth: Final = _signed_collision_cost(4_000_000) / _signed_collision_cost(15_625)
+
+    assert growth < 8, f"cost grew {growth:.1f}x for a 256x longer signature"
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "call_ids",
+    [
+        pytest.param(("abc", "abc__thought_", "abc__thought_"), id="numbering_would_end_in_a_separator"),
+        pytest.param(("a" * 45, "a" * 45 + "__thought_" + "z" * 20), id="length_cap_would_end_in_a_separator"),
+    ],
+)
+def test_unsigned_ids_ending_like_a_signature_separator_reach_claude_as_distinct_ids(call_ids: tuple[str, ...]) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "go"}]},
+        {"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "f", "args": {}}} for call_id in call_ids]},
+    ]
+
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+
+    assert len(set(_anthropic_tool_pairs(messages)[0])) == len(call_ids)
 
 
 def test_text_entry_between_two_result_entries_goes_after_both_results() -> None:
