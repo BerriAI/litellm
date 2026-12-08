@@ -106493,10 +106493,10 @@
     "replicate/alibaba/wan-3": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
-        "output_cost_per_second": 0.14,
-        "output_cost_per_second_1080p": 0.14,
-        "output_cost_per_second_480p": 0.035,
-        "output_cost_per_second_720p": 0.07,
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
         "source": "https://replicate.com/alibaba/wan-3"
     },
     "replicate/alibaba/wan-3-prime": {
