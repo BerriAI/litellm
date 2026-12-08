@@ -14,6 +14,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
@@ -10596,7 +10597,7 @@ async def _sent_effort_counter(settings: TokenCountSettings) -> object:
 
 
 @pytest.mark.parametrize("resolve", [_thinking_state, _sent_effort_counter])
-async def test_a_count_resolves_what_the_host_gets_without_stalling_other_requests_on_the_worker(
+def test_a_count_resolves_what_the_host_gets_without_stalling_other_requests_or_their_executor(
     resolve: Callable[[TokenCountSettings], Coroutine[object, object, object]],
 ) -> None:
     settings: Final = TokenCountSettings(
@@ -10609,8 +10610,22 @@ async def test_a_count_resolves_what_the_host_gets_without_stalling_other_reques
         await asyncio.sleep(0.05)
         return time.perf_counter()
 
-    started: Final = time.perf_counter()
-    resolved, other_request_done = await asyncio.gather(resolve(settings), other_request())
+    async def chat_request_on_the_default_executor() -> float:
+        await asyncio.sleep(0.05)
+        return await asyncio.get_running_loop().run_in_executor(None, time.perf_counter)
+
+    async def count_beside_other_requests_on_a_one_thread_default_pool() -> tuple[object, float, float]:
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        started: Final = time.perf_counter()
+        resolved, other_request_done, chat_request_done = await asyncio.gather(
+            resolve(settings), other_request(), chat_request_on_the_default_executor()
+        )
+        return resolved, other_request_done - started, chat_request_done - started
+
+    resolved, other_request_wait, chat_request_wait = asyncio.run(
+        count_beside_other_requests_on_a_one_thread_default_pool()
+    )
 
     assert resolved is True
-    assert other_request_done - started < 0.4
+    assert other_request_wait < 0.4
+    assert chat_request_wait < 0.4

@@ -362,7 +362,9 @@ def generate_feedback_box():
 
 import contextlib
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import copy_context
 from functools import lru_cache, partial
 
 import litellm
@@ -16934,12 +16936,20 @@ def _counted_thinking_deployment(
     )
 
 
+_TokenCountJobT = TypeVar("_TokenCountJobT")
+_TOKEN_COUNT_EXECUTOR: Final = ThreadPoolExecutor(thread_name_prefix="litellm-token-count")
+
+
+async def _off_the_event_loop(job: Callable[[], _TokenCountJobT]) -> _TokenCountJobT:
+    return await asyncio.get_running_loop().run_in_executor(_TOKEN_COUNT_EXECUTOR, copy_context().run, job)
+
+
 async def _thinks_when_counted(
     settings: TokenCountSettings,
     request: Callable[[], CountedRequest],
     deployment: Callable[[], CountedDeployment],
 ) -> bool:
-    return settings.counts_thinking and await asyncio.to_thread(lambda: thinks(request(), deployment()))
+    return settings.counts_thinking and await _off_the_event_loop(lambda: thinks(request(), deployment()))
 
 
 async def _counter_with_sent_effort(
@@ -16949,7 +16959,7 @@ async def _counter_with_sent_effort(
     deployment: Callable[[], CountedDeployment],
 ) -> BaseTokenCounter:
     effort: Final = (
-        await asyncio.to_thread(lambda: host_reasoning_effort(request(), deployment()))
+        await _off_the_event_loop(lambda: host_reasoning_effort(request(), deployment()))
         if settings.counts_thinking
         else None
     )
