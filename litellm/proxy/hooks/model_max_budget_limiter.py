@@ -952,7 +952,7 @@ def _svg_authoring_charges(
     kwargs: Mapping[str, object], response_obj: object, metadata: Mapping[str, object]
 ) -> tuple[tuple[tuple[str, ...], float], ...]:
     """What the model OpenAI ran to write an SVG cost, charged to the svg.model names the request was admitted under,
-    not the image model's budget."""
+    on top of the image model's budget, which keeps counting the whole request."""
     admitted_as: Final = _svg_budget_models(metadata.get(SVG_AUTHOR_BUDGET_MODELS_METADATA_KEY))
     return tuple(
         (admitted_as or budget_names_of(author_model), cost)
@@ -1522,23 +1522,21 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                 key_model_max_budget,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             )
 
-        delegated_charges: Final = (
-            *(
-                (budget_names_of(delegated_model), cost)
-                for delegated_model, cost in _live_delegated_costs(
-                    kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
-                    response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
-                )
-            ),
+        live_delegated_charges: Final = tuple(
+            (budget_names_of(delegated_model), cost)
+            for delegated_model, cost in _live_delegated_costs(
+                kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+                response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
+            )
+        )
+        charges: Final = (
+            ((model,), max(response_cost - sum(cost for _, cost in live_delegated_charges), 0.0)),
+            *live_delegated_charges,
             *_svg_authoring_charges(
                 kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
                 response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
                 _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             ),
-        )
-        charges: Final = (
-            ((model,), max(response_cost - sum(cost for _, cost in delegated_charges), 0.0)),
-            *delegated_charges,
         )
 
         def _counters(budget_names: tuple[str, ...]) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:

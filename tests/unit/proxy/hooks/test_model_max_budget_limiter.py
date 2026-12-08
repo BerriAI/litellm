@@ -1292,7 +1292,7 @@ async def test_a_live_session_charges_a_delegated_response_to_the_delegated_mode
 
 
 @pytest.mark.asyncio
-async def test_svg_authoring_is_charged_to_the_author_models_budget_not_the_image_models():
+async def test_svg_authoring_is_charged_to_the_author_models_budget_and_still_to_the_image_models():
     from litellm.types.utils import ImageResponse
 
     svg_cost: Final = (
@@ -1328,7 +1328,7 @@ async def test_svg_authoring_is_charged_to_the_author_models_budget_not_the_imag
     assert {
         model: await _spend(limiter, f"virtual_key_spend:{KEY_HASH}:{model}:1d")
         for model in ("gpt-image-1", "gpt-5-nano")
-    } == {"gpt-image-1": pytest.approx(image_cost), "gpt-5-nano": pytest.approx(svg_cost)}
+    } == {"gpt-image-1": pytest.approx(image_cost + svg_cost), "gpt-5-nano": pytest.approx(svg_cost)}
 
 
 @pytest.mark.asyncio
