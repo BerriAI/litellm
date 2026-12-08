@@ -8,10 +8,11 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpcore
@@ -20,6 +21,7 @@ import pytest
 import respx
 import websockets.exceptions
 from h2.events import ConnectionTerminated
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -48,6 +50,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.base_llm.files.transformation import BaseFilesConfig
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
 from litellm.llms.base_llm.image_generation.transformation import BaseImageGenerationConfig
+from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig
 from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS
@@ -80,6 +83,8 @@ from litellm.llms.vertex_ai.image_edit.vertex_gemini_transformation import Verte
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
+    ResponsesAPIStreamingIterator,
+    SyncResponsesAPIStreamingIterator,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.integrations.custom_logger import (
@@ -87,7 +92,12 @@ from litellm.types.integrations.custom_logger import (
     AgenticLoopPlan,
     AgenticLoopRequestPatch,
 )
-from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    HttpxBinaryResponseContent,
+    ResponseCompletedEvent,
+    ResponseInputParam,
+    ResponsesAPIResponse,
+)
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CallTypes,
@@ -8834,3 +8844,286 @@ async def test_an_async_fake_streamed_responses_dispatch_bounds_call_ids_only_fo
         await client.close()
 
     _assert_fake_streamed_call_ids(sent.body, event_types, bounded=bridged)
+
+
+
+
+_FOREIGN_REASONING_BLOB: Final = "gAAAA_minted_by_another_account"
+_STRIPPED_SWITCHED_THREAD: Final[tuple[Mapping[str, object], ...]] = (
+    MappingProxyType({"role": "user", "content": "read the file"}),
+    MappingProxyType({"type": "reasoning", "summary": [{"type": "summary_text", "text": "I should read the file"}]}),
+    MappingProxyType({"role": "assistant", "content": "The value is 42"}),
+    MappingProxyType({"role": "user", "content": "what was the value?"}),
+)
+_ENCRYPTED_CONTENT_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "error": {
+            "message": "The encrypted content for item rs_azure could not be verified. "
+            "Reason: Encrypted content could not be decrypted or parsed.",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "invalid_encrypted_content",
+        }
+    }
+)
+_ORGANIZATION_REJECTION: Final[Mapping[str, object]] = MappingProxyType(
+    {"error": {"message": "The organization could not be verified.", "type": "invalid_request_error", "code": None}}
+)
+_SENT_BODY: Final = TypeAdapter(Mapping[str, object])
+_SentInput: TypeAlias = "str | tuple[Mapping[str, object], ...]"
+_SENT_INPUT: Final = TypeAdapter[_SentInput](str | tuple[Mapping[str, object], ...])
+
+
+def _switched_thread() -> ResponseInputParam:
+    return [
+        {"role": "user", "content": "read the file"},
+        {
+            "type": "reasoning",
+            "id": "rs_azure",
+            "encrypted_content": _FOREIGN_REASONING_BLOB,
+            "summary": [{"type": "summary_text", "text": "I should read the file"}],
+        },
+        {"type": "reasoning", "id": "rs_azure_hidden", "encrypted_content": _FOREIGN_REASONING_BLOB, "summary": []},
+        {"role": "assistant", "content": "The value is 42"},
+        {"role": "user", "content": "what was the value?"},
+    ]
+
+
+def _carries_foreign_reasoning(sent_input: _SentInput) -> bool:
+    return not isinstance(sent_input, str) and any(
+        item.get("encrypted_content") == _FOREIGN_REASONING_BLOB for item in sent_input
+    )
+
+
+def _refuses_everything(sent_input: _SentInput) -> bool:
+    return True
+
+
+class _UpstreamThatOnlyDecryptsItsOwnReasoning:
+    def __init__(
+        self,
+        rejection: Mapping[str, object] = _ENCRYPTED_CONTENT_REJECTION,
+        refuses: Callable[[_SentInput], bool] = _carries_foreign_reasoning,
+    ) -> None:
+        self.rejection: Final = rejection
+        self.refuses: Final = refuses
+        self.inputs: tuple[_SentInput, ...] = ()
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        sent_input: Final = _SENT_INPUT.validate_python(_SENT_BODY.validate_json(request.content)["input"])
+        self.inputs = (*self.inputs, sent_input)
+        if self.refuses(sent_input):
+            return httpx.Response(400, json=dict(self.rejection))
+        answer: Final = _SENT_BODY.validate_json(_reasoning_answer_without_a_search(request).content)
+        if not _SENT_BODY.validate_json(request.content).get("stream"):
+            return httpx.Response(200, json=dict(answer))
+        completed: Final = json.dumps({"type": "response.completed", "response": dict(answer)})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"event: response.completed\ndata: {completed}\n\n".encode(),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _SwitchedThreadCall:
+    provider: Literal["openai", "azure"]
+    stream: bool
+    request_input: str | ResponseInputParam
+
+    def provider_config(self) -> BaseResponsesAPIConfig:
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+
+        return AzureOpenAIResponsesAPIConfig() if self.provider == "azure" else OpenAIResponsesAPIConfig()
+
+    def litellm_params(self) -> GenericLiteLLMParams:
+        if self.provider == "azure":
+            return GenericLiteLLMParams(
+                api_key="test-key", api_base="https://example.openai.azure.com", api_version="2025-04-01-preview"
+            )
+        return GenericLiteLLMParams(api_key="test-key")
+
+    def optional_params(self) -> dict[str, object]:  # mutable-ok: the handler takes the caller's dict
+        return {"stream": self.stream, "store": False, "include": ["reasoning.encrypted_content"]}
+
+    def logging_obj(self) -> LiteLLMLoggingObj:
+        return LiteLLMLoggingObj(
+            model="gpt-6.1-terra",
+            messages=[{"role": "user", "content": "what was the value?"}],
+            stream=self.stream,
+            call_type=CallTypes.responses.value,
+            start_time=datetime.now(),
+            litellm_call_id="switched-thread",
+            function_id="switched-thread",
+        )
+
+
+def _completed_text(events: Sequence[object]) -> str:
+    completed: Final = next(event.response for event in events if isinstance(event, ResponseCompletedEvent))
+    return completed.output_text
+
+
+def _sync_switched_thread_answer(call: _SwitchedThreadCall, transport: httpx.MockTransport) -> str:
+    result: Final = BaseLLMHTTPHandler().response_api_handler(
+        model="gpt-6.1-terra",
+        input=call.request_input,
+        responses_api_provider_config=call.provider_config(),
+        response_api_optional_request_params=call.optional_params(),
+        custom_llm_provider=call.provider,
+        litellm_params=call.litellm_params(),
+        logging_obj=call.logging_obj(),
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+    if isinstance(result, ResponsesAPIResponse):
+        return result.output_text
+    assert isinstance(result, SyncResponsesAPIStreamingIterator)
+    return _completed_text(list(result))
+
+
+async def _async_switched_thread_answer(call: _SwitchedThreadCall, transport: httpx.MockTransport) -> str:
+    result: Final = await BaseLLMHTTPHandler().async_response_api_handler(
+        model="gpt-6.1-terra",
+        input=call.request_input,
+        responses_api_provider_config=call.provider_config(),
+        response_api_optional_request_params=call.optional_params(),
+        custom_llm_provider=call.provider,
+        litellm_params=call.litellm_params(),
+        logging_obj=call.logging_obj(),
+        client=AsyncHTTPHandler(transport=transport),
+    )
+    if isinstance(result, ResponsesAPIResponse):
+        return result.output_text
+    assert isinstance(result, ResponsesAPIStreamingIterator)
+    return _completed_text([event async for event in result])
+
+
+async def _switched_thread_answer(
+    upstream: _UpstreamThatOnlyDecryptsItsOwnReasoning, call: _SwitchedThreadCall, *, is_async: bool
+) -> str:
+    transport: Final = httpx.MockTransport(upstream.respond)
+    if is_async:
+        return await _async_switched_thread_answer(call, transport)
+    return _sync_switched_thread_answer(call, transport)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_thread_switched_from_another_account_resends_once_without_the_reasoning_it_cannot_decrypt(
+    provider: Literal["openai", "azure"], stream: bool, is_async: bool
+) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning()
+
+    answer: Final = await _switched_thread_answer(
+        upstream, _SwitchedThreadCall(provider, stream, _switched_thread()), is_async=is_async
+    )
+
+    assert answer == "hello"
+    assert upstream.inputs == (tuple(_switched_thread()), _STRIPPED_SWITCHED_THREAD)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_rejected_resend_is_not_retried_again(is_async: bool) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(refuses=_refuses_everything)
+
+    with pytest.raises(BaseLLMException) as rejection:
+        await _switched_thread_answer(
+            upstream, _SwitchedThreadCall("openai", False, _switched_thread()), is_async=is_async
+        )
+
+    assert rejection.value.status_code == 400
+    assert upstream.inputs == (tuple(_switched_thread()), _STRIPPED_SWITCHED_THREAD)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_bad_request_for_another_reason_keeps_the_encrypted_reasoning_and_is_not_resent(
+    is_async: bool,
+) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(rejection=_ORGANIZATION_REJECTION)
+
+    with pytest.raises(BaseLLMException) as rejection:
+        await _switched_thread_answer(
+            upstream, _SwitchedThreadCall("openai", False, _switched_thread()), is_async=is_async
+        )
+
+    assert "organization could not be verified" in rejection.value.message
+    assert upstream.inputs == (tuple(_switched_thread()),)
+
+
+def _thread_without_encrypted_reasoning() -> ResponseInputParam:
+    return [
+        {"role": "user", "content": "read the file"},
+        {"type": "reasoning", "id": "rs_readable", "summary": [{"type": "summary_text", "text": "read it"}]},
+        {"role": "user", "content": "what was the value?"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_input",
+    [pytest.param("what was the value?", id="text"), pytest.param(_thread_without_encrypted_reasoning(), id="items")],
+)
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_an_encrypted_content_rejection_without_replayed_reasoning_is_not_resent(
+    request_input: str | ResponseInputParam, is_async: bool
+) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning(refuses=_refuses_everything)
+
+    with pytest.raises(BaseLLMException):
+        await _switched_thread_answer(upstream, _SwitchedThreadCall("openai", False, request_input), is_async=is_async)
+
+    assert len(upstream.inputs) == 1
+
+
+def _switched_thread_replaying_sdk_output() -> ResponseInputParam:
+    azure_turn: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_azure",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_azure",
+                    "encrypted_content": _FOREIGN_REASONING_BLOB,
+                    "summary": [{"type": "summary_text", "text": "I should read the file"}],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_azure",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "The value is 42", "annotations": []}],
+                },
+            ],
+        }
+    )
+    return [
+        {"role": "user", "content": "read the file"},
+        *azure_turn.output,  # pyright: ignore[reportAssignmentType]  # SDK callers replay output objects as input
+        {"role": "user", "content": "what was the value?"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_a_switched_thread_replaying_sdk_output_objects_resends_without_the_reasoning(is_async: bool) -> None:
+    upstream: Final = _UpstreamThatOnlyDecryptsItsOwnReasoning()
+
+    answer: Final = await _switched_thread_answer(
+        upstream, _SwitchedThreadCall("openai", False, _switched_thread_replaying_sdk_output()), is_async=is_async
+    )
+
+    assert answer == "hello"
+    assert len(upstream.inputs) == 2
+    resent: Final = upstream.inputs[1]
+    assert not isinstance(resent, str)
+    assert [item.get("summary") for item in resent if item.get("type") == "reasoning"] == [
+        [{"type": "summary_text", "text": "I should read the file"}]
+    ]
+    assert not _carries_foreign_reasoning(resent)

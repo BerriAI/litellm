@@ -6585,7 +6585,7 @@ async def test_async_messages_retry_once_without_reasoning_the_backend_cannot_de
     assert retry_warnings == (
         "Backend rejected replayed encrypted reasoning, retrying once without it. "
         "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
-        "provider=azure model=azure/gpt-5.6 status=400 code=invalid_encrypted_content",
+        "provider=azure model=gpt-5.6 status=400 code=invalid_encrypted_content",
     )
     assert all(
         "gAAA_foreign" not in message and "litellm_encrypted_reasoning:" not in message for message in warnings
