@@ -655,28 +655,13 @@ def realtime_ssl_for_url(url: str) -> bool | str | ssl.SSLContext | None:
     return unverified
 
 
+_KEY_PARAM_VALUE: Final = re.compile(r"(key=)[^&\s\"'\\<>#]*")
+
+
 def mask_sensitive_info(error_message: _MaskableT) -> _MaskableT | str:
-    # Find the start of the key parameter
-    if isinstance(error_message, str):
-        key_index: Final = error_message.find("key=")
-    else:
+    if not isinstance(error_message, str):
         return error_message
-
-    # If key is found
-    if key_index != -1:
-        # Find the end of the key parameter (next & or end of string)
-        next_param: Final = error_message.find("&", key_index)
-
-        if next_param == -1:
-            # If no more parameters, mask until the end of the string
-            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]"
-        else:
-            # Replace the key with redacted value, keeping other parameters
-            masked_message = error_message[: key_index + 4] + "[REDACTED_API_KEY]" + error_message[next_param:]
-
-        return masked_message
-
-    return error_message
+    return _KEY_PARAM_VALUE.sub(r"\1[REDACTED_API_KEY]", error_message)
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:

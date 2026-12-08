@@ -7,6 +7,7 @@ Covers:
 - _raise_masked_sync_error and _raise_masked_async_error
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -350,6 +351,17 @@ class TestStreamErrorBodyIsText:
 
         assert "LEAKED_KEY" not in exc_info.value.response.text
         assert exc_info.value.response.text == exc_info.value.text
+
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_echoed_key_in_json_body_keeps_the_body_parseable(self, stream: bool):
+        body = '{"error":{"message":"rejected https://x/y?key=LEAKED_KEY","code":429}}'
+        orig = _make_httpx_status_error(status_code=503, body=body)
+        with pytest.raises(MaskedHTTPStatusError) as exc_info:
+            _raise_masked_sync_error(orig, stream=stream)
+
+        parsed = json.loads(exc_info.value.response.text)
+        assert "LEAKED_KEY" not in exc_info.value.response.text
+        assert parsed["error"]["code"] == 429
 
     def test_sync_stream_body_key_is_masked(self):
         orig = _make_httpx_status_error(body="upstream echoed https://x/y?key=LEAKED_KEY")
