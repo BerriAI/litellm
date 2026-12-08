@@ -2269,6 +2269,11 @@ def test_native_result_matching_no_call_goes_upstream_with_a_valid_id_no_call_ha
             (), ({"id": "a.b", "name": "lookup"}, {"id": "a-b", "name": "lookup"}), id="id_cleaning_to_a_later_valid_id"
         ),
         pytest.param(
+            (),
+            ({"id": "a.b", "name": "lookup"}, {"id": f"a-b{THOUGHT_SIGNATURE_SEPARATOR}s1", "name": "lookup"}),
+            id="id_cleaning_to_a_later_signed_valid_id",
+        ),
+        pytest.param(
             ({"name": "pkg.lookup", "args": {"city": "London"}},),
             ({"name": "pkg.lookup"}, {"name": "pkg:lookup"}, {"name": "pkg:lookup"}),
             id="repeated_responses_to_an_answered_call",
@@ -3047,6 +3052,32 @@ def _weather_result(call_id: str, name: str, temp_c: int) -> dict[str, object]:
             ],
             [("a", '{"temp_c": 18}'), ("a_2", '{"temp_c": 21}'), ("a_2", '{"temp_c": 21}')],
             id="repeat_after_the_turn_keeps_the_latest_call_id",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}},
+                        {"functionCall": {"name": "get_weather", "args": {"city": "Rome"}}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 18}}},
+                        {"functionResponse": {"name": "get_weather", "response": {"temp_c": 21}}},
+                    ],
+                },
+                {"role": "model", "parts": [{"text": "Both cities are done."}]},
+                {"role": "user", "parts": [_weather_result("call_get_weather_2", "get_weather", 21)]},
+            ],
+            [
+                ("call_get_weather", '{"temp_c": 18}'),
+                ("call_get_weather_2", '{"temp_c": 21}'),
+                ("call_get_weather_2", '{"temp_c": 21}'),
+            ],
+            id="repeat_of_a_numbered_id_after_the_turn_keeps_that_call_id",
         ),
         pytest.param(
             [
