@@ -4619,8 +4619,12 @@ async def soniox_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
     return await user_api_key_auth_websocket_for_model(websocket, model=SONIOX_REALTIME_REGISTRY_KEY, fixed_model=True)
 
 
+def _soniox_deployment_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(deployment.get("model_info")) or {}
+
+
 def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
-    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    model_info: Final = _soniox_deployment_model_info(deployment)
     return (
         deployment["litellm_params"].get("model") == SONIOX_REALTIME_REGISTRY_KEY
         and model_info.get("blocked") is not True
@@ -4631,7 +4635,7 @@ def _is_proxy_wide_soniox_deployment(deployment: DeploymentTypedDict) -> bool:
 
 def _soniox_has_deployment_quota(deployment: DeploymentTypedDict) -> bool:
     minute_limits: Final = ("rpm", "tpm", "itpm", "otpm")
-    model_info: Final = as_str_mapping(deployment["model_info"]) if "model_info" in deployment else None
+    model_info: Final = _soniox_deployment_model_info(deployment)
     for section in (as_str_mapping(deployment), as_str_mapping(deployment["litellm_params"]), model_info):
         if section is not None and any(section.get(limit) is not None for limit in minute_limits):
             return True
@@ -4691,11 +4695,7 @@ def _soniox_has_enabled_deployment(
     if (
         settings.enable_tag_filtering
         or caller_router_settings.get("enable_tag_filtering") is True
-        or any(
-            (as_str_mapping(row["model_info"]) or {}).get("enable_tag_filtering") is True
-            for row in deployments
-            if "model_info" in row
-        )
+        or any(_soniox_deployment_model_info(row).get("enable_tag_filtering") is True for row in deployments)
     ):
         return False
     routable: Final = registry.deployments(
@@ -4709,14 +4709,14 @@ def _soniox_has_enabled_deployment(
     allowed_ids: Final = frozenset(
         deployment_id
         for row in routable
-        if isinstance(deployment_id := (as_str_mapping(row.get("model_info")) or {}).get("id"), str)
+        if isinstance(deployment_id := _soniox_deployment_model_info(row).get("id"), str)
     )
     # Intersect with the exact configured name to exclude aliases, wildcard routes and defaults.
     eligible: Final = tuple(
         deployment
         for deployment in deployments
         if _is_proxy_wide_soniox_deployment(deployment)
-        and (as_str_mapping(deployment.get("model_info")) or {}).get("id") in allowed_ids
+        and _soniox_deployment_model_info(deployment).get("id") in allowed_ids
     )
     allowed_region: Final = auth.allowed_model_region
     return bool(eligible) and all(
