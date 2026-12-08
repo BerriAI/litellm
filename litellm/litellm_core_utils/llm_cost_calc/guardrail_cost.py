@@ -66,6 +66,9 @@ def billed_guardrail_cost_by_unit(raw: object) -> Mapping[str, float | None] | N
 
 
 def _bedrock_guardrail_pricing(aws_region_name: str | None) -> GuardrailPricing | None:
+    from litellm.utils import refresh_scheduled_pricing
+
+    refresh_scheduled_pricing()
     regional_key: Final = f"bedrock/{aws_region_name}/guardrails" if aws_region_name else None
     for key in (regional_key, BEDROCK_GUARDRAIL_PRICING_KEY):
         if key is None or key not in litellm.model_cost:

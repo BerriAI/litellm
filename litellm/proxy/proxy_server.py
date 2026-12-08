@@ -359,6 +359,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drop_params_flag,
     drops_unsupported_params,
+    finite_cost,
     get_litellm_metadata_from_kwargs,
     get_parent_otel_span_from_kwargs,
     iter_items,
@@ -1799,6 +1800,12 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
             telemetry_start.add_done_callback(_log_telemetry_start_failure)
         try:
             async with AsyncExitStack() as admin_mcp_stack:
+                from litellm.proxy.pass_through_endpoints.llm_provider_handlers.fal_ai_job_settlement import (
+                    fal_ai_job_settlement,
+                )
+
+                if prisma_client is not None:
+                    await admin_mcp_stack.enter_async_context(fal_ai_job_settlement.lifespan())
                 try:
                     admin_mcp_stack.enter_context(GracefulShutdownManager.capture_sigterm())
                     await admin_mcp_stack.enter_async_context(admin_mcp_lifespan(app))
@@ -10313,10 +10320,13 @@ async def async_data_generator(
         raise
     except Exception as e:
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.async_data_generator(): Exception occured - %s", e)
-        await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict,
-            original_exception=e,
-            request_data=request_data,
+        await ProxyLogging.shield_refused_stream_failure_report(
+            proxy_logging_obj.post_call_failure_hook(
+                user_api_key_dict=user_api_key_dict,
+                original_exception=e,
+                request_data=request_data,
+            ),
+            request_data.get("litellm_logging_obj"),
         )
         verbose_proxy_logger.debug(
             "\x1b[1;31mAn error occurred: %s\n\n Debug this by setting `--debug`, e.g. `litellm --model gpt-3.5-turbo --debug`",
@@ -13002,7 +13012,8 @@ async def audio_speech(
         model_id: Final = hidden_params.get("model_id", None) or ""
         cache_key: Final = hidden_params.get("cache_key", None) or ""
         api_base: Final = hidden_params.get("api_base", None) or ""
-        response_cost: Final = hidden_params.get("response_cost", None) or ""
+        speech_cost: Final = finite_cost(hidden_params.get("response_cost"))
+        response_cost: Final = "" if speech_cost is None else speech_cost
         response_call_id: Final = hidden_params.get("litellm_call_id", None) or ""
 
         custom_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
