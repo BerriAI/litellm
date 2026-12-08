@@ -8739,7 +8739,7 @@ class Router:
             response = add_retry_headers_to_response(response=response, attempted_retries=0, max_retries=None)
             return response
         except Exception as e:
-            if is_guardrail_intervention(e) or isinstance(e, UnresolvablePreviousResponseError):
+            if is_guardrail_intervention(e) or isinstance(e, (UnresolvablePreviousResponseError, *IMAGE_ANSWER_ERRORS)):
                 raise
             current_attempt = None
             original_exception = e
@@ -8848,6 +8848,8 @@ class Router:
                     # Always track the latest error so we raise the most
                     # recent exception instead of the first one.
                     original_exception = e
+                    if isinstance(e, IMAGE_ANSWER_ERRORS):
+                        break
 
                     ## LOGGING
                     kwargs = self.log_retry(kwargs=kwargs, e=e)
