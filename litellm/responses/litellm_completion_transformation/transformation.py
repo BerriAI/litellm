@@ -593,13 +593,26 @@ def _call_ids_a_tool_output_can_answer(
     latest: frozenset[str], previous_and_message: tuple[object, object]
 ) -> frozenset[str]:
     previous, message = previous_and_message
-    role: Final = message_field(message, "role")
-    if role == "tool":
-        return latest - _call_ids_with_a_tool_output((message,))
-    if role != "assistant":
+    if message_field(message, "role") != "assistant":
         return latest
     call_ids: Final = frozenset(filter(None, (_str_field(call, "id") for call in _assistant_tool_calls(message))))
     return latest | call_ids if message_field(previous, "role") == "assistant" else call_ids
+
+
+def _starts_a_call_turn(previous_and_message: tuple[object, object]) -> int:
+    previous, message = previous_and_message
+    return int(message_field(message, "role") == "assistant" and message_field(previous, "role") != "assistant")
+
+
+def _repeated_tool_output_indices(messages: Sequence[object]) -> frozenset[int]:
+    call_turns: Final = tuple(accumulate(map(_starts_a_call_turn, zip((None, *messages), messages))))
+    outputs: Final = tuple(
+        ((call_turns[index], call_id), index)
+        for index, message in enumerate(messages)
+        if (call_id := _tool_output_call_id(message))
+    )
+    first_outputs: Final = frozenset(dict(reversed(outputs)).values())
+    return frozenset(index for _, index in outputs if index not in first_outputs)
 
 
 def _answers_no_call(message: object, answerable_call_ids: frozenset[str]) -> bool:
@@ -616,8 +629,11 @@ def with_unpaired_tool_outputs_as_user_turns(
     answerable: Final = tuple(
         accumulate(zip((None, *messages), messages), _call_ids_a_tool_output_can_answer, initial=frozenset[str]())
     )
+    repeated: Final = _repeated_tool_output_indices(messages)
     return tuple(
-        _tool_output_as_user_turn(message) if _answers_no_call(message, answerable[index]) else message
+        _tool_output_as_user_turn(message)
+        if index in repeated or _answers_no_call(message, answerable[index])
+        else message
         for index, message in enumerate(messages)
     )
 
@@ -687,18 +703,22 @@ def _first(pair: tuple[str, int]) -> str:
     return pair[0]
 
 
-def _arguments_value(arguments: object) -> object:
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _canonical_arguments(arguments: object) -> str:
     if not isinstance(arguments, str):
-        return arguments
+        return _canonical_json(arguments)
     try:
-        return _OBJECT_ADAPTER.validate_json(arguments)
+        return _canonical_json(_OBJECT_ADAPTER.validate_json(arguments))
     except ValidationError:
         return arguments
 
 
-def _call_signature(call: object) -> tuple[object, object]:
+def _call_signature(call: object) -> tuple[object, str]:
     function: Final = message_field(call, "function")
-    return message_field(function, "name"), _arguments_value(message_field(function, "arguments"))
+    return message_field(function, "name"), _canonical_arguments(message_field(function, "arguments"))
 
 
 def _is_the_same_call(earlier: object | None, call: object) -> bool:
@@ -709,8 +729,14 @@ def _is_the_same_call(earlier: object | None, call: object) -> bool:
     )
 
 
-def _makes_the_same_call(message: object, call: object) -> bool:
-    return any(_is_the_same_call(earlier, call) for earlier in _assistant_tool_calls(message))
+def _calls_at_turn(indexed_message: tuple[int, object]) -> Iterator[tuple[int, object]]:
+    turn, message = indexed_message
+    return ((turn, call) for call in _assistant_tool_calls(message))
+
+
+def _calls_by_turn_and_id(indexed: Iterable[tuple[int, object]]) -> Mapping[tuple[int, str], object]:
+    calls: Final = chain.from_iterable(map(_calls_at_turn, indexed))
+    return MappingProxyType({(turn, call_id): call for turn, call in calls if (call_id := _str_field(call, "id"))})
 
 
 def _has_turn_between(turns: Sequence[int], start: int, end: int) -> bool:
@@ -727,7 +753,7 @@ class _KeptTurnScan:
 
 @dataclass(frozen=True, slots=True)
 class _ToolCallTurns:
-    messages: Sequence[object]
+    calls: Mapping[tuple[int, str], object]
     call_turns: Mapping[str, tuple[int, ...]]
     output_turns: Mapping[str, tuple[int, ...]]
     user_turns: tuple[int, ...]
@@ -739,7 +765,7 @@ class _ToolCallTurns:
         if earlier_calls == 0:
             return False
         earlier: Final = call_turns[earlier_calls - 1]
-        if not _makes_the_same_call(self.messages[earlier], call):
+        if not _is_the_same_call(self.calls.get((earlier, call_id)), call):
             return False
         output_turns: Final = self.output_turns.get(call_id, ())
         next_output: Final = bisect_right(output_turns, earlier)
@@ -809,7 +835,7 @@ def without_calls_the_history_made(
 def without_repeated_tool_call_turns(messages: Sequence[_MessageT]) -> tuple[_MessageT, ...]:
     indexed: Final = tuple(enumerate(messages))
     turns: Final = _ToolCallTurns(
-        messages=messages,
+        calls=_calls_by_turn_and_id(indexed),
         call_turns=_turns_by_call_id(chain.from_iterable(map(_call_ids_at_turn, indexed))),
         output_turns=_turns_by_call_id(chain.from_iterable(map(_output_call_ids_at_turn, indexed))),
         user_turns=tuple(index for index, message in indexed if _is_a_user_turn(message)),

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import time
+import tracemalloc
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from itertools import chain
@@ -7937,34 +7939,35 @@ _WEATHER_TOOL: Final = {
 }
 
 
-def _weather_tool_call(city: str) -> dict[str, object]:
-    return {
-        "id": "call_0",
-        "type": "function",
-        "function": {"name": "get_weather", "arguments": f'{{"city":"{city}"}}'},
-    }
+def _weather_tool_call(arguments: str) -> dict[str, object]:
+    return {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": arguments}}
 
 
-def _weather_call_item(city: str) -> dict[str, object]:
-    return {"type": "function_call", "call_id": "call_0", "name": "get_weather", "arguments": f'{{"city":"{city}"}}'}
+def _weather_call_item(arguments: str) -> dict[str, object]:
+    return {"type": "function_call", "call_id": "call_0", "name": "get_weather", "arguments": arguments}
+
+
+_PARIS: Final = '{"city":"Paris"}'
+_BERLIN: Final = '{"city":"Berlin"}'
 
 
 @pytest.mark.parametrize(
-    ("question", "city"),
+    ("question", "stored_arguments", "arguments"),
     (
-        pytest.param("And Berlin?", "Berlin", id="another_call_after_a_new_question"),
-        pytest.param(None, "Berlin", id="another_call_in_the_same_turn"),
-        pytest.param("Paris again?", "Paris", id="the_same_call_after_a_new_question"),
+        pytest.param("And Berlin?", _PARIS, _BERLIN, id="another_call_after_a_new_question"),
+        pytest.param(None, _PARIS, _BERLIN, id="another_call_in_the_same_turn"),
+        pytest.param("Paris again?", _PARIS, _PARIS, id="the_same_call_after_a_new_question"),
+        pytest.param(None, '{"metric":true}', '{"metric":1}', id="arguments_that_differ_only_in_type"),
     ),
 )
 def test_a_stored_follow_up_that_reuses_a_call_id_for_a_new_call_reaches_the_model_as_a_tool_call(
-    question: str | None, city: str
+    question: str | None, stored_arguments: str, arguments: str
 ) -> None:
     async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
         return ChatCompletionSession(
             messages=[
                 {"role": "user", "content": "weather in Paris?"},
-                {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call("Paris")]},
+                {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call(stored_arguments)]},
                 _stored_tool_output("call_0", "sunny, 20C"),
                 {"role": "assistant", "content": "Paris is sunny."},
             ],
@@ -7976,7 +7979,7 @@ def test_a_stored_follow_up_that_reuses_a_call_id_for_a_new_call_reaches_the_mod
         ResponseInputParam,
         [
             *question_items,
-            _weather_call_item(city),
+            _weather_call_item(arguments),
             {"type": "function_call_output", "call_id": "call_0", "output": "cloudy, 12C"},
         ],
     )
@@ -8002,7 +8005,57 @@ def test_a_stored_follow_up_that_reuses_a_call_id_for_a_new_call_reaches_the_mod
         [message_field(message_field(call, "function"), "arguments") for call in message_field(message, "tool_calls")]
         for message in messages
         if message_field(message, "tool_calls")
-    ] == [['{"city":"Paris"}'], [f'{{"city":"{city}"}}']]
+    ] == [[stored_arguments], [arguments]]
+
+
+def _parallel_shell_turn_items(call_count: int) -> list[dict[str, object]]:
+    call_ids: Final = [f"call_{index}" for index in range(call_count)]
+    calls: Final = (
+        {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": f'{{"n":{index}}}'}
+        for index, call_id in enumerate(call_ids)
+    )
+    return [{"type": "message", "role": "user", "content": "run them all"}, *calls, *map(_shell_output, call_ids)]
+
+
+def test_a_large_parallel_tool_batch_pairs_its_outputs_in_memory_that_grows_with_the_batch_not_its_square() -> None:
+    input_items: Final = cast(ResponseInputParam, _parallel_shell_turn_items(3000))
+    tracemalloc.start()
+    try:
+        chat_request: Final = (
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="anthropic/claude-opus-5-5",
+                input=input_items,
+                responses_api_request={"tools": [_SHELL_TOOL]},
+                custom_llm_provider="anthropic",
+            )
+        )
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert [role for role, _ in _roles_and_texts(chat_request["messages"])].count("tool") == 3000
+    assert peak < 64 * 1024 * 1024
+
+
+def test_a_resent_large_parallel_batch_is_dropped_in_time_that_grows_with_the_batch_not_its_square() -> None:
+    call_ids: Final = [f"call_{index}" for index in range(3000)]
+    call_turn: Final = _call_turn(*call_ids)
+    outputs: Final = [_stored_tool_output(call_id, "done") for call_id in call_ids]
+    history: Final = (
+        {"role": "user", "content": "run them all"},
+        call_turn,
+        *outputs,
+        call_turn,
+        *outputs,
+        {"role": "assistant", "content": "All done."},
+    )
+
+    started: Final = time.perf_counter()
+    kept: Final = without_repeated_tool_call_turns(history)
+    elapsed: Final = time.perf_counter() - started
+
+    assert kept == (*history[: 2 + len(outputs)], *history[3 + len(outputs) :])
+    assert elapsed < 2
 
 
 def test_a_stale_tool_output_after_a_text_answer_reaches_the_model_as_user_text_without_a_made_up_call() -> None:
