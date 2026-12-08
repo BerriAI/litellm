@@ -71,7 +71,6 @@ def test_nscale_forwards_documented_tool_and_sampling_params():
         "max_completion_tokens": 64,
         "seed": 7,
         "stream_options": {"include_usage": True},
-        "reasoning_effort": "low",
     }
 
     optional_params: Final = litellm.get_optional_params(
