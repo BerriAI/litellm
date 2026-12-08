@@ -255,6 +255,13 @@ class GithubCopilotAnthropicMessagesConfig(AnthropicMessagesConfig):
         """
         return False
 
+    def supports_safeguards(self) -> bool:
+        """
+        Copilot's /v1/messages rejects the ``safeguards`` body field with a 400, and the inherited
+        answer reads it as supported because beta header filtering is off for this route.
+        """
+        return False
+
     def validate_anthropic_messages_environment(
         self,
         headers: dict,
