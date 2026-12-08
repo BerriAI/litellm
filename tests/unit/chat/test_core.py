@@ -1,0 +1,116 @@
+from unittest.mock import AsyncMock
+
+import pytest
+
+import litellm
+from litellm.chat import Chat, PythonTool
+from litellm.chat.stores import InMemoryChatStore, TurnConflict
+from litellm.types.utils import ModelResponseStream
+
+from conftest import ProviderStream
+
+
+@pytest.mark.asyncio
+async def test_tool_runs_before_result_then_history_replays_on_model_switch(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def lookup(account: str) -> str:
+        calls.append(account)
+        return "Renewal due Friday"
+
+    def chunk(delta: dict[str, object], finish_reason: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            model="provider-resolved", choices=[{"delta": delta, "finish_reason": finish_reason}]
+        )
+
+    completion = AsyncMock(
+        side_effect=[
+            ProviderStream(
+                chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "lookup-1",
+                                "function": {
+                                    "name": "lookup",
+                                    "arguments": '{"account":',
+                                },
+                            }
+                        ]
+                    }
+                ),
+                chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"example"}'}}]}, "tool_calls"),
+            ),
+            ProviderStream(chunk({"content": "Follow up Friday"}, "stop")),
+            ProviderStream(chunk({"content": "Draft ready"}, "stop")),
+        ]
+    )
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    store = InMemoryChatStore()
+    chat = Chat(default_model="default", store=store, tools=[PythonTool.from_callable(lookup)])
+    record = await chat.create_conversation(owner="owner")
+    events = []
+    async for event in chat.stream_turn(owner="owner", conversation_id=record.id, message_id="first", text="Find it"):
+        if event.type == "tool-input-start":
+            assert calls == []
+        events.append(event.type)
+    assert events == [
+        "start",
+        "start-step",
+        "tool-input-start",
+        "tool-input-available",
+        "tool-output-available",
+        "finish-step",
+        "start-step",
+        "text-start",
+        "text-delta",
+        "text-end",
+        "finish-step",
+        "finish",
+    ]
+    assert calls == ["example"]
+    followup = [
+        event
+        async for event in chat.stream_turn(
+            owner="owner", conversation_id=record.id, message_id="second", text="Draft it", model="override"
+        )
+    ]
+    assert followup[-1].model is not None
+    assert followup[-1].model.model_dump() == {"requested_model": "override", "resolved_model": "provider-resolved"}
+    assert completion.call_args.kwargs["messages"] == [
+        {"role": "user", "content": "Find it"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "lookup-1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"account":"example"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "lookup-1", "content": '"Renewal due Friday"'},
+        {"role": "assistant", "content": "Follow up Friday"},
+        {"role": "user", "content": "Draft it"},
+    ]
+    assert [call.kwargs["model"] for call in completion.call_args_list] == ["default", "default", "override"]
+
+
+@pytest.mark.asyncio
+async def test_closed_turn_consumes_id_without_replaying_aborted_history(monkeypatch) -> None:
+    completion = AsyncMock()
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    store = InMemoryChatStore()
+    chat = Chat(default_model="default", store=store)
+    record = await chat.create_conversation(owner="owner")
+    args = {"owner": "owner", "conversation_id": record.id, "message_id": "first", "text": "Cancelled"}
+    turn = chat.stream_turn(**args)
+    assert (await anext(turn)).type == "start"
+    await turn.aclose()
+    persisted = await store.get_chat("owner", record.id)
+    assert persisted is not None
+    assert [message.status for message in persisted.messages] == ["aborted", "aborted"]
+    with pytest.raises(TurnConflict, match="already been used"):
+        await anext(chat.stream_turn(**args))
+    completion.assert_not_awaited()

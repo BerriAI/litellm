@@ -1,0 +1,76 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from litellm.chat.models import ChatDraft, ChatPatch, Message, StoredTurn, TextPart, TurnRequest, TurnReservation
+from litellm.chat.stores import ChatNotFound, ChatStore, InMemoryChatStore, SQLiteChatStore, TurnConflict
+
+
+class ChatStoreConformance:
+    async def test_owner_scope_pagination_patch_and_delete(self, store: ChatStore) -> None:
+        draft = ChatDraft(default_model="default")
+        first = await store.create_chat("owner", draft)
+        second = await store.create_chat("owner", draft)
+        other = await store.create_chat("other", draft)
+        page = await store.list_chats("owner", cursor=None, limit=1)
+        assert page.next_cursor == page.items[0].id
+        tail = await store.list_chats("owner", cursor=page.next_cursor, limit=1)
+        assert tail.next_cursor is None
+        assert {item.id for item in page.items + tail.items} == {first.id, second.id}
+        assert await store.get_chat("owner", other.id) is None
+        with pytest.raises(ChatNotFound):
+            await store.delete_chat("owner", other.id)
+        changed = await store.update_chat("owner", first.id, ChatPatch(title="Renamed", pinned=True))
+        assert (changed.title, changed.pinned, changed.default_model) == ("Renamed", True, "default")
+        await store.delete_chat("owner", first.id)
+        assert await store.get_chat("owner", first.id) is None
+
+    async def test_reservation_is_exclusive_and_commit_consumes_message_id(self, store: ChatStore) -> None:
+        chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        request = TurnRequest(message_id="prompt", text="Hello")
+        outcomes = await asyncio.gather(
+            store.begin_turn("owner", chat.id, request=request),
+            store.begin_turn("owner", chat.id, request=request),
+            return_exceptions=True,
+        )
+        reservations = [outcome for outcome in outcomes if isinstance(outcome, TurnReservation)]
+        assert len(reservations) == 1
+        assert sum(isinstance(outcome, TurnConflict) for outcome in outcomes) == 1
+        reservation = reservations[0]
+        await store.update_chat("owner", chat.id, ChatPatch(default_model="new"))
+        assert reservation.requested_model == "default"
+        assistant = Message(id="answer", role="assistant", parts=(TextPart(text="Hi"),))
+        committed = await store.commit_turn(
+            "owner", chat.id, reservation=reservation, turn=StoredTurn(status="complete", assistant=assistant)
+        )
+        assert committed.default_model == "new"
+        assert [(message.id, message.role) for message in committed.messages] == [
+            ("prompt", "user"),
+            ("answer", "assistant"),
+        ]
+        with pytest.raises(TurnConflict, match="already been used"):
+            await store.begin_turn("owner", chat.id, request=request)
+
+
+@pytest.mark.asyncio
+class TestMemoryStore(ChatStoreConformance):
+    @pytest.fixture
+    def store(self) -> ChatStore:
+        return InMemoryChatStore()
+
+
+@pytest.mark.asyncio
+class TestSQLiteStore(ChatStoreConformance):
+    @pytest.fixture
+    def store(self, tmp_path: Path) -> ChatStore:
+        return SQLiteChatStore(tmp_path / "chats.db")
+
+    async def test_reservation_survives_a_new_instance(self, tmp_path: Path) -> None:
+        path = tmp_path / "durable.db"
+        store = SQLiteChatStore(path)
+        chat = await store.create_chat("owner", ChatDraft(default_model="default"))
+        request = TurnRequest(message_id="prompt", text="Hello")
+        await store.begin_turn("owner", chat.id, request=request)
+        with pytest.raises(TurnConflict, match="active turn"):
+            await SQLiteChatStore(path).begin_turn("owner", chat.id, request=request)

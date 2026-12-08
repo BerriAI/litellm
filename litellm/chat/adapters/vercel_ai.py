@@ -1,0 +1,275 @@
+import json
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
+
+from pydantic import ValidationError
+
+from ..core import Chat
+from ..models import (
+    ChatEvent,
+    ChatPatch,
+    ChatRecord,
+    Identifier,
+    Message,
+    ModelAttribution,
+    Record,
+    SourcePart,
+    TextPart,
+    ToolPart,
+)
+from ..stores import ChatNotFound, TurnConflict
+
+if TYPE_CHECKING:
+    from fastapi import APIRouter
+    from fastapi.responses import StreamingResponse
+    from starlette.types import Send
+
+AISDKVersion: TypeAlias = Literal[5, 6]
+
+
+def _metadata(model: ModelAttribution) -> Mapping[str, str | None]:
+    return {"requestedModel": model.requested_model, "resolvedModel": model.resolved_model}
+
+
+def _part(event: ChatEvent, version: AISDKVersion) -> Mapping[str, object]:
+    kind: Final = event.type
+    match kind:
+        case "start":
+            return {
+                "type": kind,
+                "messageId": event.id,
+                **({"messageMetadata": _metadata(event.model)} if event.model is not None else {}),
+            }
+        case "finish":
+            reason: Final = {
+                "stop": "stop",
+                "length": "length",
+                "content_filter": "content-filter",
+                "tool_calls": "tool-calls",
+            }.get(event.finish_reason or "", "other")
+            return {
+                "type": kind,
+                **({"finishReason": reason} if version == 6 else {}),
+                **({"messageMetadata": _metadata(event.model)} if event.model is not None else {}),
+            }
+        case "text-start" | "text-end" | "reasoning-start" | "reasoning-end":
+            return {"type": kind, "id": event.id}
+        case "text-delta" | "reasoning-delta":
+            return {"type": kind, "id": event.id, "delta": event.delta}
+        case "tool-input-start" | "tool-input-available":
+            return {
+                "type": kind,
+                "toolCallId": event.id,
+                "toolName": event.tool_name,
+                "dynamic": True,
+                "providerExecuted": True,
+                **({"input": {}} if kind == "tool-input-available" else {}),
+            }
+        case "tool-output-available":
+            return {"type": kind, "toolCallId": event.id, "dynamic": True, "output": {"status": "complete"}}
+        case "tool-output-error":
+            return {"type": kind, "toolCallId": event.id, "dynamic": True, "errorText": "Tool execution failed"}
+        case "source":
+            return {"type": "source-document", "sourceId": event.id, "title": event.title, "mediaType": "text/plain"}
+        case "error":
+            return {"type": kind, "errorText": event.delta}
+        case "start-step" | "finish-step" | "abort":
+            return {"type": kind}
+
+
+async def stream_ui_messages(
+    events: AsyncGenerator[ChatEvent, None],
+    *,
+    version: AISDKVersion = 5,
+) -> AsyncGenerator[str, None]:
+    async with aclosing(events):
+        async for event in events:
+            yield f"data: {json.dumps(_part(event, version), ensure_ascii=True)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+def _ui_part(part: TextPart | SourcePart | ToolPart) -> Mapping[str, object]:
+    if isinstance(part, TextPart):
+        return {"type": part.type, "text": part.text, "state": "done"}
+    if isinstance(part, SourcePart):
+        return _part(ChatEvent(type="source", id=part.id, title=part.title), 5)
+    return {
+        "type": "dynamic-tool",
+        "providerExecuted": True,
+        "toolCallId": part.id,
+        "toolName": part.name,
+        "input": {},
+        **(
+            {"state": "output-error", "errorText": "Tool execution failed"}
+            if part.failed
+            else {"state": "output-available", "output": {"status": "complete"}}
+        ),
+    }
+
+
+def _ui_message(message: Message) -> Mapping[str, object]:
+    return {
+        "id": message.id,
+        "role": message.role,
+        "parts": [_ui_part(part) for part in message.parts],
+        "metadata": {
+            "status": message.status,
+            **(_metadata(message.model) if message.model is not None else {}),
+        },
+    }
+
+
+class _NewChat(Record):
+    title: Identifier = "New chat"
+    default_model: Identifier | None = None
+
+
+class _IncomingMessage(Record):
+    id: Identifier
+    role: Literal["user"]
+    parts: tuple[Mapping[str, object], ...]
+    metadata: object = None
+
+    def user_text(self) -> str:
+        texts: Final = tuple(part.get("text") for part in self.parts if part.get("type") == "text")
+        return "".join(text for text in texts if isinstance(text, str))
+
+
+class _Send(Record):
+    id: Identifier
+    model: Identifier | None = None
+    message: _IncomingMessage | None = None
+    messages: tuple[Mapping[str, object], ...] = ()
+    trigger: Literal["submit-message", "regenerate-message"] = "submit-message"
+    messageId: str | None = None
+
+    def user_message(self) -> _IncomingMessage:
+        if self.message is not None:
+            return self.message
+        return _IncomingMessage.model_validate(self.messages[-1] if self.messages else None)
+
+    def prompt(self) -> tuple[str, str]:
+        if self.trigger != "submit-message":
+            raise ValueError("Only new user messages are supported")
+        message: Final = self.user_message()
+        text: Final = message.user_text()
+        if not text.strip():
+            raise ValueError("Expected a text message")
+        return message.id, text
+
+
+async def _chat_events(
+    chat: Chat,
+    owner: str,
+    chat_id: str,
+    message_id: str,
+    text: str,
+    model: str,
+) -> AsyncGenerator[ChatEvent, None]:
+    turn: Final = chat.stream_turn(owner=owner, conversation_id=chat_id, message_id=message_id, text=text, model=model)
+    async with aclosing(turn):
+        try:
+            async for event in turn:
+                yield event
+        except (ChatNotFound, TurnConflict) as exc:
+            yield ChatEvent(type="error", delta=str(exc))
+        except Exception:  # noqa: BLE001  # Do not disclose internal details after headers are sent.
+            yield ChatEvent(type="error", delta="The chat turn failed.")
+
+
+def _response(stream: AsyncGenerator[str, None]) -> "StreamingResponse":
+    from fastapi.responses import StreamingResponse
+
+    class ChatStreamResponse(StreamingResponse):
+        async def stream_response(self, send: "Send") -> None:
+            async with aclosing(stream):
+                await super().stream_response(send)
+
+    return ChatStreamResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={"x-vercel-ai-ui-message-stream": "v1", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def create_chat_router(
+    *,
+    chat: Chat,
+    principal: "Callable[..., str | Awaitable[str]]",
+    authorize_model: "Callable[[str, str], Awaitable[None]]",
+    version: AISDKVersion = 5,
+) -> "APIRouter":
+    from fastapi import APIRouter, Depends, HTTPException, Query
+    from fastapi.responses import Response, StreamingResponse
+
+    router: Final = APIRouter()
+    owner_dependency: Final = Depends(principal)  # pyright: ignore[reportAny]  # FastAPI types dependency markers as Any.
+
+    async def create(body: _NewChat, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
+        model: Final = chat.default_model if body.default_model is None else body.default_model
+        await authorize_model(owner, model)
+        record: Final = await chat.create_conversation(owner=owner, title=body.title, default_model=model)
+        return record.model_dump(exclude={"messages"})
+
+    async def list_chats(
+        owner: Annotated[str, owner_dependency],
+        cursor: str | None = None,
+        limit: int = Query(50, ge=1, le=100),
+    ) -> Mapping[str, object]:
+        return (await chat.store.list_chats(owner, cursor=cursor, limit=limit)).model_dump()
+
+    async def owned_chat(owner: str, chat_id: str) -> ChatRecord:
+        record: Final = await chat.store.get_chat(owner, chat_id)
+        if record is None:
+            raise HTTPException(404, "Conversation not found")
+        return record
+
+    async def get(chat_id: str, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
+        record: Final = await owned_chat(owner, chat_id)
+        return {**record.model_dump(exclude={"messages"}), "messages": [_ui_message(msg) for msg in record.messages]}
+
+    async def patch(chat_id: str, body: ChatPatch, owner: Annotated[str, owner_dependency]) -> Mapping[str, object]:
+        if body.default_model is not None:
+            await authorize_model(owner, body.default_model)
+        try:
+            record: Final = await chat.store.update_chat(owner, chat_id, body)
+        except ChatNotFound as exc:
+            raise HTTPException(404, "Conversation not found") from exc
+        return record.model_dump(exclude={"messages"})
+
+    async def delete(chat_id: str, owner: Annotated[str, owner_dependency]) -> Response:
+        try:
+            await chat.store.delete_chat(owner, chat_id)
+        except ChatNotFound as exc:
+            raise HTTPException(404, "Conversation not found") from exc
+        except TurnConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return Response(status_code=204)
+
+    async def send(body: _Send, owner: Annotated[str, owner_dependency]) -> StreamingResponse:
+        try:
+            message_id, text = body.prompt()
+        except ValidationError as exc:
+            raise HTTPException(422, "Expected a user message") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        record: Final = await owned_chat(owner, body.id)
+        model: Final = record.default_model if body.model is None else body.model
+        await authorize_model(owner, model)
+
+        return _response(
+            stream_ui_messages(_chat_events(chat, owner, body.id, message_id, text, model), version=version)
+        )
+
+    router.add_api_route("/conversations", create, methods=["POST"], status_code=201)
+    router.add_api_route("/conversations", list_chats, methods=["GET"])
+    router.add_api_route("/conversations/{chat_id}", get, methods=["GET"])
+    router.add_api_route("/conversations/{chat_id}", patch, methods=["PATCH"])
+    router.add_api_route(
+        "/conversations/{chat_id}", delete, methods=["DELETE"], status_code=204, response_class=Response
+    )
+    router.add_api_route(
+        "/vercel-ai/chat", send, methods=["POST"], response_model=None, response_class=StreamingResponse
+    )
+    return router
