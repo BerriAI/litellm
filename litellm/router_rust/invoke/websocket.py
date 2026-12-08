@@ -8,6 +8,7 @@ Which strategy and selector apply is the Rust core's routing context (``routing_
 selectors, limiters and checks are the live Python objects the host keeps.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -72,15 +73,17 @@ async def record_deployment_turn_usage(
     if deployment_metadata is None:
         return False
     parent_otel_span: Final = get_parent_otel_span_from_kwargs(dict(request_kwargs))
-    counted_request: Final = await _counted_early(
-        core.router.increment_deployment_usage_before_callbacks(
-            deployment_metadata, model_group, total_tokens, parent_otel_span
-        )
-    )
-    _ = await _counted_early(
-        _count_usage_based_routing_tokens(
-            core, model_group, request_kwargs, deployment_metadata, total_tokens, parent_otel_span
-        )
+    counted_request, _ = await asyncio.gather(
+        _counted_early(
+            core.router.increment_deployment_usage_before_callbacks(
+                deployment_metadata, model_group, total_tokens, parent_otel_span
+            )
+        ),
+        _counted_early(
+            _count_usage_based_routing_tokens(
+                core, model_group, request_kwargs, deployment_metadata, total_tokens, parent_otel_span
+            )
+        ),
     )
     return counted_request
 
@@ -122,7 +125,7 @@ async def _count_usage_based_routing_tokens(
             USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
             total_tokens,
             partial(
-                selector.async_increment_tpm,
+                selector.async_increment_tpm_redis_first,
                 deployment_id=str(deployment_id),
                 deployment_name=deployment_name,
                 tokens=total_tokens,

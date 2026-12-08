@@ -11,9 +11,10 @@ from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
-from litellm.rust_bridge._rust import RedisClient
+from litellm.rust_bridge._rust import RedisClient, RedisStoreError
 from litellm.types.utils import ModelResponse
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
+from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
 T = TypeVar("T")
 
@@ -164,3 +165,43 @@ async def test_inside_a_request_deployment_increments_go_out_on_their_own_trip_l
 
     assert [call[0] for call in handle.calls] == ["deployment", "deployment"]
     assert all(not native.events for native in natives.built)
+
+
+@dataclass
+class _RemoteFails(FakeUsageHandle):
+    failure: str = "transport"
+
+    def increment_remote(self, increments: Sequence[CounterIncrement]) -> "asyncio.Future[list[float] | None]":
+        raise RedisStoreError(self.failure, "Redis did not answer")
+
+
+_TURN_TOKENS: Final = CounterIncrement(UsageCounter.for_deployment("dep", "openai/gpt-5.4-mini", "tpm", "12-34"), 35, 60)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["transport", "timeout"])
+async def test_a_redis_first_increment_counts_nothing_when_redis_fails(failure: str) -> None:
+    handle: Final = _RemoteFails(redis={}, failure=failure)
+
+    with pytest.raises((RedisStoreError, TimeoutError)):
+        await usage_store(handle).increment_redis_first((_TURN_TOKENS,))
+
+    assert handle.local == {}
+
+
+@pytest.mark.asyncio
+async def test_a_redis_first_increment_counts_in_memory_when_the_breaker_refuses_redis() -> None:
+    handle: Final = _RemoteFails(redis={}, failure="breaker_open")
+
+    await usage_store(handle).increment_redis_first((_TURN_TOKENS,))
+
+    assert handle.local == {_TURN_TOKENS.counter: 35}
+
+
+@pytest.mark.asyncio
+async def test_a_redis_first_increment_counts_in_both_tiers_once_redis_takes_it() -> None:
+    handle: Final = FakeUsageHandle(redis={})
+
+    await usage_store(handle).increment_redis_first((_TURN_TOKENS,))
+
+    assert (handle.local, handle.redis) == ({_TURN_TOKENS.counter: 35}, {_TURN_TOKENS.counter: 35})

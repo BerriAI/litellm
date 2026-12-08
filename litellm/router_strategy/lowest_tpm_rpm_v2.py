@@ -439,9 +439,18 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_increment_tpm(self, *, deployment_id: str, deployment_name: str | None, tokens: int) -> None:
+        await self.usage.increment_post_call((self._tpm_increment(deployment_id, deployment_name, tokens),))
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def async_increment_tpm_redis_first(
+        self, *, deployment_id: str, deployment_name: str | None, tokens: int
+    ) -> None:
+        await self.usage.increment_redis_first((self._tpm_increment(deployment_id, deployment_name, tokens),))
+
+    def _tpm_increment(self, deployment_id: str, deployment_name: str | None, tokens: int) -> CounterIncrement:
         current_minute: Final = get_utc_datetime().strftime("%H-%M")
         counter: Final = UsageCounter.for_deployment(deployment_id, f"{deployment_name}", "tpm", current_minute)
-        await self.usage.increment_post_call((CounterIncrement(counter, tokens, self.routing_args.ttl),))
+        return CounterIncrement(counter, tokens, self.routing_args.ttl)
 
     def _return_potential_deployments(
         self,

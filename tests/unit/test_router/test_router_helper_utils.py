@@ -2,9 +2,14 @@ import asyncio
 import gc
 import json
 import os
+import re
+import socket
+import socketserver
+import threading
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
@@ -13,10 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from fakeredis import TcpFakeServer
 from pydantic import BaseModel
 
 import litellm
 from litellm import Router
+from litellm.caching.redis_cache import RedisCache
 from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS, ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -484,9 +491,9 @@ async def test_usage_based_routing_counts_an_http_call_once(monkeypatch: pytest.
 class _FirstTpmCountFails(RouterUsageStore):
     failed: bool = False
 
-    async def increment_post_call(self, increments: Sequence[CounterIncrement]) -> None:
-        if self.failed or all(increment.counter.kind != "tpm" for increment in increments):
-            return await super().increment_post_call(increments)
+    async def increment_redis_first(self, increments: Sequence[CounterIncrement]) -> None:
+        if self.failed:
+            return await super().increment_redis_first(increments)
         self.failed = True
         raise RuntimeError("routing cache unavailable")
 
@@ -523,6 +530,80 @@ async def test_usage_based_routing_counts_a_websocket_turn_whose_early_count_fai
 
     with pytest.raises(litellm.RateLimitError, match="ws-tpm-v2-count-fails"):
         await admit_turn({})
+
+
+def _copy(source: socket.socket, sink: socket.socket) -> None:
+    with suppress(OSError):
+        while chunk := source.recv(65536):
+            sink.sendall(chunk)
+
+
+class _RedisRelay(socketserver.ThreadingTCPServer):
+    """A relay to a Redis that drops, once, the connection carrying the first write ``drop`` matches."""
+
+    daemon_threads = True
+
+    def __init__(self, upstream_port: int) -> None:
+        super().__init__(("127.0.0.1", 0), _RelayedConnection)
+        self.upstream_port: Final = upstream_port
+        self.drop: re.Pattern[bytes] | None = None
+        self._lock: Final = threading.Lock()
+
+    def drops(self, chunk: bytes) -> bool:
+        with self._lock:
+            if self.drop is None or self.drop.search(chunk) is None:
+                return False
+            self.drop = None
+            return True
+
+
+class _RelayedConnection(socketserver.BaseRequestHandler):
+    server: _RedisRelay
+
+    def handle(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.server.upstream_port)) as upstream:
+            threading.Thread(target=_copy, args=(upstream, self.request), daemon=True).start()
+            while (chunk := self.request.recv(65536)) and not self.server.drops(chunk):
+                upstream.sendall(chunk)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("router_minute_pinned")
+async def test_usage_based_routing_counts_a_websocket_turn_in_redis_when_its_early_redis_write_fails(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    server: Final = TcpFakeServer(("127.0.0.1", 0), server_type="redis")
+    relay: Final = _RedisRelay(server.server_address[1])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
+    try:
+        router: Final = _with_success_callbacks_of(
+            monkeypatch,
+            lambda: Router(
+                model_list=_usage_based_routing_model_list("ws-redis-fails", tpm=1000),
+                routing_strategy="usage-based-routing-v2",
+                redis_host="127.0.0.1",
+                redis_port=relay.server_address[1],
+            ),
+        )
+        routed, admit_turn, record_turn = await _websocket_turn_hooks(monkeypatch, router, "ws-redis-fails")
+        await admit_turn({})
+        turn: Final = _open_websocket_turn(routed, "ws-redis-fails-turn")
+        relay.drop = re.compile(rb"INCRBYFLOAT\r\n\$\d+\r\nws-redis-fails-dep:[^\r]*:tpm:")
+
+        await record_turn(turn.litellm_params, 35)
+        await _complete_35_token_turn(turn)
+
+        minute: Final = datetime.now(timezone.utc).strftime("%H-%M")
+        shared: Final = RedisCache(host="127.0.0.1", port=server.server_address[1])
+        counted: Final = await shared.async_get_cache(f"ws-redis-fails-dep:openai/gpt-5-mini:tpm:{minute}")
+        assert relay.drop is None
+        assert float(counted) == 35
+    finally:
+        relay.shutdown()
+        relay.server_close()
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.asyncio

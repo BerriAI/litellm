@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm._internal_context import with_service_target
+from litellm._logging import verbose_router_logger
 from litellm.caching.redis_batch import Batch
-from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
+from litellm.caching.redis_cache import RedisCircuitBreakerOpenError, log_redis_failure
 from litellm.redis.stores._route import post_call_request, ready, route
 from litellm.redis.stores.router_usage.handle import RouterUsageHandle
 from litellm.redis.stores.router_usage.types import (
@@ -72,6 +75,7 @@ class RouterUsage(Protocol):
     async def increment_pipeline(self, increments: Sequence[CounterIncrement]) -> Sequence[float] | None: ...
     async def increment_post_call(self, increments: Sequence[CounterIncrement]) -> None: ...
     async def increment_remote(self, increments: Sequence[CounterIncrement]) -> Sequence[float] | None: ...
+    async def increment_redis_first(self, increments: Sequence[CounterIncrement]) -> None: ...
     def increment_local(self, increment: CounterIncrement) -> float: ...
     def get_local(self, counter: UsageCounter) -> float | None: ...
     def get_local_many(self, counters: Sequence[UsageCounter]) -> Sequence[float | None]: ...
@@ -191,6 +195,21 @@ class RouterUsageStore:
                     raise TimeoutError(*details) from e
                 case _:
                     raise
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def increment_redis_first(self, increments: Sequence[CounterIncrement]) -> None:
+        """Memory counts ``increments`` only once Redis took them, so a Redis failure raises with nothing counted. No
+        Redis and an open breaker count in memory alone."""
+        try:
+            with suppress(RedisCircuitBreakerOpenError):
+                _ = await self.increment_remote(increments)
+        except (TimeoutError, RedisStoreError) as e:
+            log_redis_failure(
+                verbose_router_logger, logging.WARNING, "Redis increment failed, so neither tier counted it", e
+            )
+            raise
+        for increment in increments:
+            _ = self.increment_local(increment)
 
     def increment_local(self, increment: CounterIncrement) -> float:
         return self._handle.increment_local(increment)
