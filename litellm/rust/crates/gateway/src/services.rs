@@ -65,7 +65,7 @@ fn pre_call(services: &Services, took: Duration) {
     );
 }
 
-fn record(services: &Services, call: &ServiceCall<'_>) {
+fn record(services: &Services, call: &ServiceCall) {
     let service: &'static str = call.service.into();
     recorded(services.record(call), service);
 }
