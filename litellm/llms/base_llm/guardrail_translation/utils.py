@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from itertools import chain
 from typing import Final, TypeVar, cast  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
 
@@ -324,16 +324,26 @@ def anthropic_mcp_server_name(server: object) -> str | None:
     return name if isinstance(name, str) and name else None
 
 
+def _declared_tool_name(tool: object) -> str | None:
+    names: Final = frozenset(anthropic_tool_names(tool))
+    return truncate_tool_name(next(iter(names))) if len(names) == 1 else None
+
+
 def declared_tool_names(data: object) -> frozenset[str]:
-    """Names of the tools a chat or /v1/messages request defines in ``tools[]``."""
-    return frozenset(chain.from_iterable(map(anthropic_tool_names, list_field(data, "tools"))))
+    """Names of the tools a chat or /v1/messages request defines in ``tools[]``, in the short form the chat
+    translation gives a long name. A tool whose flat ``name`` and ``function.name`` differ declares neither,
+    since the route decides which one the provider sees."""
+    return frozenset(name for name in map(_declared_tool_name, list_field(data, "tools")) if name is not None)
 
 
 def undeclared_tool_reference_text(part: object, declared_tools: frozenset[str]) -> str | None:
     """The ``Loaded tool <name>.`` line a guardrail reads for a tool_reference. A reference to a tool the
-    request defines is skipped like that tool's definition, so it reaches the provider unchanged."""
+    request defines is skipped like that tool's definition, so it reaches the provider unchanged. Names are
+    compared in their short form, so a reference reads the same before and after the chat translation."""
     match part:
-        case {"type": "tool_reference", "tool_name": str(tool_name)} if tool_name not in declared_tools:
+        case {"type": "tool_reference", "tool_name": str(tool_name)} if (
+            truncate_tool_name(tool_name) not in declared_tools
+        ):
             return tool_reference_text(part)
         case _:
             return None
