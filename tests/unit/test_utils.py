@@ -11721,18 +11721,18 @@ def test_is_prompt_caching_enabled_error_handling():
 
 
 _NOTES = {"role": "user", "content": [{"type": "text", "text": "Background notes. " * 600}]}
-_AUDIO_PART = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+_VIDEO_PART = {"type": "video_url", "video_url": {"url": "gs://videos-example/talk.mp4"}}
 
 
 @pytest.mark.parametrize(
     "messages",
     [
-        [{"role": "user", "content": [_AUDIO_PART]}, _NOTES],
-        [{"role": "user", "content": [*_NOTES["content"], _AUDIO_PART]}],
+        [{"role": "user", "content": [_VIDEO_PART]}, _NOTES],
+        [{"role": "user", "content": [*_NOTES["content"], _VIDEO_PART]}],
     ],
-    ids=["audio-turn-before-the-text", "audio-beside-the-text"],
+    ids=["video-turn-before-the-text", "video-beside-the-text"],
 )
-def test_is_prompt_caching_valid_prompt_counts_past_audio_it_cannot_read(messages):
+def test_is_prompt_caching_valid_prompt_counts_past_video_it_cannot_read(messages):
     model = "anthropic/claude-sonnet-5-5"
 
     assert litellm.utils.is_prompt_caching_valid_prompt(

@@ -3414,34 +3414,34 @@ async def test_a_web_image_link_in_an_earlier_assistant_reply_leaves_the_turns_u
     assert served_images == []
 
 
-_AUDIO_CLIP: Final = base64.b64encode(b"RIFF$\x00\x00\x00WAVEfmt ").decode()
-_AUDIO_PART: Final = {"type": "input_audio", "input_audio": {"data": _AUDIO_CLIP, "format": "wav"}}
+_BUCKET_VIDEO_URL: Final = "gs://videos-example/talk.mp4"
+_BUCKET_VIDEO_PART: Final = {"type": "video_url", "video_url": {"url": _BUCKET_VIDEO_URL}}
 
 
 @pytest.mark.parametrize(
     "turns",
     [
         _conversation_cached_through_notes(
-            {"role": "user", "content": [{"type": "text", "text": "Transcribe this."}, _AUDIO_PART]},
+            {"role": "user", "content": [{"type": "text", "text": "Summarize this talk."}, _BUCKET_VIDEO_PART]},
             {"role": "assistant", "content": "Done."},
         ),
         [
-            {"role": "user", "content": [*_CACHED_NOTES["content"], _AUDIO_PART]},
+            {"role": "user", "content": [*_CACHED_NOTES["content"], _BUCKET_VIDEO_PART]},
             {"role": "assistant", "content": "Noted."},
             {"role": "user", "content": "What color was the button?"},
         ],
     ],
-    ids=["audio-turn-before-the-mark", "audio-beside-the-marked-text"],
+    ids=["video-turn-before-the-mark", "video-beside-the-marked-text"],
 )
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_audio_before_the_mark_is_cached_with_the_turns_through_it(
+async def test_a_bucket_video_before_the_mark_is_cached_with_the_turns_through_it(
     local_model_cost_map: None, turns: list[AllMessageValues], use_async: bool
 ) -> None:
     (uncached, _, cache_name), calls = await _vertex_cache_check(turns, {}, "gemini-2.5-flash", use_async)
 
     assert cache_name == "cachedContents/created"
     assert uncached == turns[-2:]
-    assert _AUDIO_CLIP in json.dumps(_created_caches(calls))
+    assert _BUCKET_VIDEO_URL in json.dumps(_created_caches(calls))
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
