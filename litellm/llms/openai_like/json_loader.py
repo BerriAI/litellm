@@ -56,6 +56,7 @@ class SimpleProviderConfig:
         api_key_env: Final = _API_KEY_ENV_ADAPTER.validate_python(data["api_key_env"])
         self.api_key_envs: Final[tuple[str, ...]] = (api_key_env,) if isinstance(api_key_env, str) else api_key_env
         self.api_key_env: str = self.api_key_envs[0]
+        self.requires_provider_api_key: bool = data.get("requires_provider_api_key", False)
         self.api_base_env: str | None = data.get("api_base_env")
         self.base_class = data.get("base_class", "openai_gpt")
         self.user_agent: str | None = _STR_ADAPTER.validate_python(data["user_agent"]) if "user_agent" in data else None

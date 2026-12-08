@@ -3074,6 +3074,7 @@ def _complete_custom_openai(
         else supplied_client
     )
     custom_llm_provider: Final = ctx.custom_llm_provider
+    json_provider: Final = JSONProviderRegistry.get(custom_llm_provider or "")
     custom_prompt_dict: Final = ctx.custom_prompt_dict
     configured_extra_headers: Final = with_canonical_authorization(custom_llm_provider, ctx.extra_headers)
     extra_headers = (
@@ -3116,7 +3117,7 @@ def _complete_custom_openai(
     api_key = (
         oauth_token
         or api_key
-        or litellm.api_key  # for deepinfra/perplexity/anyscale/friendliai we check in get_llm_provider and pass in the api key from there
+        or (litellm.api_key if json_provider is None or not json_provider.requires_provider_api_key else None)
         or _openai_key_fallback(custom_llm_provider)
     )
 
@@ -3155,9 +3156,7 @@ def _complete_custom_openai(
 
     use_base_llm_http_handler: Final = get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER")
     request_headers: Final = headers
-    attribution_source: Final = (
-        provider_config if provider_config is not None else JSONProviderRegistry.get(custom_llm_provider)
-    )
+    attribution_source: Final = provider_config if provider_config is not None else json_provider
     attribution_client: Final = (
         client if isinstance(client, (openai.OpenAI, openai.AsyncOpenAI)) and not use_base_llm_http_handler else None
     )

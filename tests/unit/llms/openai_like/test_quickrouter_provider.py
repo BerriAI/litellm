@@ -7,6 +7,7 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.proxy.spend_tracking.budget_reservation import estimate_request_max_cost
 
 _API_BASE: Final = "https://api.quickrouter.ai/v1"
 _CHAT_URL: Final = f"{_API_BASE}/chat/completions"
@@ -39,8 +40,13 @@ def test_quickrouter_preserves_explicit_credentials_and_nested_model_ids(monkeyp
     ) == ("vendor/custom-model", "quickrouter", "explicit-test-key", "https://gateway.example/v1")
 
 
-def test_quickrouter_forwards_vision_and_native_schema(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("QUICKROUTER_API_KEY", _KEY)
+@pytest.mark.parametrize("explicit_key", [False, True])
+def test_quickrouter_forwards_vision_and_native_schema(monkeypatch: pytest.MonkeyPatch, explicit_key: bool) -> None:
+    if explicit_key:
+        monkeypatch.delenv("QUICKROUTER_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("QUICKROUTER_API_KEY", _KEY)
+    monkeypatch.setattr(litellm, "api_key", "sk-other-provider-key")
     model: Final = "gemini-4-carbon"
     messages: Final = [
         {
@@ -87,6 +93,7 @@ def test_quickrouter_forwards_vision_and_native_schema(monkeypatch: pytest.Monke
             model=f"quickrouter/{model}",
             messages=messages,
             response_format=response_format,
+            api_key=_KEY if explicit_key else None,
         )
 
     assert route.call_count == 1
@@ -190,3 +197,63 @@ def test_quickrouter_does_not_fall_back_to_openai_credentials(monkeypatch: pytes
             litellm.completion(model=f"quickrouter/{_MODEL}", messages=[{"role": "user", "content": "Hi"}])
 
     assert route.call_count == 0
+
+
+@pytest.mark.parametrize("experimental_handler", ["false", "true"])
+@pytest.mark.asyncio
+async def test_quickrouter_cannot_send_global_api_key(
+    monkeypatch: pytest.MonkeyPatch, experimental_handler: str
+) -> None:
+    monkeypatch.delenv("QUICKROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "api_key", "sk-other-provider-key")
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", experimental_handler)
+
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.post(_CHAT_URL).respond(
+            200,
+            json={
+                "id": "chatcmpl_quickrouter",
+                "model": _MODEL,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+        with pytest.raises(litellm.AuthenticationError, match="QUICKROUTER_API_KEY") as error:
+            await litellm.acompletion(model=f"quickrouter/{_MODEL}", messages=[{"role": "user", "content": "Hi"}])
+        assert route.call_count == 0
+
+    assert error.value.llm_provider == "quickrouter"
+
+
+@pytest.mark.parametrize("model", sorted(litellm.models_by_provider["quickrouter"]))
+def test_quickrouter_charges_reported_token_usage(model: str) -> None:
+    rates: Final = litellm.model_cost[model]
+    prompt_tokens, completion_tokens = 1_200, 250
+    response: Final = litellm.ModelResponse(
+        model=model.removeprefix("quickrouter/"),
+        usage=litellm.Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        ),
+    )
+    expected: Final = prompt_tokens * rates["input_cost_per_token"] + completion_tokens * rates["output_cost_per_token"]
+
+    assert expected > 0
+    assert litellm.completion_cost(completion_response=response, model=model, custom_llm_provider="quickrouter") == (
+        pytest.approx(expected)
+    )
+
+
+def test_quickrouter_reserves_budget_for_input_and_max_output_tokens() -> None:
+    model: Final = f"quickrouter/{_MODEL}"
+    request: Final = {"model": model, "messages": [{"role": "user", "content": "Hi"}]}
+    input_tokens, max_tokens = 32, 10
+    estimated: Final = estimate_request_max_cost(
+        {**request, "max_tokens": max_tokens}, "/v1/chat/completions", None, {model: input_tokens}
+    )
+    rates: Final = litellm.model_cost[model]
+    expected: Final = input_tokens * rates["input_cost_per_token"] + max_tokens * rates["output_cost_per_token"]
+
+    assert expected > 0
+    assert estimated == pytest.approx(expected)

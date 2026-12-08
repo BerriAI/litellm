@@ -84,9 +84,11 @@ def missing_json_provider_key_error(
     forwarded_headers: Mapping[str, object] | None = None,
 ) -> AuthenticationError | None:
     json_provider: Final = JSONProviderRegistry.get(custom_llm_provider) if custom_llm_provider else None
-    if json_provider is None or uses_openai_client:
+    if json_provider is None or api_key:
         return None
-    if api_key or litellm.api_key or _sets_authorization(forwarded_headers):
+    if not json_provider.requires_provider_api_key and (
+        uses_openai_client or litellm.api_key or _sets_authorization(forwarded_headers)
+    ):
         return None
     return AuthenticationError(
         message=f"Set {' or '.join(json_provider.api_key_envs)} or pass api_key",
