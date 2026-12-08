@@ -1,4 +1,4 @@
-use sqlx::{Connection, pool::PoolConnection};
+use sqlx::{Connection, Postgres, pool::PoolConnection};
 
 use crate::{Error, Pools};
 
@@ -14,20 +14,24 @@ pub async fn health_check(pools: &Pools) -> Result<Reachability, Error> {
     if pools.writer_is_saturated() {
         return Ok(Reachability::Busy);
     }
-    writer_connection_outliving_the_caller(pools)
-        .await?
-        .ping()
-        .await?;
+    writer_connection(pools).await?.ping().await?;
     Ok(Reachability::Pinged)
 }
 
-/// Opening the connection runs on its own task, so a caller that gives up still leaves it in the pool. Otherwise
-/// a server slower to connect to than the caller's deadline is dialed from scratch on every check and never passes.
-async fn writer_connection_outliving_the_caller(
-    pools: &Pools,
-) -> Result<PoolConnection<sqlx::Postgres>, Error> {
+/// One connection opened for a check runs on its own task, so it still joins the pool when the check's caller gives
+/// up. Otherwise a server slower to connect to than that deadline is dialed from scratch on every check and never
+/// passes. Only one runs at a time, because sqlx keeps a pool slot for a connect until the pool timeout, and one per
+/// abandoned check through an outage would leave the lookups no slots once the database is back.
+async fn writer_connection(pools: &Pools) -> Result<PoolConnection<Postgres>, Error> {
+    let Some(connecting) = pools.start_health_check_connecting() else {
+        return pools.writer_only().await;
+    };
     let pools = pools.clone();
-    match litellm_call_scope::spawn_detached(async move { pools.writer_only().await }).await {
+    let opened = litellm_call_scope::spawn_detached(async move {
+        let _connecting = connecting;
+        pools.writer_only().await
+    });
+    match opened.await {
         Ok(acquired) => acquired,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => Err(sqlx::Error::PoolClosed.into()),
@@ -114,6 +118,33 @@ mod tests {
             joined.is_ok(),
             "the connection was abandoned with the caller"
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn abandoned_checks_against_a_silent_server_hold_at_most_one_pool_slot()
+    -> Result<(), Box<dyn StdError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = litellm_call_scope::spawn_detached(async move {
+            let mut silent = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                silent.push(stream);
+            }
+        });
+        let mut endpoint = local_endpoint(port);
+        endpoint.pool.max_connections = 4;
+        let pools = Pools::new(&endpoint, None)?;
+
+        for _ in 0..5 {
+            assert!(health_check(&pools).now_or_never().is_none());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = pools.writer().size();
+        server.abort();
+
+        assert!(held <= 1, "{held} pool slots held by abandoned checks");
         Ok(())
     }
 

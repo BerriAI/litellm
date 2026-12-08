@@ -1,7 +1,10 @@
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -198,6 +201,16 @@ async fn acquire_preferring(
 pub struct Pools {
     writer: Side,
     reader: Option<Side>,
+    health_check_connecting: Arc<AtomicBool>,
+}
+
+/// Held while a health check opens a writer connection on its own task. Dropping it lets the next check start one.
+pub(crate) struct HealthCheckConnecting(Arc<AtomicBool>);
+
+impl Drop for HealthCheckConnecting {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Pools {
@@ -205,7 +218,15 @@ impl Pools {
         Ok(Self {
             writer: Side::new(writer)?,
             reader: reader.map(Side::new).transpose()?,
+            health_check_connecting: Arc::default(),
         })
+    }
+
+    pub(crate) fn start_health_check_connecting(&self) -> Option<HealthCheckConnecting> {
+        self.health_check_connecting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| HealthCheckConnecting(Arc::clone(&self.health_check_connecting)))
     }
 
     pub fn writer(&self) -> &PgPool {
