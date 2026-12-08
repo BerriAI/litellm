@@ -22,6 +22,7 @@ from litellm.router_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     BilledDeploymentTokens,
     billed_deployment_tokens,
+    failure_counted_by_the_async_hook,
 )
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
@@ -223,6 +224,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
+        if failure_counted_by_the_async_hook(kwargs):
+            return
         billed: Final = billed_deployment_tokens(kwargs)
         if is_batch_retrieve_call_type(kwargs.get("call_type")) or billed is None or billed.model_group is None:
             return

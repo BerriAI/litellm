@@ -59,6 +59,7 @@ from litellm.proxy.hooks.max_iterations_limiter import PROXY_MaxIterationsHandle
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
 from litellm.router_utils.fallback_event_handlers import RetriedAttemptsSpend
+from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     billed_deployment_tokens,
@@ -12961,6 +12962,24 @@ async def test_a_responses_websocket_turns_billed_failure_counts_once_in_usage_b
     minute: Final = datetime.datetime.now().strftime("%H-%M")
     assert usage_cache.get_cache(key=f"pool:tpm:{minute}") == {"blocked": 1500}
     assert usage_cache.get_cache(key=f"pool:rpm:{minute}") == {"blocked": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turns_billed_failure_counts_once_in_latency_based_routing() -> None:
+    latency_cache: Final = DualCache()
+    latency_based_routing: Final = LowestLatencyLoggingHandler(router_cache=latency_cache)
+    turn: Final = _routed_attempt(CallTypes.aresponses_websocket.value)
+    turn.record_partial_usage_for_failure(_BLOCKED_ATTEMPT_USAGE, 0.02)
+
+    with (
+        patch.object(litellm, "failure_callback", [latency_based_routing, _sync_failure_callback]),
+        patch.object(litellm, "_async_failure_callback", [latency_based_routing]),
+        patch("litellm.litellm_core_utils.litellm_logging.executor.submit", side_effect=_run_inline),
+    ):
+        await turn.dispatch_failure_handlers(_BLOCKED_ATTEMPT, "", prefer_async_handlers=True)
+
+    minute: Final = datetime.datetime.now().strftime("%Y-%m-%d-%H-%M")
+    assert latency_cache.get_cache(key="pool_map") == {"blocked": {minute: {"tpm": 1500, "rpm": 1}}}
 
 
 @pytest.mark.asyncio
