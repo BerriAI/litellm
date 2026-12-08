@@ -738,14 +738,19 @@ def test_responses_function_call_sent_back_by_default_replays_its_thought_signat
 
 
 def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_output():
-    signed_id: Final = encode_tool_call_id_with_signature("call_1", LONG_SIGNATURE)
-    unsigned_call: Final = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"}
-    output: Final = {"type": "function_call_output", "call_id": "call_1", "output": '{"temp_c": 21}'}
+    signed_call: Final = _responses_function_call_items(False, {})[0]
+    unsigned_call: Final = {
+        "type": "function_call",
+        "call_id": signed_call.call_id,
+        "name": signed_call.name,
+        "arguments": signed_call.arguments,
+    }
+    output: Final = {"type": "function_call_output", "call_id": signed_call.call_id, "output": '{"temp_c": 21}'}
 
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
         input=[
             {"role": "user", "content": USER_TURN["content"]},
-            {**unsigned_call, "id": f"fc_{signed_id}"},
+            {**unsigned_call, "id": signed_call.id},
             output,
             *[unsigned_call, output] * 3,
         ],
@@ -757,6 +762,53 @@ def test_responses_signature_sent_once_is_restored_only_on_its_call_and_first_ou
     output_ids: Final = [str(message.get("tool_call_id")) for message in messages if message.get("role") == "tool"]
     assert [LONG_SIGNATURE in call_id for call_id in call_ids] == [True, False, False, False]
     assert [LONG_SIGNATURE in output_id for output_id in output_ids] == [True, False, False, False]
+
+
+def _gemini_calls_sharing_a_native_id(stream: bool) -> httpx.Response:
+    function_call: Final = {"name": "get_weather", "args": {"city": "Paris"}, "id": "kq1z0x7p"}
+    body: Final = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": function_call, "thoughtSignature": LONG_SIGNATURE},
+                        {"functionCall": function_call},
+                    ],
+                },
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 7, "totalTokenCount": 12},
+    }
+    if stream:
+        return httpx.Response(200, text=f"data: {json.dumps(body)}\n\n", headers={"content-type": "text/event-stream"})
+    return httpx.Response(200, json=body)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_calls_whose_ids_differ_only_by_signature_keep_distinct_call_ids(stream: bool):
+    with respx.mock:
+        respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_calls_sharing_a_native_id(stream))
+        response: Final = litellm.responses(
+            model="gemini/gemini-3.5-flash",
+            input=USER_TURN["content"],
+            tools=[RESPONSES_WEATHER_TOOL],
+            stream=stream,
+            api_key="test-gemini-key",
+        )
+        events: Final = list(response) if isinstance(response, Iterator) else []
+
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = [event.response for event in events if event.type == "response.completed"]
+    final_output: Final = completed[0].output if stream else response.output
+    final_call_ids: Final = [item.call_id for item in final_output if item.type == "function_call"]
+    assert len(final_call_ids) == 2
+    assert len(set(final_call_ids)) == 2
+    assert all(_is_bounded(call_id) for call_id in final_call_ids)
+    if stream:
+        assert sorted(item.call_id for item in done_items if item.type == "function_call") == sorted(final_call_ids)
 
 
 @pytest.mark.parametrize("requested_value", ["false", "False", 0])

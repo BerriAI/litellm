@@ -15,6 +15,7 @@ extending this module without touching the streaming iterator or transformation
 logic.
 """
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
@@ -47,8 +48,11 @@ def openai_shaped_tool_call_item_id(item_type: str, tool_id: str) -> str:
 
 
 def responses_call_id(tool_id: str) -> str:
-    """The call_id a Responses client sees, without the thought signature its item id keeps."""
-    return tool_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] or tool_id
+    """The call_id a Responses client sees: the signature stays in the item id, a digest of it keeps ids distinct."""
+    unsigned_id, separator, signature = tool_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
+    if not separator or not signature:
+        return tool_id
+    return f"{unsigned_id}_{hashlib.sha256(signature.encode()).hexdigest()[:12]}"
 
 
 def signed_tool_call_id(item: Mapping[str, object]) -> tuple[str, str] | None:
@@ -58,12 +62,18 @@ def signed_tool_call_id(item: Mapping[str, object]) -> tuple[str, str] | None:
     item_type: Final = item.get("type")
     if not isinstance(call_id, str) or not isinstance(item_id, str) or not isinstance(item_type, str):
         return None
-    unsigned_item_id, separator, signature = item_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
-    if not separator or not signature or THOUGHT_SIGNATURE_SEPARATOR in call_id:
-        return None
-    if unsigned_item_id != openai_shaped_tool_call_item_id(item_type, call_id):
-        return None
-    return call_id, f"{call_id}{THOUGHT_SIGNATURE_SEPARATOR}{signature}"
+    prefix: Final = TOOL_CALL_ITEM_ID_PREFIX_BY_TYPE.get(item_type)
+    candidates: Final = (item_id, item_id.removeprefix(f"{prefix}_")) if prefix else (item_id,)
+    return next(
+        (
+            (call_id, tool_id)
+            for tool_id in candidates
+            if THOUGHT_SIGNATURE_SEPARATOR in tool_id
+            and openai_shaped_tool_call_item_id(item_type, tool_id) == item_id
+            and responses_call_id(tool_id) == call_id
+        ),
+        None,
+    )
 
 
 class _ToolNameFields(LiteLLMBaseModel):
