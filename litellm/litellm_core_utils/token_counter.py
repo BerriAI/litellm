@@ -35,6 +35,7 @@ from litellm.constants import (
     TOKEN_COUNTER_MAX_EXACT_CHARS,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.prompt_templates.common_utils import tool_reference_text
 from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
@@ -1015,13 +1016,13 @@ def _count_content_list(
                 # Anthropic tool-search reference block: a lightweight pointer to
                 # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
                 # The full tool definition is counted via the `tools` param, so we
-                # only count the referenced name here. Without this branch,
+                # only count the "Loaded tool <name>." line a chat model gets for it. Without this branch,
                 # token_counter raises on tool-search traffic; on the streaming
                 # anthropic_messages path that nulls response_cost and causes the
                 # proxy to drop the SpendLogs row entirely (silent cost undercount).
-                tool_name = str(c.get("tool_name") or "")
-                if tool_name:
-                    num_tokens += count_function(tool_name)
+                reference_text = tool_reference_text(c)
+                if reference_text:
+                    num_tokens += count_function(reference_text)
             else:
                 content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
                 raise UnsupportedContentTypeError(

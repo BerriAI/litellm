@@ -7,9 +7,11 @@ with guardrail transformations, including tool calls.
 
 import json
 from collections.abc import Mapping
-from typing import Any, Literal, Optional
+from typing import Any, Final, Literal, Optional
+from unittest.mock import ANY
 
 import pytest
+from fastapi import HTTPException
 
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -17,6 +19,8 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import Streami
 from litellm.llms.openai.chat.guardrail_translation.handler import (
     OpenAIChatCompletionsHandler,
 )
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.types.guardrails import BlockedWord, ContentFilterAction
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
     Choices,
@@ -2365,3 +2369,54 @@ class TestStreamingScanKey:
         for released in (text_only, finished_tool_call):
             ended = handler.released_stream_as_ended(released)
             assert len(ended) == len(released) and all(a is b for a, b in zip(ended, released, strict=True))
+
+
+def _tool_search_turn_loading(*tool_names: str) -> dict[str, list[dict[str, object]]]:
+    return {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "tool_reference", "tool_name": name} for name in tool_names],
+            },
+        ]
+    }
+
+
+class TestContentFilterReadsLoadedToolNames:
+    @pytest.mark.asyncio
+    async def test_a_blocked_word_in_a_loaded_tool_name_blocks_the_request(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="block-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)],
+        )
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                data=_tool_search_turn_loading("persimmon_lookup"), guardrail_to_apply=content_filter
+            )
+
+        assert blocked.value.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_a_masked_loaded_tool_name_turns_into_text_and_the_other_reference_stays(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="mask-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+        )
+        data: Final = _tool_search_turn_loading("persimmon_lookup", "fig_lookup")
+
+        await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=content_filter)
+
+        assert data["messages"][1]["content"] == [
+            {"type": "text", "text": ANY},
+            {"type": "tool_reference", "tool_name": "fig_lookup"},
+        ]
+        assert "persimmon" not in json.dumps(data["messages"])

@@ -1322,6 +1322,27 @@ def test_token_counter_with_tool_reference_block():
     assert tokens_empty >= 0
 
 
+def test_a_tool_reference_counts_like_the_loaded_tool_line_a_chat_model_gets() -> None:
+    def tool_search_result(block: dict[str, str]) -> list[dict[str, object]]:
+        return [
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [block]}],
+            }
+        ]
+
+    reference_tokens: Final = token_counter_new(
+        model="anthropic/claude-sonnet-4-5-20250929",
+        messages=tool_search_result({"type": "tool_reference", "tool_name": "get_weather"}),
+    )
+    line_tokens: Final = token_counter_new(
+        model="anthropic/claude-sonnet-4-5-20250929",
+        messages=tool_search_result({"type": "text", "text": "Loaded tool get_weather."}),
+    )
+
+    assert reference_tokens == line_tokens
+
+
 def test_count_content_list_rejects_unknown_type():
     """
     An unrecognized content block type must raise, and the error message must

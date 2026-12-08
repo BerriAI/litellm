@@ -2495,6 +2495,22 @@ _CLAUDE_CODE_TOOL_TURN: Final = [
             "",
             id="tool-result-without-content",
         ),
+        pytest.param(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": [{"type": "tool_reference", "tool_name": "WebFetch"}],
+                        }
+                    ],
+                }
+            ],
+            "Loaded tool WebFetch.",
+            id="tool-result-tool-reference",
+        ),
     ],
 )
 def test_get_semantic_cache_prompt_from_messages_keeps_tool_result_text(

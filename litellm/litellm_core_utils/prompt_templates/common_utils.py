@@ -261,7 +261,7 @@ def _semantic_cache_block_text(block: Mapping[str, object]) -> str:
     if block.get("type") == "tool_result":
         return _semantic_cache_content_text(block.get("content"))
     text: Final = block.get("text")
-    return text if isinstance(text, str) else ""
+    return text if isinstance(text, str) else tool_reference_text(block) or ""
 
 
 def is_non_content_values_set(message: AllMessageValues) -> bool:
