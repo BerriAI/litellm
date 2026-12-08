@@ -132,7 +132,7 @@ class TestSambanovaContentListHandling:
             ),
         ],
     )
-    def test_tool_search_result_names_each_loaded_tool(self, content, sent_content):
+    def test_tool_search_result_names_each_loaded_tool(self, content: list[dict[str, str]], sent_content: str):
         messages: Final = [
             {"role": "user", "content": "load the web tools"},
             {

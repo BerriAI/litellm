@@ -2052,7 +2052,9 @@ class TestToolReferenceAsText:
             pytest.param(({"type": "text", "text": "foo"}, {"type": "text", "text": "bar"}), id="split-text"),
         ],
     )
-    def test_transform_request_keeps_each_text_part_and_names_the_loaded_tool(self, text_parts):
+    def test_transform_request_keeps_each_text_part_and_names_the_loaded_tool(
+        self, text_parts: tuple[dict[str, str], ...]
+    ):
         request = self.config.transform_request(
             model="gpt-4.1",
             messages=self._messages_with_tool_reference(extra_parts=text_parts),
