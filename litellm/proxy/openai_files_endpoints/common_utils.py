@@ -2106,7 +2106,7 @@ async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "
 
 
 class _CostRowMetadata(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", frozen=True)
 
     usage_object: Mapping[str, object] | None = None
     batch_successful_requests: int | None = None
