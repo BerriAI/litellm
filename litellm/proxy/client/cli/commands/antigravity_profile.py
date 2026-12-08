@@ -34,6 +34,7 @@ function agy {{
             . {script} || exit $?
         fi
         if [ -n "${{_LITELLM_AGY_SUBSCRIPTION_URL:-}}" ]; then
+            unset LITELLM_PROXY_API_KEY
             REQUESTS_CA_BUNDLE="${{REQUESTS_CA_BUNDLE:-${{AGY_CA_CERT:-}}}}" "$_LITELLM_AGY_LITE" configure antigravity --auth subscription --gateway-url "$_LITELLM_AGY_SUBSCRIPTION_URL" -- "$@"
             exit $?
         fi
