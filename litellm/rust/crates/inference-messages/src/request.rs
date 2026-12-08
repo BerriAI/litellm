@@ -348,9 +348,11 @@ fn effective_request(
         .config()
         .shape_request(request, shaping.settings.shape_options())?;
     requested_optional_params(
-        without_additional_drop_params(
+        without_dropped_keys(
             shaped,
             &top_level_paths(&shaping.settings.additional_drop_params),
+            provider,
+            context,
         )?,
         provider,
         context,
@@ -458,6 +460,22 @@ fn without_additional_drop_params(
     Ok(MessagesRequest {
         params: serde_json::from_value(trimmed).map_err(invalid_request)?,
         ..request
+    })
+}
+
+fn without_dropped_keys(
+    request: MessagesRequest,
+    keys: &[String],
+    provider: MessagesProvider,
+    context: &MessagesTransformContext,
+) -> Result<MessagesRequest, Error> {
+    let drops_sent_thinking =
+        request.params.thinking.is_some() && keys.iter().any(|key| key == "thinking");
+    let trimmed = without_additional_drop_params(request, keys)?;
+    Ok(if drops_sent_thinking {
+        provider.config().without_dropped_thinking(trimmed, context)
+    } else {
+        trimmed
     })
 }
 
@@ -1419,6 +1437,19 @@ mod tests {
             "max_tokens": 1024,
             "metadata": {"user_id": "u1"},
             "tools": [{"name": "lookup", "input_schema": {"type": "object"}}]
+        }),
+    )]
+    #[case::dropped_thinking_takes_clear_thinking_edit_when_effort_is_none(
+        json!({
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "reasoning_effort": "none",
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        }),
+        &["thinking"],
+        json!({
+            "max_tokens": 4096,
+            "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}
         }),
     )]
     #[case::no_paths(

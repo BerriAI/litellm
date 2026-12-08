@@ -1458,8 +1458,9 @@ def test_db_override_caps_new_sessions_on_every_worker_without_restart(override_
     assert tuple(socket.path for socket in capped) == tuple(
         CAPPED_PATHS[i % len(CAPPED_PATHS)] for i in range(len(capped))
     )
-    assert all(socket.close.outcome.closed and socket.close.outcome.close_code == 1000 for socket in capped), capped
-    assert all(socket.close.outcome.close_reason == LIMIT_CLOSE_REASON for socket in capped), capped
+    assert tuple(socket.close.outcome for socket in capped) == (
+        ReceiveResult(False, True, None, 1000, LIMIT_CLOSE_REASON),
+    ) * len(capped)
     for socket in capped:
         assert_enforced_within(
             socket.close.elapsed, configured=CAP_SECONDS, slack=CAP_CLOSE_SLACK_SECONDS, not_before=CAP_SECONDS - 1

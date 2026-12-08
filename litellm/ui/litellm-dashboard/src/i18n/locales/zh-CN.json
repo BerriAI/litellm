@@ -3822,7 +3822,7 @@
     },
     "panel": {
       "title": "预算",
-      "description": "可分配给密钥、客户、组织、项目和标签的费用、TPM 和 RPM 限额。",
+      "description": "为密钥、客户、组织、项目和标签创建可复用的预算模板,包含费用、TPM 和 RPM 限额。一次创建,随处分配。",
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
@@ -9994,8 +9994,13 @@
       }
     },
     "mcpConnectPicker": {
-      "toolsUnavailable": "无法加载 {{serverName}} 的工具，该服务器将从此消息中排除。",
-      "noServers": "尚未配置 MCP 服务器"
+      "accessDenied": "你没有使用这些工具的权限。请联系网关管理员。",
+      "retry": "重试",
+      "toolsUnavailable": "无法加载这些工具，请重试。",
+      "unreachable": "网关无法连接到 {{serverName}} 以加载工具。请重试。",
+      "noTools": "此集成没有你可用的工具。",
+      "loadFailed": "无法加载集成。",
+      "noServers": "没有你可用的集成。"
     },
     "mcpAppsPanel": {
       "connect": "连接",
@@ -15553,6 +15558,8 @@
       },
       "toolbar": {
         "customRange": "自定义范围",
+        "browserLocal": "浏览器本地时间",
+        "timeZone": "时区",
         "rangeSeparator": "至",
         "export": "导出",
         "exportCapped": "仅导出前 {{count}} 条日志。",
@@ -15895,6 +15902,7 @@
     "wrapped": {
       "open": "LiteLLM 年度回顾",
       "announcement": "查看你的 {{year}} 年度回顾",
+      "homeBadge": "新",
       "banner": {
         "description": "回顾你的网关这一年的请求、模型和更多使用数据。",
         "open": "打开年度回顾",
@@ -15903,13 +15911,29 @@
       "release": "已安装 v{{version}}",
       "version": "v{{version}}",
       "cardTitle": "我的 {{year}}",
+      "insights": {
+        "growth": "请求增长",
+        "growthMonths": "{{first}}至{{last}}",
+        "tool": "最常用的 AI 工具",
+        "multiple": "{{value}} 倍",
+        "cacheBaseline": "占预计未使用缓存时支出的比例"
+      },
       "title": "你的网关 {{year}} 年度回顾",
-      "description": "查看团队今年通过此 LiteLLM 网关处理的用量，下载并分享回顾。",
+      "description": "查看团队今年通过此 LiteLLM 网关处理的用量。你可以分享统计数据或下载年度回顾。",
+      "share": {
+        "linkedIn": "分享到 LinkedIn",
+        "x": "分享到 X",
+        "tokensText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，{{value}} 个令牌。",
+        "spendText": "我的 {{year}} LiteLLM 年度回顾：{{requests}} 次请求，总费用 {{value}}。"
+      },
       "releaseNotes": "阅读发行说明",
       "download": "下载 PNG",
       "downloading": "正在下载 PNG",
       "downloadFailed": "无法下载图片，请重试。",
-      "hideSpend": "隐藏费用",
+      "metric": {
+        "label": "回顾指标",
+        "spend": "费用"
+      },
       "close": "关闭",
       "requests": "请求",
       "tokens": "令牌",
@@ -16003,6 +16027,10 @@
       "view": "查看用户记录"
     },
     "clientPanel": {
+      "allAITools": "所有 AI 工具",
+      "toolMemberFilter": "正在显示 {{team}} 中 {{member}} 的 {{tool}} 用量",
+      "toolTeamFilter": "正在显示 {{team}} 中的 {{tool}} 用量",
+      "clearFilters": "清除筛选条件",
       "tokenBreakdown": {
         "unavailable": "暂无数据",
         "cacheReads": "缓存读取",
@@ -16203,6 +16231,8 @@
         "claudeUnspecified": "无法识别客户端",
         "codex": "OpenAI 编程智能体",
         "opencode": "开源终端编程智能体",
+        "antigravity": "Google 的智能体开发平台",
+        "geminiCli": "Google 的终端编程智能体",
         "cursor": "AI 代码编辑器",
         "copilot": "GitHub 编程助手",
         "hermes": "开源智能体",
@@ -17740,6 +17770,51 @@
         "allowAccess": "允许访问"
       },
       "empty": "无可用权限"
+    },
+    "aiToolBudgets": {
+      "sharedLimit": "共享限额",
+      "remove": "移除",
+      "removeFor": "移除 {{tool}} 共享限额",
+      "title": "各 AI 工具的限额",
+      "column": "AI 工具",
+      "viewDetails": "查看 AI 工具支出和限额",
+      "setLimits": "设置限额",
+      "addLimit": "添加限额",
+      "emptyDescription": "为 {{tool1}}、{{tool2}} 或 {{tool3}} 等 AI 工具设置支出限额。",
+      "description": "为每个工具设置支出限额和可选的重置周期。",
+      "teamDescription": "设置团队共享的工具限额和成员默认限额。",
+      "resetPeriod": "重置周期",
+      "lifetime": "从不",
+      "period1d": "每天",
+      "period7d": "每周",
+      "period30d": "每月",
+      "resetsAt": "重置时间：{{date}}",
+      "teamDefault": "团队默认值",
+      "override": "成员自定义限额",
+      "memberDefaultLimit": "每位成员的默认限额（美元）",
+      "memberDefaultSummary": "每位成员默认限额 {{limit}}",
+      "balance": "{{spend}} / {{limit}}",
+      "withoutLimit": "已支出 {{spend}} · 无限制",
+      "atLimit": "已达限额",
+      "nearLimit": "接近限额",
+      "limit": "限额（美元）",
+      "limitFor": "{{tool}} 的限额（美元）",
+      "unlimited": "无限额",
+      "set": "设置限额",
+      "setFor": "设置 {{tool}} 的限额",
+      "edit": "编辑限额",
+      "editFor": "编辑 {{tool}} 的限额",
+      "cancel": "取消",
+      "save": "保存",
+      "saveFor": "保存 {{tool}} 的限额",
+      "saved": "已保存 AI 工具预算",
+      "saveError": "无法保存 AI 工具预算。请重试。",
+      "moreTools": "无支出或限额的工具",
+      "allToolsUsage": "查看所有 AI 工具的用量",
+      "viewUsage": "查看用量",
+      "clientUsage": "查看 {{tool}} 的用量",
+      "loadError": "无法加载 AI 工具预算。",
+      "loading": "正在加载 AI 工具预算…"
     },
     "memberTab": {
       "budgetSource": {
@@ -22109,7 +22184,32 @@
       "help": "可重复使用的预算，适用于整个应用组。创建或编辑应用组时可选择一个预算组。更改会应用到使用该预算的所有应用组。"
     }
   },
+  "lensPrivacy": {
+    "preference": "退出 Lens 数据收集",
+    "preferenceLoadFailed": "无法加载你的 Lens 偏好。",
+    "preferenceSaveFailed": "无法保存你的 Lens 偏好。",
+    "excludedByAdmin": "已被管理员排除",
+    "allowSelfOptOut": "允许用户退出 Lens 数据收集",
+    "allowSelfOptOutDescription": "在每位用户的账户菜单中显示 Lens 退出开关。关闭此设置不会清除现有的退出偏好。",
+    "settingsTab": "Lens 设置",
+    "exclusionsTitle": "Lens 数据收集排除列表",
+    "exclusionsDescription": "停止通过网关收集分配给这些用户的所有密钥的新数据并发送给 Lens。移除排除项不会更改用户自己的选择。",
+    "userId": "用户 ID",
+    "addExclusion": "添加排除项",
+    "exclusionAdded": "已将 {{userId}} 排除在 Lens 数据收集之外。",
+    "loadingExclusions": "正在加载排除项…",
+    "loadExclusionsFailed": "无法加载 Lens 排除列表。",
+    "retry": "重试",
+    "actions": "操作",
+    "noExclusions": "没有被排除的用户。",
+    "remove": "移除",
+    "removeUser": "移除对 {{userId}} 的排除",
+    "loadMore": "加载更多"
+  },
   "lensWorkspace": {
+    "reconnecting": "网关暂时无法连接到 Lens，将自动重试。",
+    "stalled": "Lens 尚未完成加载。请重新加载后再试。",
+    "reload": "重新加载 Lens",
     "opening": "正在打开 Lens…",
     "frameTitle": "Lens",
     "unsupported": {
@@ -22120,7 +22220,15 @@
     },
     "unavailable": {
       "title": "无法连接到 Lens",
-      "body": "无法验证 Lens 连接。如果已配置 Lens，请检查服务是否正在运行以及网关是否具有连接凭据，然后重试。"
+      "body": "网关无法连接到 Lens。请重新检查连接或重新打开此页面。"
+    },
+    "signedOut": {
+      "title": "登录已过期",
+      "body": "请重新登录网关，然后打开 Lens。"
+    },
+    "forbidden": {
+      "title": "没有 Lens 访问权限",
+      "body": "你的账户无法在此网关上打开 Lens。请联系代理管理员。"
     },
     "retry": "检查连接",
     "docs": "Lens 文档",

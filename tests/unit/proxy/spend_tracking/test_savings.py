@@ -3,8 +3,8 @@ from typing import Final, Literal
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.utils import generic_cost_per_token
-from litellm.llms.anthropic.cost_calculation import cost_per_token as anthropic_cost_per_token
+from litellm.cost.chat.providers.anthropic import cost_per_token as anthropic_cost_per_token
+from litellm.cost.shared.utils import generic_cost_per_token
 from litellm.proxy.spend_tracking.savings import (
     _resolve_model,
     compute_autorouter_savings,
