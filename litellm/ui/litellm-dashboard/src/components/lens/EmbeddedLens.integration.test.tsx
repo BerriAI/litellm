@@ -62,6 +62,32 @@ it("marks the connected frame for bearer auth without adding to the dashboard qu
   expect(iframe).toHaveAttribute("data-lens-auth", "bearer-v1");
 });
 
+it("restores the selected workspace experience when reopening the gateway", async () => {
+  window.history.replaceState(null, "", "/ui/lens/?tab=overview&experience=company");
+  ready();
+  const first = renderWithBrowserUrl();
+  const frame = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  act(() => {
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: frame.contentWindow,
+        origin: window.location.origin,
+        data: {
+          channel: "litellm-lens:v1",
+          type: "location",
+          search: "tab=traces&experience=developer",
+        },
+      }),
+    );
+  });
+  await waitFor(() => expect(new URL(window.location.href).searchParams.get("experience")).toBe("developer"));
+  first.unmount();
+  ready();
+  renderWithBrowserUrl();
+  const reopened = await screen.findByTitle<HTMLIFrameElement>("Lens");
+  expect(reopened).toHaveAttribute("src", `${window.location.origin}/lens/ui/?tab=traces&experience=developer`);
+});
+
 it.each([
   ["opportunities", "skill_date=2024-04-03"],
   ["insights", "start=2024-04-03&end=2024-04-09"],

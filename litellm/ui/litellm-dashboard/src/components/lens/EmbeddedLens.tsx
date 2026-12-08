@@ -24,6 +24,7 @@ const gatewayUrl = (path: string): string =>
 
 const workspaceParameters = [
   "tab",
+  "experience",
   "company_scope",
   "skill_date",
   "days",
