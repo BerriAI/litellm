@@ -1360,9 +1360,9 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         Example: key=$LITELLM_API_KEY, model=gpt-4o, max_budget=100, time_period=1d
         """
         verbose_proxy_logger.debug("in RouterBudgetLimiting.async_log_success_event")
-        standard_logging_payload: Final = cast(
+        standard_logging_payload: Final = cast(  # cast-ok: the logging worker supplies a typed internal payload
             "StandardLoggingPayload | None",
-            kwargs.get("standard_logging_object"),  # cast-ok: internal callback payload
+            kwargs.get("standard_logging_object"),
         )
         if standard_logging_payload is None:
             verbose_proxy_logger.debug(

@@ -264,3 +264,50 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 await waiting.wait_closed()
                 assert waiting.close_code == 1008
             assert accepted.qsize() == 1
+
+
+async def test_soniox_legacy_global_limit_counts_each_admitted_socket_once(tmp_path: Path) -> None:
+    async def soniox(upstream: ServerConnection) -> None:
+        await upstream.recv()
+        await upstream.send(FINISHED)
+
+    proxy_config: Final = tmp_path / "proxy.yaml"
+    proxy_config.write_text(
+        PROXY_CONFIG.read_text().replace(
+            "general_settings:\n", "general_settings:\n  global_max_parallel_requests: 1\n"
+        )
+    )
+    async with serve(soniox, "127.0.0.1", 0) as peer:
+        _, port = PEER_ADDRESS.validate_python(next(iter(peer.sockets)).getsockname())
+        provider_env: Final = {
+            "SONIOX_API_KEY": PROVIDER_KEY,
+            "SONIOX_REALTIME_API_BASE": f"ws://127.0.0.1:{port}/transcribe-websocket",
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            "LEGACY_MULTI_INSTANCE_RATE_LIMITING": "true",
+        }
+        with (
+            gateway_from_environment() as base,
+            owned_proxy(base, tmp_path, provider_env, config=proxy_config) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            scenario.model(name=MODEL, model=MODEL)
+            endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}/soniox"
+            first_key: Final = scenario.key(models=[MODEL])
+            second_key: Final = scenario.key(models=[MODEL])
+            first_headers: Final = {"Authorization": f"Bearer {first_key}"}
+            second_headers: Final = {"Authorization": f"Bearer {second_key}"}
+            async with asyncio.timeout(15):
+                for setup, close_code in (("invalid", 1008), ('{"model":"stt-rt-v5"}', 1000)):
+                    async with connect(endpoint, additional_headers=first_headers) as waiting:
+                        with pytest.raises(InvalidStatus) as refused:
+                            async with connect(endpoint, additional_headers=second_headers):
+                                pytest.fail("A second key upgraded at the global limit")
+                        assert refused.value.response.status_code == 429
+                        await waiting.send(setup)
+                        if close_code == 1000:
+                            assert await waiting.recv() == FINISHED
+                        await waiting.wait_closed()
+                        assert waiting.close_code == close_code
+                async with connect(endpoint, additional_headers=second_headers) as recovered:
+                    await recovered.send('{"model":"stt-rt-v5"}')
+                    assert await recovered.recv() == FINISHED

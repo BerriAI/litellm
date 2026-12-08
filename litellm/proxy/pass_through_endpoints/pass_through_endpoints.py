@@ -3595,10 +3595,12 @@ async def _record_websocket_failure_usage(
     from litellm.proxy.proxy_server import model_max_budget_limiter
 
     _log_session_usage(logging_obj, usage)
-    logging_obj.model_call_details["combined_usage_object"] = Usage(total_tokens=0)
+    logging_obj.model_call_details["combined_usage_object"] = Usage(
+        total_tokens=0
+    )  # rebind-ok: failure logging reads usage from the shared logging object
     try:
         await model_max_budget_limiter.record_passthrough_failure_spend(
-            kwargs, model=usage.model, response_cost=usage.response_cost
+            kwargs, model=usage.model, response_cost=usage.response_cost or 0.0
         )
     except Exception:  # noqa: BLE001 - spend logging and socket cleanup must run if the model counter write fails
         verbose_proxy_logger.exception("Failed to debit WebSocket model budgets")
@@ -3645,7 +3647,7 @@ async def websocket_passthrough_request(
         prepare_session: Accepts and configures a native provider session after admission
     """
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.proxy.proxy_server import proxy_config, proxy_logging_obj
+    from litellm.proxy.proxy_server import current_general_settings, proxy_config, proxy_logging_obj
     from litellm.types.passthrough_endpoints.pass_through_endpoints import (
         PassthroughStandardLoggingPayload,
     )
@@ -3876,6 +3878,9 @@ async def websocket_passthrough_request(
             "litellm_call_id": litellm_call_id,
             "model": model,
             "tags": get_tags_from_request_body(_json_object(kwargs.get("litellm_params"))),
+            "metadata": {
+                "global_max_parallel_requests": current_general_settings().get("global_max_parallel_requests")
+            },
         }
         if prepare_session is not None and model is not None
         else {"litellm_call_id": litellm_call_id}
@@ -4274,6 +4279,7 @@ async def websocket_passthrough_request(
                     unfinished_turn.is_set() or _turn_owed(upstream_frame_kind, websocket_messages, ledger),
                 ),
                 socket_logging.finished,
+                require_legacy_admission=prepare_session is not None,
             )
 
 

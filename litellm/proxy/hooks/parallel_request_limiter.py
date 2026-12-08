@@ -196,7 +196,13 @@ class CacheObject(TypedDict):
     request_count_end_user_id: dict | None
 
 
-_admission_write: Final[ContextVar["asyncio.Task[None] | None"]] = ContextVar(
+@dataclass(frozen=True, slots=True)
+class _LegacyParallelAdmission:
+    write: asyncio.Task[None]
+    has_global_slot: bool
+
+
+_admission_write: Final[ContextVar[_LegacyParallelAdmission | None]] = ContextVar(
     "legacy_parallel_request_admission_write", default=None
 )
 
@@ -488,46 +494,53 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         if global_max_parallel_requests is not None:
             # get value from cache
             _key: Final = "global_max_parallel_requests"
-            current_global_requests = _CACHED_REQUEST_COUNT.validate_python(
-                await self.internal_usage_cache.async_get_cache(
-                    key=_key,
-                    local_only=True,
-                    litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            current_global_requests: Final = (
+                _CACHED_REQUEST_COUNT.validate_python(
+                    await self.internal_usage_cache.async_get_cache(
+                        key=_key,
+                        local_only=True,
+                        litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                    )
                 )
+                or 0
             )
-            # check if below limit
-            if current_global_requests is None:
-                current_global_requests = 1
             # if above -> raise error
             if current_global_requests >= global_max_parallel_requests:
                 self.raise_rate_limit_error(
                     additional_details=f"Hit Global Limit: Limit={global_max_parallel_requests}, current: {current_global_requests}",
                     requested_model=data.get("model") if data else None,
                 )
-            # if below -> increment
-            else:
-                await self.internal_usage_cache.async_increment_cache(
-                    key=_key,
-                    value=1,
-                    local_only=True,
-                    litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+            await self._change_global_slots(1, user_api_key_dict.parent_otel_span)
+        try:
+            _model: Final = data.get("model", None)
+            model_limits: Final = _key_model_limits(user_api_key_dict, _model)
+            for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
+                await self._admit_scope(
+                    user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
                 )
-        _model: Final = data.get("model", None)
-        model_limits: Final = _key_model_limits(user_api_key_dict, _model)
-
-        for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
-            await self._admit_scope(
-                user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
+            _admission_write.set(
+                _LegacyParallelAdmission(
+                    write=asyncio.create_task(
+                        self.internal_usage_cache.async_batch_set_cache(
+                            cache_list=values_to_update_in_cache,
+                            ttl=60,
+                            litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
+                        )
+                    ),
+                    has_global_slot=global_max_parallel_requests is not None,
+                )
             )
+        except BaseException:  # noqa: BLE001 - return the global slot on any incomplete admission, including cancellation
+            if global_max_parallel_requests is not None:
+                await self._change_global_slots(-1, user_api_key_dict.parent_otel_span)
+            raise
 
-        _admission_write.set(
-            asyncio.create_task(
-                self.internal_usage_cache.async_batch_set_cache(
-                    cache_list=values_to_update_in_cache,
-                    ttl=60,
-                    litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
-                )  # don't block execution for cache updates
-            )
+    async def _change_global_slots(self, difference: int, span: "Span | None") -> None:
+        await self.internal_usage_cache.async_increment_cache(
+            key="global_max_parallel_requests",
+            value=difference,
+            local_only=True,
+            litellm_parent_otel_span=span,
         )
 
     async def _admit_scope(
@@ -601,12 +614,14 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
     async def async_release_admitted_max_parallel_requests(self, user_api_key_dict: UserAPIKeyAuth) -> None:
         """Release the slot this request's ``async_pre_call_hook`` took, once its counter write has landed, and
         nothing when it never admitted."""
-        admission_write: Final = _admission_write.get()
-        if admission_write is None:
+        admission: Final = _admission_write.get()
+        if admission is None:
             return
         _admission_write.set(None)
-        await admission_write
-        await self.async_release_max_parallel_requests_on_disconnect(user_api_key_dict)
+        try:
+            await admission.write
+        finally:
+            await self._release_websocket_parallel_slot(user_api_key_dict, admission.has_global_slot)
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
@@ -898,6 +913,10 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             general_settings,  # pyright: ignore[reportUnknownVariableType]  # module-level settings dict is untyped
         )
 
+        configured_limit: Final = general_settings.get("global_max_parallel_requests")  # pyright: ignore[reportUnknownMemberType]  # module-level settings dict is untyped
+        await self._release_websocket_parallel_slot(user_api_key_dict, configured_limit is not None)
+
+    async def _release_websocket_parallel_slot(self, user_api_key_dict: UserAPIKeyAuth, has_global_slot: bool) -> None:
         now: Final = self._clock()
         await self.async_log_success_event(  # pyright: ignore[reportUnknownMemberType]  # legacy callback signature is untyped
             kwargs={
@@ -907,9 +926,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                         "user_api_key_user_id": user_api_key_dict.user_id,
                         "user_api_key_team_id": user_api_key_dict.team_id,
                         "user_api_key_model_max_budget": user_api_key_dict.model_max_budget,  # pyright: ignore[reportUnknownMemberType]  # UserAPIKeyAuth.model_max_budget is a bare dict
-                        "global_max_parallel_requests": general_settings.get(  # pyright: ignore[reportUnknownMemberType]  # module-level settings dict is untyped
-                            "global_max_parallel_requests"
-                        ),
+                        "global_max_parallel_requests": True if has_global_slot else None,
                     }
                 },
                 "user": user_api_key_dict.end_user_id,
