@@ -370,6 +370,7 @@ _LOGGING_OWNED_BILLING_FIELDS: Final = frozenset(
         IMAGE_ANSWER_TOKENS_COUNTED_ON_FAILURE,
         "failed_attempts_billed_on_success",
         "stream_guardrail_refused",
+        "stream_success_refused",
     }
 )
 
