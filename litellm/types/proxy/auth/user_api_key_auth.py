@@ -1,10 +1,7 @@
 import operator
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from hashlib import sha256
-from hmac import compare_digest
 from typing import (
     TYPE_CHECKING,
     Any,  # noqa: TID251  # moved UserAPIKeyAuth fields and the Span alias are typed Any
@@ -143,18 +140,6 @@ class LiteLLM_VerificationTokenView(LiteLLM_VerificationToken):
         super().__init__(**kwargs)  # pyright: ignore[reportArgumentType, reportUnknownMemberType]  # pydantic validates raw values
 
 
-@dataclass(frozen=True, slots=True)
-class MCPPassthroughAttribution:
-    selected_team_id: str
-    server_id: str
-    authorization_digest: bytes
-
-    def matches_authorization(self, authorization: str | None) -> bool:
-        return authorization is not None and compare_digest(
-            self.authorization_digest, sha256(authorization.encode()).digest()
-        )
-
-
 class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response object for user api key auth
     """
     Return the row in the db
@@ -279,7 +264,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     # upstream token rather than a LiteLLM credential, so egress forwards it. Stripped from validated
     # input like the markers above: a forged value would forward a LiteLLM credential upstream.
     mcp_forwards_caller_authorization: bool = Field(default=False, exclude=True)
-    mcp_passthrough_attribution: MCPPassthroughAttribution | None = Field(default=None, exclude=True, repr=False)
+    mcp_passthrough_team_id: str | None = Field(default=None, exclude=True, repr=False)
     mcp_authorization_is_admission_credential: bool = Field(default=False, exclude=True)
     mcp_toolset_id: str | None = Field(default=None, exclude=True)
     authenticated_by_custom_auth: bool = Field(default=False, exclude=True)
@@ -353,7 +338,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values.pop("mcp_source_team_rpm_limits", None)
         values.pop("mcp_session_resource_server_ids", None)
         values.pop("mcp_forwards_caller_authorization", None)
-        values.pop("mcp_passthrough_attribution", None)
+        values.pop("mcp_passthrough_team_id", None)
         values.pop("mcp_authorization_is_admission_credential", None)
         values.pop("mcp_toolset_id", None)
         values.pop("via_virtual_key", None)

@@ -28,6 +28,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
     UnloadableEntitlementError,
@@ -60,12 +61,6 @@ def test_incoming_guardrail_bearer_requires_exact_authorization_header(
     assert (token.get_secret_value() if token is not None else None) == expected
     if expected:
         assert expected not in repr(token)
-
-
-def test_passthrough_team_attribution_cannot_be_set_by_validating_auth_input() -> None:
-    auth: Final = UserAPIKeyAuth.model_validate({"mcp_passthrough_attribution": {"team_id": "network"}})
-
-    assert auth.mcp_passthrough_attribution is None
 
 
 @pytest.mark.asyncio
@@ -3638,182 +3633,6 @@ class TestMCPDelegateAuthToUpstream:
             assert auth_result.api_key is None
             assert oauth2_headers.get("Authorization") == "Bearer upstream-token"
             mock_auth.assert_not_called()
-
-    @pytest.mark.parametrize(
-        ("enabled", "team_headers", "principal", "audience", "expected_team", "status", "override"),
-        [
-            pytest.param(True, ("network",), "principal", "mcp-network", "network", 200, None, id="allowed"),
-            pytest.param(True, ("billing",), "principal", "mcp-network", None, 403, None, id="team-outside-grant"),
-            pytest.param(True, ("network",), "other", "mcp-network", None, 403, None, id="principal-outside-grant"),
-            pytest.param(True, ("network",), "principal", "other-app", None, 401, None, id="wrong-audience"),
-            pytest.param(True, ("network",), None, "mcp-network", None, 401, None, id="missing-object-id"),
-            pytest.param(
-                True, ("network",), "principal", "mcp-network", None, 200, "session-delete", id="session-delete"
-            ),
-            pytest.param(
-                True, ("network", "billing"), "principal", "mcp-network", None, 400, None, id="duplicate-header"
-            ),
-            pytest.param(True, (), "principal", "mcp-network", None, 200, None, id="header-omitted"),
-            pytest.param(False, ("network",), "principal", "mcp-network", None, 200, None, id="feature-disabled"),
-            pytest.param(True, ("network",), "principal", "mcp-network", None, 400, "static", id="static-auth"),
-            pytest.param(True, ("network",), "principal", "mcp-network", None, 400, "duplicate", id="duplicate-auth"),
-            pytest.param(
-                True, ("network",), "principal", "mcp-network", "network", 200, "other-auth", id="unrelated-server-auth"
-            ),
-            pytest.param(
-                True, ("network",), "principal", "mcp-network", None, 400, "target-auth", id="selected-server-auth"
-            ),
-            pytest.param(True, ("network",), "principal", "mcp-network", None, 400, "openapi", id="openapi-upstream"),
-            pytest.param(True, ("network",), "principal", "mcp-network", None, 200, "multi", id="multiple-upstreams"),
-            pytest.param(True, ("network",), "principal", "other-app", None, 401, "legacy-route", id="legacy-route"),
-        ],
-    )
-    async def test_true_passthrough_team_selection_reaches_spend_metadata(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        request: pytest.FixtureRequest,
-        enabled: bool,
-        team_headers: tuple[str, ...],
-        principal: str | None,
-        audience: str,
-        expected_team: str | None,
-        status: int,
-        override: str | None,
-    ) -> None:
-        import httpx
-        import jwt
-        from cryptography.hazmat.primitives.asymmetric import rsa
-
-        from litellm.proxy import proxy_server
-        from litellm.proxy._types import LiteLLM_JWTAuth, MCPPassthroughTeamGrant
-        from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
-        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-        from litellm.types.mcp import MCPAuth
-
-        issuer: Final = "https://passthrough-attribution.example"
-        jwks_url: Final = f"{issuer}/jwks/{request.node.callspec.id}"
-        signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        public_jwk: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
-        jwks_response: Final = httpx.Response(200, json={"keys": [{**public_jwk, "kid": "test-key"}]})
-        monkeypatch.setattr(
-            proxy_server, "jwt_http_handler", SimpleNamespace(get=AsyncMock(return_value=jwks_response))
-        )
-        monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-        monkeypatch.setenv("JWT_ISSUER", issuer)
-
-        grant: Final = MCPPassthroughTeamGrant(
-            issuer=issuer, audience="mcp-network", principal_object_id="principal", team_ids=("network",)
-        )
-        monkeypatch.setattr(
-            proxy_server,
-            "litellm_jwtauth",
-            LiteLLM_JWTAuth(
-                public_key_url=jwks_url,
-                mcp_passthrough_team_grants=(grant,) if enabled else (),
-            ),
-        )
-        monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
-        server: Final = self._make_server(auth_type=MCPAuth.true_passthrough)
-        server.static_headers = {"aUtHoRiZaTiOn": "test-override"} if override == "static" else None
-        server.spec_path = "https://upstream.example/openapi.json" if override == "openapi" else None
-        server.dcr_bridge = override == "legacy-route"
-        server.alias = "test-alias"
-        other: Final = server.model_copy(update={"server_id": "second-id", "name": "second", "alias": None})
-        monkeypatch.setattr(global_mcp_server_manager, "registry", {server.server_id: server, other.server_id: other})
-        claims: Final = {"iss": issuer, "aud": audience, "exp": 4102444800, **({"oid": principal} if principal else {})}
-        token: Final = jwt.encode(claims, signing_key, algorithm="RS256", headers={"kid": "test-key"})
-        authorization: Final = b" ".join((b"Bearer", token.encode()))
-        override_authorization: Final = b" ".join((b"Bearer", b"test-override"))
-        headers: Final = [
-            (b"authorization", authorization),
-            *([(b"authorization", override_authorization)] if override == "duplicate" else []),
-            *([(b"x-mcp-second-authorization", override_authorization)] if override == "other-auth" else []),
-            *([(b"x-mcp-test_alias-authorization", override_authorization)] if override == "target-auth" else []),
-            *((b"x-litellm-team-id", team.encode()) for team in team_headers),
-        ]
-        resource_path: Final = "/test-alias/mcp" if override == "legacy-route" else "/mcp/test-server"
-        scope: Final = {
-            "type": "http",
-            "method": "DELETE" if override == "session-delete" else "POST",
-            "scheme": "https",
-            "server": ("gateway.example", 443),
-            "path": "/mcp/test-server,second" if override == "multi" else resource_path,
-            "headers": headers,
-        }
-
-        if status != 200:
-            with pytest.raises(HTTPException) as error:
-                await MCPRequestHandler.process_mcp_request(scope)
-            assert error.value.status_code == status
-            if status == 401:
-                assert error.value.headers == {
-                    "WWW-Authenticate": 'Bearer error="invalid_token", '
-                    f'resource_metadata="https://gateway.example/.well-known/oauth-protected-resource{resource_path}"'
-                }
-            return
-
-        auth, _, _, _, upstream_headers, _ = await MCPRequestHandler.process_mcp_request(scope)
-        billing_auth: Final = await MCPRequestHandler.billing_auth_for_tool_call(auth, "test-server-ping")
-        metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(billing_auth)
-        assert auth.team_id is None
-        assert upstream_headers == {"Authorization": authorization.decode()}
-        assert metadata["user_api_key_team_id"] == expected_team
-
-    @pytest.mark.parametrize("invalid_token", [False, True], ids=["missing", "invalid"])
-    async def test_header_scoped_attribution_advertises_gateway_discovery_without_upstream_traffic(
-        self, monkeypatch: pytest.MonkeyPatch, invalid_token: bool
-    ) -> None:
-        import httpx
-        import httpx2
-
-        from litellm.proxy import proxy_server
-        from litellm.proxy._types import LiteLLM_JWTAuth, MCPPassthroughTeamGrant
-        from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
-        from litellm.proxy.mcp_server.server import extract_mcp_auth_context
-        from litellm.types.mcp import MCPAuth
-
-        grant: Final = MCPPassthroughTeamGrant(
-            issuer="https://issuer.example",
-            audience="mcp-network",
-            principal_object_id="principal",
-            team_ids=("network",),
-        )
-        monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(mcp_passthrough_team_grants=(grant,)))
-        server: Final = self._make_server(auth_type=MCPAuth.true_passthrough)
-        server.alias = "test-alias"
-        server.url = "https://upstream.example/mcp"
-        monkeypatch.setattr(global_mcp_server_manager, "registry", {server.server_id: server})
-        scope: Final = {
-            "type": "http",
-            "method": "POST",
-            "scheme": "https",
-            "server": ("gateway.example", 443),
-            "path": "/mcp",
-            "headers": [
-                (b"x-mcp-servers", b"test-alias"),
-                (b"x-litellm-team-id", b"network"),
-                *([(b"authorization", b" ".join((b"Bearer", b"fake-jwt")))] if invalid_token else []),
-            ],
-        }
-        send: Final = AsyncMock(side_effect=AssertionError("Rejection contacted the upstream MCP server"))
-        sdk_client: Final = httpx2.AsyncClient
-        monkeypatch.setattr(
-            httpx2, "AsyncClient", lambda **opts: sdk_client(transport=httpx2.MockTransport(send), **opts)
-        )
-        async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
-            monkeypatch.setattr("litellm.proxy.mcp_server.server.get_async_httpx_client", lambda **_opts: client)
-            with pytest.raises(HTTPException) as error:
-                await extract_mcp_auth_context(scope, "/mcp")
-
-        send.assert_not_called()
-        assert error.value.status_code == 401
-        error_attr: Final = 'error="invalid_token", ' if invalid_token else ""
-        assert error.value.headers == {
-            "WWW-Authenticate": (
-                f'Bearer {error_attr}resource_metadata="https://gateway.example'
-                '/.well-known/oauth-protected-resource/mcp/test-alias"'
-            )
-        }
 
     async def test_true_passthrough_mixed_targets_fail_closed(self):
         """One true_passthrough target mixed with a non-passthrough target must NOT skip admission."""
@@ -13156,3 +12975,153 @@ async def test_admin_dashboard_session_keeps_the_whole_mcp_registry(
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(dashboard_session)) == set(
         global_mcp_server_manager.get_registry()
     )
+
+
+def _passthrough_server(name: str, *, auth_type: str = "true_passthrough", dcr_bridge: bool = False) -> MCPServer:
+    from litellm.types.mcp import MCPAuth
+
+    return MCPServer(
+        server_id=f"{name}-id",
+        name=name,
+        url=f"https://mcp.example/{name}",
+        transport="http",
+        auth_type=MCPAuth(auth_type),
+        dcr_bridge=dcr_bridge,
+        available_on_public_internet=True,
+    )
+
+
+def _mcp_http_scope(path: str, headers: list[tuple[bytes, bytes]]) -> dict[str, object]:
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+    }
+
+
+@pytest.mark.asyncio
+async def test_passthrough_team_header_ignored_when_flag_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    server: Final = _passthrough_server("network")
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+
+    auth, _, _, _, oauth_headers, _ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"authorization", b"Bearer upstream-token"), (b"x-litellm-team-id", b"network-team")],
+        )
+    )
+
+    assert auth.team_id is None
+    assert auth.mcp_passthrough_team_id is None
+    assert oauth_headers == {"Authorization": "Bearer upstream-token"}
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    assert metadata["user_api_key_team_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "extra_headers", "servers"),
+    [
+        ("/mcp/network", [], [_passthrough_server("network")]),
+        (
+            "/mcp",
+            [(b"x-mcp-servers", b"net-a,net-b")],
+            [_passthrough_server("net-a"), _passthrough_server("net-b")],
+        ),
+        (
+            "/mcp/delegated",
+            [],
+            [_passthrough_server("delegated", auth_type="oauth_delegate", dcr_bridge=True)],
+        ),
+    ],
+)
+async def test_passthrough_team_header_plumbs_to_spend_metadata_when_flag_enabled(
+    path: str,
+    extra_headers: list[tuple[bytes, bytes]],
+    servers: list[MCPServer],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    for server in servers:
+        monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+
+    headers: list[tuple[bytes, bytes]] = [
+        (b"x-litellm-team-id", b"  network-team  "),
+        *extra_headers,
+    ]
+    if all(s.is_true_passthrough for s in servers):
+        headers.append((b"authorization", b"Bearer upstream-token"))
+
+    auth, _, _, _, oauth_headers, _ = await MCPRequestHandler.process_mcp_request(_mcp_http_scope(path, headers))
+
+    assert auth.team_id is None
+    assert auth.mcp_passthrough_team_id == "network-team"
+    if all(s.is_true_passthrough for s in servers):
+        assert oauth_headers == {"Authorization": "Bearer upstream-token"}
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    assert metadata["user_api_key_team_id"] == "network-team"
+
+
+@pytest.mark.asyncio
+async def test_passthrough_team_header_does_not_override_authenticated_team_or_apply_to_non_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    passthrough: Final = _passthrough_server("network")
+    static_server: Final = _passthrough_server("static", auth_type="bearer_token")
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    monkeypatch.setitem(global_mcp_server_manager.registry, passthrough.server_id, passthrough)
+    monkeypatch.setitem(global_mcp_server_manager.registry, static_server.server_id, static_server)
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        AsyncMock(return_value=UserAPIKeyAuth(api_key="fake-key", team_id="real-team")),
+    )
+
+    # Explicit LiteLLM key with real team_id keeps real team_id.
+    key_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"x-litellm-api-key", b"Bearer fake-key"), (b"x-litellm-team-id", b"spoofed-team")],
+        )
+    )
+    assert key_auth.team_id == "real-team"
+    assert key_auth.mcp_passthrough_team_id is None
+
+    # Non-passthrough server does not trust the header even with team_id=None.
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        AsyncMock(return_value=UserAPIKeyAuth(api_key="fake-key")),
+    )
+    non_pt_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/static",
+            [(b"x-litellm-api-key", b"Bearer fake-key"), (b"x-litellm-team-id", b"spoofed-team")],
+        )
+    )
+    assert non_pt_auth.mcp_passthrough_team_id is None
+
+    # Duplicate or blank team headers yield None.
+    dup_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"x-litellm-team-id", b"team-a"), (b"x-litellm-team-id", b"team-b")],
+        )
+    )
+    assert dup_auth.mcp_passthrough_team_id is None
+
+    # External validation input cannot forge mcp_passthrough_team_id.
+    forged: Final = UserAPIKeyAuth.model_validate({"mcp_passthrough_team_id": "forged-team"})
+    assert forged.mcp_passthrough_team_id is None

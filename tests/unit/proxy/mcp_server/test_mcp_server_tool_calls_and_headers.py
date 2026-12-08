@@ -3,11 +3,10 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Callable, Coroutine, Iterator, Sequence
+from collections.abc import Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
-from hashlib import sha256
 from types import SimpleNamespace
-from typing import Final, Literal
+from typing import Callable, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -32,7 +31,6 @@ from mcp.types import (
 from mcp.types import Tool as MCPTool
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERSION, MODERN_PROTOCOL_VERSIONS
 from pydantic import JsonValue, TypeAdapter
-from starlette.requests import Request
 from starlette.types import Message, Receive, Scope, Send
 
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
@@ -4145,393 +4143,6 @@ async def test_stateful_mcp_get_stream_does_not_block_post():
         mcp_server._stateful_session_auth_contexts.pop(session_id, None)
         mcp_server._stateful_session_owners.pop(session_id, None)
         mcp_server._stateful_session_locks.pop(session_id, None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("post_team", ["network-team", None])
-async def test_stateful_tool_post_keeps_its_team_when_a_get_refreshes_session_auth(
-    monkeypatch: pytest.MonkeyPatch,
-    _mcp_request_ctx: Callable[..., ServerRequestContext],
-    post_team: str | None,
-) -> None:
-    import httpx2
-    import jwt
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from mcp.server.mcpserver import MCPServer as UpstreamMCPServer
-
-    import litellm
-    from litellm.integrations.custom_logger import CustomLogger
-    from litellm.proxy import proxy_server
-    from litellm.proxy._types import LiteLLM_JWTAuth, MCPPassthroughTeamGrant
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-    from litellm.proxy.mcp_server import server as gateway
-    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
-
-    session_id: Final = "attribution-session"
-    issuer: Final = "https://stateful-issuer.example"
-    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_jwk: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
-    monkeypatch.setenv("JWT_ISSUER", issuer)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(
-        proxy_server,
-        "jwt_http_handler",
-        SimpleNamespace(
-            get=AsyncMock(return_value=httpx.Response(200, json={"keys": [{**public_jwk, "kid": "test-key"}]}))
-        ),
-    )
-    monkeypatch.setattr(
-        proxy_server,
-        "litellm_jwtauth",
-        LiteLLM_JWTAuth(
-            public_key_url=f"{issuer}/jwks/{post_team}",
-            mcp_passthrough_team_grants=(
-                MCPPassthroughTeamGrant(
-                    issuer=issuer, audience="network", principal_object_id="caller", team_ids=("network-team",)
-                ),
-            ),
-        ),
-    )
-    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
-    token: Final = jwt.encode(
-        {"iss": issuer, "aud": "network", "oid": "caller", "exp": 4102444800},
-        signing_key,
-        algorithm="RS256",
-        headers={"kid": "test-key"},
-    )
-    bearer: Final = " ".join(("Bearer", token))
-    authorization: Final = {"Authorization": bearer}
-    upstream: Final = UpstreamMCPServer("network")
-    server: Final = MCPServer(
-        server_id="network-server",
-        name="network",
-        server_name="network",
-        url="http://localhost:8000/mcp",
-        transport=MCPTransport.http,
-        auth_type=MCPAuth.true_passthrough,
-        allow_all_keys=True,
-    )
-    forwarded_authorizations: Final[list[list[str]]] = []
-    logged_teams: Final[list[str | None]] = []
-    results: Final[list[object]] = []
-
-    @upstream.tool()
-    def ping() -> str:
-        return "pong"
-
-    upstream_app: Final = upstream.streamable_http_app(json_response=True, stateless_http=True)
-    upstream_transport: Final = httpx2.ASGITransport(app=upstream_app)
-
-    async def observe_upstream(request: httpx2.Request) -> httpx2.Response:
-        if request.method == "POST" and json.loads(request.content)["method"] == "tools/call":
-            forwarded_authorizations.append(request.headers.get_list("authorization"))
-        return await upstream_transport.handle_async_request(request)
-
-    class SpendRecorder(CustomLogger):
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-            payload = kwargs["standard_logging_object"]
-            if payload["call_type"] == "call_mcp_tool":
-                logged_teams.append(payload["metadata"].get("user_api_key_team_id"))
-
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(observe_upstream))
-    manager.config_mcp_servers[server.server_id] = server
-    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
-    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
-    monkeypatch.setattr(litellm, "callbacks", [SpendRecorder()])
-    anonymous: Final = UserAPIKeyAuth()
-    post_dispatched: Final = asyncio.Event()
-    get_dispatched: Final = asyncio.Event()
-
-    async def transport(scope: Scope, _receive: Receive, _send: Send) -> None:
-        if scope["method"] == "GET":
-            get_dispatched.set()
-            return
-        post_dispatched.set()
-        await asyncio.wait_for(get_dispatched.wait(), 2)
-        result: Final = await gateway.mcp_server_tool_call(
-            _mcp_request_ctx(request=Request(scope)), _call_tool_params("network-ping", {})
-        )
-        results.append(result)
-
-    async def request(method: str, body: bytes = b"") -> None:
-        selects_team: Final = (method == "POST") == (post_team is not None)
-        scope: Final[Scope] = {
-            "type": "http",
-            "method": method,
-            "path": "/mcp/network",
-            "headers": [
-                (b"mcp-session-id", session_id.encode()),
-                (b"authorization", bearer.encode()),
-                *([(b"x-litellm-team-id", b"network-team")] if selects_team else []),
-            ],
-        }
-        await gateway.handle_streamable_http_mcp(
-            scope, AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False}), AsyncMock()
-        )
-
-    try:
-        with (
-            patch.object(gateway, "_SESSION_MANAGERS_INITIALIZED", True),
-            patch.object(gateway.session_manager_stateful, "_server_instances", {session_id: MagicMock()}),
-            patch.object(gateway.session_manager_stateful, "handle_request", transport),
-            patch.dict(gateway._stateful_session_auth_contexts, {session_id: gateway.MCPAuthenticatedUser(anonymous)}),
-            patch.dict(
-                gateway._stateful_session_owners, {session_id: gateway._owner_fingerprint_for(anonymous, authorization)}
-            ),
-        ):
-            async with upstream.session_manager.run():
-                post: Final = asyncio.create_task(
-                    request("POST", b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}')
-                )
-                try:
-                    await asyncio.wait_for(post_dispatched.wait(), 2)
-                    await request("GET")
-                    await post
-                finally:
-                    if not post.done():
-                        post.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await post
-    finally:
-        gateway._remove_stateful_session_tracking(session_id)
-
-    assert results == [
-        CallToolResult(
-            content=[TextContent(type="text", text="pong")], structured_content={"result": "pong"}, is_error=False
-        )
-    ]
-    assert forwarded_authorizations == [[bearer]]
-    assert logged_teams == [post_team]
-
-
-async def test_legacy_sse_get_team_is_logged_for_a_tool_post_without_a_team_header(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import httpx2
-    import jwt
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from mcp.server.mcpserver import MCPServer as UpstreamMCPServer
-    from starlette.applications import Starlette
-    from starlette.routing import Mount
-
-    import litellm
-    from litellm.integrations.custom_logger import CustomLogger
-    from litellm.proxy import proxy_server
-    from litellm.proxy._types import LiteLLM_JWTAuth, MCPPassthroughTeamGrant
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-    from litellm.proxy.mcp_server import server as gateway
-    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
-
-    issuer: Final = "https://issuer.example"
-    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_jwk: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
-    monkeypatch.setenv("JWT_ISSUER", issuer)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    monkeypatch.setattr(
-        proxy_server,
-        "jwt_http_handler",
-        SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"keys": [public_jwk]}))),
-    )
-    monkeypatch.setattr(
-        proxy_server,
-        "litellm_jwtauth",
-        LiteLLM_JWTAuth(
-            public_key_url=f"{issuer}/sse-team-jwks",
-            mcp_passthrough_team_grants=(
-                MCPPassthroughTeamGrant(
-                    issuer=issuer, audience="network", principal_object_id="caller", team_ids=("network-team",)
-                ),
-            ),
-        ),
-    )
-    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
-    token: Final = jwt.encode(
-        {"iss": issuer, "aud": "network", "oid": "caller", "exp": 4102444800}, signing_key, algorithm="RS256"
-    )
-    bearer: Final = " ".join(("Bearer", token))
-    upstream: Final = UpstreamMCPServer("network")
-
-    @upstream.tool()
-    def ping() -> str:
-        return "pong"
-
-    upstream_app: Final = upstream.streamable_http_app(json_response=True, stateless_http=True)
-    upstream_transport: Final = httpx2.ASGITransport(app=upstream_app)
-    forwarded_authorizations: Final[list[list[str]]] = []
-
-    async def observe_upstream(request: httpx2.Request) -> httpx2.Response:
-        if request.method == "POST" and json.loads(request.content)["method"] == "tools/call":
-            forwarded_authorizations.append(request.headers.get_list("authorization"))
-        return await upstream_transport.handle_async_request(request)
-
-    transport: Final = httpx2.MockTransport(observe_upstream)
-    manager: Final = MCPServerManager(upstream_transport=transport)
-    manager.config_mcp_servers["network"] = MCPServer(
-        server_id="network",
-        name="network",
-        server_name="network",
-        url="http://localhost:8000/mcp",
-        transport=MCPTransport.http,
-        auth_type=MCPAuth.true_passthrough,
-        allow_all_keys=True,
-    )
-    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
-    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
-    logged_teams: Final[list[str | None]] = []
-    logged: Final = asyncio.Event()
-
-    class SpendRecorder(CustomLogger):
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-            payload = kwargs["standard_logging_object"]
-            if payload["call_type"] == "call_mcp_tool":
-                logged_teams.append(payload["metadata"].get("user_api_key_team_id"))
-                logged.set()
-
-    monkeypatch.setattr(litellm, "callbacks", [SpendRecorder()])
-    app: Final = Starlette(routes=[Mount("/mcp", app=gateway.app)])
-    incoming: Final[asyncio.Queue[Message]] = asyncio.Queue()
-    outgoing: Final[asyncio.Queue[Message]] = asyncio.Queue()
-    await incoming.put({"type": "http.request", "body": b"", "more_body": False})
-    headers: Final = [(b"authorization", bearer.encode()), (b"x-mcp-servers", b"network")]
-    scope: Final[Scope] = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": "/mcp/sse",
-        "raw_path": b"/mcp/sse",
-        "query_string": b"",
-        "root_path": "",
-        "server": ("localhost", 80),
-        "client": ("127.0.0.1", 1234),
-        "headers": [*headers, (b"accept", b"text/event-stream"), (b"x-litellm-team-id", b"network-team")],
-    }
-    async with upstream.session_manager.run(), httpx2.AsyncClient(transport=transport) as probe_client:
-        monkeypatch.setattr(gateway, "get_async_httpx_client", lambda **kwargs: probe_client)
-        stream: Final = asyncio.create_task(app(scope, incoming.get, outgoing.put))
-        try:
-            start: Final = await asyncio.wait_for(outgoing.get(), 5)
-            assert start["status"] == 200
-            endpoint_frame: Final = (await asyncio.wait_for(outgoing.get(), 5))["body"].decode()
-            endpoint: Final = endpoint_frame.split("data: ", 1)[1].splitlines()[0]
-            path, query = endpoint.split("?", 1)
-
-            async def post(body: dict[str, object]) -> None:
-                requests: Final[asyncio.Queue[Message]] = asyncio.Queue()
-                messages: Final[asyncio.Queue[Message]] = asyncio.Queue()
-                await requests.put({"type": "http.request", "body": json.dumps(body).encode(), "more_body": False})
-                post_scope: Final[Scope] = {
-                    **scope,
-                    "method": "POST",
-                    "path": path,
-                    "raw_path": path.encode(),
-                    "query_string": query.encode(),
-                    "root_path": "",
-                    "headers": [*headers, (b"content-type", b"application/json")],
-                }
-                await asyncio.wait_for(app(post_scope, requests.get, messages.put), 5)
-                assert (await messages.get())["status"] == 202
-
-            async def reply() -> dict[str, object]:
-                frame: Final = (await asyncio.wait_for(outgoing.get(), 5))["body"].decode()
-                return json.loads(frame.split("data: ", 1)[1].splitlines()[0])
-
-            await post(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": LATEST_HANDSHAKE_VERSION,
-                        "capabilities": {},
-                        "clientInfo": {"name": "legacy-client", "version": "1"},
-                    },
-                }
-            )
-            assert (await reply())["id"] == 1
-            await post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            await post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            catalog: Final = await reply()
-            assert catalog["result"]["tools"][0]["name"] == "network-ping"
-            await post(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {"name": "network-ping", "arguments": {}},
-                }
-            )
-            result: Final = await reply()
-            assert result["result"]["content"] == [{"type": "text", "text": "pong"}]
-            await asyncio.wait_for(logged.wait(), 5)
-            assert logged_teams == ["network-team"]
-            assert forwarded_authorizations == [[bearer]]
-        finally:
-            await incoming.put({"type": "http.disconnect"})
-            await asyncio.wait_for(stream, 5)
-
-
-async def test_legacy_sse_message_attribution_accepts_a_server_alias(monkeypatch: pytest.MonkeyPatch) -> None:
-    from starlette.requests import Request
-
-    from litellm.proxy.mcp_server import server as gateway
-    from litellm.types.proxy.auth.user_api_key_auth import MCPPassthroughAttribution
-
-    target: Final = MCPServer(
-        server_id="network-server",
-        name="network",
-        alias="network-alias",
-        transport=MCPTransport.http,
-        auth_type=MCPAuth.true_passthrough,
-    )
-    monkeypatch.setitem(mcp_operations.global_mcp_server_manager.registry, target.server_id, target)
-    bearer: Final = " ".join(("Bearer", "fake-jwt"))
-    attribution: Final = MCPPassthroughAttribution("network-team", target.server_id, sha256(bearer.encode()).digest())
-    connection: Final = gateway.set_auth_context(
-        UserAPIKeyAuth(),
-        mcp_servers=["network-alias"],
-        mcp_server_auth_headers={"other": {"authorization": "test-override"}},
-        oauth2_headers={"Authorization": bearer},
-    )
-    message: Final = Request({"type": "http", gateway._MCP_SSE_MESSAGE_ATTRIBUTION: attribution})
-    billed, *_ = await gateway.get_or_extract_auth_context(message, connection)
-
-    assert billed is not None
-    assert billed.mcp_passthrough_attribution == attribution
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("headers", ([], [(b"x-litellm-team-id", b"network-team")]))
-async def test_legacy_sse_post_without_auth_does_not_crash(
-    headers: list[tuple[bytes, bytes]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.proxy.mcp_server import server as gateway
-
-    seen_scopes: list[Scope] = []
-
-    async def fake_post(scope: Scope, receive: Receive, send: Send) -> None:
-        seen_scopes.append(scope)
-
-    monkeypatch.setattr(
-        gateway.MCPRequestHandler, "process_mcp_request", AsyncMock(return_value=(None, None, None, {}, {}, {}))
-    )
-    monkeypatch.setattr(gateway, "_raise_preemptive_401_for_unauthenticated_servers", AsyncMock(return_value=None))
-    monkeypatch.setattr(gateway, "_check_passthrough_upstream_auth", AsyncMock(return_value=None))
-    monkeypatch.setattr(gateway.sse, "handle_post_message", fake_post)
-
-    scope: Scope = {
-        "type": "http",
-        "method": "POST",
-        "path": "/sse/messages/",
-        "headers": headers,
-        "client": ("127.0.0.1", 12345),
-    }
-    await gateway.handle_sse_mcp(scope, AsyncMock(), AsyncMock())
-
-    assert len(seen_scopes) == 1
-    expected = None if headers else gateway._USE_SSE_CONNECTION_TEAM
-    assert seen_scopes[0][gateway._MCP_SSE_MESSAGE_ATTRIBUTION] is expected
 
 
 def test_jsonrpc_text_has_top_level_method_ignores_nested_method():
@@ -13087,3 +12698,78 @@ async def test_execute_mcp_tool_derives_team_guardrail_auth_for_personal_keys(
     guardrail_auth: Final = proxy_logging_obj.pre_call_hook.await_args.kwargs["user_api_key_dict"]
     assert guardrail_auth.team_id == "team-a"
     assert guardrail_auth.team_metadata == {"guardrails": ["team-guardrail"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", ([], [(b"x-litellm-team-id", b"network-team")]))
+async def test_legacy_sse_post_without_auth_does_not_crash(
+    headers: list[tuple[bytes, bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.types import Receive, Scope, Send
+
+    from litellm.proxy.mcp_server import server as gateway
+
+    seen_scopes: list[Scope] = []
+
+    async def fake_post(scope: Scope, receive: Receive, send: Send) -> None:
+        seen_scopes.append(scope)
+
+    monkeypatch.setattr(
+        gateway.MCPRequestHandler,
+        "process_mcp_request",
+        AsyncMock(return_value=(None, None, None, {}, {}, {})),
+    )
+    monkeypatch.setattr(
+        gateway,
+        "_raise_preemptive_401_for_unauthenticated_servers",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        gateway,
+        "_check_passthrough_upstream_auth",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(gateway.sse, "handle_post_message", fake_post)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/sse/messages/",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+    }
+    await gateway.handle_sse_mcp(scope, AsyncMock(), AsyncMock())
+
+    assert len(seen_scopes) == 1
+    expected = None if headers else gateway._USE_SSE_CONNECTION_TEAM
+    assert seen_scopes[0][gateway._MCP_SSE_MESSAGE_TEAM_ID] is expected
+
+
+def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from litellm.proxy.mcp_server.auth.litellm_auth_handler import MCPAuthenticatedUser
+
+    stream_auth: Final = UserAPIKeyAuth().model_copy(update={"mcp_passthrough_team_id": "stream-team"})
+    connection: Final = MCPAuthenticatedUser(user_api_key_auth=stream_auth)
+    base_auth: Final = UserAPIKeyAuth()
+
+    inherited: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: gateway._USE_SSE_CONNECTION_TEAM},
+        connection,
+    )
+    assert inherited is not None and inherited.mcp_passthrough_team_id == "stream-team"
+
+    overridden: Final = gateway._legacy_message_billing_auth(
+        base_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: "post-team"},
+        connection,
+    )
+    assert overridden is not None and overridden.mcp_passthrough_team_id == "post-team"
+
+    cleared: Final = gateway._legacy_message_billing_auth(
+        stream_auth,
+        {gateway._MCP_SSE_MESSAGE_TEAM_ID: None},
+        connection,
+    )
+    assert cleared is not None and cleared.mcp_passthrough_team_id is None

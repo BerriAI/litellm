@@ -40,27 +40,13 @@ A proxy admin can set `oauth_identity_binding` when creating or updating a gatew
 
 Enabling `enforce` or changing the enforced identity check requires users with credentials from the previous policy to sign in again. Switching to `audit` lets connected users continue and logs identity-check failures during sign-in and refresh.
 
-## Team attribution for true pass-through
+## Team attribution on passthrough MCP servers
 
-An admin can map an Entra principal to LiteLLM team IDs for usage logs on MCP protocol requests that target a single `true_passthrough` server. The caller sends its upstream JWT in `Authorization` and selects an allowed team with `x-litellm-team-id`. LiteLLM verifies the JWT with its configured issuer keys and matches the signed `oid` and string-valued `aud` claims against the grant. For client-credentials tokens, use the object ID of the client's service principal in the issuing tenant.
+Set `general_settings.mcp_passthrough_trust_team_header: true` to record a caller-supplied `x-litellm-team-id` header in spend logs for `true_passthrough` and `oauth_delegate` MCP requests.
 
 ```yaml
 general_settings:
-  litellm_jwtauth:
-    issuers:
-      - issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
-        audience: "<litellm-gateway-audience>"
-    mcp_passthrough_team_grants:
-      - issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
-        audience: "<upstream-mcp-audience>"
-        principal_object_id: "<service-principal-object-id>"
-        team_ids: ["<litellm-team-id>"]
+  mcp_passthrough_trust_team_header: true
 ```
 
-Keep the issuer's gateway audience for regular LiteLLM JWT authentication. The grant uses the separate upstream audience for attribution. An invalid JWT returns 401, and a valid principal that cannot select the team returns 403. Send the upstream token only in `Authorization` when selecting a team. Requests without a team header or with no configured mappings retain the existing behavior. Requests authenticated with an explicit LiteLLM key use the key's team. The gateway records tool spend against the selected team and forwards the caller's original token unchanged.
-
-Attribution requires a single native HTTP or SSE MCP upstream and the caller's bearer as the sole upstream authorization header. A static Authorization header, an OpenAPI-backed server, or `mcp_client_side_auth_header_name: Authorization` is incompatible with attribution.
-
-Multi-server requests keep their usual credential handling and continue without team attribution. For legacy SSE, select the team when opening the stream or on a message POST. A selector on the POST takes precedence for that message. Use the same bearer that opened the stream.
-
-Upgrade all proxy replicas before adding `mcp_passthrough_team_grants` to shared config. Remove the setting before rolling back to a version that predates it.
+When enabled, LiteLLM writes the header value into spend attribution metadata without overriding an authenticated LiteLLM `team_id` and without verifying team membership or granting team permissions. The caller's upstream bearer is forwarded unchanged.
