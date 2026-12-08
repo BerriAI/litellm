@@ -31,9 +31,15 @@ const DATABASE_ERROR_CLASS: &str = "NativeDatabaseError";
 /// Whether the config's `service_callback` is `prometheus_system` alone, the one service callback
 /// the gateway records.
 pub(crate) fn is_prometheus_system(config: &Config) -> bool {
+    is_prometheus_system_alone(config.litellm_settings.service_callback.as_ref())
+}
+
+/// Whether `service_callback` is the list `[prometheus_system]`.
+pub(crate) fn is_prometheus_system_alone(service_callback: Option<&Value>) -> bool {
     matches!(
-        config.litellm_settings.service_callback.as_deref(),
-        Some([Value::String(name)]) if name == PROMETHEUS_SYSTEM
+        service_callback,
+        Some(Value::Sequence(callbacks))
+            if matches!(callbacks.as_slice(), [Value::String(name)] if name == PROMETHEUS_SYSTEM)
     )
 }
 
@@ -449,7 +455,7 @@ mod tests {
 
     #[rstest]
     #[case::alone("litellm_settings:\n  service_callback: [prometheus_system]\n", true)]
-    #[case::one_string("litellm_settings:\n  service_callback: prometheus_system\n", true)]
+    #[case::one_string("litellm_settings:\n  service_callback: prometheus_system\n", false)]
     #[case::beside_another(
         "litellm_settings:\n  service_callback: [prometheus_system, datadog]\n",
         false

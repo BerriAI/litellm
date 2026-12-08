@@ -408,9 +408,9 @@ pub struct LiteLlmSettings {
     #[serde(deserialize_with = "one_or_many")]
     #[redact(fixed = 3)]
     pub failure_callback: Option<Vec<Value>>,
-    #[serde(deserialize_with = "one_or_many")]
+    /// As written, since Python records nothing for a lone string, which it walks letter by letter.
     #[redact(fixed = 3)]
-    pub service_callback: Option<Vec<Value>>,
+    pub service_callback: Option<Value>,
     pub json_logs: Option<bool>,
     pub set_verbose: Option<bool>,
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
