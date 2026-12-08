@@ -40,7 +40,6 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
     _tool_call_status,
-    without_calls_the_history_made,
     without_repeated_tool_call_turns,
 )
 from litellm.types.llms.base import HiddenParams
@@ -10283,6 +10282,62 @@ def test_a_stored_follow_up_that_reuses_a_call_id_for_a_new_call_reaches_the_mod
     ] == [[stored_arguments], [arguments]]
 
 
+@pytest.mark.parametrize(
+    "client_input",
+    (
+        pytest.param(
+            {"type": "message", "role": "developer", "content": "The last reading may be stale. Check Paris again."},
+            id="after_a_developer_message",
+        ),
+        pytest.param(
+            {"type": "function_call_output", "call_id": "call_stale", "output": "stale output from an earlier run"},
+            id="after_a_stale_output",
+        ),
+    ),
+)
+def test_a_stored_follow_up_resending_an_answered_call_after_client_input_gets_its_new_output_as_a_tool_result(
+    client_input: dict[str, object],
+) -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[
+                {"role": "user", "content": "weather in Paris?"},
+                {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call(_PARIS)]},
+                _stored_tool_output("call_0", "sunny, 18C"),
+                {"role": "assistant", "content": "Paris is sunny, 18C."},
+            ],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(
+        ResponseInputParam,
+        [
+            client_input,
+            _weather_call_item(_PARIS),
+            {"type": "function_call_output", "call_id": "call_0", "output": "sunny, 19C"},
+        ],
+    )
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored", "tools": [_WEATHER_TOOL]},
+        custom_llm_provider="anthropic",
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    messages: Final = request["messages"]
+    assert _roles_and_texts(messages)[-1] == ("tool", "sunny, 19C")
+    assert [message_field(call, "id") for call in message_field(messages[-2], "tool_calls")] == ["call_0"]
+
+
 def _parallel_shell_turn_items(call_count: int) -> list[dict[str, object]]:
     call_ids: Final = [f"call_{index}" for index in range(call_count)]
     calls: Final = (
@@ -10324,24 +10379,6 @@ def _stored_paris_call() -> tuple[dict[str, object], Mock]:
     read: Final = Mock(return_value="Paris")
     arguments: Final = {"city": _CityCountingItsReads(read)}
     return {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": arguments}}, read
-
-
-def _request_replaying_a_stored_call(replays: int) -> tuple[tuple[object, ...], int]:
-    stored_call, read = _stored_paris_call()
-    history: Final = (
-        {"role": "user", "content": "weather in Paris?"},
-        {"role": "assistant", "content": None, "tool_calls": [stored_call]},
-    )
-    replay: Final = {"role": "assistant", "content": None, "tool_calls": [_weather_tool_call(_PARIS)]}
-    return without_calls_the_history_made((replay,) * replays, history), read.call_count
-
-
-def test_a_request_replaying_a_stored_call_many_times_reads_the_stored_arguments_as_often_as_one_replay_does() -> None:
-    kept_after_one, reads_for_one = _request_replaying_a_stored_call(1)
-    kept_after_many, reads_for_many = _request_replaying_a_stored_call(40)
-
-    assert kept_after_one == kept_after_many == ()
-    assert reads_for_many == reads_for_one
 
 
 def _stored_history_repeating_a_call(repeats: int) -> tuple[tuple[object, ...], tuple[object, ...], int]:

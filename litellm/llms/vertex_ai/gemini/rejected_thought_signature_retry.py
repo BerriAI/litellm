@@ -23,7 +23,7 @@ _ENTRIES: Final = TypeAdapter(list[dict[str, object]])
 def names_rejected_thought_signature(status_code: int, message: str) -> bool:
     """A signature only validates on the backend that minted it. AI Studio answers a replayed Vertex signature
     with ``400 Corrupted thought signature.`` and Vertex answers an AI Studio one with ``400 Invalid thought
-    signature.``, and both answer a signature cut short in storage with ``400 Invalid value at
+    signature.``, and AI Studio answers a signature cut short in storage with ``400 Invalid value at
     'contents[N].parts[M].thought_signature' (TYPE_BYTES), Base64 decoding failed``"""
     lowered: Final = message.lower()
     return status_code == 400 and (

@@ -1260,27 +1260,6 @@ def _is_a_text_answer(message: object) -> bool:
     )
 
 
-def _signatures_since_the_last_user_turn(
-    history: Sequence[object], call_ids: frozenset[str]
-) -> Mapping[str, _CallSignature]:
-    last_user_turn: Final = max(
-        (index for index, message in enumerate(history) if _is_a_user_turn(message)), default=-1
-    )
-    calls: Final = chain.from_iterable(map(_assistant_tool_calls, history[last_user_turn + 1 :]))
-    return MappingProxyType(
-        {call_id: _call_signature(call) for call in calls if (call_id := _str_field(call, "id") or "") in call_ids}
-    )
-
-
-def _only_repeats_calls_from(message: object, earlier_signatures: Mapping[str, _CallSignature]) -> bool:
-    calls: Final = _assistant_tool_calls(message)
-    return (
-        bool(calls)
-        and not message_field(message, "content")
-        and all(earlier_signatures.get(_str_field(call, "id") or "") == _call_signature(call) for call in calls)
-    )
-
-
 def _only_adds_back_calls_from(
     message: object, history_call_ids: frozenset[str], client_call_ids: frozenset[str]
 ) -> bool:
@@ -1290,21 +1269,16 @@ def _only_adds_back_calls_from(
     )
 
 
-def without_calls_the_history_made(
+def without_cached_calls_the_history_made(
     request_messages: Sequence[_MessageT], history: Sequence[object], client_call_ids: frozenset[str] | None = None
 ) -> tuple[_MessageT, ...]:
-    first_user_turn: Final = next(
-        (index for index, message in enumerate(request_messages) if _is_a_user_turn(message)), len(request_messages)
-    )
-    earlier_signatures: Final = _signatures_since_the_last_user_turn(
-        history, _call_ids_made_in(request_messages[:first_user_turn])
-    )
-    history_call_ids: Final = frozenset[str]() if client_call_ids is None else _call_ids_made_in(history)
+    if client_call_ids is None:
+        return tuple(request_messages)
+    history_call_ids: Final = _call_ids_made_in(history)
     return tuple(
         message
-        for index, message in enumerate(request_messages)
-        if (index > first_user_turn or not _only_repeats_calls_from(message, earlier_signatures))
-        and not _only_adds_back_calls_from(message, history_call_ids, client_call_ids or frozenset())
+        for message in request_messages
+        if not _only_adds_back_calls_from(message, history_call_ids, client_call_ids)
     )
 
 
@@ -3098,8 +3072,7 @@ class LiteLLMCompletionResponsesConfig:
 
         Args:
             messages: List of messages that may include tool_result messages
-            stored_history_length: How many leading messages come from the stored session, so a request turn
-                that only repeats calls the session already made is dropped
+            stored_history_length: How many leading messages come from the stored session
             client_call_ids: The call ids the client sent as calls, so a call this worker's cache added back for
                 a call the session already made is dropped
 
@@ -3115,7 +3088,7 @@ class LiteLLMCompletionResponsesConfig:
         sent: Final = without_repeated_tool_call_turns(
             (
                 *messages[:stored_history_length],
-                *without_calls_the_history_made(
+                *without_cached_calls_the_history_made(
                     messages[stored_history_length:], messages[:stored_history_length], client_call_ids
                 ),
             )
