@@ -106,8 +106,6 @@ from litellm.responses.litellm_completion_transformation.tool_search import is_s
 from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALL_OUTPUT_ITEM_TYPES,
     LiteLLMCompletionResponsesConfig,
-    indexes_of_tool_outputs_sent_as_user_turns,
-    tool_output_as_user_turn,
     tool_output_to_chat_content,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -477,9 +475,6 @@ def _rewritten_input_item(item: Mapping[str, object], rewritten: object) -> Mapp
     rewritten_content: Final = rewritten.get("content")
     if isinstance(item.get(field), str) and isinstance(rewritten_content, str):
         return {**item, field: rewritten_content}
-    if field == "output" and isinstance(rewritten_content, str):
-        rewritten_output: Final = _rewritten_whole_text(item, field, rewritten_content)
-        return {**item, field: item[field] if rewritten_output is None else rewritten_output}
     rewritten_row: Final = cast("AllMessageValues", rewritten)  # cast-ok: guardrails hand back chat-shaped rows
     converted_items, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
         [rewritten_row]
@@ -1093,17 +1088,16 @@ def _tool_output_part_text(part: object) -> str | None:
 
 
 def tool_output_texts(item: object) -> tuple[tuple[int | None, str], ...]:
-    output: Final = stream_item_field(item, "output")
-    if stream_item_field(output, "type") == "computer_screenshot":
+    if not stream_item_field(item, "call_id") or stream_item_field(item, "type") == "computer_call_output":
         return ()
-    tool_content: Final = tool_output_to_chat_content(output)
-    if isinstance(tool_content, str):
-        return ((None, tool_content),) if tool_content else ()
-    return tuple(
-        (index, text)
-        for index, part in enumerate(stream_item_items(item, "output"))
-        if (text := _tool_output_part_text(part))
+    parts: Final = stream_item_items(item, "output")
+    part_texts: Final = tuple(
+        (index, text) for index, part in enumerate(parts) if (text := _tool_output_part_text(part))
     )
+    if part_texts:
+        return part_texts
+    tool_content: Final = tool_output_to_chat_content(stream_item_field(item, "output"))
+    return ((None, tool_content),) if isinstance(tool_content, str) and tool_content else ()
 
 
 _Grouped = TypeVar("_Grouped")
@@ -1126,12 +1120,12 @@ def _texts_by_tool_row(
     if isinstance(input_data, str):
         return MappingProxyType({})
     output_texts_by_call_id: Final = _grouped_by_call_id(
-        (str(stream_item_field(item, "call_id") or ""), tuple(text for _, text in tool_output_texts(item)))
+        (str(stream_item_field(item, "call_id")), tuple(text for _, text in tool_output_texts(item)))
         for item in input_data
         if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES
     )
     row_indices_by_call_id: Final = _grouped_by_call_id(
-        (str(message.get("tool_call_id") or ""), index)
+        (str(message.get("tool_call_id")), index)
         for index, message in enumerate(messages)
         if message.get("role") == "tool"
     )
@@ -1146,48 +1140,24 @@ def _texts_by_tool_row(
     )
 
 
-def _tool_output_items_sent_as_user_turns(
-    data: Mapping[str, object], messages: Sequence[AllMessageValues], input_data: "str | ResponseInputParam"
-) -> tuple[frozenset[int], frozenset[int]]:
-    """The tool output rows the bridge forwards as user turns, and the input items they came from. Only calls in
-    the request pair an output, so a follow-up on a stored response has its outputs scanned as user turns."""
-    if isinstance(input_data, str):
-        return frozenset(), frozenset()
-    offset: Final = 1 if data.get("instructions") and messages and messages[0].get("role") == "system" else 0
-    user_turn_rows: Final = frozenset(
-        index + offset for index in indexes_of_tool_outputs_sent_as_user_turns(messages[offset:])
-    )
-    tool_items: Final = tuple(index for index, item in enumerate(input_data) if _input_item_role(item) == "tool")
-    tool_rows: Final = tuple(index for index, message in enumerate(messages) if message.get("role") == "tool")
-    if len(tool_items) != len(tool_rows):
-        return user_turn_rows, frozenset(tool_items) if user_turn_rows else frozenset()
-    return user_turn_rows, frozenset(item for row, item in zip(tool_rows, tool_items) if row in user_turn_rows)
-
-
 def _is_string_tool_row(message: Mapping[str, object]) -> bool:
     return message.get("role") == "tool" and isinstance(message.get("content"), str)
 
 
-def _as_sent(message: AllMessageValues, sent_as_user_turn: bool) -> AllMessageValues:
-    return tool_output_as_user_turn(message) if sent_as_user_turn else message
+def _split_into_text_parts(message: AllMessageValues, texts: tuple[str, ...]) -> AllMessageValues:
+    if not _is_string_tool_row(message) or len(texts) < 2:
+        return message
+    return cast(  # cast-ok: a tool row whose content is its text parts as chat text blocks
+        "AllMessageValues", {**message, "content": [{"type": "text", "text": text} for text in texts]}
+    )
 
 
-def _restored_row(row: AllMessageValues, sent: AllMessageValues, original: AllMessageValues) -> AllMessageValues:
-    if row == sent:
-        return original
-    if sent is original:
-        return row
-    return cast("AllMessageValues", {**original, "content": row.get("content")})  # cast-ok: the tool row, rewritten
-
-
-def _with_sent_rows_restored(
-    rows: Sequence[AllMessageValues], sent_rows: Sequence[tuple[AllMessageValues, AllMessageValues]]
+def _with_split_rows_restored(
+    rows: Sequence[AllMessageValues], split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]]
 ) -> Sequence[AllMessageValues]:
     if not isinstance(rows, list):
         return rows
-    if len(rows) == len(sent_rows):
-        return [_restored_row(row, sent, original) for row, (sent, original) in zip(rows, sent_rows)]
-    return [next((original for sent, original in sent_rows if row == sent), row) for row in rows]
+    return [next((original for split, original in split_rows if row == split), row) for row in rows]
 
 
 def _is_textless_tool_row(message: Mapping[str, object], texts: tuple[str, ...] | None) -> bool:
@@ -1212,27 +1182,12 @@ def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
     return encrypted_content if isinstance(encrypted_content, str) else None
 
 
-def _with_joined_text(parts: Sequence[object], text: str) -> list[object] | None:
-    first_text: Final = next(
-        (index for index, part in enumerate(parts) if _tool_output_part_text(part) is not None), None
-    )
-    if first_text is None:
-        return None
-    return [
-        {**cast("Mapping[str, object]", part), "text": text} if index == first_text else part  # cast-ok: a text part
-        for index, part in enumerate(parts)
-        if index == first_text or _tool_output_part_text(part) is None
-    ]
-
-
 def _rewritten_whole_text(item: object, field: str, guardrail_response: str) -> object | None:
-    value: Final = stream_item_field(item, field)
-    if isinstance(value, str):
+    if isinstance(stream_item_field(item, field), str):
         return guardrail_response
     if tool_output_texts(item) == ((None, guardrail_response),):
         return None
-    parts: Final = as_object_list(value)
-    return (_with_joined_text(parts, guardrail_response) if parts else None) or guardrail_response
+    return guardrail_response
 
 
 def _patched_request_fields(
@@ -1428,23 +1383,18 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Final = self.get_structured_messages(data)
         all_messages: Final = structured_messages or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, input_data)
-        user_turn_rows, user_turn_items = _tool_output_items_sent_as_user_turns(data, all_messages, input_data)
         scoped_indices: Final = tuple(
             index
-            for index in sorted(
-                {
-                    *scoped_structured_message_indices(
-                        all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
-                    ),
-                    *(user_turn_rows if skip_tool else ()),
-                }
+            for index in scoped_structured_message_indices(
+                all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
             )
             if not _is_textless_tool_row(all_messages[index], texts_by_tool_row.get(index))
         )
-        sent_rows: Final = tuple(
-            (_as_sent(all_messages[index], index in user_turn_rows), all_messages[index]) for index in scoped_indices
+        split_rows: Final = tuple(
+            (_split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())), all_messages[index])
+            for index in scoped_indices
         )
-        scoped_structured_messages: Final = [sent for sent, _ in sent_rows] if structured_messages else None
+        scoped_structured_messages: Final = [split for split, _ in split_rows] if structured_messages else None
         raw_tools: Final = data.get("tools")
         original_tools: Final[tuple[Mapping[str, object], ...]] = (
             tuple(raw_tools) if isinstance(raw_tools, list) else ()
@@ -1465,7 +1415,6 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_system=skip_system,
             skip_tool=skip_tool,
             scan_only=scan_only,
-            user_turn_items=user_turn_items,
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
@@ -1498,7 +1447,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             structured_messages or (),
             scoped_indices,
             scoped_structured_messages,
-            sent_rows,
+            tuple((split, original) for split, original in split_rows if split is not original),
             guardrail_to_apply,
             guardrailed_inputs,
         )
@@ -1556,7 +1505,6 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: bool = False,
         skip_tool: bool = False,
         scan_only: bool = False,
-        user_turn_items: frozenset[int] = frozenset(),
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
@@ -1579,7 +1527,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 if role_out_of_guardrail_scope(
                     _input_item_role(message),
                     skip_system_message=skip_system,
-                    skip_tool_message=skip_tool and msg_idx not in user_turn_items,
+                    skip_tool_message=skip_tool,
                     scan_only_tool_results=scan_only,
                 ):
                     continue
@@ -1606,14 +1554,14 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Sequence[AllMessageValues],
         scoped_indices: Sequence[int],
         scoped_structured_messages: Sequence[AllMessageValues] | None,
-        sent_rows: Sequence[tuple[AllMessageValues, AllMessageValues]],
+        split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]],
         guardrail_to_apply: "CustomGuardrail",
         guardrailed_inputs: GenericGuardrailAPIInputs,
     ) -> _RequestFields | None:
         returned: Final = guardrailed_inputs.get("structured_messages")
         if returned is None or returned is scoped_structured_messages:
             return None
-        guardrailed: Final = _with_sent_rows_restored(returned, sent_rows)
+        guardrailed: Final = _with_split_rows_restored(returned, split_rows)
         covers_full_request: Final = len(scoped_indices) == len(structured_messages) or (
             guardrail_to_apply.structured_messages_cover_full_request() and len(guardrailed) == len(structured_messages)
         )

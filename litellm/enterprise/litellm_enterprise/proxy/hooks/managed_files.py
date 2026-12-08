@@ -280,7 +280,11 @@ def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
                     file_id := _gemini_responses_input_file_id(part_fields)
                 ) is not None:
                     yield file_id
-        if not isinstance((item_type := fields.get("type")), str) or item_type not in TOOL_CALL_OUTPUT_ITEM_TYPES:
+        if (
+            not isinstance((item_type := fields.get("type")), str)
+            or item_type not in TOOL_CALL_OUTPUT_ITEM_TYPES
+            or not fields.get("call_id")
+        ):
             continue
         try:
             output = tool_output_to_chat_content(fields.get("output"))

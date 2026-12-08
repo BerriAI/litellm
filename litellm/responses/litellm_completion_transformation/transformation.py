@@ -142,7 +142,6 @@ from litellm.types.llms.openai import (
     InputTokensDetails,
     OpenAIChatCompletionTextObject,
     OpenAIMcpServerTool,
-    OpenAIMessageContent,
     OpenAIWebSearchOptions,
     OpenAIWebSearchUserLocation,
     OutputTokensDetails,
@@ -463,6 +462,11 @@ class _SupportsIter(Protocol):
 @runtime_checkable
 class _HasToolCalls(Protocol):
     tool_calls: object
+
+
+@runtime_checkable
+class _HasId(Protocol):
+    id: object
 
 
 class _SupportsGet(Protocol):
@@ -914,109 +918,6 @@ def _with_stored_compaction_as_summary(message: SessionMessage) -> tuple[Session
     )
     summary_message: Final = ChatCompletionUserMessage(role="user", content=summary)
     return (summary_message, answer) if answer.content or answer.tool_calls else (summary_message,)
-
-
-def _is_assistant_message(message: object) -> bool:
-    return _message_field(message, "role") == "assistant"
-
-
-def _call_ids_of_assistant_run(run: Iterable[object]) -> frozenset[str]:
-    calls: Final = chain.from_iterable(_assistant_tool_calls(message) for message in run)
-    return frozenset(filter(None, (_str_field(call, "id") for call in calls)))
-
-
-def _answers_no_call(message: object, answerable_call_ids: frozenset[str]) -> bool:
-    return _message_field(message, "role") == "tool" and _tool_output_call_id(message) not in answerable_call_ids
-
-
-def _answered_tool_outputs_first(
-    run: Iterable[tuple[_MessageT, _MessageT | ChatCompletionUserMessage]],
-) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    pairs: Final = tuple(run)
-    return (
-        *(sent for original, sent in pairs if sent is original),
-        *(sent for original, sent in pairs if sent is not original),
-    )
-
-
-def _is_tool_output_pair(pair: tuple[object, object]) -> bool:
-    return _message_field(pair[0], "role") == "tool"
-
-
-def _with_unanswering_tool_outputs_as_user_turns(
-    run: Iterable[_MessageT], answerable_call_ids: frozenset[str]
-) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    return tuple(
-        tool_output_as_user_turn(message) if _answers_no_call(message, answerable_call_ids) else message
-        for message in run
-    )
-
-
-def _with_unpaired_tool_outputs_as_user_turns(
-    messages: Sequence[_MessageT],
-) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    role_runs: Final = tuple(
-        (is_assistant, tuple(run)) for is_assistant, run in groupby(messages, key=_is_assistant_message)
-    )
-    answerable: Final = (
-        frozenset[str](),
-        *(_call_ids_of_assistant_run(run) if is_assistant else frozenset[str]() for is_assistant, run in role_runs),
-    )
-    return tuple(
-        chain.from_iterable(
-            _with_unanswering_tool_outputs_as_user_turns(run, answerable_call_ids)
-            for (_, run), answerable_call_ids in zip(role_runs, answerable)
-        )
-    )
-
-
-def indexes_of_tool_outputs_sent_as_user_turns(messages: Sequence[object]) -> frozenset[int]:
-    sent: Final = _with_unpaired_tool_outputs_as_user_turns(messages)
-    return frozenset(
-        index for index, (original, as_sent) in enumerate(zip(messages, sent, strict=True)) if as_sent is not original
-    )
-
-
-def with_unpaired_tool_outputs_after_answered_ones(
-    messages: Sequence[_MessageT],
-) -> tuple[_MessageT | ChatCompletionUserMessage, ...]:
-    """A tool output that answers no call of the assistant turn before it reaches the model as a user turn
-    carrying its content, after genuine tool results in the same run. Back-to-back
-    assistant messages count as one turn, because a replayed reasoning item lands between a call and its output."""
-    sent: Final = _with_unpaired_tool_outputs_as_user_turns(messages)
-    runs: Final = groupby(zip(messages, sent, strict=True), key=_is_tool_output_pair)
-    return tuple(chain.from_iterable(_answered_tool_outputs_first(run) for _, run in runs))
-
-
-def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
-    return frozenset(filter(None, map(_tool_output_call_id, messages)))
-
-
-def _end_of_tool_run(messages: Sequence[object], start: int) -> int:
-    return next(
-        (index for index in range(start, len(messages)) if _message_field(messages[index], "role") != "tool"),
-        len(messages),
-    )
-
-
-def _as_user_content_part(part: object) -> object:
-    match part:
-        case {"type": "tool_reference"}:
-            return ChatCompletionTextObject(type="text", text="[tool reference]")
-        case _:
-            return part
-
-
-def tool_output_as_user_turn(tool_message: object) -> ChatCompletionUserMessage:
-    tool_content: Final = message_field(tool_message, "content") or ""
-    content: Final = cast(  # cast-ok: tool references are now text, and a tool message's other parts are user content
-        OpenAIMessageContent,
-        tool_content if isinstance(tool_content, str) else list(map(_as_user_content_part, parts_of(tool_content))),
-    )
-    cache_control: Final = _validated_cache_control(message_field(tool_message, "cache_control"))
-    if cache_control is None:
-        return ChatCompletionUserMessage(role="user", content=content)
-    return ChatCompletionUserMessage(role="user", content=content, cache_control=cache_control)
 
 
 def _input_item_cache_control(input_item: Mapping[str, object]) -> ChatCompletionCachedContent | None:
@@ -1659,7 +1560,7 @@ class LiteLLMCompletionResponsesConfig:
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
         numbered_input: Final = request_input if caller_input is None else caller_input
-        input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        converted_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=request_input,
             responses_api_request=responses_api_request,
             replay_reasoning=True,
@@ -1676,11 +1577,6 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
-        )
-        converted_messages: Final = (
-            input_messages
-            if responses_api_request.get("previous_response_id")
-            else with_unpaired_tool_outputs_after_answered_ones(input_messages)
         )
         malformed_field_error: Final = (
             _first_invalid_input_type(
@@ -2017,12 +1913,10 @@ class LiteLLMCompletionResponsesConfig:
         )
         combined_messages = [*leading_system_messages, *session_messages, *marked_request_messages]
 
-        combined_messages = list(
-            with_unpaired_tool_outputs_after_answered_ones(
-                LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-                    messages=combined_messages
-                )
-            )
+        # Fix: Ensure tool_results have corresponding tool_calls in previous assistant message
+        # Pass tools parameter to help reconstruct tool_calls if not in cache
+        combined_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
+            messages=combined_messages, tools=request_tools
         )
 
         # Safety check: Ensure we don't end up with empty messages
@@ -2509,19 +2403,33 @@ class LiteLLMCompletionResponsesConfig:
         return None
 
     @staticmethod
-    def _unanswered_call_ids(
+    def _recover_tool_call_id_from_assistant(
         assistant_message: AllMessageValues
         | GenericChatCompletionMessage
         | ChatCompletionResponseMessage
         | ChatCompletionMessageToolCall
         | Message,
-        answered_ids: frozenset[str],
-    ) -> Iterator[str]:
-        """The calls of the assistant message that no tool output in its tool run answers, in call order."""
-        call_ids: Final = tuple(
-            _str_field(call, "id") for call in LiteLLMCompletionResponsesConfig._get_tool_calls_list(assistant_message)
+        message: AllMessageValues
+        | GenericChatCompletionMessage
+        | ChatCompletionResponseMessage
+        | ChatCompletionMessageToolCall
+        | Message,
+    ) -> str:
+        """Try to recover empty tool_call_id from assistant message's tool_calls."""
+        tool_calls_raw: Final = (
+            assistant_message.get("tool_calls")
+            if isinstance(assistant_message, dict)
+            else getattr(assistant_message, "tool_calls", None)
         )
-        return (call_id for call_id in call_ids if call_id and call_id not in answered_ids)
+        if tool_calls_raw and isinstance(tool_calls_raw, list) and len(tool_calls_raw) > 0:
+            first_tool_call: Final = _OBJECT_LIST_ADAPTER.validate_python(tool_calls_raw)[0]
+            if isinstance(first_tool_call, dict):
+                tool_call_id_raw = _ANY_KEY_DICT_ADAPTER.validate_python(first_tool_call).get("id", "")
+                return str(tool_call_id_raw) if tool_call_id_raw is not None else ""
+            elif isinstance(first_tool_call, _HasId):
+                tool_call_id_raw = first_tool_call.id
+                return str(tool_call_id_raw) if tool_call_id_raw is not None else ""
+        return ""
 
     @staticmethod
     def _get_tool_calls_list(
@@ -2557,6 +2465,25 @@ class LiteLLMCompletionResponsesConfig:
             if tool_call_id_to_check == tool_call_id:
                 return True
         return False
+
+    @staticmethod
+    def _reconstruct_tool_call_from_tools(tool_call_id: str, tools: Sequence[object]) -> dict[str, object] | None:
+        """Reconstruct a minimal tool_call definition from tools list."""
+        for tool in tools:
+            if isinstance(tool, dict):
+                tool_map = _ANY_KEY_DICT_ADAPTER.validate_python(tool)
+                tool_function = _ANY_KEY_DICT_ADAPTER.validate_python(tool_map.get("function") or {})
+                tool_name = tool_function.get("name") or tool_map.get("name") or ""
+                if tool_name:
+                    return {
+                        "id": tool_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": "{}",  # We don't know the arguments, use empty
+                        },
+                    }
+        return None
 
     @staticmethod
     def _get_mapping_or_attr_value(obj: object, key: str, default: object = None) -> object:
@@ -2670,6 +2597,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionMessageToolCall
             | Message
         ],
+        tools: Sequence[object] | None = None,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2685,6 +2613,7 @@ class LiteLLMCompletionResponsesConfig:
 
         Args:
             messages: List of messages that may include tool_result messages
+            tools: Optional list of tools that can be used to reconstruct tool_calls if not in cache
 
         Returns:
             List of messages with tool_calls added to assistant messages when needed
@@ -2702,10 +2631,12 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionMessageToolCall
             | Message
         ] = list(copy.deepcopy(messages))
+        messages_to_remove: Final = []
 
-        tool_run_end: int = 0
-        prev_assistant_idx: int | None = None
-        unanswered_call_ids: Iterator[str] = iter(())
+        # Count non-tool messages to avoid removing all messages
+        # This prevents empty messages list when using previous_response_id without a database
+        non_tool_messages_count: Final = sum(1 for msg in fixed_messages if msg.get("role") != "tool")
+
         for i, message in enumerate(fixed_messages):
             # Only process tool messages - check role first to narrow the type
             if message.get("role") != "tool":
@@ -2718,20 +2649,14 @@ class LiteLLMCompletionResponsesConfig:
             )
             tool_call_id: str = str(tool_call_id_raw) if tool_call_id_raw is not None else ""
 
-            if i >= tool_run_end:
-                tool_run_end = _end_of_tool_run(fixed_messages, i)
-                prev_assistant_idx = LiteLLMCompletionResponsesConfig._find_previous_assistant_idx(fixed_messages, i)
-                unanswered_call_ids = (
-                    iter(())
-                    if prev_assistant_idx is None
-                    else LiteLLMCompletionResponsesConfig._unanswered_call_ids(
-                        fixed_messages[prev_assistant_idx],
-                        _call_ids_with_a_tool_output(fixed_messages[prev_assistant_idx + 1 : tool_run_end]),
-                    )
-                )
+            prev_assistant_idx = LiteLLMCompletionResponsesConfig._find_previous_assistant_idx(fixed_messages, i)
 
+            # Try to recover empty tool_call_id from previous assistant message
             if not tool_call_id and prev_assistant_idx is not None:
-                tool_call_id = next(unanswered_call_ids, "")
+                prev_assistant = fixed_messages[prev_assistant_idx]
+                tool_call_id = LiteLLMCompletionResponsesConfig._recover_tool_call_id_from_assistant(
+                    prev_assistant, message
+                )
                 if tool_call_id:
                     # Type-safe way to set tool_call_id on tool message
                     if isinstance(message, dict):
@@ -2741,12 +2666,32 @@ class LiteLLMCompletionResponsesConfig:
                     elif hasattr(message, "tool_call_id"):
                         setattr(message, "tool_call_id", tool_call_id)
 
+            # Only remove messages with empty tool_call_id if we have other non-tool messages
+            # This prevents ending up with an empty messages list when using previous_response_id
+            # without a database (e.g., in tests where session messages are empty)
+            if not tool_call_id:
+                # If we have non-tool messages, we can safely remove this tool message
+                # But if removing it would leave us with no messages, keep it to avoid empty list
+                if non_tool_messages_count > 0:
+                    messages_to_remove.append(i)
+                # If no non-tool messages, keep the tool message even with empty call_id
+                # The API will return a proper error message about the missing tool_use block
+                continue
+
+            # Check if the previous assistant message has the corresponding tool_call
+            # This needs to run for ALL tool messages with a valid tool_call_id,
+            # not just those that had an empty tool_call_id initially
             if prev_assistant_idx is not None and tool_call_id:
                 prev_assistant = fixed_messages[prev_assistant_idx]
                 tool_calls = LiteLLMCompletionResponsesConfig._get_tool_calls_list(prev_assistant)
 
                 if not LiteLLMCompletionResponsesConfig._check_tool_call_exists(tool_calls, tool_call_id):
                     _tool_use_definition: object = TOOL_CALLS_CACHE.get_cache(key=tool_call_id)
+
+                    if not _tool_use_definition and tools:
+                        _tool_use_definition = LiteLLMCompletionResponsesConfig._reconstruct_tool_call_from_tools(
+                            tool_call_id, tools
+                        )
 
                     normalized_tool_use_definition = LiteLLMCompletionResponsesConfig._normalize_tool_use_definition(
                         _tool_use_definition, tool_call_id
@@ -2759,6 +2704,10 @@ class LiteLLMCompletionResponsesConfig:
                             len(tool_calls),
                         )
                         LiteLLMCompletionResponsesConfig._add_tool_call_to_assistant(prev_assistant, tool_call_chunk)
+
+        # Remove messages with empty tool_call_id that couldn't be fixed
+        for idx in reversed(messages_to_remove):
+            fixed_messages.pop(idx)
 
         return fixed_messages
 
@@ -3031,23 +2980,27 @@ class LiteLLMCompletionResponsesConfig:
         """
         ChatCompletionToolMessage is used to indicate the output from a tool call
         """
-        sent_call_id: Final = tool_call_output.get("call_id")
-        call_id: Final = str(sent_call_id or "")
+        call_id: Final = tool_call_output.get("call_id")
+        # If call_id is missing or empty, skip this message
+        # Empty call_id means we can't create a valid tool message
+        if not call_id:
+            return []
+
         tool_content: Final = tool_output_to_chat_content(
             tool_call_output.get("output"), keep_tool_references=keep_tool_references
         )
         output_cache_control: Final = _input_item_cache_control(tool_call_output)
         tool_output_message: Final = (
-            ChatCompletionToolMessage(role="tool", content=tool_content, tool_call_id=call_id)
+            ChatCompletionToolMessage(role="tool", content=tool_content, tool_call_id=str(call_id))
             if output_cache_control is None
             else _MarkedToolMessage(
-                role="tool", content=tool_content, tool_call_id=call_id, cache_control=output_cache_control
+                role="tool", content=tool_content, tool_call_id=str(call_id), cache_control=output_cache_control
             )
         )
-        if not call_id:
-            return [tool_output_message]
 
-        _tool_use_definition: Final = TOOL_CALLS_CACHE.get_cache(key=sent_call_id)
+        _tool_use_definition: Final = TOOL_CALLS_CACHE.get_cache(
+            key=tool_call_output.get("call_id") or "",
+        )
         if _tool_use_definition:
             """
             Append the tool use definition to the list of messages

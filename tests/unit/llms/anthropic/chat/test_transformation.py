@@ -27,6 +27,53 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+def test_empty_tool_call_id_is_skipped():
+    """
+    Test that tool messages with empty tool_call_id are skipped
+    when transforming function_call_output to chat completion messages.
+    """
+    # Simulate a function_call_output with empty call_id (the bug scenario)
+    tool_call_output_empty = {
+        "type": "function_call_output",
+        "call_id": "",  # Empty call_id - this causes the issue
+        "output": '{"output":"test output","metadata":{"exit_code":0}}',
+    }
+
+    # Transform should return empty list (skip the message)
+    result = LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+        tool_call_output_empty
+    )
+
+    assert result == [], "Tool messages with empty call_id should be skipped, not created"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+def test_empty_tool_call_id_in_messages_list_is_removed():
+    """
+    Test that tool messages with empty tool_call_id are removed
+    from the messages list when ensuring tool_results have corresponding tool_calls.
+    """
+    # Simulate messages with a tool message that has empty tool_call_id
+    messages = [
+        {"role": "assistant", "content": "I'll help you with that."},
+        {
+            "role": "tool",
+            "content": '{"output":"test"}',
+            "tool_call_id": "",  # Empty tool_call_id - should be removed
+        },
+    ]
+
+    # The fix should remove messages with empty tool_call_id
+    fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
+        messages=messages, tools=None
+    )
+
+    # The tool message with empty tool_call_id should be removed
+    tool_messages = [msg for msg in fixed_messages if msg.get("role") == "tool"]
+    assert len(tool_messages) == 0, "Tool messages with empty tool_call_id should be removed from the list"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_tool_call_id_recovered_from_previous_assistant():
     """
     Test that empty tool_call_id can be recovered from the previous assistant message's tool_calls.
@@ -56,7 +103,7 @@ def test_tool_call_id_recovered_from_previous_assistant():
     ]
 
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages
+        messages=messages, tools=None
     )
 
     # The tool message should have its tool_call_id recovered
@@ -90,6 +137,11 @@ def test_tool_calls_added_when_missing():
         },
     )
 
+    shell_tool = {
+        "type": "function",
+        "function": {"name": "shell", "description": "Runs a shell command"},
+    }
+
     # Messages with tool_result but missing tool_calls in assistant message
     messages = [
         {
@@ -101,7 +153,7 @@ def test_tool_calls_added_when_missing():
     ]
 
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages
+        messages=messages, tools=[shell_tool]
     )
 
     # The assistant message should now have tool_calls
@@ -163,7 +215,7 @@ def test_anthropic_transformation_with_fixed_messages():
 
     # Apply the fix
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages
+        messages=messages, tools=[shell_tool]
     )
 
     # Transform to Anthropic format
@@ -203,6 +255,8 @@ def test_anthropic_transformation_with_fixed_messages():
 
 
 if __name__ == "__main__":
+    test_empty_tool_call_id_is_skipped()
+    test_empty_tool_call_id_in_messages_list_is_removed()
     test_tool_call_id_recovered_from_previous_assistant()
     test_tool_calls_added_when_missing()
     test_anthropic_transformation_with_fixed_messages()
@@ -298,7 +352,7 @@ def test_fix_ensures_tool_calls_for_tool_results():
 
     # Apply the fix
     fixed_messages = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-        messages=messages_missing_tool_calls
+        messages=messages_missing_tool_calls, tools=[shell_tool]
     )
 
     # Verify the fix worked
