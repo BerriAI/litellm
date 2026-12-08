@@ -15,6 +15,14 @@ def test_get_llm_provider_hyperbolic():
     assert model == "deepseek-v3"
 
 
+def test_get_llm_provider_detects_hyperbolic_from_default_api_base():
+    from litellm.llms.hyperbolic.chat.transformation import HyperbolicChatConfig
+
+    default_api_base, _ = HyperbolicChatConfig().get_openai_compatible_provider_info(None, None)
+    model, provider, _, api_base = get_llm_provider(model="deepseek-v3", api_base=default_api_base)
+    assert (model, provider, api_base) == ("deepseek-v3", "hyperbolic", default_api_base)
+
+
 def test_hyperbolic_completion_call():
     """Test basic completion call structure for Hyperbolic"""
     # This is primarily a structure test since we don't have actual API keys
@@ -43,7 +51,7 @@ def test_hyperbolic_get_openai_compatible_provider_info():
 
     # Test default API base
     api_base, api_key = config.get_openai_compatible_provider_info(None, None)
-    assert api_base == "https://api.hyperbolic.xyz/v1"
+    assert api_base == "https://api.hyperbolic.ai/inference/v1"
     # api_key may be set from environment, so we don't test for None
 
     # Test custom API base
@@ -63,7 +71,7 @@ def test_hyperbolic_in_provider_lists():
 
     assert "hyperbolic" in openai_compatible_providers
     assert "hyperbolic" in openai_text_completion_compatible_providers
-    assert "https://api.hyperbolic.xyz/v1" in openai_compatible_endpoints
+    assert "https://api.hyperbolic.ai/inference/v1" in openai_compatible_endpoints
 
 
 def test_hyperbolic_supported_params():
