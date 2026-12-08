@@ -49,6 +49,8 @@ class _Record(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
+    allowed_ai_tools: tuple[str, ...] = ()
+
 
 def _in(where: Mapping[str, object], field: str) -> set[str] | None:
     clause = where.get(field)
@@ -794,6 +796,24 @@ async def test_bulk_member_delete_removes_by_id_and_email_and_keeps_the_rest():
     assert sorted(t["token"] for t in prisma.db.litellm_verificationtoken.rows) == ["keep-key", "other-team-key"]
     assert [t["token"] for t in prisma.db.litellm_deletedverificationtoken.rows] == ["team-key"]
     assert prisma.locks == ["t1"] and prisma.roster_reads == ["t1"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_member_delete_does_not_let_team_admin_remove_a_restricted_membership():
+    team = LiteLLM_TeamTable(
+        team_id="t1",
+        members_with_roles=[Member(user_id="someone", role="admin"), Member(user_id="restricted", role="user")],
+    )
+    prisma = _FakePrisma(users=[_user("restricted", "t1")], teams=[team])
+    restricted = {"team_id": "t1", "user_id": "restricted", "allowed_ai_tools": ["claude-code"]}
+    prisma.db.litellm_teammembership.rows.append(restricted)
+
+    with pytest.raises(ManagementProblem) as exc:
+        await _remove(prisma, "t1", [{"user_id": "restricted"}], caller=INTERNAL)
+    assert exc.value.problem.status == 403
+    assert exc.value.problem.detail == "Only proxy admins can remove members with allowed AI tools."
+    assert _roster(prisma, "t1") == ["someone", "restricted"]
+    assert prisma.db.litellm_teammembership.rows == [restricted]
 
 
 @pytest.mark.asyncio

@@ -8953,6 +8953,7 @@ export interface paths {
          *     - budget_id: Optional[str] - The budget id associated with the key. Created by calling `/budget/new`.
          *     - end_user_budget_id: Optional[str] - Proxy admin only. Budget id applied to end users first seen through this key that carry no budget of their own. Takes precedence over `litellm_settings.max_end_user_budget_id`.
          *     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
+         *     - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed to use this key. Empty means no key-level restriction.
          *     - aliases: Optional[dict] - Any alias mappings, on top of anything in the config.yaml model list. - https://docs.litellm.ai/docs/proxy/virtual_keys#managing-auth---upgradedowngrade-models
          *     - config: Optional[dict] - any key-specific configs, overrides config in config.yaml
          *     - spend: Optional[int] - Amount spent by key. Default is 0. Will be updated by proxy whenever key is used. https://docs.litellm.ai/docs/proxy/virtual_keys#managing-auth---tracking-spend
@@ -9277,6 +9278,7 @@ export interface paths {
          *     - key: Optional[str] - User defined key value. Must start with 'sk-' and be at least 16 characters long. If not set, a 16-digit unique sk-key is created for you.
          *     - team_id: Optional[str] - The team id of the key
          *     - user_id: Optional[str] - [NON-FUNCTIONAL] THIS WILL BE IGNORED. The user id of the key
+         *     - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed to use this key. Empty means no key-level restriction.
          *     - budget_id: Optional[str] - The budget id associated with the key. Created by calling `/budget/new`.
          *     - end_user_budget_id: Optional[str] - Proxy admin only. Budget id applied to end users first seen through this key that carry no budget of their own. Omit to keep the current value, pass an empty string to clear it.
          *     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
@@ -9418,6 +9420,7 @@ export interface paths {
          *     - budget_id: Optional[str] - The budget id associated with the key. Created by calling `/budget/new`.
          *     - end_user_budget_id: Optional[str] - Proxy admin only. Budget id applied to end users first seen through this key that carry no budget of their own. Omit to keep the current value, pass an empty string to clear it.
          *     - models: Optional[list] - Model_name's a user is allowed to call
+         *     - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed to use this key. Empty clears the key-level restriction.
          *     - tags: Optional[List[str]] - Tags for organizing keys (Enterprise only)
          *     - prompts: Optional[List[str]] - List of prompts that the key is allowed to use.
          *     - enforced_params: Optional[List[str]] - List of enforced params for the key (Enterprise only). [Docs](https://docs.litellm.ai/docs/enterprise#governance-and-cost)
@@ -19317,6 +19320,7 @@ export interface paths {
          *     - soft_budget: Optional[float] - The soft budget threshold for the team. If max_budget is set, soft_budget must be strictly lower than max_budget. Can be set independently if max_budget is not set.
          *     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
          *     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
+         *     - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this team. Empty means no team-level restriction.
          *     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
          *     - members: Optional[List] - Control team members via `/team/member/add` and `/team/member/delete`.
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
@@ -19549,6 +19553,7 @@ export interface paths {
          *     - soft_budget: Optional[float] - The soft budget threshold for the team. If max_budget is set (either in the request or existing), soft_budget must be strictly lower than max_budget. Can be set independently if max_budget is not set.
          *     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
          *     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
+         *     - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this team. Empty clears the team-level restriction.
          *     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
          *     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
          *     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
@@ -20984,6 +20989,7 @@ export interface paths {
          *     - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus unused allowance carried forward. Requires a reset period and must exceed the base budget.
          *     - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
          *     - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models). Set to ['no-default-models'] to block all model access. Restricting user to only team-based model access.
+         *     - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this user. Empty means no user-level restriction.
          *     - tpm_limit: Optional[int] - Specify tpm limit for a given user (Tokens per minute)
          *     - rpm_limit: Optional[int] - Specify rpm limit for a given user (Requests per minute)
          *     - auto_create_key: bool - Default=True. Flag used for returning a key as part of the /user/new response
@@ -21124,6 +21130,7 @@ export interface paths {
          *         - rollover_max_budget: Optional[float] - Cap in USD for the base budget plus carried allowance. Requires a reset period and must exceed the base budget. Set to null to disable rollover.
          *         - budget_duration: Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo").
          *         - models: Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)
+         *         - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this user. Empty clears the user-level restriction.
          *         - tpm_limit: Optional[int] - Specify tpm limit for a given user (Tokens per minute)
          *         - rpm_limit: Optional[int] - Specify rpm limit for a given user (Requests per minute)
          *         - auto_create_key: bool - Default=True. Flag used for returning a key as part of the /user/new response

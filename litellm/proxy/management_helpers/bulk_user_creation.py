@@ -41,7 +41,7 @@ from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventH
 from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
-from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
+from litellm.proxy.management_endpoints.common_utils import check_allowed_ai_tools_write, validate_budget_duration
 from litellm.proxy.management_endpoints.internal_user_endpoints import (
     _update_internal_new_user_params,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # /user/new defaults; result validated below
     check_if_default_team_set,
@@ -124,6 +124,7 @@ class _UserRow(LiteLLMBaseModel):
     rpm_limit: int | None = None
     budget_duration: str | None = None
     allowed_cache_controls: tuple[str, ...] | None = None
+    allowed_ai_tools: tuple[str, ...] | None = None
     sso_user_id: str | None = None
     object_permission_id: str | None = None
     model_max_budget: Mapping[str, object] | None = None
@@ -222,6 +223,7 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
             f"Attempted to create user with role: {item.user_role}. Your role: {user_api_key_dict.user_role}"
         )
     try:
+        check_allowed_ai_tools_write(item, user_api_key_dict)
         enforce_user_semantic_cache_admin(user_api_key_dict, item.metadata, None)
         validate_budget_duration(item.budget_duration)
         check_permissions_caller_permission(data=item, user_api_key_dict=user_api_key_dict)
@@ -392,6 +394,7 @@ class _UserCreateData(TypedDict):
     budget_duration: ReadOnly[str | None]
     budget_reset_at: ReadOnly[datetime | None]
     allowed_cache_controls: ReadOnly[tuple[str, ...]]
+    allowed_ai_tools: ReadOnly[tuple[str, ...]]
     sso_user_id: ReadOnly[str | None]
     object_permission_id: ReadOnly[str | None]
     teams: ReadOnly[tuple[str, ...]]
@@ -426,6 +429,7 @@ def _user_create_payload(prepared: _PreparedUser) -> _UserCreateData:
         "budget_duration": row.budget_duration,
         "budget_reset_at": get_budget_reset_time(row.budget_duration) if row.budget_duration else None,
         "allowed_cache_controls": row.allowed_cache_controls or (),
+        "allowed_ai_tools": row.allowed_ai_tools or (),
         "sso_user_id": row.sso_user_id,
         "object_permission_id": row.object_permission_id,
         "teams": tuple(team.team_id for team in prepared.pending.teams),

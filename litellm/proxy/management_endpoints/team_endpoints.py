@@ -533,6 +533,9 @@ class _MemberDeleteTx(Protocol):
     @property
     def litellm_verificationtoken(self) -> "TableActions[prisma_models.LiteLLM_VerificationToken]": ...
 
+    @property
+    def litellm_teammembership(self) -> "TableActions[prisma_models.LiteLLM_TeamMembership]": ...
+
 
 class _TeamDeleteTx(AccessGroupSyncTx, Protocol):
     async def execute_raw(self, query: str, *args: object) -> int: ...
@@ -1829,6 +1832,7 @@ async def new_team(
     - soft_budget: Optional[float] - The soft budget threshold for the team. If max_budget is set, soft_budget must be strictly lower than max_budget. Can be set independently if max_budget is not set.
     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
+    - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this team. Empty means no team-level restriction.
     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
     - members: Optional[List] - Control team members via `/team/member/add` and `/team/member/delete`.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
@@ -2674,6 +2678,7 @@ async def update_team(
     - soft_budget: Optional[float] - The soft budget threshold for the team. If max_budget is set (either in the request or existing), soft_budget must be strictly lower than max_budget. Can be set independently if max_budget is not set.
     - budget_duration: Optional[str] - The duration of the budget for the team. Doc [here](https://docs.litellm.ai/docs/proxy/team_budgets)
     - models: Optional[list] - A list of models associated with the team - all keys for this team_id will have at most, these models. If empty, assumes all models are allowed.
+    - allowed_ai_tools: Optional[list] - Proxy admin only. AI tool IDs allowed for this team. Empty clears the team-level restriction.
     - prompts: Optional[List[str]] - List of prompts that the team is allowed to use.
     - blocked: bool - Flag indicating if the team is blocked or not - will stop all calls from keys with this team_id.
     - tags: Optional[List[str]] - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
@@ -4379,6 +4384,15 @@ async def _team_member_delete(
         if not removed_team_members and not stale_user_rows:
             raise UserNotInTeamError()
 
+        if user_ids_to_delete and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+            memberships: Final = await member_tx.litellm_teammembership.find_many(
+                where={"team_id": data.team_id, "user_id": {"in": sorted(user_ids_to_delete)}}
+            )
+            if any(membership.allowed_ai_tools for membership in memberships):
+                raise HTTPException(
+                    status_code=403, detail="Only proxy admins can remove members with allowed AI tools."
+                )
+
         ## DELETE KEYS CREATED BY USER FOR THIS TEAM
         # Fetch keys before deletion so their audit records can be persisted alongside the delete.
         # An empty user_ids_to_delete still resolves cleanly: prisma's "in": [] matches no rows.
@@ -4574,6 +4588,8 @@ async def team_member_update(
     budget_patch: Final = member_budget_patch(data)
     update_tools: Final = "allowed_ai_tools" in data.model_fields_set
     async with prisma_client.tx() as tx:
+        if update_tools and data.role is None:
+            await tx.query_raw(TEAM_ADVISORY_LOCK_SQL, data.team_id)
         role_change: Final = (
             await _update_team_member_role(
                 tx=tx,

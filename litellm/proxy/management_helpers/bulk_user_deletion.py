@@ -266,6 +266,10 @@ async def _remove_members_from_team(
     )
     stale_rows: Final = tuple(u for u in (*requested_rows, *removed_rows) if team_id in u.teams)
     cleanup_ids: Final = removed_ids | frozenset(u.user_id for u in stale_rows)
+    if cleanup_ids and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        memberships: Final = await _membership_tx_db(tx).find_many(where=_team_users_filter(team_id, cleanup_ids))
+        if any(membership.allowed_ai_tools for membership in memberships):
+            raise forbidden("Only proxy admins can remove members with allowed AI tools.")
     matched: Final = frozenset(
         i
         for i, r in enumerate(requests)

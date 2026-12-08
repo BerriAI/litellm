@@ -489,6 +489,21 @@ async def test_non_admin_cannot_create_admin_users_but_other_rows_proceed():
 
 
 @pytest.mark.asyncio
+async def test_bulk_user_ai_tool_policy_is_saved_only_for_proxy_admins():
+    requests = [{"user_id": "restricted", "allowed_ai_tools": ["claude-code"]}, {"user_id": "unrestricted"}]
+    denied_prisma = _FakePrisma()
+    denied = await _run(denied_prisma, requests, caller=INTERNAL)
+    assert [row.success for row in denied.data] == [False, True]
+    assert denied.data[0].error == "Only proxy admins can change allowed AI tools."
+    assert set(denied_prisma.db.litellm_usertable.rows) == {"unrestricted"}
+
+    allowed_prisma = _FakePrisma()
+    allowed = await _run(allowed_prisma, requests)
+    assert [row.success for row in allowed.data] == [True, True]
+    assert allowed_prisma.db.litellm_usertable.rows["restricted"].model_dump()["allowed_ai_tools"] == ("claude-code",)
+
+
+@pytest.mark.asyncio
 async def test_only_proxy_admin_grants_customer_management_apps_to_a_created_user() -> None:
     rows: Final = [{"user_id": "u1", "object_permission": {"apps": ["chat"]}}, {"user_id": "u2"}]
 
