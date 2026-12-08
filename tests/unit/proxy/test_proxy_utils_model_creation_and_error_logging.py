@@ -3541,6 +3541,35 @@ def test_a_failed_chat_bills_the_token_rate_of_a_base_model_another_provider_pub
     assert cost == pytest.approx(published_input_cost)
 
 
+def test_a_failed_chat_keeps_the_deployment_providers_rate_for_a_base_model_both_providers_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_model: Final = "host-and-owner-priced-chat"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"azure_ai/{base_model}",
+        {"litellm_provider": "azure_ai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        base_model,
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
+    )
+    finished_cost: Final = litellm.completion_cost(
+        completion_response=litellm.ModelResponse(
+            usage=litellm.Usage(prompt_tokens=1_000, completion_tokens=0, total_tokens=1_000)
+        ),
+        model="azure_ai/custom-deployment-alias",
+        custom_llm_provider="azure_ai",
+        base_model=base_model,
+    )
+
+    cost: Final = _azure_ai_alias_failure_input_cost(monkeypatch, "acompletion", base_model, 1_000, "azure-ai-alias")
+
+    assert cost == pytest.approx(finished_cost)
+    assert cost == pytest.approx(1_000 * 0.25)
+
+
 @pytest.mark.parametrize(
     "deployment_model, base_model, logged_model",
     [
