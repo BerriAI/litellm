@@ -31,7 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     cap_tool_call_id_length,
     missing_tool_result_message,
-    sanitize_anthropic_tool_use_id,
+    portable_tool_call_id,
     suffixed_tool_call_id,
 )
 from litellm.types.llms.openai import (
@@ -475,15 +475,17 @@ class _PendingToolCalls:
         default_id: Final = _default_tool_call_id(response.get("name"))
         return (
             self._pop(default_id, client_id)
-            or self._claim(cap_tool_call_id_length(client_id), default_id)
+            or self._claim(portable_tool_call_id(client_id), default_id)
             or self._first_call_by_explicit_id.get((default_id, client_id))
         )
 
     def match_name(self, response: _GenAIFunctionResponse) -> str:
         default_id: Final = _default_tool_call_id(response.get("name"))
-        client_id: Final = cap_tool_call_id_length(_client_id(response.get("id")) or default_id)
+        client_id: Final = portable_tool_call_id(_client_id(response.get("id")) or default_id)
         fallback_id: Final = (
-            client_id if self._default_id_by_call.get(client_id, default_id) == default_id else default_id
+            client_id
+            if self._default_id_by_call.get(client_id, default_id) == default_id
+            else portable_tool_call_id(default_id)
         )
         return self._pop(default_id, None) or fallback_id
 
@@ -496,14 +498,12 @@ def _reconcile_tool_call_ids(contents: Iterable[object]) -> Iterator[AllMessageV
     def next_unique_id(base_id: str) -> str:
         call_id, separator, thought_signature = base_id.partition(THOUGHT_SIGNATURE_SEPARATOR)
         bounded_id: Final = cap_tool_call_id_length(call_id)
-        suffixes: Final = suffix_counters[sanitize_anthropic_tool_use_id(bounded_id)]
+        suffixes: Final = suffix_counters[portable_tool_call_id(bounded_id)]
         candidates: Final = chain((bounded_id,), (suffixed_tool_call_id(bounded_id, str(n)) for n in suffixes))
         unique_id: Final = next(
-            capped
-            for candidate in candidates
-            if sanitize_anthropic_tool_use_id(capped := cap_tool_call_id_length(candidate)) not in used_ids
+            portable_id for candidate in candidates if (portable_id := portable_tool_call_id(candidate)) not in used_ids
         )
-        used_ids.add(sanitize_anthropic_tool_use_id(unique_id))
+        used_ids.add(unique_id)
         return f"{unique_id}{separator}{thought_signature}"
 
     def register_call(call: ChatCompletionAssistantToolCall) -> ChatCompletionAssistantToolCall:

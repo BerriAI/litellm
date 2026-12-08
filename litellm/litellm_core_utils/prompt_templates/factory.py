@@ -2085,6 +2085,13 @@ def cap_tool_call_id_length(tool_call_id: str) -> str:
     return f"{suffixed_tool_call_id(kept, digest)}{separator}{thought_signature}"
 
 
+def portable_tool_call_id(tool_call_id: str) -> str:
+    """Hyphens replace the characters Claude rejects, since underscores could spell a thought signature separator."""
+    call_id, separator, thought_signature = cap_tool_call_id_length(tool_call_id).partition(THOUGHT_SIGNATURE_SEPARATOR)
+    portable_id: Final = _ANTHROPIC_TOOL_USE_ID_INVALID_CHARS.sub("-", call_id) or _TOOL_USE_ID_FALLBACK
+    return f"{portable_id}{separator}{thought_signature}"
+
+
 _ANTHROPIC_DOCUMENT_BASE64_MEDIA_TYPES: Final = {"application/pdf", "text/plain"}
 
 

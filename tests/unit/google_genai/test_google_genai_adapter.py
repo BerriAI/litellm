@@ -4,6 +4,7 @@ Test to verify the Google GenAI generate_content adapter functionality
 """
 
 import json
+import re
 import sys
 import types
 import unittest
@@ -2421,6 +2422,48 @@ def test_client_ids_differing_only_in_characters_claude_rejects_reach_claude_as_
     assert len(set(tool_use_ids)) == 2
     assert sorted(tool_result_ids) == sorted(tool_use_ids)
     assert result_by_call == {"get_weather": '{"temp_c": 18}', "get_time": '{"time": "14:05"}'}
+
+
+@pytest.mark.parametrize(
+    "client_ids",
+    [
+        pytest.param(("functions.read_file:0", "functions.read_file:1"), id="kimi_ids"),
+        pytest.param(("agent/run 1", "agent/run 2"), id="slash_and_space"),
+        pytest.param(("x.:thought.:a", "x.:thought.:b"), id="cleaned_form_spells_a_signature_separator"),
+    ],
+)
+def test_client_ids_reach_an_upstream_that_forwards_them_as_distinct_ids_claude_accepts(
+    client_ids: tuple[str, ...],
+) -> None:
+    contents: Final = [
+        {"role": "user", "parts": [{"text": "Read both files"}]},
+        {
+            "role": "model",
+            "parts": [
+                {"functionCall": {"id": client_id, "name": "read_file", "args": {"path": client_id}}}
+                for client_id in client_ids
+            ],
+        },
+        {
+            "role": "user",
+            "parts": [
+                {"functionResponse": {"id": client_id, "name": "read_file", "response": {"path": client_id}}}
+                for client_id in reversed(client_ids)
+            ],
+        },
+    ]
+    messages: Final = GoogleGenAIAdapter()._transform_contents_to_messages(contents)
+    unsigned: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "databricks-claude-sonnet-5-5", messages, "databricks"
+    )
+    sent: Final = messages if unsigned is None else cast(list[AllMessageValues], unsigned)
+    path_by_call: Final = {
+        call["id"]: json.loads(call["function"]["arguments"])["path"] for call in _upstream_tool_calls(sent)
+    }
+    results: Final = [msg for msg in sent if msg["role"] == "tool"]
+    assert all(re.fullmatch(r"[a-zA-Z0-9_-]+", call_id) for call_id in (*path_by_call, *_tool_response_ids(sent)))
+    assert len(path_by_call) == len(results) == len(client_ids)
+    assert all(json.loads(str(msg["content"]))["path"] == path_by_call[msg["tool_call_id"]] for msg in results)
 
 
 class _TraceEventCounter:
