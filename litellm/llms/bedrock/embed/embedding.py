@@ -644,9 +644,6 @@ class BedrockEmbedding(BaseAWSLLM):
         model_without_async_route: Final = model.replace("async_invoke/", "", 1)
         path_region: Final = split_bedrock_region_path(model_without_async_route)[0] if model_id_param is None else None
         bedrock_model: Final = _without_region_path(model_without_async_route)
-        caller_region_name: Final = _OPTIONAL_STR.validate_python(
-            _FIELDS.validate_python(optional_params).get("aws_region_name")
-        )
         credentials, aws_region_name = self._load_credentials(
             optional_params,
             bearer_token=bedrock_bearer_token(api_key),
@@ -768,9 +765,7 @@ class BedrockEmbedding(BaseAWSLLM):
             endpoint_url = join_api_base(endpoint_url, "async-invoke")
         else:
             endpoint_url = join_api_base(endpoint_url, f"model/{modelId}/invoke")
-        priced_region: Final = (
-            get_bedrock_host_region(endpoint_url) if caller_region_name is not None else None
-        ) or aws_region_name
+        priced_region: Final = get_bedrock_host_region(endpoint_url) or aws_region_name
 
         if batch_data is not None:
             if aembedding:

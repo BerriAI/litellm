@@ -4511,11 +4511,11 @@ def test_a_claude_platform_call_is_priced_for_aws_region_name_over_a_runtime_end
     ("region_params", "priced_region"),
     [
         pytest.param({"aws_region_name": "us-gov-west-1"}, "us-gov-east-1", id="aws-host-overrides-aws-region-name"),
-        pytest.param({}, "us-gov-west-1", id="no-aws-region-name-keeps-the-environment-region-price"),
+        pytest.param({}, "us-gov-east-1", id="aws-host-overrides-the-environment-region"),
     ],
 )
 @pytest.mark.respx(assert_all_called=True)
-def test_an_embedding_signs_for_its_aws_host_and_is_priced_for_it_only_over_aws_region_name(
+def test_an_embedding_signs_for_its_aws_host_and_is_priced_for_it(
     region_params: dict[str, str],
     priced_region: str,
     respx_mock: respx.Router,
