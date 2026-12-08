@@ -128,11 +128,13 @@ def _record(raw: object, kwargs: Mapping[str, object]) -> SpendLogRecord | Expor
 
 
 def _without_fields(value: object, fields: frozenset[str]) -> object:
-    if _is_mapping(value):
-        return {key: item for key, item in value.items() if key not in fields}
+    return {key: item for key, item in value.items() if key not in fields} if _is_mapping(value) else value
+
+
+def _entries_without_fields(value: object, fields: frozenset[str]) -> object:
     if _is_sequence(value):
-        return [_without_fields(item, fields) for item in value]
-    return value
+        return [_without_fields(entry, fields) for entry in value]
+    return _without_fields(value, fields)
 
 
 def _names_content(metadata: str) -> bool:
@@ -151,7 +153,7 @@ def _without_content(row: Mapping[str, object]) -> Mapping[str, object]:
     if not isinstance(metadata, str) or not _names_content(metadata):
         return {**row, "error_str": ""}
     kept: Final = {
-        key: _without_fields(value, _CONTENT_METADATA[key]) if key in _CONTENT_METADATA else value
+        key: _entries_without_fields(value, _CONTENT_METADATA[key]) if key in _CONTENT_METADATA else value
         for key, value in _ROW.validate_json(metadata).items()
     }
     return {**row, "error_str": "", "metadata": json.dumps(kept)}
