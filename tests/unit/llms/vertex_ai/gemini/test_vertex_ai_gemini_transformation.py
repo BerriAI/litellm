@@ -495,6 +495,65 @@ def test_vertex_media_uses_its_own_cost_map_flags(monkeypatch: pytest.MonkeyPatc
     ]
 
 
+_VIEW_IMAGE_RESPONSE: Final = {"id": "call_shot", "name": "view_image", "response": {"content": ""}}
+
+
+@pytest.mark.parametrize(
+    ("file", "nests_resolution", "expected"),
+    [
+        (
+            {"file_data": _PNG_URL, "detail": "original"},
+            True,
+            [{"function_response": {**_VIEW_IMAGE_RESPONSE, "parts": [{**_PNG_PART, **_ULTRA_HIGH}]}}],
+        ),
+        (
+            {"file_data": _PNG_URL, "detail": "original"},
+            False,
+            [{"function_response": _VIEW_IMAGE_RESPONSE}, {**_PNG_PART, **_ULTRA_HIGH}],
+        ),
+        (
+            {"file_data": _PNG_URL, "detail": "low"},
+            True,
+            [
+                {
+                    "function_response": {
+                        **_VIEW_IMAGE_RESPONSE,
+                        "parts": [{**_PNG_PART, "media_resolution": {"level": "MEDIA_RESOLUTION_LOW"}}],
+                    }
+                }
+            ],
+        ),
+        ({"file_data": _PNG_URL}, False, [{"function_response": {**_VIEW_IMAGE_RESPONSE, "parts": [_PNG_PART]}}]),
+    ],
+)
+def test_vertex_tool_result_file_image_moves_out_only_when_its_resolution_would_be_ignored(
+    monkeypatch: pytest.MonkeyPatch, file: Mapping[str, str], nests_resolution: bool, expected: list[object]
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-3.5-flash"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"vertex_ai/{model}",
+        {
+            "supports_part_media_resolution": True,
+            "supports_media_in_tool_response": True,
+            "supports_media_resolution_in_tool_response": nests_resolution,
+        },
+    )
+    messages: Final[list[AllMessageValues]] = [
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_shot", "type": "function", "function": {"name": "view_image", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_shot", "content": [{"type": "file", "file": file}]},
+    ]
+
+    result: Final = VertexGeminiConfig()._transform_messages(messages, model=model)
+
+    assert result[-1]["parts"] == expected
+
+
 
 @pytest.mark.parametrize("source", ["inline", "v1", "v1beta"])
 @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-2.5-flash"])

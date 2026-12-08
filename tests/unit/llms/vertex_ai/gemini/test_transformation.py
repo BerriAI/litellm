@@ -580,6 +580,79 @@ def test_an_empty_user_message_after_tool_results_gets_no_blank_user_turn(
     assert {"text": " "} not in _all_parts(contents)
 
 
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+async def test_async_transform_rejects_a_resolution_the_model_cannot_take_before_downloading(
+    monkeypatch: pytest.MonkeyPatch, async_only_image_fetch: AsyncOnlyImageFetch, custom_llm_provider: str
+) -> None:
+    model: Final = "gemini-3-pro-image"
+    monkeypatch.setitem(litellm.model_cost, f"{custom_llm_provider}/{model}", {"supports_part_media_resolution": False})
+    image_url: Final = f"http://img.example/{uuid.uuid4()}.png"
+
+    with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+        await transformation.async_transform_request_body(
+            gemini_api_key=None,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}],
+                }
+            ],
+            api_base=None,
+            model=model,
+            client=None,
+            timeout=None,
+            extra_headers=None,
+            optional_params={},
+            logging_obj=Mock(),
+            custom_llm_provider=custom_llm_provider,
+            litellm_params={},
+            vertex_project="qa-project",
+            vertex_location="us-central1",
+            vertex_auth_header=None,
+        )
+
+    assert async_only_image_fetch.fetched == []
+
+
+def test_sync_transform_rejects_a_resolution_the_model_cannot_take_before_creating_a_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "gemini-3-pro-image"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})
+    client: Final = Mock(spec=HTTPHandler)
+
+    with pytest.raises(litellm.BadRequestError, match="takes no per-image media resolution"):
+        transformation.sync_transform_request_body(
+            gemini_api_key="fake-gemini-key",
+            messages=[
+                {
+                    "role": "system",
+                    "content": [{"type": "text", "text": "Long context " * 600, "cache_control": {"type": "ephemeral"}}],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"}}
+                    ],
+                },
+            ],
+            api_base=None,
+            model=model,
+            client=client,
+            timeout=None,
+            extra_headers=None,
+            optional_params={},
+            logging_obj=Mock(),
+            custom_llm_provider="gemini",
+            litellm_params={},
+            vertex_project=None,
+            vertex_location=None,
+            vertex_auth_header=None,
+        )
+
+    assert client.method_calls == []
+
+
 def _echo_request_parts(request: httpx.Request) -> httpx.Response:
     parts: Final = json.loads(request.content)["contents"][0]["parts"]
     return httpx.Response(

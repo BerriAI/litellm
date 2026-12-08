@@ -1560,12 +1560,14 @@ def _gemini_tool_file_options(
 
 
 def _sized_gemini_tool_file_part(
-    part: FunctionResponsePartType, fields: Mapping[str, object], model: str | None
+    part: FunctionResponsePartType, content: Mapping[str, object], model: str | None, custom_llm_provider: str | None
 ) -> FunctionResponsePartType:
-    from litellm.llms.vertex_ai.gemini.transformation import original_detail_resolution
+    from litellm.llms.vertex_ai.gemini.transformation import gemini_image_detail_resolution, original_detail_resolution
 
+    fields: Final = {**content, **(as_str_mapping(content.get("file")) or {})}
     detail: Final = fields.get("resolution") or fields.get("detail")
-    resolution: Final = original_detail_resolution(part, detail if isinstance(detail, str) else None, model, "gemini")
+    size: Final = original_detail_resolution if custom_llm_provider == "gemini" else gemini_image_detail_resolution
+    resolution: Final = size(part, detail if isinstance(detail, str) else None, model, custom_llm_provider)
     return part if resolution is None else {**part, "media_resolution": resolution}
 
 
@@ -1720,6 +1722,7 @@ def convert_to_gemini_tool_call_result(
     *,
     allow_gemini_file_references: bool = False,
     supports_media_in_tool_response: bool = True,
+    nests_media_resolution: bool = True,
     drop_params: bool = False,
     model: str | None = None,
     custom_llm_provider: str | None = None,
@@ -1813,7 +1816,7 @@ def convert_to_gemini_tool_call_result(
                     ):
                         media_parts.append(
                             _sized_gemini_tool_file_part(
-                                {"file_data": source_part["file_data"], **metadata}, file_fields, model
+                                {"file_data": source_part["file_data"], **metadata}, content, model, custom_llm_provider
                             )
                         )
                         continue
@@ -1841,8 +1844,9 @@ def convert_to_gemini_tool_call_result(
                                         ),
                                         **metadata,
                                     },
-                                    file_fields,
+                                    content,
                                     model,
+                                    custom_llm_provider,
                                 )
                             )
                         except Exception as e:
@@ -1912,7 +1916,9 @@ def convert_to_gemini_tool_call_result(
     # For multimodal function responses, Gemini expects media parts nested
     # inside functionResponse.parts instead of sibling content parts.
     if media_parts:
-        if not supports_media_in_tool_response:
+        if not supports_media_in_tool_response or (
+            not nests_media_resolution and any("media_resolution" in part for part in media_parts)
+        ):
             return [_part, *(VertexPartType(**part) for part in media_parts)]
         _function_response["parts"] = media_parts
         return [_part]
