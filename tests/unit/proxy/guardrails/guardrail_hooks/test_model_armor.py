@@ -6885,6 +6885,23 @@ async def test_model_armor_blocks_flagged_message_sent_beside_a_prompt_that_pass
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hook", ["pre_call", "during_call"])
+@pytest.mark.parametrize("call_type", ["acompletion", "avideo_generation"])
+async def test_model_armor_fail_open_does_not_forward_a_user_message_it_cannot_read(hook: str, call_type: str):
+    guardrail, scanned = _media_guardrail(hook, fail_on_error=False)
+    request_data = {
+        "model": "any-model",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": 5}]}],
+        "metadata": {"guardrails": ["model-armor-test"]},
+    }
+
+    with pytest.raises(TypeError):
+        await _run_request_hook(guardrail, hook, request_data, call_type)
+
+    assert scanned == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["pre_call", "during_call"])
 @pytest.mark.parametrize("call_type", ["aimage_edit", "avideo_generation"])
 @pytest.mark.parametrize("prompt", ["", "   "])
 async def test_model_armor_does_not_send_a_blank_media_prompt_to_be_scanned(hook: str, call_type: str, prompt: str):

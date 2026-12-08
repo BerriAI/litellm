@@ -868,12 +868,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if messages:
             await self._scan_request_files(messages=messages, data=data)
 
+        user_message: Final = get_last_user_message(messages) if messages else None
         with self._request_scan_errors("pre-call"):
             masked_prompt: Final = await self._scan_request_text(data, prompt) if scans_prompt and prompt else None
             if masked_prompt:
                 data["prompt"] = masked_prompt
         with self._request_scan_errors("pre-call"):
-            user_message: Final = get_last_user_message(messages) if messages else None
             masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
             if masked_message:
                 data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
@@ -911,12 +911,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if messages:
             await self._scan_request_files(messages=messages, data=data)
 
+        user_message: Final = get_last_user_message(messages) if messages else None
         with self._request_scan_errors("moderation"):
             masked_prompt: Final = await self._scan_request_text(data, prompt) if scans_prompt and prompt else None
             if masked_prompt:
                 data["prompt"] = masked_prompt
         with self._request_scan_errors("moderation"):
-            user_message: Final = get_last_user_message(messages) if messages else None
             masked_message: Final = await self._scan_request_text(data, user_message) if user_message else None
             if masked_message:
                 data["messages"] = set_last_user_message(messages, masked_message)  # rebind-ok: masks in place
