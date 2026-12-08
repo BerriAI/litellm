@@ -18,7 +18,7 @@ from .antigravity_setup import (
     launch_antigravity,
     launch_antigravity_subscription,
 )
-from .auth import CliContextObj, context_secret_vault, get_stored_api_key
+from .auth import CliContextObj, context_secret_vault, get_stored_api_key, stored_pkce_key_provider
 from .claude_settings import (
     ClaudeSettingsError,
     UnconfigureOutcome,
@@ -225,11 +225,13 @@ def configure_antigravity(
     )
     supplied_key: Final = settings.get("api_key")
     if mode is AntigravityAuth.SUBSCRIPTION:
-        stored_key: Final = (
-            get_stored_api_key(expected_base_url=url, vault=context_secret_vault(ctx)) if supplied_key is None else None
-        )
+        vault: Final = context_secret_vault(ctx)
+        stored_key: Final = get_stored_api_key(expected_base_url=url, vault=vault) if supplied_key is None else None
         subscription_key: Final = supplied_key or stored_key or click.prompt("LiteLLM virtual key", hide_input=True)
-        launch_antigravity_subscription(url, subscription_key, agy_args, save_setup=stored_key is not None)
+        key_provider: Final = stored_pkce_key_provider(url, stored_key, vault) if stored_key is not None else None
+        launch_antigravity_subscription(
+            url, subscription_key, agy_args, save_setup=stored_key is not None, key_provider=key_provider
+        )
         return
     key: Final = supplied_key if supplied_key is not None else click.prompt("LiteLLM virtual key", hide_input=True)
     selected_model: Final = model or (

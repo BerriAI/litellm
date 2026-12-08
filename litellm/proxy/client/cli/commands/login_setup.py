@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Final
 
 import click
@@ -28,7 +29,7 @@ _TOOL_DESCRIPTIONS: Final = {
 }
 
 
-def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
+def guide_login(base_url: str, api_key: str, *, stored: bool, key_provider: Callable[[], str | None] | None) -> None:
     show_banner("Tool setup")
     hidden: Final = hidden_command_names()
     options: Final = tuple(
@@ -46,18 +47,20 @@ def guide_login(base_url: str, api_key: str, *, stored: bool) -> None:
         if tool != "antigravity":
             _launch_tool(tool, base_url, api_key, stored=stored)
             return
-        if _guide_antigravity(base_url, api_key, stored=stored):
+        if _guide_antigravity(base_url, api_key, stored=stored, key_provider=key_provider):
             return
 
 
-def _guide_antigravity(base_url: str, api_key: str, *, stored: bool) -> bool:
+def _guide_antigravity(
+    base_url: str, api_key: str, *, stored: bool, key_provider: Callable[[], str | None] | None
+) -> bool:
     while True:
         auth = choose_antigravity_auth(back=True, proxy_url=base_url)
         if auth is None:
             return False
         if auth is AntigravityAuth.SUBSCRIPTION:
             try:
-                launch_antigravity_subscription(base_url, api_key, (), save_setup=stored)
+                launch_antigravity_subscription(base_url, api_key, (), save_setup=stored, key_provider=key_provider)
             except click.ClickException as error:
                 click.echo(error.format_message(), err=True)
                 continue

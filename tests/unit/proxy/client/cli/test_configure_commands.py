@@ -664,7 +664,7 @@ def test_configure_antigravity_subscription_saves_route_without_gateway_credenti
     assert f"_LITELLM_AGY_SUBSCRIPTION_URL={subscription}\n" in profile.read_text()
     assert key not in profile.read_text() + result.output
     assert "unset CLOUD_CODE_URL" not in profile.read_text()
-    forward.assert_called_once_with(endpoint, key, None, upstream_host=upstream_host)
+    forward.assert_called_once_with(endpoint, key, None, upstream_host=upstream_host, key_provider=None)
     assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == local_url
     assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
 

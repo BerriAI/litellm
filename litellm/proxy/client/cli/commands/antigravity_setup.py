@@ -1,6 +1,6 @@
 import os
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from functools import partial
 from typing import Final
@@ -104,7 +104,14 @@ def launch_antigravity(url: str, key: str, model: str, args: tuple[str, ...], *,
     _run_agy(args, env)
 
 
-def launch_antigravity_subscription(url: str, key: str, args: tuple[str, ...], *, save_setup: bool = False) -> None:
+def launch_antigravity_subscription(
+    url: str,
+    key: str,
+    args: tuple[str, ...],
+    *,
+    save_setup: bool = False,
+    key_provider: Callable[[], str | None] | None = None,
+) -> None:
     endpoint: Final = _https_gateway(url) + "/antigravity/code-assist"
     if not key or len(key) > 8192 or any(not 32 < ord(char) < 127 for char in key):
         raise click.UsageError("LiteLLM requires a valid user credential.")
@@ -123,7 +130,7 @@ def launch_antigravity_subscription(url: str, key: str, args: tuple[str, ...], *
         if not name.startswith("AGY_LLM_GATEWAY_") and name != "LITELLM_PROXY_API_KEY"
     }
     with subscription_forwarder(
-        endpoint, key, os.environ.get("AGY_CA_CERT"), upstream_host=upstream_host
+        endpoint, key, os.environ.get("AGY_CA_CERT"), upstream_host=upstream_host, key_provider=key_provider
     ) as local_endpoint:
         _run_agy(args, {**env, "CLOUD_CODE_URL": local_endpoint})
 

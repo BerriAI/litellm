@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 import requests
@@ -38,6 +39,7 @@ from litellm.proxy.client.cli.commands.auth import (
     logout,
     models_summary,
     print_token,
+    stored_pkce_key_provider,
     whoami,
 )
 from litellm.proxy.client.cli.commands.claude_settings import (
@@ -2645,6 +2647,28 @@ class TestGetStoredApiKeyRefresh:
         assert captured.out == ""
         assert captured.err == "Could not renew the key: token request failed with 503: temporarily_unavailable\n"
         save.assert_not_called()
+
+
+@responses.activate
+def test_running_pkce_session_renews_its_key_without_switching_to_another_user(isolated_home, secret_vault_factory):
+    key = uuid4().hex
+    rotated = uuid4().hex
+    vault = secret_vault_factory()
+    original = _pkce_record(key=key, timestamp=1.0, expires_at=1.0, refresh_token=uuid4().hex)
+    save_cli_token(CliTokenRecord(**original), vault=vault)
+    responses.post(
+        original["token_endpoint"],
+        json={**PKCE_TOKEN_RESPONSE, "access_token": rotated, "refresh_token": uuid4().hex},
+    )
+
+    current_key = stored_pkce_key_provider(PKCE_BASE_URL, key, vault)
+    assert current_key is not None
+    assert current_key() == rotated
+    assert current_key() == rotated
+    assert len(responses.calls) == 1
+
+    save_cli_token(CliTokenRecord(**{**original, "key": uuid4().hex, "user_id": "another-user"}), vault=vault)
+    assert current_key() is None
 
 
 @pytest.mark.parametrize(

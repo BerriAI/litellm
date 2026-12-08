@@ -1,7 +1,7 @@
 from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -12,7 +12,7 @@ from litellm.proxy.antigravity import CodeAssistHost
 from litellm.proxy.client.cli.commands import antigravity_forwarder as forwarder
 
 
-def _exchange(raw, client, key):
+def _exchange(raw, client, key, *, key_provider=None):
     output = BytesIO()
     relay_socket = SimpleNamespace(
         settimeout=Mock(),
@@ -25,6 +25,7 @@ def _exchange(raw, client, key):
         endpoint="https://gateway.example.test/antigravity/code-assist",
         client=client,
         key=key,
+        key_provider=key_provider,
         upstream_host=CodeAssistHost.DAILY,
     )
     forwarder._RelayHandler(relay_socket, ("127.0.0.1", 22222), server)
@@ -86,33 +87,57 @@ def test_forwarder_rejects_disallowed_local_requests(path, headers, status):
     upstream.send.assert_not_called()
 
 
+def test_forwarder_uses_rotated_key_and_stops_when_the_login_expires():
+    initial_key = uuid4().hex
+    renewed_key = uuid4().hex
+    keys = iter((initial_key, renewed_key, None))
+    received = []
+    raw = (
+        "POST /local-route/v1internal:generateContent HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:12345\r\nAuthorization: Bearer {uuid4().hex}\r\nContent-Length: 0\r\n\r\n"
+    ).encode()
+
+    def gateway(request):
+        received.append(request.headers["x-litellm-api-key"])
+        return httpx.Response(200, content=b"{}")
+
+    def current_key():
+        return next(keys)
+
+    with httpx.Client(transport=httpx.MockTransport(gateway)) as client:
+        assert _exchange(raw, client, initial_key, key_provider=current_key).startswith(b"HTTP/1.1 200 ")
+        assert _exchange(raw, client, initial_key, key_provider=current_key).startswith(b"HTTP/1.1 200 ")
+        assert _exchange(raw, client, initial_key, key_provider=current_key).startswith(b"HTTP/1.1 401 ")
+    assert received == [initial_key, renewed_key]
+
+
 def test_forwarder_requests_ephemeral_loopback_and_shuts_down_with_context():
     address = []
     stopped = Event()
     closed = []
 
-    def bind(server, bind_address, handler):
-        address.append(bind_address)
-        server.server_port = 12345
+    class FakeServer(forwarder._Forwarder):
+        def __init__(self, bind_address, endpoint, key, client, upstream_host, key_provider):
+            address.append(bind_address)
+            self.server_port = 12345
+            self.prefix = "/" + uuid4().hex
 
-    def wait_until_stopped(server):
-        stopped.wait()
+        def serve_forever(self, poll_interval=0.5):
+            stopped.wait()
 
-    def stop(server):
-        stopped.set()
+        def shutdown(self):
+            stopped.set()
 
-    def close_socket(server):
-        closed.append(server.server_port)
+        def server_close(self):
+            closed.append(self.server_port)
 
-    with (
-        patch.object(forwarder.ThreadingHTTPServer, "__init__", bind),
-        patch.object(forwarder.ThreadingHTTPServer, "serve_forever", wait_until_stopped),
-        patch.object(forwarder.ThreadingHTTPServer, "shutdown", stop),
-        patch.object(forwarder.ThreadingHTTPServer, "server_close", close_socket),
-        forwarder.subscription_forwarder(
-            "https://gateway.example.test", uuid4().hex, None, upstream_host=CodeAssistHost.DAILY
-        ) as endpoint,
-    ):
+    with forwarder.subscription_forwarder(
+        "https://gateway.example.test",
+        uuid4().hex,
+        None,
+        upstream_host=CodeAssistHost.DAILY,
+        server_factory=FakeServer,
+    ) as endpoint:
         parts = urlsplit(endpoint)
         assert address == [("127.0.0.1", 0)]
         assert (parts.hostname, parts.port, len(parts.path)) == ("127.0.0.1", 12345, 33)

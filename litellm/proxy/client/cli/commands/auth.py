@@ -4,6 +4,7 @@ import sys
 import time
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
+from threading import Lock
 from typing import Final, Protocol, TypeVar
 from urllib.parse import urlencode
 
@@ -69,6 +70,7 @@ from .pkce_login import (
     pkce_token_record,
     revoke_stored_credential,
     run_pkce_login,
+    same_credential_scope,
 )
 
 
@@ -321,6 +323,26 @@ def get_stored_api_key(
         return None
     if expected_base_url is not None and token_data.get("base_url") != expected_base_url.rstrip("/"):
         return None
+    return _fresh_stored_key(token_data, vault)
+
+
+def stored_pkce_key_provider(base_url: str, key: str, vault: SecretVault) -> Callable[[], str | None] | None:
+    login: Final = load_token(vault=vault)
+    if login is None or login.get("key") != key or not is_pkce_login(login, base_url):
+        return None
+    lock: Final = Lock()
+
+    def current_key() -> str | None:
+        with lock:
+            current: Final = load_token(vault=vault)
+            if current is None or not is_pkce_login(current, base_url) or not same_credential_scope(login, current):
+                return None
+            return _fresh_stored_key(current, vault)
+
+    return current_key
+
+
+def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> str | None:
     http: Final = requests.Session()
     return fresh_api_key(
         token_data,
@@ -921,7 +943,14 @@ def _configure_claude_code(base_url: str, credential: ClaudeCredential, renews: 
 
 
 def _finish_login(
-    base_url: str, api_key: str, config_claude: bool, stored: SecretSave, *, renews: bool, guided: bool
+    base_url: str,
+    api_key: str,
+    config_claude: bool,
+    stored: SecretSave,
+    *,
+    renews: bool,
+    guided: bool,
+    vault: SecretVault,
 ) -> None:
     """Claude Code is configured from the key in hand, so it does not wait on the CLI's own store: a login whose
     token file or keychain refused it still has a usable key, and `--config-claude` asked for exactly that
@@ -938,7 +967,8 @@ def _finish_login(
         from .login_setup import guide_login
 
         try:
-            guide_login(base_url, api_key, stored=saved)
+            key_provider: Final = stored_pkce_key_provider(base_url, api_key, vault) if renews and saved else None
+            guide_login(base_url, api_key, stored=saved, key_provider=key_provider)
         except (KeyboardInterrupt, EOFError):
             click.echo("\nSkipped tool setup.")
         return
@@ -977,7 +1007,7 @@ def _pkce_login(base_url: str, config_claude: bool, vault: SecretVault, *, guide
         click.echo(f"Authentication failed: {credential.reason}")
         return
     stored: Final = _replace_stored_token(pkce_token_record(base_url, credential), http, vault)
-    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True, guided=guided)
+    _finish_login(base_url, credential.access_token, config_claude, stored, renews=True, guided=guided, vault=vault)
 
 
 @click.command(name="login")
@@ -1060,6 +1090,7 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
 
             # Save token data. base_url is stored so we can verify origin
             # before reusing the key on a subsequent CLI invocation.
+            vault: Final = context_secret_vault(ctx)
             stored: Final = _replace_stored_token(
                 {
                     "base_url": base_url.rstrip("/"),
@@ -1072,10 +1103,10 @@ def login(ctx: click.Context, config_claude: bool, pkce: bool | None) -> None:
                     "timestamp": time.time(),
                 },
                 requests.Session(),
-                context_secret_vault(ctx),
+                vault,
             )
 
-            _finish_login(base_url, api_key, config_claude, stored, renews=False, guided=guided)
+            _finish_login(base_url, api_key, config_claude, stored, renews=False, guided=guided, vault=vault)
             return
         else:
             click.echo("Authentication timed out. Please try again.")

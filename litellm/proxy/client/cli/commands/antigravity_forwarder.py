@@ -1,7 +1,7 @@
 import re
 import secrets
 import ssl
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socket import socket
@@ -22,14 +22,23 @@ _MAX_CONNECTIONS: Final = 8
 
 
 class _Forwarder(ThreadingHTTPServer):
-    def __init__(self, endpoint: str, key: str, client: httpx.Client, upstream_host: CodeAssistHost) -> None:
+    def __init__(
+        self,
+        address: tuple[str, int],
+        endpoint: str,
+        key: str,
+        client: httpx.Client,
+        upstream_host: CodeAssistHost,
+        key_provider: Callable[[], str | None] | None,
+    ) -> None:
         self.endpoint: Final = endpoint
         self.key: Final = key
         self.client: Final = client
         self.upstream_host: Final = upstream_host
+        self.key_provider: Final = key_provider
         self.prefix: Final = "/" + secrets.token_urlsafe(24)
         self.slots: Final = BoundedSemaphore(_MAX_CONNECTIONS)
-        super().__init__(("127.0.0.1", 0), _RelayHandler)
+        super().__init__(address, _RelayHandler)
 
     def process_request(self, request: socket | tuple[bytes, socket], client_address: tuple[str, int]) -> None:
         if not self.slots.acquire(blocking=False):
@@ -99,6 +108,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
         self._send(path, body)
 
     def _send(self, path: str, body: bytes) -> None:
+        key: Final = self.server.key_provider() if self.server.key_provider is not None else self.server.key
+        if key is None:
+            self.send_error(401, "LiteLLM login expired. Sign in again and restart agy.")
+            return
         headers: Final = {name: self.headers[name] for name in _REQUEST_HEADERS if self.headers.get(name) is not None}
         try:
             upstream: Final = self.server.client.send(
@@ -107,7 +120,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
                     self.server.endpoint + path,
                     headers={
                         **headers,
-                        "x-litellm-api-key": self.server.key,
+                        "x-litellm-api-key": key,
                         CODE_ASSIST_UPSTREAM_HEADER: self.server.upstream_host.value,
                     },
                     content=body,
@@ -136,7 +149,13 @@ class _RelayHandler(BaseHTTPRequestHandler):
 
 @contextmanager
 def subscription_forwarder(
-    endpoint: str, key: str, ca: str | None, *, upstream_host: CodeAssistHost
+    endpoint: str,
+    key: str,
+    ca: str | None,
+    *,
+    upstream_host: CodeAssistHost,
+    key_provider: Callable[[], str | None] | None = None,
+    server_factory: type[_Forwarder] = _Forwarder,
 ) -> Generator[str, None, None]:
     try:
         trust: Final = ssl.create_default_context(cafile=ca)
@@ -146,7 +165,7 @@ def subscription_forwarder(
         httpx.Client(
             verify=trust, trust_env=False, follow_redirects=False, timeout=httpx.Timeout(120, connect=5)
         ) as client,
-        _Forwarder(endpoint, key, client, upstream_host) as server,
+        server_factory(("127.0.0.1", 0), endpoint, key, client, upstream_host, key_provider) as server,
     ):
         worker: Final = Thread(target=server.serve_forever, daemon=True)
         worker.start()
