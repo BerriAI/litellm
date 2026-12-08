@@ -90,6 +90,8 @@ _ROUTE_GROUP_METHODS: Final[Mapping[str, frozenset[str]]] = {
     "skill_hub_catalog_routes": frozenset(("GET", "HEAD")),
     "skill_hub_upload_routes": frozenset(("POST",)),
 }
+"""A route group listed here grants its paths for these HTTP methods alone, so a group meant for
+reading cannot reach a write that shares a path. A group not listed grants every method."""
 
 # Writes that only touch the caller's own credential row (BYOK connections and
 # per-user MCP credentials). Method-scoped because the generic credential CRUD
@@ -229,7 +231,10 @@ class RouteChecks:
                     if RouteChecks.check_route_access(
                         route=route,
                         allowed_routes=LiteLLMRoutes[allowed_route].value,
-                    ) and RouteChecks._route_group_allows_method(allowed_route, request):
+                    ) and (
+                        allowed_route not in _ROUTE_GROUP_METHODS
+                        or RouteChecks.get_request_method(request) in _ROUTE_GROUP_METHODS[allowed_route]
+                    ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
                             and RouteChecks.is_auth_enforced_pass_through_route(
@@ -726,13 +731,6 @@ class RouteChecks:
     def route_matches_wildcard_pattern(route: str, pattern: str) -> bool:
         """A trailing `*` matches by prefix, anything else exactly."""
         return auth_route_matches_wildcard(route, pattern)
-
-    @staticmethod
-    def _route_group_allows_method(route_group: str, request: Request | None) -> bool:
-        """A route group that names its HTTP methods grants a path for those alone, so a group meant for
-        reading cannot reach a write that shares the path. A group that names none grants every method."""
-        methods: Final = _ROUTE_GROUP_METHODS.get(route_group)
-        return methods is None or RouteChecks.get_request_method(request) in methods
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:
