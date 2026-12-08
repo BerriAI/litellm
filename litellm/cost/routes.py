@@ -5,6 +5,7 @@ from typing import Final, TypeAlias
 
 from litellm.cost.shared.constants import (
     A2A_CALL_TYPES,
+    IMAGE_CALL_TYPES,
     MCP_CALL_TYPE,
     RERANK_CALL_TYPES,
     SEARCH_CALL_TYPES,
@@ -44,11 +45,18 @@ class TranscriptionRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageRoute:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class UnroutedCall:
     """A call type that has no route of its own yet, priced by the shared flow in ``completion_cost``."""
 
 
-CostRoute: TypeAlias = A2ARoute | McpRoute | SearchRoute | RerankRoute | SpeechRoute | TranscriptionRoute | UnroutedCall
+CostRoute: TypeAlias = (
+    A2ARoute | McpRoute | SearchRoute | RerankRoute | SpeechRoute | TranscriptionRoute | ImageRoute | UnroutedCall
+)
 
 _A2A: Final = A2ARoute()
 _MCP: Final = McpRoute()
@@ -56,6 +64,7 @@ _SEARCH: Final = SearchRoute()
 _RERANK: Final = RerankRoute()
 _SPEECH: Final = SpeechRoute()
 _TRANSCRIPTION: Final = TranscriptionRoute()
+_IMAGE: Final = ImageRoute()
 _UNROUTED: Final = UnroutedCall()
 
 
@@ -72,4 +81,6 @@ def cost_route(call_type: str) -> CostRoute:
         return _SPEECH
     if call_type in TRANSCRIPTION_CALL_TYPES:
         return _TRANSCRIPTION
+    if call_type in IMAGE_CALL_TYPES:
+        return _IMAGE
     return _UNROUTED
