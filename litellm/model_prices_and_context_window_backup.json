@@ -94679,8 +94679,8 @@
         "supports_vision": false
     },
     "synap/meta/muse-glimmer-30b": {
-        "cache_read_input_token_cost": 3.5e-08,
-        "input_cost_per_token": 2.8e-07,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 2.4e-07,
         "litellm_provider": "synap",
         "max_input_tokens": 131072,
         "max_output_tokens": 131072,
@@ -94705,8 +94705,8 @@
         "cache_read_input_token_cost": 4.0634e-08,
         "input_cost_per_token": 8.1267e-08,
         "litellm_provider": "synap",
-        "max_input_tokens": 262144,
-        "max_output_tokens": 262144,
+        "max_input_tokens": 131072,
+        "max_output_tokens": 131072,
         "mode": "chat",
         "output_cost_per_token": 2.438e-07,
         "source": "https://synap402.com/v1/models?format=openrouter",
@@ -94720,6 +94720,29 @@
         "supports_prompt_caching": true,
         "supports_reasoning": false,
         "supports_response_schema": false,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "synap/qwen/qwen4-35b-a3b": {
+        "cache_read_input_token_cost": 1.45e-08,
+        "input_cost_per_token": 2.9e-08,
+        "litellm_provider": "synap",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.75e-07,
+        "source": "https://synap402.com/v1/models",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": false
