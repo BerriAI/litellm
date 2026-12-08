@@ -4,13 +4,17 @@ Code coverage test to ensure all provider folders are documented.
 This script validates that:
 1. Every provider folder in litellm/llms/ has a corresponding entry in provider_endpoints_support.json
 2. Every provider in litellm/llms/openai_like/providers.json is documented in provider_endpoints_support.json
+3. Every docs.litellm.ai "url" in provider_endpoints_support.json points to a page that exists in litellm-docs
 """
 
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, Final, List, Set, Tuple
+
+DOCS_URL_PREFIX: Final = "https://docs.litellm.ai/docs/"
+DOCS_CHECKOUT_DIR: Final = Path("docs") / "my-website" / "docs"
 
 
 class UndocumentedProviderError(Exception):
@@ -116,6 +120,29 @@ def get_documented_providers(data: Dict) -> Set[str]:
         documented.add(provider_key)
 
     return documented
+
+
+def docs_page_exists(docs_dir: Path, page: str) -> bool:
+    base: Final = docs_dir / page
+    stems: Final = [base, base / "index", base / "README", base / base.name]
+    return any(
+        stem.with_name(stem.name + suffix).is_file()
+        for stem in stems
+        for suffix in (".md", ".mdx")
+    )
+
+
+def get_dead_docs_urls(data: Dict, docs_dir: Path) -> Dict[str, str]:
+    """Return {provider_slug: url} for docs.litellm.ai urls with no page under docs_dir."""
+    dead: Final[Dict[str, str]] = {}
+    for slug, provider in data.get("providers", {}).items():
+        url = provider.get("url", "")
+        if not url.startswith(DOCS_URL_PREFIX):
+            continue
+        page = url[len(DOCS_URL_PREFIX) :].split("#")[0].split("?")[0].strip("/")
+        if not docs_page_exists(docs_dir, page):
+            dead[slug] = url
+    return dead
 
 
 def normalize_provider_name(folder_name: str) -> Set[str]:
@@ -272,6 +299,33 @@ def main():
         print(error_msg)
         error_messages.append(
             f"Found {len(undocumented_openai_like)} undocumented openai_like providers: {', '.join(undocumented_openai_like)}"
+        )
+
+    # Check 3: docs.litellm.ai urls point to existing pages
+    docs_dir: Final = get_repo_root() / DOCS_CHECKOUT_DIR
+    if docs_dir.is_dir():
+        dead_urls: Final = get_dead_docs_urls(data, docs_dir)
+        if dead_urls:
+            has_errors = True
+            print("\n❌ ERROR: These provider urls return 404 on docs.litellm.ai:")
+            for slug, url in sorted(dead_urls.items()):
+                print(f"   - {slug}: {url}")
+            print(
+                "\n💡 Point each url at an existing page, or remove the url until the page exists."
+            )
+            error_messages.append(
+                f"Found {len(dead_urls)} provider urls with no docs page: {', '.join(sorted(dead_urls))}"
+            )
+        else:
+            print("\n✓ Every docs.litellm.ai provider url points to an existing page")
+    elif os.environ.get("CI"):
+        has_errors = True
+        error_messages.append(
+            f"No litellm-docs checkout at {docs_dir}; check out BerriAI/litellm-docs into docs/my-website"
+        )
+    else:
+        print(
+            f"\n⚠️  WARNING: Skipping the provider url check, no litellm-docs checkout at {docs_dir}"
         )
 
     # Raise exception if there are any errors
