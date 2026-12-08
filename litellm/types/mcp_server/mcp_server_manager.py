@@ -124,7 +124,6 @@ _JWK_SET_KEYS: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapte
 
 
 def _pinned_public_keys(jwks: object) -> tuple[Mapping[str, object], ...] | str:
-    """The JWK Set's keys when every one is a usable public key with a ``kid``, else why they were refused."""
     import jwt  # noqa: PLC0415  # PyJWT ships only with the proxy extra
 
     try:
@@ -138,7 +137,7 @@ def _pinned_public_keys(jwks: object) -> tuple[Mapping[str, object], ...] | str:
             return f"jwks.keys[{index}] needs a 'kid'"
         try:
             jwt.PyJWK(dict(key))
-        except (jwt.PyJWTError, ValueError, TypeError):
+        except Exception:  # noqa: BLE001  # PyJWT and cryptography raise an open set of types for a bad JWK
             return f"jwks.keys[{index}] is not a valid JWK"
     return keys
 

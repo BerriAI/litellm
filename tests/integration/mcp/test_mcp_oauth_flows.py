@@ -3144,8 +3144,6 @@ class _PinnedKeysRig:
 
 @contextmanager
 def _pinned_keys_rig(gateway: Gateway, scenario: Scenario, pinned: tuple[_IdTokenKey, ...]) -> Iterator[_PinnedKeysRig]:
-    """An enforced identity binding whose issuer refuses anonymous key downloads, so only the keys
-    pinned in the binding's ``jwks`` can verify an ID token."""
     next_id_token: Final[queue.SimpleQueue[_ScriptedIdToken]] = queue.SimpleQueue()
     with mcp_peer() as peer, oauth_server(id_token=lambda nonce: next_id_token.get_nowait().signed(nonce)) as auth:
         alias: Final = "pin" + uuid.uuid4().hex[:8]

@@ -760,6 +760,9 @@ _EC_PRIVATE_JWK: Final = {
             id="no-kid",
         ),
         pytest.param({"jwks": {"keys": [{**_PUBLIC_JWK, "kid": ""}]}}, "needs a 'kid'", id="empty-kid"),
+        pytest.param({"jwks": {"keys": [{**_PUBLIC_JWK, "kid": 7}]}}, "needs a 'kid'", id="numeric-kid"),
+        pytest.param({"jwks": {"keys": [{**_PUBLIC_JWK, "alg": "none"}]}}, "not a valid JWK", id="alg-none"),
+        pytest.param({"jwks": {"keys": [{**_PUBLIC_JWK, "alg": ["RS256"]}]}}, "not a valid JWK", id="alg-not-a-name"),
         pytest.param(
             {"jwks": {"keys": [{"kty": "RSA", "kid": KID, "e": _PUBLIC_JWK["e"]}]}}, "not a valid JWK", id="no-modulus"
         ),

@@ -159,7 +159,7 @@ def oauth_server(
                     **({"jwks_uri": server.issuer + "/jwks"} if server.id_token is not None else {}),
                 },
             )
-        if path == "/jwks":
+        if path == "/jwks" and server.id_token is not None:
             return _json(401, {"error": "unauthorized", "error_description": "signing keys need authentication"})
         if path == "/register" and request.method == "POST":
             metadata: Final = json.loads(request.body or b"{}")

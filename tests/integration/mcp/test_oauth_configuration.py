@@ -745,7 +745,7 @@ def test_identity_binding_inline_jwks_round_trip_through_create_update_and_read(
 
 
 @pytest.mark.parametrize(
-    "unsafe", ("private_key", "symmetric_key", "no_kid", "malformed_key", "no_keys", "jwks_and_jwks_url")
+    "unsafe", ("private_key", "symmetric_key", "no_kid", "malformed_key", "alg_none", "no_keys", "jwks_and_jwks_url")
 )
 def test_identity_binding_refuses_inline_jwks_that_are_not_pinned_public_keys(gateway: Gateway, unsafe: str) -> None:
     with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
@@ -757,6 +757,7 @@ def test_identity_binding_refuses_inline_jwks_that_are_not_pinned_public_keys(ga
             "symmetric_key": {"jwks": {"keys": [{"kty": "oct", "kid": "shared", "k": shared_secret}]}},
             "no_kid": {"jwks": {"keys": [{name: value for name, value in public.items() if name != "kid"}]}},
             "malformed_key": {"jwks": {"keys": [{"kty": "RSA", "kid": "broken", "e": public["e"]}]}},
+            "alg_none": {"jwks": {"keys": [{**public, "alg": "none"}]}},
             "no_keys": {"jwks": {"keys": []}},
             "jwks_and_jwks_url": {"jwks": {"keys": [public]}, "jwks_url": auth.issuer + "/jwks"},
         }[unsafe]
