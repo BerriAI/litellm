@@ -12,6 +12,7 @@ from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
+from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_leniently
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -110,8 +111,15 @@ def _reencode_as_jpeg(raw_image: bytes, original: str) -> str:
     return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
 
 
+def _data_uri_payload(image: str) -> str:
+    if not image.startswith("data:"):
+        return image
+    data_uri: Final = parse_data_uri_leniently(image)
+    return image.split(",")[-1] if data_uri is None else data_uri.data
+
+
 def convert_image(image: str) -> str:
-    payload: Final = image.split(",")[-1] if image.startswith("data:") else image
+    payload: Final = _data_uri_payload(image)
     try:
         raw_image: Final = base64.b64decode(payload)
     except ValueError:

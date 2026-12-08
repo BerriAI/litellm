@@ -725,6 +725,8 @@ def test_nova_embeds_a_data_url_with_leading_space_as_text_like_the_input_token_
     [
         "data:image/png;base64,iVBORw0KGgo=",
         "data:image\\/png;base64,iVBORw0KGgo=",
+        "data:image\\/png;;base64,iVBORw0KGgo=",
+        "data:image/png;;base64,iVBORw0KGgo=",
         "data:Image/PNG;base64,iVBORw0KGgo=",
         "data:image/png;charset=utf-8;base64,iVBORw0KGgo=",
         " data:image/png;base64,iVBORw0KGgo=",

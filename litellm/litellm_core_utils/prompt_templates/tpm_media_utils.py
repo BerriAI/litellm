@@ -22,9 +22,18 @@ def _tpm_blank_fields(fields: Mapping[str, object], names: tuple[str, ...]) -> M
     return {key: "" if key in names and isinstance(value, str) else value for key, value in fields.items()}
 
 
-def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
+def _data_uri_media_type(data: str) -> str:
+    """The media type the request adapters read: the strict spelling's normalized type, else the type as written."""
     from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
+    from litellm.litellm_core_utils.prompt_templates.image_handling import parse_data_uri_header
 
+    header: Final = parse_data_uri_header(data)
+    if header is not None and header.is_base64:
+        return header.media_type
+    return parse_mime_type(data[:256]) or ""
+
+
+def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
     nested: Final = part.get("type") == "file"
     fields: Final = as_str_mapping(part.get("file")) if nested else part
     if fields is None:
@@ -39,7 +48,7 @@ def _tpm_file_media(part: Mapping[str, object]) -> _TPMMediaProjection:
         ),
         "",
     )
-    mime: Final = (declared or parse_mime_type(data[:256]) or "").replace("\\/", "/").split(";", 1)[0].strip().lower()
+    mime: Final = (declared or _data_uri_media_type(data)).split(";", 1)[0].strip().lower()
     if not mime.startswith(("image/", "audio/")):
         return _TPMMediaProjection(part)
     raw_url: Final = fields.get("file_url") or fields.get("file_id")
@@ -166,9 +175,7 @@ _TPM_EMBEDDING_FILE_MIME_PREFIXES: Final = ("application/pdf", "video/")
 
 
 def _tpm_embedding_file(data_uri: str) -> tuple[Mapping[str, object], ...]:
-    from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
-
-    mime: Final = (parse_mime_type(data_uri[:256]) or "").replace("\\/", "/").strip().lower()
+    mime: Final = _data_uri_media_type(data_uri).strip().lower()
     if not mime.startswith(_TPM_EMBEDDING_FILE_MIME_PREFIXES):
         return ()
     return ({"type": "file", "file": {"file_data": data_uri, "format": mime}},)
