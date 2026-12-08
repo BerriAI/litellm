@@ -30,6 +30,7 @@ const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
+const TEMPERATURE_WITH_TOP_P: &str = "supports_temperature_with_top_p";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
 const BACKSTOP_PREFIXES: [&str; 4] = [
     "bedrock/converse/",
@@ -95,6 +96,7 @@ pub fn anthropic_model_capabilities(
                         .any(|restricted| lowered.contains(restricted))
                 })
         }),
+        supports_temperature_with_top_p: probe.declares(TEMPERATURE_WITH_TOP_P) != Some(false),
         supports_speed: provider == "anthropic"
             && flag(exact(catalog, name), "supports_speed") == Some(true),
         supports_mid_conversation_system: probe.supports("supports_mid_conversation_system"),
@@ -145,6 +147,7 @@ fn mantle_capabilities(
 ) -> MessagesModelCapabilities {
     MessagesModelCapabilities {
         supports_sampling_params: requested.supports_sampling_params,
+        supports_temperature_with_top_p: requested.supports_temperature_with_top_p,
         supports_speed: requested.supports_speed,
         bedrock: with_invoke_flags(bedrock, invoke),
         ..route
@@ -294,6 +297,13 @@ impl<'a> Probe<'a> {
         }
         self.bare_supports(capability)
             || backstop(self.catalog, &self.fallbacks, capability) == Some(true)
+    }
+
+    fn declares(&self, capability: &str) -> Option<bool> {
+        (self.declared)(capability)
+            .or_else(|| flag(self.info.as_ref(), capability))
+            .or_else(|| flag(self.bare, capability))
+            .or_else(|| backstop(self.catalog, &self.fallbacks, capability))
     }
 
     fn factory(&self, capability: &str) -> bool {
@@ -465,6 +475,17 @@ mod tests {
         "anthropic/claude-nosample-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_sampling_params": false},
         "claude-default-think-5": {"litellm_provider": "anthropic", "mode": "chat", "thinking_on_by_default": true},
         "claude-always-think-5": {"litellm_provider": "anthropic", "mode": "chat", "thinking_always_on": true},
+        "claude-pair-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_temperature_with_top_p": false},
+        "anthropic.claude-pair-5-v1:0": {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_temperature_with_top_p": false
+        },
+        "bedrock_mantle/anthropic.claude-pair-5": {
+            "litellm_provider": "bedrock_mantle",
+            "mode": "chat",
+            "supports_temperature_with_top_p": false
+        },
         "anthropic/claude-split-5": {"litellm_provider": "anthropic", "mode": "chat"},
         "claude-split-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true},
         "anthropic.claude-test-5-v1:0": {
@@ -597,6 +618,29 @@ mod tests {
         assert_eq!(
             messages_route_capabilities(&catalog, model, custom_llm_provider, None, &|_| None),
             anthropic_model_capabilities(&catalog, model, custom_llm_provider, None, &|_| None)
+        );
+    }
+
+    #[rstest]
+    #[case::flagged_row("anthropic/claude-pair-5", None, false)]
+    #[case::flagged_bedrock_row("bedrock/us.anthropic.claude-pair-5-v1:0", None, false)]
+    #[case::flagged_mantle_row("bedrock_mantle/anthropic.claude-pair-5", None, false)]
+    #[case::unflagged_row("anthropic/claude-test-5", None, true)]
+    #[case::unknown_model("anthropic/claude-other-7", None, true)]
+    #[case::host_declares_it("anthropic/claude-test-5", Some(false), false)]
+    #[case::host_overrides_the_row("anthropic/claude-pair-5", Some(true), true)]
+    fn temperature_with_top_p_follows_the_row_unless_the_host_declares_it(
+        catalog: Catalog,
+        #[case] model: &str,
+        #[case] declared: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            messages_route_capabilities(&catalog, model, None, None, &|key: &str| {
+                declared.filter(|_| key == "supports_temperature_with_top_p")
+            })
+            .supports_temperature_with_top_p,
+            expected
         );
     }
 

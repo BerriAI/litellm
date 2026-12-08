@@ -10974,7 +10974,7 @@ def test_drop_params_sends_only_temperature_to_claude_that_rejects_temperature_w
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "anthropic.claude-pair-9-v1:0", {"supports_temperature_with_top_p": False})
 
-    result = AmazonConverseConfig().map_openai_params(
+    result: Final = AmazonConverseConfig().map_openai_params(
         non_default_params={"temperature": 0.1, "top_p": 1, "max_tokens": 50},
         optional_params={},
         model=model,
@@ -10989,7 +10989,7 @@ def test_drop_params_keeps_top_p_when_thinking_is_on_for_claude_that_rejects_the
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "anthropic.claude-pair-9-v1:0", {"supports_temperature_with_top_p": False})
 
-    result = AmazonConverseConfig().map_openai_params(
+    result: Final = AmazonConverseConfig().map_openai_params(
         non_default_params={"temperature": 0.1, "top_p": 1, "max_tokens": 4096, "reasoning_effort": "low"},
         optional_params={},
         model="us.anthropic.claude-pair-9-v1:0",

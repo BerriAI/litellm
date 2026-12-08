@@ -2,6 +2,7 @@ use litellm_auth::CredentialPlacement;
 use litellm_host::interceptors::{RetriedRequest, RetryReason};
 use litellm_http::request::{header_value, with_header, without_headers};
 use litellm_llms_types::{
+    formats::chat_completions::ReasoningEffort,
     formats::messages::{
         ContentBlock, ContentBlockType, ContextEdit, ContextManagement, Message,
         MessagesOptionalParams, MessagesRequest, Speed, ThinkingConfig, ThinkingDisplay,
@@ -25,7 +26,7 @@ use crate::anthropic::{
     beta_gated_fields::strip_beta_gated_request, beta_headers::accepted_or_unlisted,
 };
 use crate::base_llm::messages::{
-    context::{MessagesShapeOptions, MessagesTransformContext},
+    context::{MessagesModelCapabilities, MessagesShapeOptions, MessagesTransformContext},
     tools::ToolCustomField,
 };
 use crate::{
@@ -709,6 +710,68 @@ fn unsupported_param(model: &str, param: &str, value: &str, hint: &str) -> Error
     })
 }
 
+fn without_refused_sampling_pair(
+    params: MessagesOptionalParams,
+    capabilities: &MessagesModelCapabilities,
+    model: &str,
+) -> MessagesOptionalParams {
+    let drops_temperature = match (&params.temperature, &params.top_p) {
+        (Some(temperature), Some(top_p)) if !capabilities.supports_temperature_with_top_p => {
+            Some(if will_think(&params, capabilities) {
+                !is_one(temperature)
+            } else {
+                is_one(temperature) && !is_one(top_p)
+            })
+        }
+        _ => None,
+    };
+    match drops_temperature {
+        None => params,
+        Some(true) => {
+            tracing::warn!(
+                "Dropping `temperature` for model={model} (drop_params=True). The model rejects temperature and top_p together."
+            );
+            MessagesOptionalParams {
+                temperature: None,
+                ..params
+            }
+        }
+        Some(false) => {
+            tracing::warn!(
+                "Dropping `top_p` for model={model} (drop_params=True). The model rejects temperature and top_p together."
+            );
+            MessagesOptionalParams {
+                top_p: None,
+                ..params
+            }
+        }
+    }
+}
+
+fn will_think(params: &MessagesOptionalParams, capabilities: &MessagesModelCapabilities) -> bool {
+    let effort_is_none = params.reasoning_effort.as_ref().map(is_none_effort);
+    capabilities.thinking_always_on
+        || match (&params.thinking, effort_is_none) {
+            (
+                Some(
+                    Recognized::Known(ThinkingConfig::Enabled(_) | ThinkingConfig::Adaptive(_))
+                    | Recognized::Unrecognized(Value::Bool(true)),
+                ),
+                _,
+            )
+            | (_, Some(false)) => true,
+            (Some(Recognized::Known(ThinkingConfig::Disabled(_))), _) | (_, Some(true)) => false,
+            _ => capabilities.thinking_on_by_default,
+        }
+}
+
+fn is_none_effort(effort: &Recognized<ReasoningEffort>) -> bool {
+    match effort {
+        Recognized::Known(known) => matches!(known, ReasoningEffort::None),
+        Recognized::Unrecognized(other) => other.as_str() == Some("none"),
+    }
+}
+
 /// The speed and sampling gates of Python's `get_requested_anthropic_messages_optional_param`.
 pub fn drop_unsupported_params(
     request: MessagesRequest,
@@ -727,7 +790,11 @@ pub fn drop_unsupported_params(
         }
         Err(unsupported_param(&model, param, &value, hint))
     };
-    let params = request.params;
+    let params = if context.drop_params {
+        without_refused_sampling_pair(request.params, capabilities, &model)
+    } else {
+        request.params
+    };
     let speed = match &params.speed {
         Some(speed) if !capabilities.supports_speed => {
             reject("speed", speed_repr(speed), "")?;
@@ -1071,6 +1138,23 @@ mod tests {
     }
 
     #[fixture]
+    fn rejects_sampling_pair() -> MessagesModelCapabilities {
+        MessagesModelCapabilities {
+            supports_temperature_with_top_p: false,
+            ..Default::default()
+        }
+    }
+
+    #[fixture]
+    fn thinks_by_default_and_rejects_sampling_pair() -> MessagesModelCapabilities {
+        MessagesModelCapabilities {
+            supports_temperature_with_top_p: false,
+            thinking_on_by_default: true,
+            ..Default::default()
+        }
+    }
+
+    #[fixture]
     fn fast_mode() -> MessagesModelCapabilities {
         MessagesModelCapabilities {
             supports_speed: true,
@@ -1220,6 +1304,100 @@ mod tests {
         #[case] expected: Value,
     ) {
         assert_eq!(transform(fields, capabilities, true), Ok(body(expected)));
+    }
+
+    #[rstest]
+    #[case::plain_pair_keeps_temperature(
+        rejects_sampling_pair(),
+        json!({"temperature": 0.1, "top_p": 1}),
+        json!({"temperature": 0.1})
+    )]
+    #[case::unit_temperature_with_a_real_top_p_keeps_top_p(
+        rejects_sampling_pair(),
+        json!({"temperature": 1, "top_p": 0.5}),
+        json!({"top_p": 0.5})
+    )]
+    #[case::default_thinking_keeps_top_p(
+        thinks_by_default_and_rejects_sampling_pair(),
+        json!({"temperature": 0.1, "top_p": 1}),
+        json!({"top_p": 1})
+    )]
+    #[case::disabled_thinking_on_a_default_thinker_keeps_temperature(
+        thinks_by_default_and_rejects_sampling_pair(),
+        json!({"temperature": 0.1, "top_p": 1, "thinking": {"type": "disabled"}}),
+        json!({"temperature": 0.1, "thinking": {"type": "disabled"}})
+    )]
+    #[case::model_that_takes_the_pair_keeps_both(
+        unmapped(),
+        json!({"temperature": 0.1, "top_p": 1}),
+        json!({"temperature": 0.1, "top_p": 1})
+    )]
+    #[case::temperature_alone_is_kept(
+        rejects_sampling_pair(),
+        json!({"temperature": 0.1}),
+        json!({"temperature": 0.1})
+    )]
+    fn refused_sampling_pair_drops_one_side_under_drop_params(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] fields: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(transform(fields, capabilities, true), Ok(body(expected)));
+    }
+
+    #[rstest]
+    #[case::enabled_thinking(json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}))]
+    #[case::adaptive_thinking(json!({"thinking": {"type": "adaptive"}}))]
+    #[case::reasoning_effort(json!({"reasoning_effort": "low"}))]
+    fn refused_sampling_pair_keeps_top_p_when_the_request_thinks(
+        rejects_sampling_pair: MessagesModelCapabilities,
+        #[case] thinking: Value,
+    ) {
+        assert_eq!(
+            transform(
+                merged(thinking.clone(), json!({"temperature": 0.1, "top_p": 1})),
+                rejects_sampling_pair,
+                true
+            ),
+            transform(
+                merged(thinking, json!({"top_p": 1})),
+                rejects_sampling_pair,
+                true
+            )
+        );
+    }
+
+    #[rstest]
+    fn refused_sampling_pair_keeps_unit_temperature_when_the_request_thinks(
+        rejects_sampling_pair: MessagesModelCapabilities,
+    ) {
+        let thinking = json!({"thinking": {"type": "enabled", "budget_tokens": 1024}});
+        assert_eq!(
+            transform(
+                merged(thinking.clone(), json!({"temperature": 1, "top_p": 0.9})),
+                rejects_sampling_pair,
+                true
+            ),
+            transform(
+                merged(thinking, json!({"temperature": 1})),
+                rejects_sampling_pair,
+                true
+            )
+        );
+    }
+
+    #[rstest]
+    fn refused_sampling_pair_is_forwarded_without_drop_params(
+        rejects_sampling_pair: MessagesModelCapabilities,
+    ) {
+        assert_eq!(
+            transform(
+                json!({"temperature": 0.1, "top_p": 1}),
+                rejects_sampling_pair,
+                false
+            ),
+            Ok(body(json!({"temperature": 0.1, "top_p": 1})))
+        );
     }
 
     #[rstest]

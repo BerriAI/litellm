@@ -7231,7 +7231,7 @@ def test_drop_params_sends_one_of_temperature_and_top_p_when_the_model_rejects_t
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
 
-    result = AnthropicConfig().map_openai_params(
+    result: Final = AnthropicConfig().map_openai_params(
         non_default_params=dict(requested),
         optional_params={},
         model="claude-pair-9",
@@ -7247,7 +7247,7 @@ def test_global_drop_params_sends_one_of_temperature_and_top_p_when_the_model_re
     monkeypatch.setattr(litellm, "drop_params", True)
     monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
 
-    result = AnthropicConfig().map_openai_params(
+    result: Final = AnthropicConfig().map_openai_params(
         non_default_params={"temperature": 0.1, "top_p": 1},
         optional_params={},
         model="claude-pair-9",
@@ -7283,7 +7283,7 @@ def test_drop_params_keeps_top_p_when_thinking_is_on_and_the_model_rejects_the_p
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
 
-    result = AnthropicConfig().map_openai_params(
+    result: Final = AnthropicConfig().map_openai_params(
         non_default_params={"temperature": 0.1, "top_p": 1, "max_tokens": 4096, **thinking},
         optional_params={},
         model="claude-pair-9",
@@ -7293,6 +7293,26 @@ def test_drop_params_keeps_top_p_when_thinking_is_on_and_the_model_rejects_the_p
     assert {name: result[name] for name in ("temperature", "top_p") if name in result} == {"top_p": 1}
 
 
+def test_drop_params_keeps_unit_temperature_when_thinking_is_on_and_the_model_rejects_the_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
+
+    result: Final = AnthropicConfig().map_openai_params(
+        non_default_params={
+            "temperature": 1,
+            "top_p": 0.9,
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        },
+        optional_params={},
+        model="claude-pair-9",
+        drop_params=True,
+    )
+
+    assert {name: result[name] for name in ("temperature", "top_p") if name in result} == {"temperature": 1}
+
+
 @pytest.mark.parametrize("sampling", [{"temperature": 0.1}, {"top_p": 0.9}])
 def test_one_sampling_param_alone_is_forwarded_when_the_model_rejects_the_pair(
     monkeypatch: pytest.MonkeyPatch, sampling: dict[str, float]
@@ -7300,7 +7320,7 @@ def test_one_sampling_param_alone_is_forwarded_when_the_model_rejects_the_pair(
     monkeypatch.setattr(litellm, "drop_params", False)
     monkeypatch.setitem(litellm.model_cost, "claude-pair-9", {"supports_temperature_with_top_p": False})
 
-    result = AnthropicConfig().map_openai_params(
+    result: Final = AnthropicConfig().map_openai_params(
         non_default_params=dict(sampling),
         optional_params={},
         model="claude-pair-9",
@@ -7364,7 +7384,7 @@ def test_config_default_still_fills_the_other_sampling_param_when_the_model_allo
 def test_temperature_and_top_p_both_forwarded_when_the_model_map_allows_the_pair(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(litellm.model_cost, "claude-pair-ok-9", {"supports_temperature_with_top_p": True})
 
-    result = AnthropicConfig().map_openai_params(
+    result: Final = AnthropicConfig().map_openai_params(
         non_default_params={"temperature": 0.5, "top_p": 0.9},
         optional_params={},
         model="claude-pair-ok-9",

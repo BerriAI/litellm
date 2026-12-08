@@ -100,6 +100,7 @@ def _capabilities(fingerprint: _Fingerprint, resolved_model: str, provider: str)
         "supports_legacy_thinking": supports("supports_legacy_thinking"),
         "supports_output_config": supports("supports_output_config"),
         "supports_sampling_params": AnthropicModelInfo._supports_sampling_params(resolved_model),  # pyright: ignore[reportPrivateUsage]  # same gate the handler applies
+        "supports_temperature_with_top_p": not AnthropicModelInfo.rejects_sampling_pair(resolved_model, provider),
         "supports_speed": AnthropicConfig._model_supports_speed_param(resolved_model, provider),  # pyright: ignore[reportPrivateUsage]  # same gate the handler applies
         "supports_mid_conversation_system": supports("supports_mid_conversation_system"),
         "supports_per_turn_effort": supports("supports_per_turn_effort"),

@@ -1146,7 +1146,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         if not (litellm.drop_params or drop_params):
             return SamplingPairRefused()
         if AnthropicModelInfo.will_think(model, custom_llm_provider, requested):
-            return "temperature"
+            return "top_p" if requested["temperature"] == 1 else "temperature"
         return "temperature" if requested["temperature"] == 1 and requested["top_p"] != 1 else "top_p"
 
     @staticmethod

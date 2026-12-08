@@ -3577,6 +3577,7 @@ mod tests {
                 supports_legacy_thinking: false,
                 supports_output_config: false,
                 supports_sampling_params: true,
+                supports_temperature_with_top_p: true,
                 supports_speed: false,
                 supports_mid_conversation_system: false,
                 supports_per_turn_effort: false,
