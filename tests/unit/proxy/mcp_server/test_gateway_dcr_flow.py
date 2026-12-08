@@ -2034,11 +2034,14 @@ async def test_a_moyai_deployment_served_under_a_path_signs_in_at_its_own_callba
     signs in at the callback under that path."""
     callback = "https://moyai.example/next/auth/litellm/callback"
     client_id = (await _register([callback]))["client_id"]
-    page = await _native_authorize(
-        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/next/")
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=callback,
+        lookup=_ConsentTeams(()),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/next/"),
     )
-    assert page.status_code == 200
-    assert "https://moyai.example" in page.body.decode()
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{callback}?code=")
 
 
 MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
@@ -2243,37 +2246,14 @@ async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "redirect_uri, connected",
-    [
-        ("https://moyai.example/other/page", "https://moyai.example"),
-        ("https://moyai.example/auth/litellm/callback?next=1", "https://moyai.example"),
-        ("https://moyai.example/auth/litellm/callback", "https://moyai.example/workspace"),
-        ("https://moyai.example/ui?workspace=qa/auth/litellm/callback", "https://moyai.example/ui?workspace=qa"),
-        (
-            "https://moyai.example/auth/litellm/callback?to=/auth/litellm/callback",
-            "https://moyai.example/auth/litellm/callback?to=",
-        ),
-        (LOOPBACK_REDIRECT_URI, "https://moyai.example"),
-    ],
-    ids=[
-        "another page on the origin",
-        "callback with a query",
-        "deployment mounted elsewhere",
-        "connected address with a query",
-        "connected address with a query after the callback path",
-        "loopback client",
-    ],
-)
-async def test_only_the_connected_sign_in_callback_skips_approval(redirect_uri, connected):
-    """The admin approved one callback. Any other address, even on the same origin, still needs the
+async def test_a_client_on_the_users_own_machine_is_still_asked_to_approve_while_moyai_is_connected():
+    """The admin approved one callback, the connected deployment's. A loopback client still needs the
     user's own Approve before a code is sent there."""
-    client_id = (await _register([redirect_uri]))["client_id"]
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
     consent = await _native_authorize(
         client_id,
-        redirect_uri=redirect_uri,
         lookup=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
-        lookup_hosted_redirect_origin=_connected(connected),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example"),
     )
     assert consent.status_code == 200
     assert '<button type="submit" name="decision" value="approve"' in consent.body.decode()

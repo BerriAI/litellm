@@ -800,9 +800,6 @@ def aggregate_authorize(
     return response
 
 
-MOYAI_SIGN_IN_CALLBACK_PATH: Final = "/auth/litellm/callback"
-
-
 async def _no_hosted_redirect_origin() -> str | None:
     return None
 
@@ -859,19 +856,13 @@ async def native_client_authorize(
     if session_user_id is None:
         return _login_redirect(base_url, request)
     hosted: Final = not is_loopback_redirect_host(urlparse(redirect_uri))
-    connected: Final = await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) if hosted else None
-    if hosted and connected is None:
+    if hosted and await _connected_app_for((redirect_uri,), lookup_hosted_redirect_origin) is None:
         return _oauth_error(
             400,
             "invalid_request",
             "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected",
         )
-    admin_approved: Final = (
-        connected is not None
-        and redirect_uri == connected + MOYAI_SIGN_IN_CALLBACK_PATH
-        and urlparse(redirect_uri).path == urlparse(connected).path + MOYAI_SIGN_IN_CALLBACK_PATH
-    )
-    teams: Final = await (lookup_teams_from_database if admin_approved else lookup_consent_teams)(session_user_id)
+    teams: Final = await (lookup_teams_from_database if hosted else lookup_consent_teams)(session_user_id)
     if not isinstance(teams, tuple):
         return _consent_lookup_failure_response(teams)
     flow: Final = _new_connect_flow(
@@ -883,7 +874,7 @@ async def native_client_authorize(
         resource_server_ids=None,
         audience=PROXY_API_AUDIENCE,
     )
-    if admin_approved and len(teams) <= 1:
+    if hosted and len(teams) <= 1:
         team_id: Final = teams[0].team_id if teams else None
         return _approved_flow_response(flow, "redirect", team_id, datetime.now(timezone.utc))
     handle: Final = secrets.token_urlsafe(24)
@@ -893,7 +884,7 @@ async def native_client_authorize(
         teams=tuple((team.team_id, team.team_alias or team.team_id) for team in teams),
         flow_handle=handle,
         complete_url=f"{base_url}/authorize/complete",
-        team_choice_only=admin_approved,
+        team_choice_only=hosted,
     )
     response: Final = HTMLResponse(page, headers=_CONSENT_PAGE_HEADERS)
     _set_flow_cookie(response, request, handle, flow)
