@@ -316,7 +316,10 @@ const CASES: readonly Case[] = [
   },
 ];
 
-const saveAndCapture = async (server: MCPServer): Promise<Record<string, unknown>> => {
+const saveAndCapture = async (
+  server: MCPServer,
+  editBeforeSaving: () => void = () => undefined,
+): Promise<Record<string, unknown>> => {
   vi.mocked(networking.updateMCPServer).mockResolvedValue(server as never);
   render(
     <MCPServerEdit
@@ -329,6 +332,9 @@ const saveAndCapture = async (server: MCPServer): Promise<Record<string, unknown
     />,
   );
   await act(async () => {
+    editBeforeSaving();
+  });
+  await act(async () => {
     screen.getAllByRole("button", { name: "Save Changes" })[0].click();
   });
   await waitFor(() => {
@@ -338,6 +344,21 @@ const saveAndCapture = async (server: MCPServer): Promise<Record<string, unknown
   return payload as Record<string, unknown>;
 };
 
+const IDENTITY_BINDING = {
+  mode: "enforce",
+  issuer: "https://idp",
+  audiences: ["client"],
+  jwks: { keys: [{ kty: "RSA", kid: "key-1", n: "modulus", e: "AQAB" }] },
+};
+const IDENTITY_BOUND_SERVER: MCPServer = {
+  ...BASE,
+  auth_type: "oauth2",
+  oauth2_flow: "authorization_code",
+  issuer: "https://idp",
+  oauth_identity_binding: IDENTITY_BINDING,
+};
+const SIGNING_KEYS_FIELD = { name: /Identity Binding Signing Keys/ };
+
 describe("mcp_server_edit save payload contract", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -346,6 +367,31 @@ describe("mcp_server_edit save payload contract", () => {
   it.each(CASES.map((c) => [c.label, c] as const))("%s", async (_label, testCase) => {
     const payload = await saveAndCapture(testCase.server);
     expect(payload).toStrictEqual(testCase.expected);
+  });
+
+  it("shows the identity binding signing keys and saves replaced keys with the rest of the binding", async () => {
+    const rotated = { keys: [{ kty: "RSA", kid: "key-2", n: "another-modulus", e: "AQAB" }] };
+
+    const payload = await saveAndCapture(IDENTITY_BOUND_SERVER, () => {
+      const signingKeys = screen.getByRole<HTMLTextAreaElement>("textbox", SIGNING_KEYS_FIELD);
+      expect(JSON.parse(signingKeys.value)).toStrictEqual(IDENTITY_BINDING.jwks);
+      fireEvent.change(signingKeys, { target: { value: JSON.stringify(rotated) } });
+    });
+
+    expect(payload.oauth_identity_binding).toStrictEqual({ ...IDENTITY_BINDING, jwks: rotated });
+  });
+
+  it("does not resend the identity binding when its signing keys are left as loaded", async () => {
+    const payload = await saveAndCapture(IDENTITY_BOUND_SERVER);
+
+    expect(payload).not.toHaveProperty("oauth_identity_binding");
+    expect(payload).not.toHaveProperty("oauth_identity_binding_jwks_json");
+  });
+
+  it("offers no signing keys field for a server without an identity binding", async () => {
+    await saveAndCapture({ ...IDENTITY_BOUND_SERVER, oauth_identity_binding: null });
+
+    expect(screen.queryByRole("textbox", SIGNING_KEYS_FIELD)).not.toBeInTheDocument();
   });
 
   it("never sends a server-owned field the form does not bind", async () => {

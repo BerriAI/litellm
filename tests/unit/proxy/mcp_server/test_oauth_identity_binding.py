@@ -1,3 +1,6 @@
+import hashlib
+import json
+import secrets
 import time
 from collections.abc import Mapping
 from types import SimpleNamespace
@@ -7,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import HTTPException
 from pydantic import ValidationError
 
@@ -665,3 +668,215 @@ async def test_audit_matching_login_without_nonce_does_not_report_failure(caplog
     )
     assert result is None
     assert "oauth_identity_binding audit" not in caplog.text
+
+
+def _unreachable_issuer() -> MagicMock:
+    client: Final = MagicMock()
+    client.get = AsyncMock(side_effect=AssertionError("pinned keys must not be fetched from the issuer"))
+    return client
+
+
+@pytest.mark.asyncio
+async def test_inline_jwks_verify_the_id_token_without_asking_the_issuer_for_keys():
+    token: Final = _sign_id_token({"email": "alice@example.com", "email_verified": True})
+    issuer: Final = _unreachable_issuer()
+
+    with patch(  # test-quality-ok: no HTTP dependency injection seam exists for JWKS fetching
+        "litellm.proxy.mcp_server.oauth_identity_binding.get_async_httpx_client",
+        return_value=issuer,
+    ):
+        proof: Final = await enforce_oauth_identity_binding(
+            server=_server(jwks={"keys": [_PUBLIC_JWK]}),
+            token_response={"access_token": "at", "id_token": token},
+            litellm_user_id="user-a",
+            grant_type="authorization_code",
+            expected_nonce="test-nonce",
+            refresh_ownership=None,
+            caller_principal_loader=_caller_loader("alice@example.com"),
+        )
+
+    assert proof is not None
+    issuer.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inline_jwks_reject_an_id_token_signed_by_a_key_that_is_not_pinned():
+    token: Final = _sign_id_token({"email": "alice@example.com", "email_verified": True})
+    another_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+    unpinned: Final = {**jwt.algorithms.RSAAlgorithm.to_jwk(another_key, as_dict=True), "kid": KID}
+
+    with pytest.raises(HTTPException) as refused:
+        await enforce_oauth_identity_binding(
+            server=_server(jwks={"keys": [unpinned]}),
+            token_response={"access_token": "at", "id_token": token},
+            litellm_user_id="user-a",
+            grant_type="authorization_code",
+            expected_nonce="test-nonce",
+            refresh_ownership=None,
+            caller_principal_loader=_caller_loader("alice@example.com"),
+        )
+
+    assert refused.value.status_code == 403
+    assert refused.value.detail["error"] == "oauth_identity_binding_failed"
+
+
+_PRIVATE_JWK: Final = {**jwt.algorithms.RSAAlgorithm.to_jwk(_PRIVATE_KEY, as_dict=True), "kid": KID}
+_SHARED_SECRET: Final = secrets.token_urlsafe(32)
+_EC_PRIVATE_JWK: Final = {
+    **jwt.algorithms.ECAlgorithm.to_jwk(ec.generate_private_key(ec.SECP256R1()), as_dict=True),
+    "kid": "ec-key",
+}
+
+
+@pytest.mark.parametrize(
+    ("policy", "reason"),
+    [
+        *(
+            pytest.param(
+                {"jwks": {"keys": [{**_PUBLIC_JWK, member: _PRIVATE_JWK[member]}]}}, "must be a public key", id=member
+            )
+            for member in ("d", "p", "q", "dp", "dq", "qi")
+        ),
+        pytest.param(
+            {"jwks": {"keys": [{**_PUBLIC_JWK, "oth": [{"r": "AQAB", "d": "AQAB", "t": "AQAB"}]}]}},
+            "must be a public key",
+            id="oth",
+        ),
+        pytest.param({"jwks": {"keys": [_PUBLIC_JWK, _EC_PRIVATE_JWK]}}, "keys[1] must be a public key", id="ec-d"),
+        pytest.param(
+            {"jwks": {"keys": [{"kty": "oct", "kid": "shared", "k": _SHARED_SECRET}]}},
+            "must be a public key",
+            id="oct",
+        ),
+        pytest.param({"jwks": {"keys": [{"kty": "oct", "kid": "shared"}]}}, "must be a public key", id="oct-without-k"),
+        pytest.param(
+            {"jwks": {"keys": [{"kty": "RSA", "kid": "shared", "k": _SHARED_SECRET}]}},
+            "must be a public key",
+            id="k-under-another-kty",
+        ),
+        pytest.param(
+            {"jwks": {"keys": [{name: value for name, value in _PUBLIC_JWK.items() if name != "kid"}]}},
+            "needs a 'kid'",
+            id="no-kid",
+        ),
+        pytest.param({"jwks": {"keys": [{**_PUBLIC_JWK, "kid": ""}]}}, "needs a 'kid'", id="empty-kid"),
+        pytest.param(
+            {"jwks": {"keys": [{"kty": "RSA", "kid": KID, "e": _PUBLIC_JWK["e"]}]}}, "not a valid JWK", id="no-modulus"
+        ),
+        pytest.param({"jwks": {"keys": [{"kty": "unknown", "kid": KID}]}}, "not a valid JWK", id="unknown-kty"),
+        pytest.param({"jwks": {"keys": [_PRIVATE_PEM.decode()]}}, "non-empty 'keys' array", id="pem-instead-of-jwk"),
+        pytest.param({"jwks": {"keys": []}}, "non-empty 'keys' array", id="no-keys"),
+        pytest.param({"jwks": _PRIVATE_JWK}, "non-empty 'keys' array", id="a-key-instead-of-a-set"),
+        pytest.param({"jwks": _PRIVATE_PEM.decode()}, "non-empty 'keys' array", id="pem-instead-of-a-set"),
+        pytest.param(
+            {"jwks": {"keys": [_PUBLIC_JWK]}, "jwks_url": "https://idp.example.com/jwks"},
+            "either jwks or jwks_url",
+            id="both-key-sources",
+        ),
+    ],
+)
+def test_identity_binding_refuses_inline_jwks_that_are_not_pinned_public_keys(policy, reason):
+    with pytest.raises(ValidationError) as refused:
+        _server(**policy)
+
+    rendered: Final = f"{refused.value}{refused.value.errors()}"
+    assert reason in rendered
+    secret_values: Final = (
+        *(_PRIVATE_JWK[member] for member in ("d", "p", "q", "dp", "dq", "qi")),
+        _EC_PRIVATE_JWK["d"],
+        _SHARED_SECRET,
+        *_PRIVATE_PEM.decode().splitlines()[1:-1],
+    )
+    assert not any(value[-16:] in rendered for value in secret_values)
+
+
+def test_identity_binding_keeps_only_the_public_keys_of_the_inline_jwks_it_was_given():
+    ec_public: Final = {
+        **jwt.algorithms.ECAlgorithm.to_jwk(ec.generate_private_key(ec.SECP256R1()).public_key(), as_dict=True),
+        "kid": "ec-key",
+    }
+
+    binding: Final = _server(
+        jwks={"keys": [_PUBLIC_JWK, ec_public], "retired_keys": [_PRIVATE_JWK]}
+    ).oauth_identity_binding
+
+    assert binding is not None
+    assert binding.model_dump(mode="json")["jwks"] == {"keys": [_PUBLIC_JWK, ec_public]}
+
+
+def _user_id_binding(**policy: object) -> MCPOAuthIdentityBinding:
+    return MCPOAuthIdentityBinding(
+        **{
+            "mode": "enforce",
+            "issuer": ISSUER,
+            "audiences": [AUDIENCE],
+            "principal_claim": "sub",
+            "caller_field": "user_id",
+            **policy,
+        }
+    )
+
+
+def _proof_stored_before_inline_jwks(policy: Mapping[str, object], user_id: str, server_id: str) -> str:
+    stored_policy: Final = {
+        "mode": "enforce",
+        "issuer": ISSUER,
+        "jwks_url": None,
+        "audiences": [AUDIENCE],
+        "principal_claim": "sub",
+        "caller_field": "user_id",
+        "require_email_verified": True,
+        **policy,
+    }
+    payload: Final = json.dumps(("oidc-nonce-v1", server_id, user_id, user_id, stored_policy), sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {},
+        {"jwks_url": "https://idp.example.com/jwks"},
+        {"mode": "audit", "audiences": [AUDIENCE, "second-client"], "require_email_verified": False},
+    ],
+)
+async def test_binding_proof_stored_before_inline_jwks_still_matches(policy):
+    proof: Final = await current_binding_proof(_user_id_binding(**policy), "alice", "srv-1")
+
+    assert proof == _proof_stored_before_inline_jwks(policy, "alice", "srv-1")
+
+
+@pytest.mark.asyncio
+async def test_adding_or_rotating_inline_jwks_keeps_the_stored_binding_proof():
+    rotated_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+    rotated: Final = {**jwt.algorithms.RSAAlgorithm.to_jwk(rotated_key, as_dict=True), "kid": "rotated"}
+    stored: Final = _proof_stored_before_inline_jwks({}, "alice", "srv-1")
+
+    for jwks in ({"keys": [_PUBLIC_JWK]}, {"keys": [rotated]}, {"keys": [_PUBLIC_JWK, rotated]}):
+        assert await current_binding_proof(_user_id_binding(jwks=jwks), "alice", "srv-1") == stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"mode": "audit"},
+        {"issuer": "https://another-idp.example.com"},
+        {"jwks_url": "https://idp.example.com/another-jwks"},
+        {"audiences": ["another-client"]},
+        {"principal_claim": "preferred_username"},
+        {"caller_field": "user_email"},
+        {"require_email_verified": False},
+    ],
+)
+async def test_every_binding_policy_field_still_invalidates_the_stored_proof(changed):
+    from litellm.proxy.mcp_server.oauth_identity_binding import credential_binding_matches
+
+    binding: Final = _user_id_binding(jwks_url="https://idp.example.com/jwks")
+    edited: Final = _user_id_binding(**{"jwks_url": "https://idp.example.com/jwks", **changed})
+    credential: Final = {"identity_binding_proof": await current_binding_proof(binding, "alice", "srv-1")}
+    load_alice: Final = _caller_loader("alice")
+
+    assert await credential_binding_matches(binding, "alice", "srv-1", credential, load_alice)
+    assert not await credential_binding_matches(edited, "alice", "srv-1", credential, load_alice)

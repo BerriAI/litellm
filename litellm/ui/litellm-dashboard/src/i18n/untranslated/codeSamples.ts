@@ -24,6 +24,7 @@ export const codeSamples = {
     exampleServerName: "Zapier Gmail",
     idJagSigningAlgorithm: "RS256",
     oauthExtraParamsJson: '{\n  "organization": "my-org",\n  "team.id": "123"\n}',
+    identityBindingJwksJson: '{\n  "keys": [{ "kty": "RSA", "kid": "key-1", "n": "...", "e": "AQAB" }]\n}',
     entraOboScope: "api://<app-id>/.default",
     upstreamTokenHeader: "Authorization",
     envJson: '{\n  "KEY": "value"\n}',

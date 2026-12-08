@@ -13198,7 +13198,8 @@
         "invalidStdioJson": "Invalid JSON in stdio configuration",
         "invalidStdioEnvJson": "Invalid JSON in stdio env configuration",
         "stdioCommandRequired": "Stdio transport requires a command",
-        "invalidTokenValidationJson": "Invalid JSON in Token Validation Rules"
+        "invalidTokenValidationJson": "Invalid JSON in Token Validation Rules",
+        "invalidIdentityBindingJwksJson": "Invalid JSON in Identity Binding Signing Keys"
       }
     },
     "editToolPreview": {
@@ -13609,6 +13610,10 @@
           "label": "Token Validation Rules (optional)",
           "tooltip": "JSON object of key-value rules checked against the OAuth token response before storing. Supports dot-notation for nested fields (e.g. {\"organization\": \"my-org\", \"team.id\": \"123\"}). Tokens that fail validation are rejected with HTTP 403.",
           "invalidJson": "Must be valid JSON"
+        },
+        "identityBindingJwks": {
+          "label": "Identity Binding Signing Keys (JWKS, optional)",
+          "tooltip": "Public signing keys, as a JWK Set, that verify the identity provider's ID token for this server's OAuth identity binding. Use it when the provider does not serve its keys to anonymous callers. Every key needs a kid, private and symmetric keys are rejected, and it cannot be combined with a JWKS URL."
         },
         "tokenStorageTtl": {
           "label": "Token Storage TTL (seconds, optional)",

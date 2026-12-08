@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import queue
 import re
 import secrets
 import textwrap
@@ -3082,3 +3083,218 @@ def test_transient_refresh_failure_preserves_the_grant_and_is_retryable(gateway:
 
         recovered: Final = call_tool(gateway, key, identity, f"{alias}-add", ADD)
         assert recovered.status_code == 200, recovered.text
+
+
+@dataclass(frozen=True, slots=True)
+class _IdTokenKey:
+    private_key: RSAPrivateKey
+    kid: str
+
+    @property
+    def public_jwk(self) -> dict[str, object]:
+        encoded: Final = jwt.algorithms.RSAAlgorithm.to_jwk(self.private_key.public_key())
+        return {**TypeAdapter(dict[str, object]).validate_json(encoded), "kid": self.kid}
+
+
+def _id_token_key(kid: str) -> _IdTokenKey:
+    return _IdTokenKey(generate_private_key(public_exponent=65537, key_size=2048), kid)
+
+
+@dataclass(frozen=True, slots=True)
+class _ScriptedIdToken:
+    key: _IdTokenKey
+    claims: Mapping[str, str]
+    nonce: str | None = None
+
+    def signed(self, nonce: str) -> str:
+        return _signed_subject_token(self.key.private_key, {**self.claims, "nonce": self.nonce or nonce}, self.key.kid)
+
+
+@dataclass(frozen=True, slots=True)
+class _PinnedKeysRig:
+    auth: AuthorizationServer
+    peer: McpPeer
+    alias: str
+    identity: str
+    client_id: str
+    binding: Mapping[str, object]
+    next_id_token: "queue.SimpleQueue[_ScriptedIdToken]"
+
+    def granted_user(self, scenario: Scenario) -> tuple[str, str]:
+        grant: Final = {"mcp_servers": [self.identity]}
+        user_id: Final = scenario.user(object_permission=grant)
+        return user_id, scenario.key(user_id=user_id, object_permission=grant)
+
+    def claims(self, user_id: str) -> dict[str, str]:
+        return {"iss": self.auth.issuer, "aud": "pinned-keys", "sub": user_id}
+
+    def sign_in(self, gateway: Gateway, key: str, id_token: _ScriptedIdToken) -> httpx.Response:
+        self.next_id_token.put(id_token)
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, self.auth, self.alias, key, self.client_id, pkce)
+        return _redeem(gateway, self.alias, key, self.client_id, code, pkce)
+
+    def key_requests(self) -> tuple[str, ...]:
+        return tuple(
+            request.target
+            for request in self.auth.drain()
+            if urlsplit(request.target).path in ("/jwks", "/.well-known/openid-configuration")
+        )
+
+
+@contextmanager
+def _pinned_keys_rig(gateway: Gateway, scenario: Scenario, pinned: tuple[_IdTokenKey, ...]) -> Iterator[_PinnedKeysRig]:
+    """An enforced identity binding whose issuer refuses anonymous key downloads, so only the keys
+    pinned in the binding's ``jwks`` can verify an ID token."""
+    next_id_token: Final[queue.SimpleQueue[_ScriptedIdToken]] = queue.SimpleQueue()
+    with mcp_peer() as peer, oauth_server(id_token=lambda nonce: next_id_token.get_nowait().signed(nonce)) as auth:
+        alias: Final = "pin" + uuid.uuid4().hex[:8]
+        binding: Final = {
+            "mode": "enforce",
+            "issuer": auth.issuer,
+            "audiences": ["pinned-keys"],
+            "principal_claim": "sub",
+            "caller_field": "user_id",
+            "jwks": {"keys": [key.public_jwk for key in pinned]},
+        }
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "ac-client", "client_secret": "ac-secret", "scopes": ["tools.call"]},
+            oauth_identity_binding=binding,
+        )
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+        yield _PinnedKeysRig(auth, peer, alias, identity, client_id, binding, next_id_token)
+
+
+def test_pinned_inline_jwks_verify_the_id_token_when_the_issuer_refuses_anonymous_key_downloads(
+    gateway: Gateway,
+) -> None:
+    signing: Final = _id_token_key("pinned-a")
+    with gateway.scenario() as scenario, _pinned_keys_rig(gateway, scenario, (signing,)) as rig:
+        user_id, key = rig.granted_user(scenario)
+        assert httpx.get(rig.auth.issuer + "/jwks").status_code == 401
+        rig.auth.drain()
+
+        redeemed: Final = rig.sign_in(gateway, key, _ScriptedIdToken(signing, rig.claims(user_id)))
+
+        assert redeemed.status_code == 200, redeemed.text
+        assert rig.key_requests() == ()
+        assert _user_credential_row_count(user_id, rig.identity) == 1
+        rig.peer.drain()
+        called: Final = call_tool(gateway, key, rig.identity, f"{rig.alias}-add", ADD)
+        assert called.status_code == 200, called.text
+        assert _authorizations(rig.peer) == (f"Bearer {_issued_token(redeemed.json())}".encode(),)
+
+
+@pytest.mark.parametrize(
+    ("fault", "error", "description"),
+    [
+        ("unpinned_key", "oauth_identity_binding_failed", "id_token validation failed"),
+        ("unpinned_kid", "oauth_identity_binding_failed", "not found in the issuer's JWKS"),
+        ("another_principal", "oauth_principal_mismatch", "does not match the selected credential owner"),
+        ("another_nonce", "oauth_identity_binding_failed", "id_token nonce does not match"),
+        ("another_issuer", "oauth_identity_binding_failed", "id_token validation failed"),
+        ("another_audience", "oauth_identity_binding_failed", "id_token validation failed"),
+    ],
+)
+def test_pinned_inline_jwks_still_refuse_an_id_token_that_fails_any_binding_check(
+    gateway: Gateway, fault: str, error: str, description: str
+) -> None:
+    pinned: Final = _id_token_key("pinned-a")
+    with gateway.scenario() as scenario, _pinned_keys_rig(gateway, scenario, (pinned,)) as rig:
+        user_id, key = rig.granted_user(scenario)
+        valid: Final = _ScriptedIdToken(pinned, rig.claims(user_id))
+        faulty: Final = {
+            "unpinned_key": _ScriptedIdToken(_id_token_key(pinned.kid), valid.claims),
+            "unpinned_kid": _ScriptedIdToken(_id_token_key("retired"), valid.claims),
+            "another_principal": _ScriptedIdToken(pinned, {**valid.claims, "sub": scenario.user()}),
+            "another_nonce": _ScriptedIdToken(pinned, valid.claims, nonce="another-transaction"),
+            "another_issuer": _ScriptedIdToken(pinned, {**valid.claims, "iss": "https://another-issuer.example"}),
+            "another_audience": _ScriptedIdToken(pinned, {**valid.claims, "aud": "another-audience"}),
+        }[fault]
+        rig.auth.drain()
+
+        refused: Final = rig.sign_in(gateway, key, faulty)
+
+        assert refused.status_code == 403, refused.text
+        detail: Final = TypeAdapter(dict[str, object]).validate_python(_response_object(refused)["detail"])
+        assert detail["error"] == error, refused.text
+        assert description in str(detail["error_description"]), refused.text
+        assert rig.key_requests() == ()
+        assert _user_credential_row_count(user_id, rig.identity) == 0
+        assert rig.sign_in(gateway, key, valid).status_code == 200
+
+
+def test_rotating_pinned_inline_jwks_keeps_bound_credentials_and_retires_the_removed_key(gateway: Gateway) -> None:
+    retired: Final = _id_token_key("pinned-a")
+    current: Final = _id_token_key("pinned-b")
+    with gateway.scenario() as scenario, _pinned_keys_rig(gateway, scenario, (retired,)) as rig:
+        user_id, key = rig.granted_user(scenario)
+        latecomer_id, latecomer = rig.granted_user(scenario)
+        issued: Final = rig.sign_in(gateway, key, _ScriptedIdToken(retired, rig.claims(user_id)))
+        assert issued.status_code == 200, issued.text
+
+        rotated: Final = gateway.request(
+            "PUT",
+            "/v1/mcp/server",
+            {
+                "server_id": rig.identity,
+                "oauth_identity_binding": {**rig.binding, "jwks": {"keys": [current.public_jwk]}},
+            },
+        )
+        assert rotated.status_code == 202, rotated.text
+        rig.peer.drain()
+        rig.auth.drain()
+
+        after_rotation: Final = call_tool(gateway, key, rig.identity, f"{rig.alias}-add", ADD)
+        assert after_rotation.status_code == 200, after_rotation.text
+        assert _authorizations(rig.peer) == (f"Bearer {_issued_token(issued.json())}".encode(),)
+        refreshed: Final = gateway.client.post(
+            f"/{rig.alias}/token",
+            headers={"x-litellm-api-key": key},
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": issued.json()["refresh_token"],
+                "client_id": rig.client_id,
+            },
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        assert refreshed.json()["access_token"] != issued.json()["access_token"]
+
+        with_retired_key: Final = rig.sign_in(
+            gateway, latecomer, _ScriptedIdToken(retired, rig.claims(latecomer_id))
+        )
+        assert with_retired_key.status_code == 403, with_retired_key.text
+        assert _user_credential_row_count(latecomer_id, rig.identity) == 0
+        with_current_key: Final = rig.sign_in(
+            gateway, latecomer, _ScriptedIdToken(current, rig.claims(latecomer_id))
+        )
+        assert with_current_key.status_code == 200, with_current_key.text
+        assert rig.key_requests() == ()
+
+        repointed: Final = gateway.request(
+            "PUT",
+            "/v1/mcp/server",
+            {
+                "server_id": rig.identity,
+                "oauth_identity_binding": {
+                    **rig.binding,
+                    "jwks": {"keys": [current.public_jwk]},
+                    "audiences": ["another-audience"],
+                },
+            },
+        )
+        assert repointed.status_code == 202, repointed.text
+        rig.peer.drain()
+        after_policy_change: Final = call_tool(gateway, key, rig.identity, f"{rig.alias}-add", ADD)
+        assert after_policy_change.status_code == 401, after_policy_change.text
+        assert tool_calls(rig.peer.drain()) == ()

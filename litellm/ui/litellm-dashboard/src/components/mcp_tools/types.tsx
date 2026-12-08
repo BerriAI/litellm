@@ -500,6 +500,7 @@ export interface MCPServer {
   /** Per-user OAuth token storage settings (interactive OAuth only) */
   token_validation?: Record<string, any> | null;
   token_storage_ttl_seconds?: number | null;
+  oauth_identity_binding?: (Record<string, unknown> & { jwks?: unknown }) | null;
 
   /**
    * Admin-configured env vars interpolated into static_headers via ${NAME}.

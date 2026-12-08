@@ -10,7 +10,10 @@ from typing import Final, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import jwt
 import pytest
+import yaml
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
 from integration._support.client import Gateway, Scenario, eventually, until_asserted
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, register_mcp, tool_names
@@ -696,3 +699,132 @@ def test_enforced_binding_rolls_back_an_edit_that_changes_the_inferred_grant(
         assert result.status_code == 400, result.text
         assert "oauth_identity_binding" in result.json()["detail"]
         assert read_rows(snapshot, (server_id,)) == before
+
+
+def _signing_jwk(kid: str, *, private: bool = False) -> dict[str, object]:
+    key: Final = generate_private_key(public_exponent=65537, key_size=2048)
+    encoded: Final = jwt.algorithms.RSAAlgorithm.to_jwk(key if private else key.public_key())
+    return {**TypeAdapter(dict[str, object]).validate_json(encoded), "kid": kid}
+
+
+def test_identity_binding_inline_jwks_round_trip_through_create_update_and_read(gateway: Gateway) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        first: Final = {"keys": [_signing_jwk("first")]}
+        rotated: Final = {"keys": [_signing_jwk("second"), _signing_jwk("third")]}
+        binding: Final = {"mode": "enforce", "issuer": auth.issuer, "audiences": ["integration"]}
+        server_id: Final = register_mcp(
+            scenario,
+            peer,
+            "pinned" + uuid.uuid4().hex[:10],
+            auth_type="oauth2",
+            authorization_url=auth.issuer + "/authorize",
+            token_url=auth.issuer + "/token",
+            oauth_identity_binding={**binding, "jwks": first},
+        )
+        path: Final = f"/v1/mcp/server/{server_id}"
+        saved: Final = until_asserted(lambda: gateway.get(path))
+        assert TypeAdapter(dict[str, object]).validate_python(saved["oauth_identity_binding"])["jwks"] == first
+        listed: Final = gateway.request("GET", "/v1/mcp/server")
+        assert listed.status_code == 200, listed.text
+        assert (
+            next(row for row in listed.json() if row["server_id"] == server_id)["oauth_identity_binding"]["jwks"]
+            == first
+        )
+
+        updated: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth_identity_binding": {**binding, "jwks": rotated}}
+        )
+
+        assert updated.status_code == 202, updated.text
+        assert updated.json()["oauth_identity_binding"]["jwks"] == rotated
+        eventually(lambda: gateway.get(path), lambda row: row["oauth_identity_binding"]["jwks"] == rotated)
+        stored: Final = read_rows(
+            'SELECT oauth_identity_binding FROM "LiteLLM_MCPServerTable" WHERE server_id=%s', (server_id,)
+        )
+        assert TypeAdapter(dict[str, object]).validate_python(stored[0]["oauth_identity_binding"])["jwks"] == rotated
+
+
+@pytest.mark.parametrize(
+    "unsafe", ("private_key", "symmetric_key", "no_kid", "malformed_key", "no_keys", "jwks_and_jwks_url")
+)
+def test_identity_binding_refuses_inline_jwks_that_are_not_pinned_public_keys(gateway: Gateway, unsafe: str) -> None:
+    with mcp_peer() as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        public: Final = _signing_jwk("pinned")
+        private: Final = _signing_jwk("leaked", private=True)
+        shared_secret: Final = uuid.uuid4().hex + uuid.uuid4().hex
+        rejected: Final = {
+            "private_key": {"jwks": {"keys": [public, private]}},
+            "symmetric_key": {"jwks": {"keys": [{"kty": "oct", "kid": "shared", "k": shared_secret}]}},
+            "no_kid": {"jwks": {"keys": [{name: value for name, value in public.items() if name != "kid"}]}},
+            "malformed_key": {"jwks": {"keys": [{"kty": "RSA", "kid": "broken", "e": public["e"]}]}},
+            "no_keys": {"jwks": {"keys": []}},
+            "jwks_and_jwks_url": {"jwks": {"keys": [public]}, "jwks_url": auth.issuer + "/jwks"},
+        }[unsafe]
+        binding: Final = {"mode": "enforce", "issuer": auth.issuer, "audiences": ["integration"]}
+        pinned: Final = {**binding, "jwks": {"keys": [public]}}
+        oauth: Final = {
+            "auth_type": "oauth2",
+            "authorization_url": auth.issuer + "/authorize",
+            "token_url": auth.issuer + "/token",
+        }
+        server_id: Final = register_mcp(
+            scenario, peer, "pinned" + uuid.uuid4().hex[:10], **oauth, oauth_identity_binding=pinned
+        )
+        refused_id: Final = str(uuid.uuid4())
+
+        created: Final = gateway.request(
+            "POST",
+            "/v1/mcp/server",
+            {
+                **peer.registration(),
+                **oauth,
+                "server_id": refused_id,
+                "server_name": "refused" + uuid.uuid4().hex[:10],
+                "oauth_identity_binding": {**binding, **rejected},
+            },
+        )
+        updated: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": server_id, "oauth_identity_binding": {**binding, **rejected}}
+        )
+
+        for response in (created, updated):
+            assert response.status_code == 422, response.text
+            assert "jwks" in response.text, response.text
+            leaked: Final = tuple(
+                value for value in (private["d"], private["p"], shared_secret) if str(value) in response.text
+            )
+            assert leaked == (), "the validation error echoed key material"
+        assert gateway.request("GET", f"/v1/mcp/server/{refused_id}").status_code == 404
+        assert gateway.get(f"/v1/mcp/server/{server_id}")["oauth_identity_binding"]["jwks"] == pinned["jwks"]
+
+
+def test_config_file_identity_binding_carries_its_inline_jwks(gateway: Gateway, tmp_path: Path) -> None:
+    with mcp_peer() as peer, oauth_server() as auth:
+        alias: Final = "pinned_config_" + uuid.uuid4().hex[:8]
+        server_id: Final = "pinned-" + uuid.uuid4().hex[:12]
+        jwks: Final = {"keys": [_signing_jwk("from-config")]}
+        config: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
+        config["mcp_servers"] = {
+            alias: {
+                **peer.registration(),
+                "alias": alias,
+                "server_id": server_id,
+                "auth_type": "oauth2",
+                "oauth2_flow": "authorization_code",
+                "authorization_url": auth.issuer + "/authorize",
+                "token_url": auth.issuer + "/token",
+                "oauth_identity_binding": {
+                    "mode": "enforce",
+                    "issuer": auth.issuer,
+                    "audiences": ["integration"],
+                    "jwks": jwks,
+                },
+            }
+        }
+        config_path: Final = tmp_path / "pinned-jwks.yaml"
+        config_path.write_text(yaml.safe_dump(config))
+
+        with owned_proxy(gateway, tmp_path, {}, config=config_path) as candidate:
+            loaded: Final = candidate.get(f"/v1/mcp/server/{server_id}")
+
+        assert TypeAdapter(dict[str, object]).validate_python(loaded["oauth_identity_binding"])["jwks"] == jwks

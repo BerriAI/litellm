@@ -13166,7 +13166,8 @@
         "invalidStdioJson": "stdio 配置中的 JSON 无效",
         "invalidStdioEnvJson": "stdio 环境变量配置中的 JSON 无效",
         "stdioCommandRequired": "Stdio 传输需要提供命令",
-        "invalidTokenValidationJson": "令牌验证规则中的 JSON 无效"
+        "invalidTokenValidationJson": "令牌验证规则中的 JSON 无效",
+        "invalidIdentityBindingJwksJson": "身份绑定签名密钥中的 JSON 无效"
       }
     },
     "editToolPreview": {
@@ -13577,6 +13578,10 @@
           "label": "令牌校验规则（可选）",
           "tooltip": "在存储 OAuth 令牌前，对令牌响应进行键值规则校验，规则使用 JSON 对象。支持用点号指定嵌套字段，例如 {\"organization\": \"my-org\", \"team.id\": \"123\"}。校验失败的令牌将被拒绝，返回 HTTP 403。",
           "invalidJson": "必须是有效的 JSON"
+        },
+        "identityBindingJwks": {
+          "label": "身份绑定签名密钥（JWKS，可选）",
+          "tooltip": "以 JWK Set 形式提供的公开签名密钥，用于为此服务器的 OAuth 身份绑定验证身份提供方的 ID 令牌。当身份提供方不向匿名调用方提供密钥时使用。每个密钥都需要 kid，私钥和对称密钥会被拒绝，并且不能与 JWKS URL 同时使用。"
         },
         "tokenStorageTtl": {
           "label": "令牌保存 TTL（秒，可选）",

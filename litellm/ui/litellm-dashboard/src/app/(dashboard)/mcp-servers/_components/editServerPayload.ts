@@ -33,6 +33,7 @@ export interface EditServerFormValues {
   readonly oauth_passthrough?: boolean;
   readonly dcr_bridge?: boolean;
   readonly token_validation_json?: string;
+  readonly oauth_identity_binding_jwks_json?: string;
   readonly mcp_access_groups?: readonly MCPAccessGroupValue[];
   readonly transport?: string;
   readonly server_name?: string;
@@ -94,7 +95,8 @@ export type BuildEditPayloadResult =
   | { readonly kind: "invalid_stdio_json" }
   | { readonly kind: "invalid_stdio_env_json" }
   | { readonly kind: "stdio_command_required" }
-  | { readonly kind: "invalid_token_validation_json" };
+  | { readonly kind: "invalid_token_validation_json" }
+  | { readonly kind: "invalid_identity_binding_jwks_json" };
 
 interface StdioFields {
   readonly command: string;
@@ -110,6 +112,15 @@ type StdioFieldsResult =
   | { readonly kind: "stdio_command_required" };
 
 type TokenValidationResult = { readonly kind: "ok"; readonly value: unknown } | { readonly kind: "invalid" };
+
+const parseOptionalJson = (raw: string | undefined): TokenValidationResult => {
+  if (!raw || raw.trim() === "") return { kind: "ok", value: null };
+  try {
+    return { kind: "ok", value: JSON.parse(raw) };
+  } catch {
+    return { kind: "invalid" };
+  }
+};
 
 const assertNever = (value: never): never => {
   throw new Error(`unhandled edit payload result: ${JSON.stringify(value)}`);
@@ -132,6 +143,8 @@ export const editPayloadErrorMessage = (
       return t("mcpServers.editServerPayload.errors.stdioCommandRequired");
     case "invalid_token_validation_json":
       return t("mcpServers.editServerPayload.errors.invalidTokenValidationJson");
+    case "invalid_identity_binding_jwks_json":
+      return t("mcpServers.editServerPayload.errors.invalidIdentityBindingJwksJson");
     default:
       return assertNever(result);
   }
@@ -300,6 +313,7 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     oauth_passthrough: oauthPassthroughRaw,
     dcr_bridge: dcrBridgeRaw,
     token_validation_json: rawTokenValidationJson,
+    oauth_identity_binding_jwks_json: rawIdentityBindingJwksJson,
     ...rawRestValues
   } = values;
 
@@ -323,17 +337,19 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
   const restValues =
     rawRestValues.transport === TRANSPORT.OPENAPI ? { ...rawRestValues, transport: "http" } : rawRestValues;
 
-  const tokenValidation = ((): TokenValidationResult => {
-    if (!rawTokenValidationJson || rawTokenValidationJson.trim() === "") return { kind: "ok", value: null };
-    try {
-      return { kind: "ok", value: JSON.parse(rawTokenValidationJson) };
-    } catch {
-      return { kind: "invalid" };
-    }
-  })();
+  const tokenValidation = parseOptionalJson(rawTokenValidationJson);
   if (tokenValidation.kind === "invalid") {
     return { kind: "invalid_token_validation_json" };
   }
+  const identityBindingJwks = parseOptionalJson(rawIdentityBindingJwksJson);
+  if (identityBindingJwks.kind === "invalid") {
+    return { kind: "invalid_identity_binding_jwks_json" };
+  }
+  const identityBinding = mcpServer.oauth_identity_binding;
+  const identityBindingJwksEdited =
+    identityBinding != null &&
+    typeof rawIdentityBindingJwksJson === "string" &&
+    JSON.stringify(identityBindingJwks.value) !== JSON.stringify(identityBinding.jwks ?? null);
 
   const mcpInfoServerName =
     restValues.server_name ||
@@ -427,6 +443,9 @@ export const buildEditServerPayload = (values: EditServerFormValues, ui: EditSer
     // Include token_validation when it is set (non-null) or when clearing an existing value
     ...(tokenValidation.value !== null || mcpServer.token_validation
       ? { token_validation: tokenValidation.value }
+      : {}),
+    ...(identityBindingJwksEdited
+      ? { oauth_identity_binding: { ...identityBinding, jwks: identityBindingJwks.value } }
       : {}),
     ...credentialsEntry,
   };

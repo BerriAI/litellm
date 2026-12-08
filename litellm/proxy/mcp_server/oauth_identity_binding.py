@@ -98,6 +98,8 @@ class BindingValidator(Protocol):
 
 
 async def _fetch_issuer_jwks(binding: MCPOAuthIdentityBinding) -> Sequence[Mapping[str, object]]:
+    if binding.jwks is not None:
+        return binding.jwks["keys"]
     jwks_url: Final[str] = binding.jwks_url or await _discover_jwks_url(binding.issuer)
     cached: Final = await _jwks_cache.async_get_cache(jwks_url)
     if isinstance(cached, list):
@@ -235,7 +237,7 @@ async def current_binding_proof(
 
 def _binding_proof(binding: MCPOAuthIdentityBinding, user_id: str, server_id: str, principal: str) -> str:
     payload: Final = json.dumps(
-        ("oidc-nonce-v1", server_id, user_id, principal, binding.model_dump(mode="json")),
+        ("oidc-nonce-v1", server_id, user_id, principal, binding.model_dump(mode="json", exclude={"jwks"})),
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()

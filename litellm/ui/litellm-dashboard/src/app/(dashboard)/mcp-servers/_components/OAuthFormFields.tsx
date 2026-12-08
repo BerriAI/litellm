@@ -34,6 +34,8 @@ interface OAuthFlowStatus {
 interface OAuthFormFieldsProps {
   isM2M: boolean;
   isEditing?: boolean;
+  /** The saved server has an OAuth identity binding, whose inline signing keys this form can replace. */
+  hasIdentityBinding?: boolean;
   oauthFlow?: OAuthFlowStatus;
   initialFlowType?: string;
   /** Link to provider docs for creating an OAuth app (e.g. GitHub). */
@@ -82,6 +84,7 @@ const UpstreamResourceField: React.FC = () => {
 const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
   isM2M,
   isEditing = false,
+  hasIdentityBinding = false,
   oauthFlow,
   initialFlowType,
   docsUrl,
@@ -380,6 +383,31 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               />
             )}
           </MountedFormField>
+          {hasIdentityBinding && (
+            <MountedFormField
+              label={
+                <FieldLabel
+                  label={t("mcpServers.oauthFormFields.interactive.identityBindingJwks.label")}
+                  tooltip={t("mcpServers.oauthFormFields.interactive.identityBindingJwks.tooltip")}
+                />
+              }
+              name="oauth_identity_binding_jwks_json"
+              rules={{
+                validate: {
+                  json: parsesAsJson(t("mcpServers.oauthFormFields.interactive.tokenValidation.invalidJson")),
+                },
+              }}
+            >
+              {(control) => (
+                <Textarea
+                  {...textControl(control)}
+                  placeholder={codeSamples.mcpServers.identityBindingJwksJson}
+                  rows={4}
+                  className="font-mono text-sm rounded-lg border-border focus:border-info focus:ring-ring"
+                />
+              )}
+            </MountedFormField>
+          )}
           <MountedFormField
             label={
               <FieldLabel

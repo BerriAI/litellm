@@ -102,6 +102,46 @@ describe("OAuthFormFields", () => {
     });
   });
 
+  describe("identity binding signing keys field", () => {
+    it("is offered only for a saved server that has an identity binding", () => {
+      const { unmount } = render(
+        <WithForm>
+          <OAuthFormFields isM2M={false} isEditing />
+        </WithForm>,
+      );
+      expect(screen.queryByText("Identity Binding Signing Keys (JWKS, optional)")).not.toBeInTheDocument();
+      unmount();
+
+      render(
+        <WithForm>
+          <OAuthFormFields isM2M={false} isEditing hasIdentityBinding />
+        </WithForm>,
+      );
+      expect(screen.getByText("Identity Binding Signing Keys (JWKS, optional)")).toBeInTheDocument();
+    });
+
+    it("submits the pasted JWK Set under oauth_identity_binding_jwks_json and refuses text that is not JSON", async () => {
+      const onFinish = vi.fn();
+      render(
+        <WithForm onFinish={onFinish}>
+          <OAuthFormFields isM2M={false} isEditing hasIdentityBinding />
+        </WithForm>,
+      );
+      const textarea = screen.getByRole("textbox", { name: /Identity Binding Signing Keys/ });
+
+      fireEvent.change(textarea, { target: { value: "{not json" } });
+      expect(await screen.findByText("Must be valid JSON")).toBeInTheDocument();
+
+      fireEvent.change(textarea, { target: { value: '{"keys":[{"kid":"key-1"}]}' } });
+      fireEvent.click(screen.getByText("Submit"));
+      await waitFor(() => {
+        expect(onFinish).toHaveBeenCalledWith(
+          expect.objectContaining({ oauth_identity_binding_jwks_json: '{"keys":[{"kid":"key-1"}]}' }),
+        );
+      });
+    });
+  });
+
   describe("M2M mode (isM2M=true)", () => {
     it("does NOT render Token Validation Rules field", () => {
       render(

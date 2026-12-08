@@ -10,10 +10,12 @@ from pydantic import (
     Field,
     HttpUrl,
     TypeAdapter,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
+from pydantic_core import InitErrorDetails
 from typing_extensions import Self
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -114,6 +116,33 @@ def resolve_configured_oauth2_flow(
     return None
 
 
+_NON_PUBLIC_JWK_MEMBERS: Final = frozenset(("d", "p", "q", "dp", "dq", "qi", "oth", "k"))
+_JWK_SET: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_JWK_SET_KEYS: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
+    Annotated[tuple[Mapping[str, object], ...], Field(min_length=1)]
+)
+
+
+def _pinned_public_keys(jwks: object) -> tuple[Mapping[str, object], ...] | str:
+    """The JWK Set's keys when every one is a usable public key with a ``kid``, else why they were refused."""
+    import jwt  # noqa: PLC0415  # PyJWT ships only with the proxy extra
+
+    try:
+        keys: Final = _JWK_SET_KEYS.validate_python(_JWK_SET.validate_python(jwks).get("keys"))
+    except ValidationError:
+        return "jwks must be a JWK Set object with a non-empty 'keys' array of JWK objects"
+    for index, key in enumerate(keys):
+        if key.get("kty") == "oct" or not _NON_PUBLIC_JWK_MEMBERS.isdisjoint(key):
+            return f"jwks.keys[{index}] must be a public key, private and symmetric key material is not accepted"
+        if not isinstance(key.get("kid"), str) or not key.get("kid"):
+            return f"jwks.keys[{index}] needs a 'kid'"
+        try:
+            jwt.PyJWK(dict(key))
+        except (jwt.PyJWTError, ValueError, TypeError):
+            return f"jwks.keys[{index}] is not a valid JWK"
+    return keys
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -122,16 +151,33 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     principal claim to the LiteLLM caller's trusted identity before the token is returned, stored,
     or cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with
     403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which
-    would otherwise bypass validation with an arbitrary opaque token.
+    would otherwise bypass validation with an arbitrary opaque token. ``jwks`` pins the issuer's public
+    signing keys as a JWK Set, for an issuer that does not serve them to anonymous callers.
     """
 
     mode: Literal["disabled", "audit", "enforce"] = "disabled"
     issuer: str
     jwks_url: str | None = None
+    jwks: Mapping[str, tuple[Mapping[str, object], ...]] | None = None
     audiences: list[str] = Field(min_length=1)  # mutable-ok: public Pydantic schema requires list values
     principal_claim: str = "email"
     caller_field: Literal["user_email", "user_id"] = "user_email"
     require_email_verified: bool = True
+
+    @field_validator("jwks", mode="before")
+    @classmethod
+    def _require_pinned_public_keys(cls, value: object, info: ValidationInfo) -> object:
+        if value is None:
+            return None
+        keys: Final = (
+            "set either jwks or jwks_url, not both" if info.data.get("jwks_url") else _pinned_public_keys(value)
+        )
+        if not isinstance(keys, str):
+            return {"keys": keys}
+        # A plain ValueError would make pydantic attach the submitted keys to the error as its input.
+        raise ValidationError.from_exception_data(
+            cls.__name__, [InitErrorDetails(type="value_error", ctx={"error": ValueError(keys)}, input=None)]
+        )
 
     def flow_error(self, *, per_user: bool, delegated: bool) -> str | None:
         if self.mode != "disabled" and (not per_user or delegated):

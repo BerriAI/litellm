@@ -42368,7 +42368,8 @@ export interface components {
          *     principal claim to the LiteLLM caller's trusted identity before the token is returned, stored,
          *     or cached. ``audit`` logs mismatches without changing behavior; ``enforce`` fails closed with
          *     403 ``oauth_principal_mismatch`` and disables the direct ``oauth-user-credential`` POST, which
-         *     would otherwise bypass validation with an arbitrary opaque token.
+         *     would otherwise bypass validation with an arbitrary opaque token. ``jwks`` pins the issuer's public
+         *     signing keys as a JWK Set, for an issuer that does not serve them to anonymous callers.
          */
         MCPOAuthIdentityBinding: {
             /** Audiences */
@@ -42381,6 +42382,12 @@ export interface components {
             caller_field: "user_email" | "user_id";
             /** Issuer */
             issuer: string;
+            /** Jwks */
+            jwks?: {
+                [key: string]: {
+                    [key: string]: unknown;
+                }[];
+            } | null;
             /** Jwks Url */
             jwks_url?: string | null;
             /**

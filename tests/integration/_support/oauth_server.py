@@ -1,5 +1,6 @@
 """OAuth 2.1 authorization-server double: metadata, DCR, PKCE authorization code, refresh, client credentials,
-token exchange and revocation, every request recorded."""
+token exchange and revocation, every request recorded. With ``id_token`` it is also an OIDC provider whose
+keys endpoint refuses anonymous callers."""
 
 import base64
 import hashlib
@@ -34,6 +35,7 @@ class AuthorizationServer:
     mint: Callable[[str], str] | None = None
     granted_scope: Callable[[str], str] | None = None
     authorization_code_expires_in: int | None = 3600
+    id_token: Callable[[str], str] | None = None
 
     @property
     def issuer(self) -> str:
@@ -121,9 +123,12 @@ def oauth_server(
     mint: Callable[[str], str] | None = None,
     granted_scope: Callable[[str], str] | None = None,
     authorization_code_expires_in: int | None = 3600,
+    id_token: Callable[[str], str] | None = None,
 ) -> Iterator[AuthorizationServer]:
     """``mint(grant)``, when given, chooses each issued access token instead of a random one.
-    ``granted_scope(requested)``, when given, is the ``scope`` the token response reports."""
+    ``granted_scope(requested)``, when given, is the ``scope`` the token response reports.
+    ``id_token(nonce)``, when given, signs the ID token every authorization-code response carries, and
+    discovery then names a ``/jwks`` endpoint that answers 401."""
     holder: list[AuthorizationServer] = []
 
     def respond(request: Request) -> Reply:
@@ -151,8 +156,11 @@ def oauth_server(
                     ],
                     "code_challenge_methods_supported": ["S256"],
                     "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic", "none"],
+                    **({"jwks_uri": server.issuer + "/jwks"} if server.id_token is not None else {}),
                 },
             )
+        if path == "/jwks":
+            return _json(401, {"error": "unauthorized", "error_description": "signing keys need authentication"})
         if path == "/register" and request.method == "POST":
             metadata: Final = json.loads(request.body or b"{}")
             client_id: Final = f"dcr-{uuid.uuid4().hex[:12]}"
@@ -183,6 +191,7 @@ def oauth_server(
                     "redirect_uri": query["redirect_uri"],
                     "code_challenge": query["code_challenge"],
                     "scope": query.get("scope", " ".join(scopes)),
+                    "nonce": query.get("nonce", ""),
                 }
             location: Final = (
                 query["redirect_uri"]
@@ -202,7 +211,10 @@ def oauth_server(
                     return _json(400, {"error": "invalid_client", "error_description": "code issued to another client"})
                 if not _pkce_matches(issued["code_challenge"], form.get("code_verifier", "")):
                     return _json(400, {"error": "invalid_grant", "error_description": "pkce verifier mismatch"})
-                return _json(200, server.issue("authorization_code", client_id, "integration-user", issued["scope"]))
+                tokens: Final = server.issue("authorization_code", client_id, "integration-user", issued["scope"])
+                if server.id_token is None:
+                    return _json(200, tokens)
+                return _json(200, {**tokens, "id_token": server.id_token(issued["nonce"])})
             if grant == "refresh_token":
                 with server.lock:
                     expected_refresh_secret: Final = server.rotated_secrets.get(client_id)
@@ -256,6 +268,7 @@ def oauth_server(
                 mint=mint,
                 granted_scope=granted_scope,
                 authorization_code_expires_in=authorization_code_expires_in,
+                id_token=id_token,
             )
         )
         yield holder[0]
