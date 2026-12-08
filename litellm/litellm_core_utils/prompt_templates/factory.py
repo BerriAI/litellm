@@ -89,7 +89,7 @@ from .common_utils import (
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
 )
-from .image_handling import convert_url_to_base64, is_pdf_media_type, parse_data_uri, parse_data_uri_leniently
+from .image_handling import convert_url_to_base64, is_pdf_media_type, parse_data_uri
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
 
 
@@ -1889,9 +1889,6 @@ def _function_response_part(part: VertexPartType, *, include_file_inspection: bo
 
 
 def _gemini_tool_result_inline_image(content: str) -> BlobType | None:
-    data_uri: Final = parse_data_uri_leniently(content)
-    if data_uri is not None and data_uri.is_base64 and data_uri.media_type.startswith("image/"):
-        return BlobType(data=data_uri.data, mime_type=data_uri.media_type)
     if content[:5].lower() != "data:":
         return None
     header, marker, data = content[5:].partition(";base64,")

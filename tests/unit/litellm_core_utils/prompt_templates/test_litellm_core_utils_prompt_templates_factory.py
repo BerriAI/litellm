@@ -11411,20 +11411,30 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
 
 
-@pytest.mark.parametrize(
-    "prefix", ["DATA:image/png;base64,", "Data:Image/PNG;base64,", " data:image/png;charset=utf-8;base64,"]
-)
-def test_gemini_tool_result_promotes_a_data_uri_image_in_any_spelling(prefix: str) -> None:
-    def converted(content: str) -> object:
-        message: Final = cast(  # cast-ok: a tool message whose content is one data URI string
-            ChatCompletionToolMessage, {"role": "tool", "name": "screenshot", "content": content}
-        )
-        return convert_to_gemini_tool_call_result(message, None, custom_llm_provider="vertex_ai")
+def _gemini_tool_result(content: str) -> object:
+    message: Final = cast(  # cast-ok: a tool message whose content is one data URI string
+        ChatCompletionToolMessage, {"role": "tool", "name": "screenshot", "content": content}
+    )
+    return convert_to_gemini_tool_call_result(message, None, custom_llm_provider="vertex_ai")
 
-    plain: Final = converted("data:image/png;base64,iVBORw0KGgo=")
+
+@pytest.mark.parametrize("prefix", ["DATA:image/png;base64,", "data:image/png;charset=utf-8;base64,"])
+def test_gemini_tool_result_promotes_a_data_uri_image_it_promoted_before(prefix: str) -> None:
+    plain: Final = _gemini_tool_result("data:image/png;base64,iVBORw0KGgo=")
 
     assert "'inline_data': {'data': 'iVBORw0KGgo=', 'mime_type': 'image/png'}" in str(plain)
-    assert converted(prefix + "iVBORw0KGgo=") == plain
+    assert _gemini_tool_result(prefix + "iVBORw0KGgo=") == plain
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["Data:Image/PNG;base64,", " data:image/png;base64,", "data:image/png; BASE64,", "data:image/png;BASE64,"],
+)
+def test_gemini_tool_result_keeps_sending_other_data_uri_spellings_as_text(prefix: str) -> None:
+    result: Final = str(_gemini_tool_result(prefix + "iVBORw0KGgo="))
+
+    assert "inline_data" not in result
+    assert "iVBORw0KGgo=" in result
 
 
 @pytest.mark.parametrize(
