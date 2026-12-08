@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
     BaseModel,
@@ -411,6 +411,13 @@ def _share_rows(invited: Sequence[str]) -> Sequence[Mapping[str, str]]:
     return [{"user_id": user_id} for user_id in invited]
 
 
+@dataclass(frozen=True, slots=True)
+class _OpenTransaction:
+    """Stands where the Prisma client does, so ``ArtifactRepository`` reads and writes through the transaction."""
+
+    db: object
+
+
 _OWNER_LOCK_SQL: Final = 'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = $1 FOR NO KEY UPDATE'
 _GONE: Final = Refused("The owner, the team or an invited user no longer exists. Check them and try again.")
 
@@ -433,9 +440,7 @@ async def _created(
     invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
     try:
         async with prisma_client.tx() as tx:
-            table: Final = cast(  # cast-ok: the generated client types each table's arguments more narrowly
-                'TableActions["prisma_models.LiteLLM_ArtifactTable"]', tx.litellm_artifacttable
-            )
+            table: Final = ArtifactRepository(_OpenTransaction(tx)).table
             _ = await tx.query_raw(_OWNER_LOCK_SQL, fields["user_id"])
             if await table.count(where={"user_id": fields["user_id"]}) >= limit:
                 return _at_limit(limit)
