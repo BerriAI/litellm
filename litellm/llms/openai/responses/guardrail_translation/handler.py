@@ -94,7 +94,6 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     compaction_summary,
-    holds_compaction_summary,
     output_compaction_summary,
     with_compaction_summary,
 )
@@ -103,16 +102,13 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
     thinking_block_texts,
     with_thinking_text,
 )
-from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
-from litellm.responses.litellm_completion_transformation.tool_search import CompletionRoute, is_server_tool_search_tool
+from litellm.responses.litellm_completion_transformation.tool_search import is_server_tool_search_tool
 from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALL_OUTPUT_ITEM_TYPES,
     LiteLLMCompletionResponsesConfig,
-    SessionMessage,
     indexes_of_tool_outputs_sent_as_user_turns,
     tool_output_as_user_turn,
     tool_output_to_chat_content,
-    with_compaction_items_as_params,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -141,7 +137,7 @@ from litellm.types.responses.main import (
     GenericResponseOutputItem,
     OutputText,
 )
-from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, GenericGuardrailAPIInputs
+from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from fastapi import HTTPException
@@ -482,7 +478,8 @@ def _rewritten_input_item(item: Mapping[str, object], rewritten: object) -> Mapp
     if isinstance(item.get(field), str) and isinstance(rewritten_content, str):
         return {**item, field: rewritten_content}
     if field == "output" and isinstance(rewritten_content, str):
-        return {**item, field: _rewritten_whole_text(item, field, rewritten_content) or item[field]}
+        rewritten_output: Final = _rewritten_whole_text(item, field, rewritten_content)
+        return {**item, field: item[field] if rewritten_output is None else rewritten_output}
     rewritten_row: Final = cast("AllMessageValues", rewritten)  # cast-ok: guardrails hand back chat-shaped rows
     converted_items, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
         [rewritten_row]
@@ -1149,55 +1146,16 @@ def _texts_by_tool_row(
     )
 
 
-async def _stored_history(data: Mapping[str, object], previous_response_id: str) -> Sequence[SessionMessage]:
-    addressed_id: Final = data.get(ADDRESSED_RESPONSE_ID_FIELD)
-    try:
-        session: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
-            previous_response_id,
-            client_response_ids=(
-                (previous_response_id, addressed_id)
-                if isinstance(addressed_id, str) and addressed_id
-                else (previous_response_id,)
-            ),
-        )
-    except Exception as error:  # noqa: BLE001  # an unreadable history leaves the input scanned as it stands alone
-        verbose_proxy_logger.debug("OpenAI Responses API: stored history lookup failed: %s", error)
-        return ()
-    return session.get("messages") or ()
-
-
-async def _body_rows_sent_as_user_turns(
-    data: Mapping[str, object], body: Sequence[AllMessageValues], input_data: "ResponseInputParam"
-) -> frozenset[int]:
-    unpaired_in_input: Final = indexes_of_tool_outputs_sent_as_user_turns(body)
-    previous_response_id: Final = data.get("previous_response_id")
-    if not unpaired_in_input or not isinstance(previous_response_id, str) or not previous_response_id:
-        return unpaired_in_input
-    if holds_compaction_summary(with_compaction_items_as_params(input_data)):
-        return unpaired_in_input
-    stored: Final = await _stored_history(data, previous_response_id)
-    if not stored:
-        return unpaired_in_input
-    provider: Final = data.get("custom_llm_provider")
-    return LiteLLMCompletionResponsesConfig.indexes_of_input_tool_outputs_sent_as_user_turns(
-        stored,
-        body,
-        CompletionRoute(
-            model=str(data.get("model") or ""), custom_llm_provider=provider if isinstance(provider, str) else None
-        ),
-    )
-
-
-async def _tool_output_items_sent_as_user_turns(
+def _tool_output_items_sent_as_user_turns(
     data: Mapping[str, object], messages: Sequence[AllMessageValues], input_data: "str | ResponseInputParam"
 ) -> tuple[frozenset[int], frozenset[int]]:
-    """The tool output rows the bridge forwards as user turns, and the input items they came from. A follow-up
-    on a stored response counts the calls in the history that response replays."""
+    """The tool output rows the bridge forwards as user turns, and the input items they came from. Only calls in
+    the request pair an output, so a follow-up on a stored response has its outputs scanned as user turns."""
     if isinstance(input_data, str):
         return frozenset(), frozenset()
     offset: Final = 1 if data.get("instructions") and messages and messages[0].get("role") == "system" else 0
     user_turn_rows: Final = frozenset(
-        index + offset for index in await _body_rows_sent_as_user_turns(data, messages[offset:], input_data)
+        index + offset for index in indexes_of_tool_outputs_sent_as_user_turns(messages[offset:])
     )
     tool_items: Final = tuple(index for index, item in enumerate(input_data) if _input_item_role(item) == "tool")
     tool_rows: Final = tuple(index for index, message in enumerate(messages) if message.get("role") == "tool")
@@ -1470,7 +1428,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Final = self.get_structured_messages(data)
         all_messages: Final = structured_messages or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, input_data)
-        user_turn_rows, user_turn_items = await _tool_output_items_sent_as_user_turns(data, all_messages, input_data)
+        user_turn_rows, user_turn_items = _tool_output_items_sent_as_user_turns(data, all_messages, input_data)
         scoped_indices: Final = tuple(
             index
             for index in sorted(

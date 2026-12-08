@@ -2662,25 +2662,6 @@ class LiteLLMCompletionResponsesConfig:
                 assistant_message.tool_calls.append(tool_call_chunk)
 
     @staticmethod
-    def indexes_of_input_tool_outputs_sent_as_user_turns(
-        stored_messages: Sequence[SessionMessage], input_messages: Sequence[AllMessageValues], route: CompletionRoute
-    ) -> frozenset[int]:
-        """The input messages a follow-up on a stored response sends as user turns, once the stored history the
-        route replays is in front of them."""
-        replayed: Final = (
-            LiteLLMCompletionResponsesConfig._without_tool_search_uses_off_anthropic(stored_messages, route)
-            if any(_holds_stored_tool_search(message) for message in stored_messages)
-            else tuple(stored_messages)
-        )
-        combined: Final = LiteLLMCompletionResponsesConfig._ensure_tool_results_have_corresponding_tool_calls(
-            messages=(*replayed, *input_messages)
-        )
-        start: Final = len(combined) - len(input_messages)
-        return frozenset(
-            index - start for index in indexes_of_tool_outputs_sent_as_user_turns(combined) if index >= start
-        )
-
-    @staticmethod
     def _ensure_tool_results_have_corresponding_tool_calls(
         messages: Sequence[
             AllMessageValues

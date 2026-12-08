@@ -72,7 +72,6 @@ from litellm.types.llms.openai import (
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_summary
 from litellm.responses.litellm_completion_transformation.reasoning_items import decode_thinking_blocks
-from litellm.responses.litellm_completion_transformation.session_handler import ResponsesSessionHandler
 from litellm.responses.streaming_iterator import build_synthetic_response_events
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -1329,42 +1328,7 @@ class TestToolResultItemsReachTextsGuardrails:
         assert result["input"][3]["content"] == "card 4111 [GUARDRAILED]"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("stored_call_ids", "scanned"),
-        [(("call_other",), True), (("call_1",), False), ((), True)],
-        ids=["history_lacks_the_call", "history_holds_the_call", "no_stored_history"],
-    )
-    async def test_skip_tool_message_scans_a_follow_up_tool_output_only_when_the_replayed_history_lacks_its_call(
-        self, monkeypatch: pytest.MonkeyPatch, stored_call_ids: tuple[str, ...], scanned: bool
-    ) -> None:
-        async def stored_history(previous_response_id: str, **_: object) -> dict[str, object]:
-            return {
-                "litellm_session_id": None,
-                "messages": [
-                    message
-                    for call_id in stored_call_ids
-                    for message in (
-                        {"role": "user", "content": "Weather?"},
-                        {
-                            "role": "assistant",
-                            "content": None,
-                            "tool_calls": [
-                                {
-                                    "id": call_id,
-                                    "type": "function",
-                                    "function": {"name": "get_weather", "arguments": "{}"},
-                                }
-                            ],
-                        },
-                    )
-                ],
-            }
-
-        monkeypatch.setattr(
-            ResponsesSessionHandler,
-            "get_chat_completion_message_history_for_previous_response_id",
-            staticmethod(stored_history),
-        )
+    async def test_skip_tool_message_scans_a_follow_up_tool_output_whose_call_is_not_in_the_request(self) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
         guardrail.skip_tool_message_in_guardrail = True
         request: Final = {
@@ -1375,8 +1339,32 @@ class TestToolResultItemsReachTextsGuardrails:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(request, guardrail)
 
-        assert guardrail.seen_texts == ([["card 4111"]] if scanned else [])
-        assert result["input"][0]["output"] == ("card 4111 [GUARDRAILED]" if scanned else "card 4111")
+        assert guardrail.seen_texts == [["card 4111"]]
+        assert result["input"][0]["output"] == "card 4111 [GUARDRAILED]"
+
+    @pytest.mark.asyncio
+    async def test_a_structured_rewrite_that_empties_an_object_tool_output_leaves_it_empty(self) -> None:
+        class ToolOutputClearingGuardrail(CustomGuardrail):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                rows: Final = inputs.get("structured_messages") or []
+                return {**inputs, "structured_messages": [{**rows[0], "content": ""}, *rows[1:]]}
+
+        request: Final = {
+            "model": "gpt-5.4-mini",
+            "input": [{"type": "computer_call_output", "call_id": None, "output": {"note": "card 4111"}}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            request, ToolOutputClearingGuardrail(guardrail_name="test")
+        )
+
+        assert result["input"][0]["output"] == [{"type": "input_text", "text": ""}]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("skip_tool", [False, True], ids=["tool_results_scanned", "tool_results_skipped"])
