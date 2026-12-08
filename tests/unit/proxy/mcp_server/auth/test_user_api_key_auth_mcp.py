@@ -13113,14 +13113,19 @@ async def test_passthrough_team_header_does_not_override_authenticated_team_or_a
     )
     assert non_pt_auth.mcp_passthrough_team_id is None
 
-    # Duplicate or blank team headers yield None.
+    # Blank team header yields None; duplicate matches LLM team_header() (last wins on Starlette Headers).
+    blank_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope("/mcp/network", [(b"x-litellm-team-id", b"   ")])
+    )
+    assert blank_auth.mcp_passthrough_team_id is None
+
     dup_auth, *_ = await MCPRequestHandler.process_mcp_request(
         _mcp_http_scope(
             "/mcp/network",
             [(b"x-litellm-team-id", b"team-a"), (b"x-litellm-team-id", b"team-b")],
         )
     )
-    assert dup_auth.mcp_passthrough_team_id is None
+    assert dup_auth.mcp_passthrough_team_id == "team-b"
 
     # External validation input cannot forge mcp_passthrough_team_id.
     forged: Final = UserAPIKeyAuth.model_validate({"mcp_passthrough_team_id": "forged-team"})

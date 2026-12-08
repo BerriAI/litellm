@@ -45,7 +45,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
 )
 from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
-from litellm.proxy.auth.core import TEAM_HEADER
+from litellm.proxy.auth.core import team_header
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.auth.oauth2_check import OAuth2TokenValidationError
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
@@ -1125,10 +1125,11 @@ class MCPRequestHandler:
             )
         ):
             return auth
-        values: Final = tuple(value.strip() for value in request.headers.getlist(TEAM_HEADER) if value.strip())
-        if len(values) != 1:
+        raw_team_id: Final = team_header(request.headers)
+        trusted_team_id: Final = raw_team_id.strip() if raw_team_id else ""
+        if not trusted_team_id:
             return auth
-        return auth.model_copy(update={"mcp_passthrough_team_id": values[0]})
+        return auth.model_copy(update={"mcp_passthrough_team_id": trusted_team_id})
 
     @staticmethod
     def _legacy_delegate_targets(
