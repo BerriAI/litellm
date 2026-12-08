@@ -123,7 +123,12 @@ from litellm.litellm_core_utils.health_check_utils import (
     _filter_model_params,
     create_health_check_response,
 )
-from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import (
+    HIDDEN_PARAMS_ATTR,
+    get_hidden_params,
+    recorded_model_prefix,
+    set_hidden_param,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
@@ -164,7 +169,9 @@ from litellm.llms.bedrock.common_utils import (
     BedrockError,
     BedrockModelInfo,
     NativeOutputFallback,
+    bedrock_price_region,
     bedrock_route_for_request,
+    bedrock_served_endpoint,
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
@@ -4817,6 +4824,20 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
     timeout: Final = ctx.timeout
 
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
+    additional_drop_params: Final = (
+        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
+        if ctx.kwargs.get("additional_drop_params") is not None
+        else None
+    )
+    bedrock_route: Final = bedrock_route_for_request(
+        model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
+    )
+    price_region: Final = bedrock_price_region(
+        bedrock_route, model, bedrock_served_endpoint(bedrock_route, api_base, ctx.optional_params), ctx.optional_params
+    )
+    logging.set_price_region(price_region)
+    if price_region is not None:
+        set_hidden_param(model_response, "region_name", price_region)
 
     if "aws_bedrock_client" in optional_params:
         verbose_logger.warning(
@@ -4835,14 +4856,6 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
         if "aws_region_name" not in optional_params or optional_params["aws_region_name"] is None:
             optional_params["aws_region_name"] = aws_bedrock_client.meta.region_name
 
-    additional_drop_params: Final = (
-        _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(ctx.kwargs["additional_drop_params"])
-        if ctx.kwargs.get("additional_drop_params") is not None
-        else None
-    )
-    bedrock_route: Final = bedrock_route_for_request(
-        model, ctx.request_params, additional_drop_params, deployment_model_info(ctx.litellm_params)
-    )
     if bedrock_route == "claude_platform":
         provider_config = ProviderConfigManager.get_provider_chat_config(
             model=model,
@@ -5904,6 +5917,24 @@ def _bridge_params_without_unretrievable_background_run(
     return optional_params
 
 
+def _bridge_params_without_dropped_reasoning_fields(
+    optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    routing_kwargs: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    from litellm.responses.utils import without_dropped_reasoning_fields
+
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None:
+        return optional_params
+    dropped: Final = drop_policy(routing_kwargs).additional_drop_params
+    kept: Final = without_dropped_reasoning_fields(
+        without_dropped_reasoning_fields(extra_body, dropped), dropped, key="reasoning_effort"
+    )
+    if kept is extra_body:
+        return optional_params
+    return {**optional_params, "extra_body": dict(kept)}
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
@@ -5933,9 +5964,12 @@ def _responses_bridge_optional_params(
         and "tool_choice" not in drop_policy(routing_kwargs).additional_drop_params
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
-        {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
-        if keeps_named_bedrock_choice
-        else mapped_params,
+        _bridge_params_without_dropped_reasoning_fields(
+            {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
+            if keeps_named_bedrock_choice
+            else mapped_params,
+            routing_kwargs,
+        ),
         streams_upstream=streams_upstream,
         routing_kwargs=routing_kwargs,
         model=model,

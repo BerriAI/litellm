@@ -1153,6 +1153,11 @@ def test_supported_params_include_reasoning_effort_for_gpt56(local_cost_map):
             ("frequency_penalty", "presence_penalty", "stop", "logprobs", "reasoning_effort"),
         ),
         (
+            "bedrock/chat_completions/global.amazon.ergo-1.0",
+            ("stop", "n"),
+            ("max_tokens", "reasoning_effort", "tools", "temperature", "top_p"),
+        ),
+        (
             "qwen.qwen3-32b-v1:0",
             ("logit_bias", "n"),
             ("frequency_penalty", "presence_penalty", "stop", "tools", "response_format"),
@@ -1186,10 +1191,48 @@ def test_supported_params_leave_out_what_each_family_refuses(local_cost_map, mod
 
 
 @pytest.mark.parametrize(
+    "model, row_supports_sampling, sampling_kept",
+    [
+        ("us.amazon.ergo-1.0", True, True),
+        ("us.amazon.ergo-1.0", False, False),
+        ("us.example.reasoner-1", False, False),
+        ("us.anthropic.claude-opus-5-5", False, True),
+        ("us.openai.gpt-daybreak-blue-6-sol", False, True),
+    ],
+)
+def test_sampling_params_follow_the_cost_map_row(
+    local_cost_map: None, fake_aws_env: None, model: str, row_supports_sampling: bool, sampling_kept: bool
+) -> None:
+    row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "supports_sampling_params": row_supports_sampling,
+    }
+    litellm.register_model({model: row})
+    requests, client = _recording_client(json=_chat_completion_json("ok", model))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=0.2,
+        top_p=0.9,
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert (sent.get("temperature"), sent.get("top_p")) == ((0.2, 0.9) if sampling_kept else (None, None))
+
+
+@pytest.mark.parametrize(
     "model, param",
     [
         ("bedrock/chat_completions/us.xai.grok-4.6", {"presence_penalty": 0.5}),
         ("bedrock/chat_completions/openai.gpt-oss-20b-1:0", {"logit_bias": {"1": 1}}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"temperature": 0.2}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"top_p": 0.9}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"stop": ["7"]}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "none"}),
+        ("bedrock/chat_completions/us.amazon.ergo-1.0", {"reasoning_effort": "minimal"}),
+        ("bedrock/chat_completions/us.openai.gpt-6.1-sol", {"reasoning_effort": "none"}),
         ("bedrock/chat_completions/qwen.qwen3-32b-v1:0", {"logit_bias": {"1": 1}}),
         ("bedrock/chat_completions/mistral.mistral-large-3-675b-instruct", {"logit_bias": {"1": 1}}),
     ],
@@ -1207,6 +1250,99 @@ def test_refused_params_are_dropped_or_refused_before_reaching_aws(local_cost_ma
 
     assert str(requests[0].url).endswith("/openai/v1/chat/completions")
     assert param.keys().isdisjoint(json.loads(requests[0].content))
+
+
+@pytest.mark.parametrize(
+    "model_id, reasoning_effort",
+    [
+        ("us.openai.gpt-5.4", "minimal"),
+        ("global.openai.gpt-5.5", "minimal"),
+        ("us.openai.gpt-6-sol", "none"),
+        ("us.amazon.ergo-1.0", "low"),
+    ],
+)
+def test_effort_levels_aws_takes_reach_it_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, model_id: str, reasoning_effort: str
+) -> None:
+    """AWS's native endpoint takes GPT 5.4's and 5.5's ``minimal`` and GPT 6 Sol's ``none`` (checked live on
+    2026-12-05), so those levels are sent as is, even without drop_params."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning_effort,
+        client=client,
+    )
+    assert json.loads(requests[0].content)["reasoning_effort"] == reasoning_effort
+
+
+@pytest.mark.parametrize("row_takes_minimal_natively", [True, False])
+def test_chat_completions_minimal_follows_the_route_flag_on_the_row(
+    local_cost_map: None, fake_aws_env: None, row_takes_minimal_natively: bool
+) -> None:
+    """A row that turns ``minimal`` off for Converse lets it through on the native route only when it sets
+    ``supports_bedrock_chat_completions_minimal_reasoning_effort``, whatever the model is called."""
+    model_id: Final = "us.example.reasoner-2"
+    litellm.register_model(
+        {
+            model_id: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_minimal_reasoning_effort": False,
+                "supports_bedrock_chat_completions_minimal_reasoning_effort": row_takes_minimal_natively,
+            }
+        }
+    )
+    requests, client = _recording_client(json=_chat_completion_json("ok", model_id))
+    litellm.completion(
+        model=f"bedrock/chat_completions/{model_id}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="minimal",
+        drop_params=True,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert sent.get("reasoning_effort") == ("minimal" if row_takes_minimal_natively else None)
+
+
+def test_amazon_ergo_sends_its_fixed_sampling_values_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None
+) -> None:
+    """AWS's native endpoint takes Ergo's ``temperature`` only at 1 and ``top_p`` only at 0.99, so those values go
+    through while any other is refused before sending."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    litellm.completion(
+        model="bedrock/chat_completions/us.amazon.ergo-1.0",
+        messages=[{"role": "user", "content": "hello"}],
+        temperature=1,
+        top_p=0.99,
+        client=client,
+    )
+    sent: Final = json.loads(requests[0].content)
+    assert (sent["temperature"], sent["top_p"]) == (1, 0.99)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("reasoning_effort", ["ultra", "HIGH"])
+def test_amazon_ergo_refuses_an_effort_level_that_does_not_exist_on_chat_completions(
+    local_cost_map: None, fake_aws_env: None, reasoning_effort: str, drop_params: bool
+) -> None:
+    """The native route refuses an unknown level the way Converse does, listing the levels the row takes, with or
+    without drop_params, so the typo never reaches AWS."""
+    requests, client = _recording_client(json=_chat_completion_json("ok", "us.amazon.ergo-1.0"))
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"reasoning_effort={reasoning_effort!r}") as refused:
+        litellm.completion(
+            model="bedrock/chat_completions/us.amazon.ergo-1.0",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=reasoning_effort,
+            drop_params=drop_params,
+            client=client,
+        )
+    assert refused.value.status_code == 400
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+    assert requests == []
 
 
 @pytest.mark.parametrize("reasoning_effort", [3, ["high"]], ids=["int", "list"])
