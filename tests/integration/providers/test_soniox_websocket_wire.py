@@ -159,8 +159,10 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             key: Final = scenario.key(models=[MODEL], metadata={"tags": ["soniox-wire"]}, **budgets)
             endpoint: Final = f"ws://{urlsplit(str(proxy.client.base_url)).netloc}{root_path}/soniox"
             form_headers: Final = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+            session_id: Final = f"soniox-wire-{uuid4().hex}"
             headers: Final = {
                 "Authorization": f"Bearer {key}",
+                "x-litellm-trace-id": session_id,
                 **form_headers,
             }
 
@@ -203,7 +205,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
             (row,) = eventually(
                 lambda: proxy.rows(
-                    "SELECT model, custom_llm_provider, spend, request_tags, status "
+                    "SELECT model, custom_llm_provider, spend, request_tags, status, session_id "
                     'FROM "LiteLLM_SpendLogs" WHERE api_key = %s',
                     (key_hash,),
                 ),
@@ -212,6 +214,7 @@ async def test_soniox_relays_native_frames_and_charges_the_virtual_key(
             )
             assert (row["model"], row["custom_llm_provider"]) == (MODEL, "soniox")
             assert row["status"] == expected_status, row
+            assert row["session_id"] == session_id, row
             spend: Final = row["spend"]
             assert isinstance(spend, (int, float)), row
             assert IDLE_SECONDS * rate <= spend <= (elapsed + 0.5) * rate, row
@@ -267,6 +270,21 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 assert refused.value.response.status_code == 429
             assert accepted.qsize() == 1
 
+            iteration_key: Final = scenario.key(models=[MODEL], metadata={"max_iterations": 1})
+            iteration_headers: Final = {
+                "Authorization": f"Bearer {iteration_key}",
+                "x-litellm-trace-id": f"soniox-wire-{uuid4().hex}",
+            }
+            async with asyncio.timeout(15):
+                async with connect(endpoint, additional_headers=iteration_headers) as first_iteration:
+                    await first_iteration.send(setup)
+                    assert await first_iteration.recv() == FINISHED
+                with pytest.raises(InvalidStatus) as exhausted_session:
+                    async with connect(endpoint, additional_headers=iteration_headers):
+                        pytest.fail("A session past its iteration limit upgraded the socket")
+                assert exhausted_session.value.response.status_code == 429
+            assert accepted.qsize() == 2
+
             single_connection_key: Final = scenario.key(models=[MODEL], max_parallel_requests=1)
             single_connection_headers: Final = {"Authorization": f"Bearer {single_connection_key}"}
             async with asyncio.timeout(15), connect(endpoint, additional_headers=single_connection_headers) as waiting:
@@ -277,7 +295,7 @@ async def test_soniox_applies_configured_key_tag_rpm_before_connecting_upstream(
                 await waiting.send('{"model":"stt-rt-v5","context":{"terms":["example"]}}')
                 await waiting.wait_closed()
                 assert waiting.close_code == 1008
-            assert accepted.qsize() == 1
+            assert accepted.qsize() == 2
 
 
 async def test_soniox_rejects_a_router_provider_budget_it_cannot_account_for(tmp_path: Path) -> None:

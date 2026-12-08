@@ -8022,6 +8022,10 @@ def _patched_websocket_passthrough_environment(upstream_ws):
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
             return_value=FakeUpstreamConnect(upstream_ws),
         ),
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints._DirectWebSocketConnect",
+            return_value=FakeUpstreamConnect(upstream_ws),
+        ),
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
     ):
         mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
@@ -8036,6 +8040,20 @@ def _patched_websocket_passthrough_environment(upstream_ws):
 
 async def _pending_receive():
     await asyncio.Event().wait()
+
+
+def test_configured_websocket_returns_the_handshake_error_without_following_redirects() -> None:
+    from websockets.datastructures import Headers as WebSocketHeaders
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response as HandshakeResponse
+
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _DirectWebSocketConnect
+
+    connection: Final = _DirectWebSocketConnect("wss://provider.example")
+    headers: Final = WebSocketHeaders({"Location": "wss://other.example"})
+    rejection: Final = InvalidStatus(HandshakeResponse(307, "Temporary Redirect", headers))
+
+    assert connection.process_redirect(rejection) is rejection
 
 
 @pytest.mark.asyncio
