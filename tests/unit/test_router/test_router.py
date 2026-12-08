@@ -17832,6 +17832,7 @@ def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_kee
         b"event: message\n",
         b"event:\n",
         b"event: ping\nevent: message_start\n",
+        b"event: message_start\nevent: ping\n",
     ],
     ids=[
         "no-space-after-colon",
@@ -17842,6 +17843,7 @@ def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_kee
         "default-event-name",
         "empty-event-name",
         "last-event-line-wins",
+        "data-names-message-start-under-a-ping-event-line",
     ],
 )
 async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(

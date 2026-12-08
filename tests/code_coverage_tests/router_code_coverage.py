@@ -142,6 +142,7 @@ ignored_function_names = [
     "_stands_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
     "_message_start_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
     "_opens_message_start",  # Tested through every live message_start retry test in test_router.py
+    "_sse_data_type",  # Tested through the live message_start retry spelling tests in test_router.py
     "_sse_frame_type",  # Tested through the live message_start retry spelling tests in test_router.py
     "_dispatches_no_sse_event",  # Tested through the retry keepalive spelling tests in test_router.py
     "_awaited_frame_type",  # Tested through the live message_start retry spelling and keepalive tests in test_router.py
