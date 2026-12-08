@@ -1290,6 +1290,50 @@ async def test_latest_user_masking_still_applies_beside_loaded_tool_references(
     assert sent.count('"tool_reference"') == 2
 
 
+def _chat_request_with_reference_beside_latest_ssn(reference: dict[str, str]) -> dict[str, object]:
+    return {
+        "model": "gpt-5",
+        "tools": [{"type": "function", "function": {"name": "fig_lookup", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "user", "content": [reference, {"type": "text", "text": f"my SSN is {_LATEST_TURN_SSN}"}]}
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"type": "tool_reference", "tool_name": "persimmon_lookup"},
+        {"type": "tool_reference", "tool_name": "persimmon_lookup", "text": "fig"},
+        {"type": "tool_reference", "tool_name": "fig_lookup", "text": "fig"},
+    ],
+    ids=["undefined", "undefined-with-text", "defined-with-text"],
+)
+async def test_latest_user_masking_lands_on_the_text_beside_a_reference_in_that_message(
+    reference: dict[str, str],
+) -> None:
+    guardrail: Final = BedrockGuardrail(
+        guardrail_name="bedrock-mask-latest-user",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_anonymizing_ssns)),
+        experimental_use_latest_role_message_only=True,
+    )
+
+    result: Final = await OpenAIChatCompletionsHandler().process_input_messages(
+        data=_chat_request_with_reference_beside_latest_ssn(reference), guardrail_to_apply=guardrail
+    )
+
+    sent: Final = json.dumps(result["messages"])
+    assert _LATEST_TURN_SSN not in sent
+    assert "my SSN is {SSN}" in sent
+    assert reference["tool_name"] in sent
+
+
 @pytest.mark.asyncio
 async def test_make_apply_guardrail_request_skips_output_scan_without_response_text():
     """A tool-calls-only assistant response yields no OUTPUT content, so it must not be posted."""

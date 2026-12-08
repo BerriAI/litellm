@@ -40,6 +40,7 @@ from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     decoded_json_object,
     iter_items,
@@ -356,6 +357,24 @@ def _is_extracted_text(item: object, declared_tools: frozenset[str]) -> bool:
             return text is not None
         case _:
             return False
+
+
+def _tool_reference_as_extracted_text(part: object, declared_tools: frozenset[str]) -> object | None:
+    if not is_tool_reference_part(part):
+        return part
+    text: Final = undeclared_tool_reference_text(part, declared_tools)
+    return None if text is None else {"type": "text", "text": text}
+
+
+def _message_with_tool_references_as_texts(
+    message: AllMessageValues, declared_tools: frozenset[str]
+) -> AllMessageValues:
+    content: Final = as_object_list(message.get("content"))
+    if content is None:
+        return message
+    parts: Final = (_tool_reference_as_extracted_text(part, declared_tools) for part in content)
+    scanned: Final = {**message, "content": [part for part in parts if part is not None]}
+    return cast("AllMessageValues", scanned)  # cast-ok: the same message with its references as the texts scanned
 
 
 def _keeps_prefix(text: str | None, prefix: str | None) -> bool:
@@ -938,9 +957,10 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             )
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
+        scanned_message: Final = _message_with_tool_references_as_texts(selected_message, declared_tools)
         return ApplyGuardrailMessageSelection(
             filtered_messages=[
-                message_with_speech_styles_as_texts(selected_message) if speech_styles_in_texts else selected_message
+                message_with_speech_styles_as_texts(scanned_message) if speech_styles_in_texts else scanned_message
             ],
             scanned_slice=self._locate_message_texts_slice(
                 structured_messages=structured_messages,
