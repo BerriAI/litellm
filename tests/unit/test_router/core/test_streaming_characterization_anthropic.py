@@ -727,6 +727,7 @@ async def test_a_retry_after_a_live_message_start_logs_the_message_id_the_client
         b"event: message\n",
         b"event:\n",
         b"event: ping\nevent: message_start\n",
+        b"event: message_start\nevent: ping\n",
     ],
     ids=[
         "no-space-after-colon",
@@ -737,6 +738,7 @@ async def test_a_retry_after_a_live_message_start_logs_the_message_id_the_client
         "default-event-name",
         "empty-event-name",
         "last-event-line-wins",
+        "data-names-message-start-under-a-ping-event-line",
     ],
 )
 async def test_a_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(

@@ -1497,15 +1497,21 @@ def _is_keepalive_frame(chunk: object) -> bool:
 _SSE_DEFAULT_EVENT_NAMES: Final = frozenset((b"", b"message"))
 
 
+def _sse_data_type(frame: bytes) -> str | None:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_frame_event
+
+    event: Final = sse_frame_event(frame)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
+
+
 def _sse_frame_type(frame: bytes) -> str | None:
-    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_event_name, sse_frame_event
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_event_name
 
     names: Final = tuple(name for name in map(sse_event_name, frame.splitlines()) if name is not None)
     if names and names[-1] not in _SSE_DEFAULT_EVENT_NAMES:
         return names[-1].decode("utf-8", "replace")
-    event: Final = sse_frame_event(frame)
-    event_type: Final = event.get("type") if event is not None else None
-    return event_type if isinstance(event_type, str) else None
+    return _sse_data_type(frame)
 
 
 def _opens_message_start(chunk: object) -> bool:
@@ -1544,7 +1550,10 @@ def _dispatches_no_sse_event(frame: bytes) -> bool:
 
 def _awaited_frame_type(chunk: object) -> str | None:
     if isinstance(chunk, (bytes, bytearray)):
-        return None if _dispatches_no_sse_event(bytes(chunk)) else _sse_frame_type(bytes(chunk))
+        frame: Final = bytes(chunk)
+        if _dispatches_no_sse_event(frame):
+            return None
+        return "message_start" if _sse_data_type(frame) == "message_start" else _sse_frame_type(frame)
     event: Final = as_str_mapping(chunk)
     event_type: Final = event.get("type") if event is not None else None
     return event_type if isinstance(event_type, str) else None
