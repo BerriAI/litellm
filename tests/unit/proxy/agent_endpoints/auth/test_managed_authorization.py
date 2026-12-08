@@ -622,6 +622,7 @@ def test_registered_inference_routes_have_an_explicit_managed_access_decision(ro
             "/vector_stores",
             "/vector_store/",
             "/search",
+            "/sandboxes",
             "/containers",
             "/skills",
             "/claude-code/",
