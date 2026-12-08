@@ -716,7 +716,7 @@ async def test_tripo_model_rate_limit_counts_calls_under_the_deployment(
 
     def upstream(request: httpx.Request) -> httpx.Response:
         forwarded.append(json.loads(request.content))
-        return httpx.Response(200, json={"code": 0, "data": {"task_id": "t"}}, request=request)
+        return httpx.Response(200, json={"code": 0, "data": {}}, request=request)
 
     async def receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}
